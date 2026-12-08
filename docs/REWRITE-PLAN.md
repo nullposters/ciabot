@@ -8,26 +8,26 @@ on nullposters/ciabot and goes through code-factory (issue → PR).
 Same joke, done properly. The bot watches for trigger words, and every so often "the government"
 deletes your message and replays a censored copy of it under your own name and avatar. Plus
 per-word reaction tallies with leaderboards. Tiny, configurable per server, easy to pause, and
-cheap enough to sit on the wall box unnoticed.
+cheap enough to run on any small always-on Linux machine.
 
 ## Stack
 
 **Go + [disgo](https://github.com/disgoorg/disgo) + pure-Go SQLite (`modernc.org/sqlite`).**
 
-| Option | Idle RAM (rough) | Ship to box | Notes |
+| Option | Idle RAM (rough) | Ship to server | Notes |
 |---|---|---|---|
 | .NET 8/10 + Discord.Net | ~60–90 MB | install runtime | What exists. Discord.Net isn't NativeAOT-friendly. |
-| Node + discord.js | ~70–110 MB | Node 24 already there | Not slimmer than .NET. |
+| Node + discord.js | ~70–110 MB | install Node | Not slimmer than .NET. |
 | **Go + disgo** | **~15–25 MB** | **one static binary** | Cross-compiles from Windows with `GOOS=linux`. |
-| Rust + twilight | ~5–12 MB | one binary | Smallest; no toolchain here, Windows→Linux cross-compile needs extra tooling. |
+| Rust + twilight | ~5–12 MB | one binary | Smallest; heavier toolchain, Windows→Linux cross-compile needs extra tooling. |
 
-RAM figures are estimates. On a 16 GB box none of them matter; Go wins on one file to copy,
-nothing installed on the box, nothing compiled on the box.
+RAM figures are estimates. Go wins on one file to copy, no runtime to install on the server,
+nothing compiled on the server.
 
 Reading messages needs Discord's **gateway** (websocket events), not just REST, hence a library.
 disgo is actively maintained (release Nov 2026); discordgo's last release was May 2025.
 
-Toolchain: local Go is 1.21.5; upgrade to current Go before work starts.
+Toolchain: current stable Go.
 
 ## Feature 1: Redaction ("the cover-up")
 
@@ -119,7 +119,7 @@ Use External Emojis.
 
 Administrator also works, but isn't needed: Manage Messages is what deletes other users' messages.
 Trade-off: if the token ever leaks, an Administrator bot hands the whole server to whoever has it.
-Gage's call when generating the invite URL; the code checks for the specific permissions either way
+The server owner's call when generating the invite URL; the code checks for the specific permissions either way
 and logs clearly when one is missing.
 
 Gateway intents: `Guilds`, `GuildMessages`, `MessageContent` (privileged; toggle in the portal),
@@ -138,10 +138,10 @@ internal/store/        SQLite: guild settings, tallies, counts, webhook cache; e
 internal/redact/       PURE engine: (text, settings, rng) -> (censored, changed). Table-driven tests.
 internal/match/        shared matcher (word / phrase / substring modes) with code/URL/mention masking (used by both features)
 internal/bot/          disgo wiring: message pipeline, webhook replay, reactions, slash commands
-deploy/                systemd unit from wall-calendar side-service.template + deploy script
+deploy/                host-agnostic example systemd unit (hardened: DynamicUser, StateDirectory, no inbound ports)
 ```
 
-**Env** (`.env` locally, gitignored; `/etc/side/ciabot.env` on the box): `DISCORD_TOKEN`,
+**Env** (`.env` locally, gitignored; an `EnvironmentFile` under systemd): `DISCORD_TOKEN`,
 `CIABOT_DB` (default `$STATE_DIRECTORY/ciabot.db`, else `./ciabot.db`), optional
 `CIABOT_DEV_GUILD_ID` (register commands instantly in one server while developing).
 
@@ -166,7 +166,7 @@ of servers with per-server rows.
    webhook cache, permission checks.
 5. **Admin commands** — `/cia` subcommands and mod gating.
 6. **Tallies** — reactions, counts, cooldown, `/tally` and `/leaderboard` with autocomplete.
-7. **Deploy** — `deploy/ciabot.service`, `deploy.ps1` (build on PC → scp → restart), readme section
-   on Developer Portal setup.
+7. **Deploy docs** — host-agnostic `deploy/ciabot.service.example`, readme section on running it
+   under systemd and on Developer Portal setup. Host-specific deploy scripts stay out of this repo.
 
 Order: 1 → (2, 3 in parallel) → (4, 5, 6) → 7. Milestone 7 only needs 1.
