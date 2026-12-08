@@ -59,8 +59,10 @@ Never redact: bot/webhook messages, messages starting with the bypass prefix (`>
 attachments (deleting would lose the file), words inside code blocks/inline code, URLs, mentions,
 custom emoji. Channels can be allow- or deny-listed. Nothing happens while paused.
 
-Matching is case-insensitive and whole-word; punctuation around a word doesn't stop a match
-(`bomb!` matches `bomb`). Multi-word triggers (`dirty bomb`) are supported.
+Matching is case-insensitive. Each word has a match mode:
+- `word` (default): whole word only; punctuation around it doesn't stop a match (`bomb!` matches
+  `bomb`, `bombastic` doesn't). Multi-word triggers (`dirty bomb`) are supported.
+- `substring`: matches anywhere, inside other words too. Opt-in per word, e.g. for jokes like "js".
 
 ### Default redaction styles
 `[REDACTED]`, `[REDACTED BY CIA]`, `[REDACTED BY FBI]`, `[REDACTED BY NSA]`, `[REDACTED BY MI6]`,
@@ -82,15 +84,20 @@ Flow: a message contains any of a tally's words → the bot reacts on it with th
 adds 1 to the author's count for that tally (once per message, however many times the word appears).
 Tallies work independently of redaction and of the bypass prefix (`>>` stops redaction, not tallies).
 
+- Tally words use the same match modes as triggers (`word` default, `substring` opt-in).
 - Reaction can be one emoji (unicode or a custom server emoji) or a short word spelled in letter
-  emoji (🇧🇦🇩). The old bot's "js" → BAD reaction becomes a seeded example tally.
+  emoji (🇧🇦🇩).
+- Seeded default tally **`js`**: word `js` in **substring** mode, reaction 🇧🇦🇩. The Programmer
+  ɴᴜʟʟposting "js bad" running joke: JS mentioned, even by accident inside another word
+  ("adjust"), gets BAD. Messages containing a URL are skipped for this tally (as the old bot did),
+  so links with `.js` in them don't count.
 - Per-tally leaderboard header text, set by mods.
 - Optional per-tally cooldown per user (default off) in case someone farms it.
 
 Slash commands can't parse free text like `/leaderboard dotnet modify header "..."`, so it's
 subcommands with options (Discord autocompletes the tally names):
 - `/leaderboard tally:dotnet` — top 10 with counts, under the tally's header. Anyone.
-- `/tally create name:dotnet words:".net, dotnet" reaction::dotnet:` — mods.
+- `/tally create name:dotnet words:".net, dotnet" reaction::dotnet:` — mods. Optional `match:substring`.
 - `/tally words-add|words-remove`, `/tally reaction`, `/tally header text:"Here's the kings of Microsoft"`,
   `/tally delete`, `/tally reset` (clears counts, keeps config), `/tally list` — mods.
 
@@ -129,7 +136,7 @@ cmd/ciabot/main.go     env config, logger, open DB, start gateway, graceful shut
 internal/config/       env parsing + validation
 internal/store/        SQLite: guild settings, tallies, counts, webhook cache; embedded migrations
 internal/redact/       PURE engine: (text, settings, rng) -> (censored, changed). Table-driven tests.
-internal/match/        shared whole-word / phrase matcher with code/URL/mention masking (used by both features)
+internal/match/        shared matcher (word / phrase / substring modes) with code/URL/mention masking (used by both features)
 internal/bot/          disgo wiring: message pipeline, webhook replay, reactions, slash commands
 deploy/                systemd unit from wall-calendar side-service.template + deploy script
 ```
