@@ -16,14 +16,14 @@ Everyone can use `/help` and `/show-values`. The other commands need one of thes
 | --- | --- |
 | `/bot-timeout <minutes>` | Pauses the bot for 5 to 360 minutes |
 | `/end-timeout` | Ends the pause |
-| `/change-selected-chance <percent>` | Chance that any message is picked |
-| `/change-redacted-chance <percent>` | Chance that each word of a picked message is redacted |
-| `/change-trigger-word-chance <percent>` | Chance that each trigger word is redacted |
+| `/set-selected-chance <percent>` | Chance that any message is picked |
+| `/set-redacted-chance <percent>` | Chance that each word of a picked message is redacted |
+| `/set-trigger-word-chance <percent>` | Chance that each trigger word is redacted |
 | `/add-trigger-words`, `/remove-trigger-words` | Words separated by spaces or commas |
 | `/add-channels-to-blacklist`, `/remove-channels-from-blacklist` | Channel IDs or #mentions |
 | `/add-channels-to-whitelist`, `/remove-channels-from-whitelist` | When the whitelist isn't empty, the bot only redacts there |
-| `/change-bypass-prefix <prefix>` | |
-| `/change-debug-channel-id <channel>` | The only channel a non-production bot acts in |
+| `/set-bypass-prefix <prefix>` | |
+| `/set-debug-channel-id <channel>` | The only channel a non-production bot acts in |
 | `/read-json` | Reloads the settings file after you edit it by hand |
 | `/show-values`, `/help` | |
 
@@ -37,49 +37,51 @@ Settings are saved to `/data/settings.json` inside the container, on a Docker vo
 
 ## Running it
 
-Copy `.env.template` to `.env` and fill it in. You need at least `CIABOT_TOKEN`.
+The bot only makes outgoing connections to Discord, so the machine needs no open ports (other than SSH for you), domain name or static IP. It uses well under 100 MB of RAM and keeps its state in one small file, so it needs no database either.
 
-### On a Raspberry Pi (recommended: free, and it's all the bot needs)
+### On a server: Oracle Cloud, a Raspberry Pi or any VPS
 
-The bot makes only outgoing connections to Discord, so it runs fine on a home network: no port forwarding, domain name or static IP. It uses well under 100 MB of RAM.
+`deploy/setup-server.sh` sets up a Linux machine and is safe to run again. It does five things:
 
-You need a Raspberry Pi 3, 4, 5 or Zero 2 W running the **64-bit** Raspberry Pi OS (Lite is enough).
+- installs Docker and starts it at boot, so the bot comes back after a reboot;
+- adds a swap file on machines with under 2 GB of RAM;
+- creates `.env` from the template the first time;
+- starts the bot, using the published image or, if it can't download it, building the image on the machine;
+- adds a cron job that checks for a new image every 10 minutes (`deploy/update.sh`), and restarts the bot only when there is one.
 
 ```sh
-# 1. Install Docker
-curl -fsSL https://get.docker.com | sh
-sudo usermod -aG docker $USER   # then log out and back in
-
-# 2. Get the compose file and fill in .env
 git clone https://github.com/nullposters/ciabot.git ~/ciabot
-cd ~/ciabot
-cp .env.template .env
-nano .env
-
-# 3. Start it
-docker compose pull
-docker compose up -d
-docker compose logs -f
+~/ciabot/deploy/setup-server.sh   # creates ~/ciabot/.env, then stops
+nano ~/ciabot/.env                # fill it in: see "Environment variables" below
+~/ciabot/deploy/setup-server.sh   # starts the bot
+cd ~/ciabot && docker compose logs -f
 ```
 
-**Automatic updates.** Every push to `main` publishes a new image to `ghcr.io/nullposters/ciabot:latest`, and every push to `dev` publishes `:dev`. To have the Pi pick up new versions by itself, add this line with `crontab -e`:
+Every push to `main` publishes `ghcr.io/nullposters/ciabot:latest`, and every push to `dev` publishes `:dev`, for both x86 and ARM.
 
-```
-*/10 * * * * /home/pi/ciabot/deploy/update.sh >> /home/pi/ciabot-update.log 2>&1
-```
+> **The published image starts out private.** The first time CI publishes it, GitHub makes the package private, so servers can't download it. Make it public: on GitHub, open the organization's **Packages** tab, then the `ciabot` package, then **Package settings**, then **Change visibility**. Until you do, the setup script builds the image on the server, and the automatic updates won't work.
 
-Use your own home folder in place of `/home/pi`. The script restarts the bot only when the image has changed.
+**A dev bot next to the real one.** Clone the repo a second time into another folder, for example `~/ciabot-dev`, and run its setup script. In that folder's `.env`, use the dev bot's token and set `CIABOT_IMAGE_TAG=dev`, `IS_PRODUCTION=false` and `DEBUG_CHANNEL_ID`. Each folder gets its own containers, settings and cron line.
 
-**A dev bot next to the real one.** Clone the repo a second time into another folder, for example `~/ciabot-dev`. In that folder's `.env`, use the dev bot's token and set `CIABOT_IMAGE_TAG=dev`, `IS_PRODUCTION=false` and `DEBUG_CHANNEL_ID`. Give it its own cron line. Each folder gets its own containers and settings volume.
+**Backing up the settings:** `docker compose cp ciabot:/data/settings.json ./settings-backup.json`. To restore, copy the file the other way and run `/read-json` in Discord.
 
-> The first time CI publishes the image, GitHub makes the package private. Either make it public (on GitHub: the organization's **Packages** page, then the package's settings), or run `docker login ghcr.io` on the Pi with a token that has the `read:packages` scope.
+#### Oracle Cloud notes
+
+- **Shape.** Either Always Free shape works: `VM.Standard.A1.Flex` (ARM; 1 OCPU and 6 GB is plenty) or `VM.Standard.E2.1.Micro` (x86, 1 GB). If A1 says it's out of capacity, try another availability domain or use the Micro.
+- **Image.** Use **Canonical Ubuntu 24.04**. Docker's install script doesn't support Oracle Linux. The login user is `ubuntu`: `ssh ubuntu@<public IP>`.
+- **Networking.** Leave the default security list as it is (SSH only). The bot needs no inbound rules.
+- **Idle reclamation.** At the time of writing, Oracle can reclaim Always Free instances that sit nearly idle for a week, and a Discord bot is nearly idle. Upgrading the account to Pay As You Go removes that risk, and Always Free resources stay free. Check Oracle's current policy.
+
+#### Raspberry Pi notes
+
+You need a Pi 3, 4, 5 or Zero 2 W running the **64-bit** Raspberry Pi OS (Lite is enough). The steps are the same as for Oracle Cloud.
 
 ### Other cheap places to run it
 
-- **A free cloud VM:** Oracle Cloud's Always Free ARM VMs or Google Cloud's free e2-micro. Same steps as for the Pi. Check the providers' current free-tier terms first.
-- **Any small VPS** from a few dollars a month. Again the same steps.
+- **Google Cloud's free e2-micro VM.** Check its current free-tier terms first.
+- **Any small VPS,** from a few dollars a month.
 
-The bot keeps its state in one small file, so it doesn't need a database or a managed platform.
+Both use the same steps as above.
 
 ### On your own computer, for development
 
@@ -106,6 +108,8 @@ You can also run `docker compose up --build`, which builds the image from your c
 | `LOG_DESTINATION`, `LOG_PORT` | no | A syslog server (for example Papertrail) to send logs to, in addition to stdout |
 | `CIABOT_IMAGE_TAG` | no | `latest` (default) or `dev`; used by `docker-compose.yml` |
 | `CIABOT_SETTINGS_PATH` | no | Where to save settings; the Docker image sets `/data/settings.json` |
+
+To copy a user, server or channel ID, turn on **Developer Mode** in Discord (User Settings, then Advanced), then right-click it and choose **Copy ID**.
 
 ## ɴᴜʟʟposting
 

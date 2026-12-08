@@ -1,0 +1,66 @@
+#!/bin/sh
+# Sets up a Linux server (an Oracle Cloud VM, a Raspberry Pi, any VPS) to run CIABot, and
+# installs a cron job that keeps it updated. Safe to run again. Run it as your normal
+# user (it uses sudo where needed) from the cloned repository:
+#
+#   git clone https://github.com/nullposters/ciabot.git ~/ciabot
+#   ~/ciabot/deploy/setup-server.sh
+#
+# The first run creates .env and stops so you can fill it in; run the script again afterwards.
+set -eu
+cd "$(dirname "$0")/.."
+REPO_DIR=$(pwd)
+ME=$(id -un)
+
+say() { printf '\n==> %s\n' "$*"; }
+
+# 1. Docker, started at boot so the bot comes back after a reboot.
+if ! command -v docker > /dev/null 2>&1; then
+    say "Installing Docker"
+    curl -fsSL https://get.docker.com | sudo sh
+fi
+sudo systemctl enable --now docker > /dev/null 2>&1 || true
+if ! id -nG "$ME" | grep -qw docker; then
+    sudo usermod -aG docker "$ME"
+fi
+# The docker group applies from the next login; until then, use sudo.
+DOCKER=docker
+docker info > /dev/null 2>&1 || DOCKER="sudo docker"
+
+# 2. Swap, on machines with under 2 GB of RAM (such as Oracle's 1 GB E2.1.Micro),
+#    so building the image there can't run out of memory.
+mem_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+if [ "$mem_kb" -lt 2000000 ] && [ -z "$(swapon --show --noheadings)" ]; then
+    say "Adding a 1 GB swap file"
+    sudo fallocate -l 1G /swapfile
+    sudo chmod 600 /swapfile
+    sudo mkswap /swapfile > /dev/null
+    sudo swapon /swapfile
+    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab > /dev/null
+fi
+
+# 3. Settings.
+if [ ! -f .env ]; then
+    cp .env.template .env
+    chmod 600 .env
+    say "Created $REPO_DIR/.env. Fill it in (at least CIABOT_TOKEN), then run this script again."
+    exit 0
+fi
+if ! grep -Eq '^CIABOT_TOKEN=.+' .env; then
+    say "CIABOT_TOKEN is empty in $REPO_DIR/.env. Fill it in, then run this script again."
+    exit 1
+fi
+
+# 4. Start the bot: the published image if it can be pulled, otherwise built here.
+if $DOCKER compose pull --quiet; then
+    $DOCKER compose up --detach --remove-orphans
+else
+    say "Couldn't pull the published image (not published yet, or the package is private). Building it here."
+    $DOCKER compose up --detach --build --remove-orphans
+fi
+
+# 5. Updates: check for a new image every 10 minutes.
+cron_line="*/10 * * * * $REPO_DIR/deploy/update.sh >> $HOME/ciabot-update.log 2>&1"
+(crontab -l 2> /dev/null | grep -vF "$REPO_DIR/deploy/update.sh" || true; echo "$cron_line") | crontab -
+
+say "CIABot is running. Logs: cd $REPO_DIR && docker compose logs -f"
