@@ -73,7 +73,7 @@ def test_timeout_range_is_declared(tree_and_store):
 
 def test_selection_chance_command_changes_selection_chance(tree_and_store):
     commands, store = tree_and_store
-    call(commands, "change-selected-chance", make_member(administrator=True), 2.5)
+    call(commands, "set-selected-chance", make_member(administrator=True), 2.5)
     assert store.settings.selection_chance == 0.025
     saved = store.path.read_text()
     assert '"selection_chance": 0.025' in saved
@@ -112,3 +112,13 @@ def test_help_lists_real_command_names(tree_and_store):
     for name in commands:
         assert f"`/{name}`" in text
     assert "/add-trigger-word`" not in text
+
+
+def test_setting_commands_use_set_verb(tree_and_store):
+    # Issue #34: settings are changed with set-* commands, not change-*.
+    commands, _ = tree_and_store
+    assert not [name for name in commands if name.startswith("change-")]
+    assert {"set-bypass-prefix", "set-selected-chance", "set-redacted-chance", "set-trigger-word-chance"} <= set(
+        commands
+    )
+    assert "set-debug-channel-id" in commands

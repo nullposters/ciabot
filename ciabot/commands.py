@@ -109,10 +109,10 @@ def register_commands(tree: app_commands.CommandTree, store: SettingsStore, conf
             return
         await reply(interaction, "Settings reloaded.")
 
-    @command("change-bypass-prefix", "Changes the prefix that lets a message skip the bot")
+    @command("set-bypass-prefix", "Sets the prefix that lets a message skip the bot")
     @app_commands.describe(new_prefix="The new prefix")
     @app_commands.guild_only()
-    async def change_bypass_prefix(interaction: discord.Interaction, new_prefix: app_commands.Range[str, 1, 10]):
+    async def set_bypass_prefix(interaction: discord.Interaction, new_prefix: app_commands.Range[str, 1, 10]):
         def change(s: Settings) -> str:
             s.bypass_prefix = new_prefix
             return f"The bypass prefix is now `{new_prefix}`."
@@ -123,31 +123,31 @@ def register_commands(tree: app_commands.CommandTree, store: SettingsStore, conf
         @command(name, description)
         @app_commands.describe(new_chance="A percentage, from 0 to 100")
         @app_commands.guild_only()
-        async def change_chance(interaction: discord.Interaction, new_chance: app_commands.Range[float, 0.0, 100.0]):
+        async def set_chance(interaction: discord.Interaction, new_chance: app_commands.Range[float, 0.0, 100.0]):
             def change(s: Settings) -> str:
                 setattr(s, key, new_chance / 100)
                 return f"The {label} is now {new_chance:g}%."
 
             await update(interaction, change)
 
-        return change_chance
+        return set_chance
 
     chance_command(
-        "change-selected-chance",
+        "set-selected-chance",
         "selection_chance",
-        "Changes the chance that any message is picked for redaction",
+        "Sets the chance that any message is picked for redaction",
         "selection chance",
     )
     chance_command(
-        "change-redacted-chance",
+        "set-redacted-chance",
         "redaction_chance",
-        "Changes the chance that each word of a picked message is redacted",
+        "Sets the chance that each word of a picked message is redacted",
         "redaction chance",
     )
     chance_command(
-        "change-trigger-word-chance",
+        "set-trigger-word-chance",
         "trigger_word_chance",
-        "Changes the chance that each trigger word is redacted",
+        "Sets the chance that each trigger word is redacted",
         "trigger word chance",
     )
 
@@ -215,10 +215,10 @@ def register_commands(tree: app_commands.CommandTree, store: SettingsStore, conf
 
         await update(interaction, change)
 
-    @command("change-debug-channel-id", "Changes the only channel a non-production bot acts in")
+    @command("set-debug-channel-id", "Sets the only channel a non-production bot acts in")
     @app_commands.describe(channel="A channel ID or #channel mention")
     @app_commands.guild_only()
-    async def change_debug_channel_id(interaction: discord.Interaction, channel: str):
+    async def set_debug_channel_id(interaction: discord.Interaction, channel: str):
         ids = parse_channel_ids(channel)
         if len(ids) != 1:
             await reply(interaction, "Give exactly one channel ID or #channel mention.")
