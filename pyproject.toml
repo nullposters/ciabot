@@ -1,0 +1,16 @@
+[project]
+name = "ciabot"
+version = "3.0.0"
+description = "The glowiest bot in all of Discord"
+requires-python = ">=3.11"
+license = "MIT"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

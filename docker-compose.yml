@@ -1,34 +1,19 @@
-version: '3'
+# On the server: `docker compose pull && docker compose up -d` runs the image CI published.
+# On your own machine: `docker compose up --build` builds it from this folder instead.
 services:
-  db:
-    image: postgres:15-alpine
-    container_name: ciabot_postgres
-    restart: always
-    env_file: 
-      - .env
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    networks:
-      - ciabot_network
-    ports:
-      - "5432:5432"
-
   ciabot:
+    image: ghcr.io/nullposters/ciabot:${CIABOT_IMAGE_TAG:-latest}
     build: .
-    container_name: ciabot_public
-    restart: always
-    env_file: 
-      - .env
-    networks:
-      - ciabot_network
-    depends_on:
-      - db
-    ports:
-      - "81:3001"
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ciabot-data:/data
+    logging:
+      # Rotate logs so they never fill the disk (or a Raspberry Pi's SD card).
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
-  pgdata:
-
-networks:
-  ciabot_network:
-    external: true
+  ciabot-data:

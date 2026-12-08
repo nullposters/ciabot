@@ -1,37 +1,24 @@
-# Base image with .NET runtime
-FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS base
+FROM python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    CIABOT_SETTINGS_PATH=/data/settings.json
+
 WORKDIR /app
 
-# Build stage with SDK
-FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
-ARG BUILD_CONFIGURATION=Release
-WORKDIR /src
+COPY requirements.txt .
+RUN pip install -r requirements.txt
 
-# Copy the project files and restore dependencies
-COPY ["CIA.Net.Public.Bot/CIA.Net.Public.Bot.csproj", "CIA.Net.Public.Bot/"]
-RUN dotnet restore "./CIA.Net.Public.Bot/CIA.Net.Public.Bot.csproj"
+# Run as an unprivileged user that owns the settings folder.
+RUN useradd --system --uid 10001 --home-dir /app ciabot \
+    && mkdir /data \
+    && chown ciabot:ciabot /data
 
-# Copy the entire source code and build the application
-COPY . .
-WORKDIR "/src/CIA.Net.Public.Bot"
-RUN dotnet build "./CIA.Net.Public.Bot.csproj" -c $BUILD_CONFIGURATION -o /app/build
+COPY ciabot ./ciabot
 
-# Publish the application
-FROM build AS publish
-ARG BUILD_CONFIGURATION=Release
-RUN dotnet publish "./CIA.Net.Public.Bot.csproj" -c $BUILD_CONFIGURATION -o /app/publish /p:UseAppHost=false
+USER ciabot
+VOLUME /data
 
-# Final runtime image with published app
-FROM base AS final
-WORKDIR /app
-
-# Copy the appsettings.json to the final image
-COPY CIA.Net.Public.Bot/appsettings.json /app/appsettings.json
-
-# Copy the published output from the publish step
-COPY --from=publish /app/publish .
-
-# Set user to app for running the application
-USER app
-
-ENTRYPOINT ["dotnet", "CIA.Net.Public.Bot.dll"]
+CMD ["python", "-m", "ciabot"]

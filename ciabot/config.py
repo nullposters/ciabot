@@ -1,0 +1,66 @@
+"""Startup configuration read from environment variables (and an optional .env file)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+class ConfigError(RuntimeError):
+    """Raised when a required environment variable is missing or malformed."""
+
+
+def _optional_int(name: str) -> int | None:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError as e:
+        raise ConfigError(f"{name} must be a number, got {raw!r}") from e
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in {"1", "true", "yes", "on"}
+
+
+@dataclass(frozen=True)
+class Config:
+    token: str
+    admin_id: int | None
+    guild_id: int | None
+    is_production: bool
+    debug_channel_id: int | None
+    settings_path: Path
+    log_destination: str | None
+    log_port: int
+
+    @classmethod
+    def from_env(cls) -> Config:
+        # CIABOT_SECRET is the token's original name, kept for old .env files.
+        token = os.getenv("CIABOT_TOKEN") or os.getenv("CIABOT_SECRET") or ""
+        if not token.strip():
+            raise ConfigError("CIABOT_TOKEN is not set")
+
+        is_production = _bool("IS_PRODUCTION", default=True)
+        debug_channel_id = _optional_int("DEBUG_CHANNEL_ID")
+        if not is_production and debug_channel_id is None:
+            raise ConfigError(
+                "IS_PRODUCTION is false, so DEBUG_CHANNEL_ID must be set: "
+                "a non-production bot only acts in that channel"
+            )
+
+        return cls(
+            token=token.strip(),
+            admin_id=_optional_int("CIABOT_ADMIN_ID"),
+            guild_id=_optional_int("CIABOT_GUILD_ID"),
+            is_production=is_production,
+            debug_channel_id=debug_channel_id,
+            settings_path=Path(os.getenv("CIABOT_SETTINGS_PATH") or "data/settings.json"),
+            log_destination=os.getenv("LOG_DESTINATION") or None,
+            log_port=_optional_int("LOG_PORT") or 514,
+        )
