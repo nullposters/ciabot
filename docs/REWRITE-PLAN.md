@@ -1,0 +1,165 @@
+# CIABot rewrite plan
+
+Status: approved direction (Go rewrite, same repo). Each milestone below becomes one GitHub issue
+on nullposters/ciabot and goes through code-factory (issue → PR).
+
+## Goal
+
+Same joke, done properly. The bot watches for trigger words, and every so often "the government"
+deletes your message and replays a censored copy of it under your own name and avatar. Plus
+per-word reaction tallies with leaderboards. Tiny, configurable per server, easy to pause, and
+cheap enough to sit on the wall box unnoticed.
+
+## Stack
+
+**Go + [disgo](https://github.com/disgoorg/disgo) + pure-Go SQLite (`modernc.org/sqlite`).**
+
+| Option | Idle RAM (rough) | Ship to box | Notes |
+|---|---|---|---|
+| .NET 8/10 + Discord.Net | ~60–90 MB | install runtime | What exists. Discord.Net isn't NativeAOT-friendly. |
+| Node + discord.js | ~70–110 MB | Node 24 already there | Not slimmer than .NET. |
+| **Go + disgo** | **~15–25 MB** | **one static binary** | Cross-compiles from Windows with `GOOS=linux`. |
+| Rust + twilight | ~5–12 MB | one binary | Smallest; no toolchain here, Windows→Linux cross-compile needs extra tooling. |
+
+RAM figures are estimates. On a 16 GB box none of them matter; Go wins on one file to copy,
+nothing installed on the box, nothing compiled on the box.
+
+Reading messages needs Discord's **gateway** (websocket events), not just REST, hence a library.
+disgo is actively maintained (release Nov 2026); discordgo's last release was May 2025.
+
+Toolchain: local Go is 1.21.5; upgrade to current Go before work starts.
+
+## Feature 1: Redaction ("the cover-up")
+
+### Flow
+1. A user posts a message.
+2. The bot finds trigger words in it (per-server list, e.g. `terrorist`, `bomb`). No trigger words → nothing.
+3. For each trigger word occurrence, in order, roll a chance. Each later trigger word in the same
+   message is more likely to be redacted than the one before (see Chances). Not every trigger word
+   is redacted; zero redactions is a normal outcome.
+4. If at least one word was redacted, build the censored text: each redacted word replaced by a
+   style picked at random from the server's list, wrapped in backticks, e.g. `` `[REDACTED]` ``,
+   `` `[MESSAGE SCRUBBED BY THE CCP]` ``.
+5. Delete the original message.
+6. Replay the censored text through a channel webhook using the author's server nickname and
+   avatar. Mentions disabled (`allowed_mentions: none`) so the replay pings nobody.
+
+Only trigger words get redacted. The old bot also redacted random non-trigger words; that's dropped.
+
+### Chances (per server, tunable)
+- `base_chance`: chance the first trigger word in a message is redacted. Default **20%**.
+- `escalation`: added for each further trigger word in the same message. Default **+15 points**.
+  Word *n* (0-based) has chance `min(base_chance + n × escalation, max_chance)`.
+- `max_chance`: ceiling, default 90%.
+
+Example with defaults, message with 3 trigger words: 20%, 35%, 50%.
+
+### Skips
+Never redact: bot/webhook messages, messages starting with the bypass prefix (`>>`), messages with
+attachments (deleting would lose the file), words inside code blocks/inline code, URLs, mentions,
+custom emoji. Channels can be allow- or deny-listed. Nothing happens while paused.
+
+Matching is case-insensitive and whole-word; punctuation around a word doesn't stop a match
+(`bomb!` matches `bomb`). Multi-word triggers (`dirty bomb`) are supported.
+
+### Default redaction styles
+`[REDACTED]`, `[REDACTED BY CIA]`, `[REDACTED BY FBI]`, `[REDACTED BY NSA]`, `[REDACTED BY MI6]`,
+`[REDACTED BY KGB]`, `[EXPUNGED]`, `[CLASSIFIED]`, `[DATA EXPUNGED]`, `[MESSAGE SCRUBBED BY THE CCP]`,
+`[BLOCKED BY CIA]`, `[REMOVED FOR NATIONAL SECURITY]`, `[THIS WORD DOES NOT EXIST]`, `████████`, `********`.
+Editable per server.
+
+### Webhooks
+The bot creates one webhook per channel on first use (named "CIABot") and reuses it; IDs cached in
+SQLite. Webhook messages can't be replies; if the original was a reply, the replay starts with a
+quote line linking the replied-to message.
+
+## Feature 2: Tallies and leaderboards
+
+A **tally** is a named counter with its own words, reaction and leaderboard. Example `dotnet`:
+words `.net`, `dotnet`; reaction a custom `:dotnet:` emoji.
+
+Flow: a message contains any of a tally's words → the bot reacts on it with the tally's emoji,
+adds 1 to the author's count for that tally (once per message, however many times the word appears).
+Tallies work independently of redaction and of the bypass prefix (`>>` stops redaction, not tallies).
+
+- Reaction can be one emoji (unicode or a custom server emoji) or a short word spelled in letter
+  emoji (🇧🇦🇩). The old bot's "js" → BAD reaction becomes a seeded example tally.
+- Per-tally leaderboard header text, set by mods.
+- Optional per-tally cooldown per user (default off) in case someone farms it.
+
+Slash commands can't parse free text like `/leaderboard dotnet modify header "..."`, so it's
+subcommands with options (Discord autocompletes the tally names):
+- `/leaderboard tally:dotnet` — top 10 with counts, under the tally's header. Anyone.
+- `/tally create name:dotnet words:".net, dotnet" reaction::dotnet:` — mods.
+- `/tally words-add|words-remove`, `/tally reaction`, `/tally header text:"Here's the kings of Microsoft"`,
+  `/tally delete`, `/tally reset` (clears counts, keeps config), `/tally list` — mods.
+
+## Admin and pause
+
+- **Pause**: `/cia pause duration:2h` (any length, or `forever`) and `/cia resume`. Mods only.
+- **Mods** = members with Discord's Manage Messages permission (set via `default_member_permissions`;
+  server admins can re-assign per role in Server Settings → Integrations).
+- `/cia status` (anyone): paused or not, chances, counts of words/styles.
+- `/cia words add|remove|list`, `/cia styles add|remove|list`, `/cia set` (chances, bypass prefix,
+  enabled), `/cia channels allow|deny|clear|list` — mods.
+- Errors shown to users are short and friendly; details go to logs.
+
+## Permissions
+
+Needed by the code: View Channels, Send Messages, Read Message History, **Manage Messages**
+(delete other people's messages), **Manage Webhooks** (replay as the user), Add Reactions,
+Use External Emojis.
+
+Administrator also works, but isn't needed: Manage Messages is what deletes other users' messages.
+Trade-off: if the token ever leaks, an Administrator bot hands the whole server to whoever has it.
+Gage's call when generating the invite URL; the code checks for the specific permissions either way
+and logs clearly when one is missing.
+
+Gateway intents: `Guilds`, `GuildMessages`, `MessageContent` (privileged; toggle in the portal),
+`GuildMembers` not needed (author nickname/avatar come with the message).
+
+## Out of scope
+- Sharding, one database per server, Postgres, Docker, Papertrail. Logs go to stdout → journald.
+- Hard-coded user IDs.
+
+## Design
+
+```
+cmd/ciabot/main.go     env config, logger, open DB, start gateway, graceful shutdown
+internal/config/       env parsing + validation
+internal/store/        SQLite: guild settings, tallies, counts, webhook cache; embedded migrations
+internal/redact/       PURE engine: (text, settings, rng) -> (censored, changed). Table-driven tests.
+internal/match/        shared whole-word / phrase matcher with code/URL/mention masking (used by both features)
+internal/bot/          disgo wiring: message pipeline, webhook replay, reactions, slash commands
+deploy/                systemd unit from wall-calendar side-service.template + deploy script
+```
+
+**Env** (`.env` locally, gitignored; `/etc/side/ciabot.env` on the box): `DISCORD_TOKEN`,
+`CIABOT_DB` (default `$STATE_DIRECTORY/ciabot.db`, else `./ciabot.db`), optional
+`CIABOT_DEV_GUILD_ID` (register commands instantly in one server while developing).
+
+**Storage**
+- `guild_settings(guild_id PK, settings JSON, updated_at)` — chances, words, styles, channels, pause, prefix.
+- `tallies(guild_id, name, words JSON, reaction, header, cooldown_s, PK(guild_id, name))`
+- `tally_counts(guild_id, tally, user_id, count, last_at, PK(guild_id, tally, user_id))`
+- `webhooks(channel_id PK, webhook_id, token)`
+
+Multiple instances: each instance has its own token, env file and DB; one instance serves any number
+of servers with per-server rows.
+
+## Milestones (one issue / PR each)
+
+1. **Scaffold** — tag `dotnet-final`, remove the .NET solution, Go module, env config, slog,
+   gateway connect, `/cia status` stub, graceful shutdown, build script producing a static
+   linux/amd64 binary, readme rewrite.
+2. **Store** — SQLite schema above, defaults (incl. default style list), migrations, tests.
+3. **Matcher + redaction engine** — `internal/match`, `internal/redact` with escalating chances; tests
+   with a seeded RNG.
+4. **Cover-up pipeline** — message handler: skips, pause, channel lists, delete + webhook replay,
+   webhook cache, permission checks.
+5. **Admin commands** — `/cia` subcommands and mod gating.
+6. **Tallies** — reactions, counts, cooldown, `/tally` and `/leaderboard` with autocomplete.
+7. **Deploy** — `deploy/ciabot.service`, `deploy.ps1` (build on PC → scp → restart), readme section
+   on Developer Portal setup.
+
+Order: 1 → (2, 3 in parallel) → (4, 5, 6) → 7. Milestone 7 only needs 1.
