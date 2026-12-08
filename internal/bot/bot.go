@@ -13,6 +13,7 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/disgo/handler"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/nullposters/ciabot/internal/config"
@@ -30,12 +31,26 @@ var Intents = []gateway.Intents{
 const closeTimeout = 10 * time.Second
 
 // Run connects to Discord, registers the slash commands and blocks until ctx is
-// cancelled, then closes the gateway.
+// cancelled, then closes the gateway. Cancellation is a clean exit (nil error).
+// It returns an error if the gateway closes for good on its own, e.g. close code
+// 4014 when the Message Content intent isn't enabled in the Developer Portal.
 func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
+	fatal := make(chan error, 1)
 	client, err := disgo.New(cfg.Token,
 		disgobot.WithLogger(log),
 		disgobot.WithGatewayConfigOpts(
 			gateway.WithIntents(Intents...),
+			// disgo calls this when it won't reconnect: a non-resumable close code,
+			// a failed reconnect, or our own Close during shutdown (ctx is done then).
+			gateway.WithCloseHandler(func(_ gateway.Gateway, err error, _ bool) {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case fatal <- err:
+				default:
+				}
+			}),
 		),
 		// Guilds, channels and roles are enough for permission checks later;
 		// skip members, presences and messages to keep memory small.
@@ -61,27 +76,39 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		log.Info("gateway closed")
 	}()
 
-	if err := syncCommands(client, cfg.DevGuildID, log); err != nil {
-		return err
+	if err := syncCommands(ctx, client, cfg.DevGuildID, log); err != nil {
+		return stoppedEarly(ctx, err)
 	}
 
 	if err := client.OpenGateway(ctx); err != nil {
-		return fmt.Errorf("open gateway: %w", err)
+		return stoppedEarly(ctx, fmt.Errorf("open gateway: %w", err))
 	}
 
-	<-ctx.Done()
-	log.Info("shutting down")
-	return nil
+	select {
+	case <-ctx.Done():
+		log.Info("shutting down")
+		return nil
+	case err := <-fatal:
+		return fmt.Errorf("gateway closed and will not reconnect: %w", err)
+	}
 }
 
-func syncCommands(client *disgobot.Client, devGuildID snowflake.ID, log *slog.Logger) error {
+// stoppedEarly turns an error caused by shutdown during startup into a clean exit.
+func stoppedEarly(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
+}
+
+func syncCommands(ctx context.Context, client *disgobot.Client, devGuildID snowflake.ID, log *slog.Logger) error {
 	var guilds []snowflake.ID
 	scope := "global"
 	if devGuildID != 0 {
 		guilds = []snowflake.ID{devGuildID}
 		scope = "dev guild " + devGuildID.String()
 	}
-	if err := handler.SyncCommands(client, Commands(), guilds); err != nil {
+	if err := handler.SyncCommands(client, Commands(), guilds, rest.WithCtx(ctx)); err != nil {
 		return fmt.Errorf("register slash commands (%s): %w", scope, err)
 	}
 	log.Info("slash commands registered", slog.String("scope", scope))

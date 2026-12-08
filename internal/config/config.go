@@ -68,12 +68,9 @@ func dbPath(getenv func(string) string) string {
 		return p
 	}
 	if dir := strings.TrimSpace(getenv(EnvStateDirectory)); dir != "" {
-		// systemd may pass several directories separated by ':'; the first is ours.
-		if i := strings.IndexByte(dir, ':'); i >= 0 {
-			dir = dir[:i]
-		}
-		if dir != "" {
-			return filepath.Join(dir, DefaultDBName)
+		// systemd may pass several directories (':'-separated on Linux); the first is ours.
+		if dirs := filepath.SplitList(dir); len(dirs) > 0 && dirs[0] != "" {
+			return filepath.Join(dirs[0], DefaultDBName)
 		}
 	}
 	return "./" + DefaultDBName

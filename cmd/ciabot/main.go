@@ -34,6 +34,12 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// After the first signal, stop catching them: a second Ctrl+C kills the process
+	// if a clean shutdown hangs.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 
 	if err := bot.Run(ctx, cfg, log); err != nil {
 		log.Error("bot stopped with an error", slog.Any("err", err))

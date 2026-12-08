@@ -42,7 +42,7 @@ func TestLoad(t *testing.T) {
 		},
 		{
 			name: "STATE_DIRECTORY with several dirs uses the first",
-			vars: map[string]string{EnvToken: testToken, EnvStateDirectory: stateDir + ":other"},
+			vars: map[string]string{EnvToken: testToken, EnvStateDirectory: stateDir + string(filepath.ListSeparator) + "other"},
 			want: Config{Token: testToken, DBPath: filepath.Join(stateDir, "ciabot.db")},
 		},
 		{
