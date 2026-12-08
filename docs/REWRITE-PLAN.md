@@ -169,4 +169,66 @@ of servers with per-server rows.
 7. **Deploy docs** — host-agnostic `deploy/ciabot.service.example`, readme section on running it
    under systemd and on Developer Portal setup. Host-specific deploy scripts stay out of this repo.
 
-Order: 1 → (2, 3 in parallel) → (4, 5, 6) → 7. Milestone 7 only needs 1.
+8. **CI + releases** — PR checks and attested release builds (see Contributing and deploys).
+9. **Repo hardening** — rulesets, CODEOWNERS, workflow permissions, contributor docs.
+10. **Signed pull deploy** — signing script, updater, example units.
+
+Order: 1 → (2, 3 in parallel) → (4, 5, 6) → 7. Milestone 7 only needs 1. 8 needs 1; 9 needs 8;
+10 needs 7 and 8.
+
+## Contributing and deploys
+
+Goal: anyone in the community can write features; nothing reaches the running bot without the
+maintainer's review and a deploy signature only the maintainer can produce. GitHub holds no secrets.
+
+**Ruled out**
+- Self-hosted GitHub runner on the deploy host: GitHub advises against them on public repos, since a
+  PR that edits a workflow can run code on that machine.
+- CI pushing to the host (SSH or VPN into it): needs inbound access and a credential stored on GitHub.
+
+**Flow**
+1. **PR checks** on GitHub-hosted runners: `go build`, `go vet`, `gofmt`, `go test`. No secrets;
+   the bot token isn't needed to build or test.
+2. **Merge to `main`** requires a PR with one human approval (Claude review comments are welcome but
+   don't count), re-approval after new pushes, and green checks.
+3. **Release build** on push to `main`: static linux/amd64 binary, SHA-256, and a GitHub build
+   provenance attestation (`actions/attest-build-provenance`), published as a GitHub release marked
+   *unsigned*.
+4. **Deploy approval** = the maintainer runs `scripts/sign-release` locally: downloads the release,
+   verifies the attestation (`gh attestation verify --repo nullposters/ciabot`) and checksum, signs
+   the binary with a minisign key that never leaves their machine, uploads the `.minisig`.
+5. **The host pulls**: a sandboxed updater on a timer checks the latest release (outbound HTTPS only),
+   verifies the minisign signature against a pinned public key and the checksum, stores the binary in
+   its state directory and atomically switches a `current` link. A systemd `.path` unit notices the
+   switch and restarts the bot. The updater needs no root and no write access outside its state dir.
+
+Why a signature rather than a GitHub setting: several people have admin on this repo and org and
+can change rulesets, environments or workflows. A key held only by the maintainer can't be
+overridden from GitHub. The public key is committed (`deploy/minisign.pub`); that's safe.
+
+**Repo hardening (milestone 9)**
+- Ruleset on `main`: PR required, 1 approval, dismiss stale approvals, require approval of the most
+  recent push, required status checks, no force-push or deletion.
+- `CODEOWNERS`: maintainer owns `.github/`, `deploy/`, `scripts/`, `go.mod`/`go.sum`.
+- Actions: default `GITHUB_TOKEN` read-only; jobs request only the permissions they need
+  (`contents: write`, `id-token: write`, `attestations: write` for the release job only);
+  no `pull_request_target`; third-party actions pinned to commit SHAs; fork/first-time contributor
+  workflows need approval to run.
+- Remove the old deploy-era Actions secrets.
+- `CONTRIBUTING.md` explains the flow, local dev with a personal test bot, and the review rule.
+- The maintainer's own PRs need a second human's approval too (GitHub never lets authors approve
+  their own PRs), or the maintainer's admin bypass.
+
+**Blast radius if bad code gets through anyway**
+The example unit keeps the bot sandboxed: dynamic user, no home directories, read-only system,
+and network egress limited to the public internet: `IPAddressDeny=` loopback, link-local and
+private ranges (`10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 fc00::/7 fe80::/10`) with
+only the local DNS resolver allowed. Worst case, malicious code misuses the bot's Discord token:
+rotate it and redeploy a signed good build.
+
+**Milestone 10 scope (all host-agnostic)**
+- `scripts/sign-release` (PowerShell and sh): verify, sign, upload.
+- `cmd/ciabot-updater` (or a `ciabot update` subcommand): poll, verify signature + checksum, switch
+  `current` atomically, keep the previous binary for rollback.
+- `deploy/` examples: `ciabot.service`, `ciabot-updater.service` + `.timer`, `ciabot-restart.path`,
+  all with the network restrictions above. Host-specific config stays out of the repo.
