@@ -161,7 +161,37 @@ def test_channels(tree, store):
     assert f"<#{C}>" in call(tree, "cia-admin channels list")
     call(tree, "cia-admin channels clear")
     assert store.guild(GUILD_ID).channel_mode == "all"
-    assert call(tree, "cia-admin channels list").startswith("Redacting everywhere")
+    assert call(tree, "cia-admin channels list").startswith("Working everywhere")
+
+
+def test_channel_scope(tree, store):
+    reply = call(tree, "cia-admin channels allow", channel(A))
+    assert reply == f"Redacting only in <#{A}>. Tallies and embed fixes work everywhere."
+    assert "channels scope` changes that" in call(tree, "cia-admin channels list")
+    reply = call(tree, "cia-admin channels scope", "everything")
+    assert reply == f"Working only in <#{A}>: the channel list covers everything the bot does."
+    assert store.guild(GUILD_ID).channels_cover == "everything"
+    assert call(tree, "cia-admin channels list") == f"Working only in:\n- <#{A}>"
+    assert "Working only in" in call(tree, "cia status")
+    call(tree, "cia-admin channels scope", "redaction")
+    assert store.guild(GUILD_ID).channels_cover == "redaction"
+
+
+def test_feature_switches(tree, store):
+    reply = call(tree, "cia-admin set", tallies=False, embeds=False, enabled=False)
+    assert reply == "Redaction: on → off\nTallies: on → off\nEmbed fixes: on → off"
+    s = store.guild(GUILD_ID)
+    assert (s.enabled, s.tallies_enabled, s.embeds_enabled) == (False, False, False)
+    assert "Tallies: 1, off · Embed fixes: 6 sites, off" in call(tree, "cia status")
+    call(tree, "cia-admin set", tallies=True)
+    assert store.guild(GUILD_ID).tallies_enabled
+
+
+def test_status_names_the_instance_scope(tmp_path, store):
+    tree = CiaBot(make_config(tmp_path, debug_channel_id=42), store).tree
+    assert "Leaving <#42> to the test instance." in call(tree, "cia status")
+    tree = CiaBot(make_config(tmp_path, is_production=False, debug_channel_id=42), store).tree
+    assert "Test instance: only acting in <#42>." in call(tree, "cia status")
 
 
 def test_channel_options_leave_out_threads(tree):

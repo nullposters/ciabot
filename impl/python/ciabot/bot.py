@@ -184,12 +184,15 @@ class CiaBot(discord.Client):
             self._warned[key] = now
             logger.warning("Channel %s: %s", channel_id, problem)
 
-    def in_test_scope(self, channel: discord.abc.Messageable) -> bool:
-        """A test instance (IS_PRODUCTION=false) acts only in its debug channel."""
-        return self.config.is_production or self.config.debug_channel_id in channel_ids(channel)
+    def in_instance_scope(self, channel: discord.abc.Messageable) -> bool:
+        """A test instance (IS_PRODUCTION=false) acts only in its debug channel, and a production
+        instance with DEBUG_CHANNEL_ID set leaves that channel to the test instance."""
+        in_debug = self.config.debug_channel_id in channel_ids(channel)
+        return not in_debug if self.config.is_production else in_debug
 
     def redacts_in(self, channel: discord.abc.Messageable, settings: GuildSettings) -> bool:
-        """enabled, the pause and the channel list stop redaction. Tallies ignore them."""
+        """enabled, the pause and the channel list stop redaction. Tallies and embed fixes have
+        their own switches, and follow the channel list only when it covers everything."""
         if not settings.enabled or settings.is_paused():
             return False
         return settings.redacts_in(channel_ids(channel))
@@ -197,20 +200,23 @@ class CiaBot(discord.Client):
     async def on_message(self, message: discord.Message) -> None:
         if not_looked_at(message):
             return
-        if not self.in_test_scope(message.channel):
+        if not self.in_instance_scope(message.channel):
             return
         settings = self.store.ensure_guild(message.guild.id)
+        if not settings.works_in(channel_ids(message.channel)):
+            return
 
-        # Tallies: independent of redaction (the bypass prefix, enabled, the pause and the channel
-        # list). Counted once per message, at the message's own time (spec 5.3).
+        # Tallies: independent of redaction (the bypass prefix, enabled and the pause). Counted
+        # once per message, at the message's own time (spec 5.3).
         reactions: list[list[str | discord.PartialEmoji]] = []
-        sent_at = message.created_at.timestamp()
-        for tally in counted(message.content, self.store.tallies(message.guild.id)):
-            self.store.count(tally, message.author.id, now=sent_at)
-            try:
-                reactions.append(reaction_emoji(tally.reaction))
-            except ValueError as e:
-                logger.error("Tally %s in server %s has a bad reaction: %s", tally.name, tally.guild_id, e)
+        if settings.tallies_enabled:
+            sent_at = message.created_at.timestamp()
+            for tally in counted(message.content, self.store.tallies(message.guild.id)):
+                self.store.count(tally, message.author.id, now=sent_at)
+                try:
+                    reactions.append(reaction_emoji(tally.reaction))
+                except ValueError as e:
+                    logger.error("Tally %s in server %s has a bad reaction: %s", tally.name, tally.guild_id, e)
         if message.author.id == LIB_REACTION_USER_ID and self.rng.random() < LIB_REACTION_CHANCE:
             reactions.append(list(spell("lib")))
 
@@ -218,7 +224,8 @@ class CiaBot(discord.Client):
         # If the message was replaced, the reactions go on the replacement.
         target = message.channel.get_partial_message(replay.id) if replay else message
         await self.react(target, reactions)
-        await self.fix_embeds(message, target, settings)
+        if settings.embeds_enabled:
+            await self.fix_embeds(message, target, settings)
 
     async def fix_embeds(self, message: discord.Message, target, settings: GuildSettings) -> None:
         """Replies to target (the message, or its replay) with fixed links, and hides its previews

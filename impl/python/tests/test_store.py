@@ -181,3 +181,13 @@ def test_embed_fixes_setting(store):
         with pytest.raises(ValidationError):
             store.update_guild(1, change)
     assert store.guild(1).embed_fixes == list(DEFAULT_RULES)
+
+
+def test_switches_and_channel_scope_round_trip():
+    s = GuildSettings(1, tallies_enabled=False, embeds_enabled=False, channels_cover="everything")
+    back = GuildSettings.from_json(1, s.to_json())
+    assert (back.tallies_enabled, back.embeds_enabled, back.channels_cover) == (False, False, "everything")
+    # Servers saved before these settings existed keep working as before.
+    old = GuildSettings.from_json(1, {"bypass_prefix": "!!"})
+    assert (old.tallies_enabled, old.embeds_enabled, old.channels_cover) == (True, True, "redaction")
+    assert GuildSettings.from_json(1, {"channels_cover": "nowhere"}).channels_cover == "redaction"
