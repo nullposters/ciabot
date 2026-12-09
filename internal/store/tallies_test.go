@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -425,5 +426,24 @@ func TestUpdateTallyKeepsCounts(t *testing.T) {
 	}
 	if !reflect.DeepEqual(board, []LeaderboardEntry{{42, 1}}) {
 		t.Errorf("leaderboard after update = %+v", board)
+	}
+}
+
+func TestCreateTallyCap(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	for i := range MaxTallies {
+		tl := dotnet()
+		tl.Name = fmt.Sprintf("t%d", i)
+		if err := s.CreateTally(ctx, guild, tl); err != nil {
+			t.Fatalf("tally %d: %v", i, err)
+		}
+	}
+	if err := s.CreateTally(ctx, guild, dotnet()); !errors.Is(err, ErrTooManyTallies) {
+		t.Fatalf("err = %v, want ErrTooManyTallies", err)
+	}
+	// The cap is per server.
+	if err := s.CreateTally(ctx, guild+1, dotnet()); err != nil {
+		t.Fatalf("other guild: %v", err)
 	}
 }

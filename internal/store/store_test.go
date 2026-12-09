@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -114,5 +115,29 @@ func TestOpenBadPath(t *testing.T) {
 	if s, err := Open(context.Background(), path); err == nil {
 		s.Close()
 		t.Fatal("Open succeeded on a path whose directory doesn't exist")
+	}
+}
+
+func TestOpenPathWithURICharacters(t *testing.T) {
+	// '#' and '%' would end or corrupt the path in a SQLite URI if not escaped.
+	// ('?' isn't allowed in Windows file names, so it isn't tested here.)
+	dir := filepath.Join(t.TempDir(), "a#b%20c")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "test#1.db")
+	s, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Open(%q): %v", path, err)
+	}
+	s.Close()
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("database not created at the given path: %v", err)
+	}
+}
+
+func TestURIPath(t *testing.T) {
+	if got, want := uriPath("a?b#c%d"), "a%3Fb%23c%25d"; got != want {
+		t.Errorf("uriPath = %q, want %q", got, want)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -324,5 +325,103 @@ func TestEnsureGuildDoesNotResurrectDeletedDefaults(t *testing.T) {
 	}
 	if st.BaseChance != 1 {
 		t.Errorf("EnsureGuild overwrote settings: BaseChance = %d", st.BaseChance)
+	}
+}
+
+func TestLimitsCountCharactersNotBytes(t *testing.T) {
+	s := DefaultSettings()
+	s.Styles = []string{strings.Repeat("█", MaxStyleLen)} // 3 bytes per rune
+	s.Words = []Word{{Text: strings.Repeat("é", MaxWordLen)}}
+	if err := s.Validate(); err != nil {
+		t.Fatalf("Validate() = %v, want nil for %d-character multibyte text", err, MaxStyleLen)
+	}
+	s.Styles = []string{strings.Repeat("█", MaxStyleLen+1)}
+	if err := s.Validate(); err == nil || !strings.Contains(err.Error(), "characters") {
+		t.Fatalf("Validate() = %v, want a too-long style error", err)
+	}
+}
+
+func TestUpdateSettings(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+
+	// Starts from the defaults when the guild has nothing stored.
+	got, err := s.UpdateSettings(ctx, guild, func(st *Settings) error {
+		st.Words = append(st.Words, Word{Text: "bomb"})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := DefaultSettings()
+	want.Words = []Word{{Text: "bomb"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("UpdateSettings returned %+v, want %+v", got, want)
+	}
+	stored, err := s.Settings(ctx, guild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(stored, want) {
+		t.Errorf("stored %+v, want %+v", stored, want)
+	}
+}
+
+func TestUpdateSettingsSavesNothingOnError(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	boom := errors.New("boom")
+
+	if _, err := s.UpdateSettings(ctx, guild, func(st *Settings) error {
+		st.BaseChance = 1
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the callback's error", err)
+	}
+	if _, err := s.UpdateSettings(ctx, guild, func(st *Settings) error {
+		st.BaseChance = 500 // invalid
+		return nil
+	}); err == nil {
+		t.Fatal("UpdateSettings saved invalid settings")
+	}
+	got, err := s.Settings(ctx, guild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, DefaultSettings()) {
+		t.Errorf("settings changed after failed updates: %+v", got)
+	}
+}
+
+func TestUpdateSettingsConcurrentEditsAreNotLost(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	const n = 20
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.UpdateSettings(ctx, guild, func(st *Settings) error {
+				st.Words = append(st.Words, Word{Text: fmt.Sprintf("w%d", i)})
+				return nil
+			})
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.Settings(ctx, guild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Words) != n {
+		t.Errorf("%d words stored, want %d (an update was lost)", len(got.Words), n)
 	}
 }

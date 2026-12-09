@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/snowflake/v2"
 )
@@ -54,8 +55,8 @@ const (
 	DefaultBypassPrefix = ">>"
 )
 
-// Limits enforced by Validate. They keep one server from storing unbounded data
-// and keep replays under Discord's message length.
+// Limits enforced by Validate, in characters (runes). They keep one server from
+// storing unbounded data and keep replays under Discord's message length.
 const (
 	MaxWords        = 200
 	MaxWordLen      = 100
@@ -150,7 +151,7 @@ func (s Settings) Validate() error {
 	if strings.TrimSpace(s.BypassPrefix) != s.BypassPrefix {
 		errs = append(errs, errors.New("bypass prefix can't start or end with spaces"))
 	}
-	if len(s.BypassPrefix) > MaxBypassPrefix {
+	if utf8.RuneCountInString(s.BypassPrefix) > MaxBypassPrefix {
 		errs = append(errs, fmt.Errorf("bypass prefix is longer than %d characters", MaxBypassPrefix))
 	}
 	errs = append(errs, validateWords(s.Words, MaxWords)...)
@@ -166,8 +167,8 @@ func (s Settings) Validate() error {
 		switch {
 		case strings.TrimSpace(st) == "":
 			errs = append(errs, errors.New("redaction style is empty"))
-		case len(st) > MaxStyleLen:
-			errs = append(errs, fmt.Errorf("redaction style %q is longer than %d bytes", st, MaxStyleLen))
+		case utf8.RuneCountInString(st) > MaxStyleLen:
+			errs = append(errs, fmt.Errorf("redaction style %q is longer than %d characters", st, MaxStyleLen))
 		case strings.Contains(st, "`"):
 			// Styles are wrapped in backticks in the replay.
 			errs = append(errs, fmt.Errorf("redaction style %q can't contain a backtick", st))
@@ -212,8 +213,8 @@ func validateWords(words []Word, max int) []error {
 			errs = append(errs, errors.New("word is empty"))
 		case strings.TrimSpace(w.Text) != w.Text:
 			errs = append(errs, fmt.Errorf("word %q can't start or end with spaces", w.Text))
-		case len(w.Text) > MaxWordLen:
-			errs = append(errs, fmt.Errorf("word %q is longer than %d bytes", w.Text, MaxWordLen))
+		case utf8.RuneCountInString(w.Text) > MaxWordLen:
+			errs = append(errs, fmt.Errorf("word %q is longer than %d characters", w.Text, MaxWordLen))
 		case !w.Mode.Valid():
 			errs = append(errs, fmt.Errorf("word %q has unknown match mode %q", w.Text, w.Mode))
 		case seen[key]:
@@ -247,6 +248,36 @@ func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 	}
 	if st.Words == nil {
 		st.Words = []Word{}
+	}
+	return st, nil
+}
+
+// UpdateSettings loads the server's settings (or the defaults), lets fn change
+// them and saves the result, all in one transaction, so two concurrent edits
+// can't overwrite each other. If fn returns an error nothing is saved and that
+// error is returned. It returns the saved settings.
+func (s *Store) UpdateSettings(ctx context.Context, guildID snowflake.ID, fn func(*Settings) error) (Settings, error) {
+	var st Settings
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var raw string
+		err := tx.QueryRowContext(ctx, "SELECT settings FROM guild_settings WHERE guild_id = ?", int64(guildID)).Scan(&raw)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			st = DefaultSettings()
+		case err != nil:
+			return fmt.Errorf("load settings for guild %s: %w", guildID, err)
+		default:
+			if st, err = decodeSettings(raw, guildID); err != nil {
+				return err
+			}
+		}
+		if err := fn(&st); err != nil {
+			return err
+		}
+		return saveSettings(ctx, tx, guildID, st, time.Now())
+	})
+	if err != nil {
+		return Settings{}, err
 	}
 	return st, nil
 }

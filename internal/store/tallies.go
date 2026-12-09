@@ -9,12 +9,15 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/snowflake/v2"
 )
 
-// Tally limits enforced by Tally.Validate.
+// Tally limits, in characters (runes) for text. MaxTallies is per server and
+// enforced by CreateTally; the rest by Tally.Validate.
 const (
+	MaxTallies       = 25
 	MaxTallyWords    = 50
 	MaxReactionLen   = 100
 	MaxTallyHeader   = 200
@@ -67,11 +70,11 @@ func (t Tally) Validate() error {
 	errs = append(errs, validateWords(t.Words, MaxTallyWords)...)
 	if strings.TrimSpace(t.Reaction) == "" {
 		errs = append(errs, errors.New("a tally needs a reaction"))
-	} else if len(t.Reaction) > MaxReactionLen {
-		errs = append(errs, fmt.Errorf("reaction is longer than %d bytes", MaxReactionLen))
+	} else if utf8.RuneCountInString(t.Reaction) > MaxReactionLen {
+		errs = append(errs, fmt.Errorf("reaction is longer than %d characters", MaxReactionLen))
 	}
-	if len(t.Header) > MaxTallyHeader {
-		errs = append(errs, fmt.Errorf("header is longer than %d bytes", MaxTallyHeader))
+	if utf8.RuneCountInString(t.Header) > MaxTallyHeader {
+		errs = append(errs, fmt.Errorf("header is longer than %d characters", MaxTallyHeader))
 	}
 	if t.Cooldown < 0 {
 		errs = append(errs, errors.New("cooldown can't be negative"))
@@ -89,10 +92,24 @@ type LeaderboardEntry struct {
 	Count  int
 }
 
+// ErrTooManyTallies is returned by CreateTally when the server already has
+// MaxTallies tallies.
+var ErrTooManyTallies = fmt.Errorf("a server can have at most %d tallies", MaxTallies)
+
 // CreateTally adds a tally to the server. It returns ErrExists if the server
-// already has one with that name.
+// already has one with that name, or ErrTooManyTallies.
 func (s *Store) CreateTally(ctx context.Context, guildID snowflake.ID, t Tally) error {
-	if err := insertTally(ctx, s.db, guildID, t); err != nil {
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var n int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM tallies WHERE guild_id = ?", int64(guildID)).Scan(&n); err != nil {
+			return err
+		}
+		if n >= MaxTallies {
+			return ErrTooManyTallies
+		}
+		return insertTally(ctx, tx, guildID, t)
+	})
+	if err != nil {
 		return fmt.Errorf("create tally %q: %w", t.Name, err)
 	}
 	return nil
