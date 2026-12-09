@@ -11,15 +11,18 @@ import pytest
 from ciabot.matching import MODES, Term, find, has_link
 from ciabot.redaction import DEFAULT_STYLES, Chances, redact_triggers
 from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
+from ciabot.store import Tally, default_tallies
+from ciabot.tallies import counted, parse_reaction
 
 CASES = Path(__file__).resolve().parents[3] / "spec" / "cases"
 
 
-def load(name):
+def load(name, sections=("cases",)):
     data = json.loads((CASES / name).read_text(encoding="utf-8"))
     assert data["version"] == 1, f"{name}: unsupported version {data['version']}"
-    names = [c["name"] for c in data["cases"]]
-    assert len(names) == len(set(names)), f"{name}: duplicate case names"
+    for section in sections:
+        names = [c["name"] for c in data[section]]
+        assert len(names) == len(set(names)), f"{name}: duplicate case names in {section}"
     return data
 
 
@@ -27,6 +30,7 @@ MATCH = load("match.json")
 REDACT = load("redact.json")
 URL = load("url.json")
 REPLAY = load("replay.json")
+TALLY = load("tally.json", ("counting", "reactions"))
 
 
 def terms(raw):
@@ -34,8 +38,7 @@ def terms(raw):
     for t in raw:
         mode = t.get("mode", "word").strip().lower() or "word"
         assert mode in MODES, f"unknown mode {t.get('mode')!r}"
-        # Built directly, not with Term.parse: the matcher must normalize terms itself, and
-        # parse also strips backticks, which would hide the "term in masked syntax" cases.
+        # Built directly, not with Term.parse: the matcher must normalize terms itself.
         out.append(Term(t["text"], mode))
     return out
 
@@ -127,6 +130,46 @@ def test_replay(case):
         assert case["too_long"] is True and got is None
 
 
+def tally(raw, guild_id=1):
+    return Tally(
+        guild_id,
+        raw["name"],
+        terms(raw["words"]),
+        raw.get("reaction", "😀"),
+        header=raw.get("header", ""),
+        cooldown_s=raw.get("cooldown_s", 0),
+        skip_links=raw.get("skip_urls", False),
+    )
+
+
+def test_default_tallies():
+    want = [tally(raw) for raw in TALLY["default_tallies"]]
+    assert default_tallies(1) == want
+
+
+@pytest.mark.parametrize("case", TALLY["counting"], ids=lambda c: c["name"])
+def test_tally_counting(case):
+    got = counted(case["text"], [tally(raw) for raw in case["tallies"]])
+    assert [t.name for t in got] == case["want"]
+
+
+@pytest.mark.parametrize("case", TALLY["reactions"], ids=lambda c: c["name"])
+def test_tally_reaction(case):
+    assert ("want" in case) != ("invalid" in case), "need exactly one of want, invalid"
+    if "want" in case:
+        assert parse_reaction(case["reaction"]) == case["want"]
+    else:
+        assert case["invalid"] is True
+        with pytest.raises(ValueError):
+            parse_reaction(case["reaction"])
+
+
 def test_every_case_file_is_run():
     # A new file in spec/cases must get a runner here: the spec says to run every case.
-    assert {p.name for p in CASES.glob("*.json")} == {"match.json", "redact.json", "url.json", "replay.json"}
+    assert {p.name for p in CASES.glob("*.json")} == {
+        "match.json",
+        "redact.json",
+        "url.json",
+        "replay.json",
+        "tally.json",
+    }

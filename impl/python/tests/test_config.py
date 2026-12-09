@@ -27,3 +27,13 @@ def test_errors(monkeypatch):
     monkeypatch.delenv("DEBUG_CHANNEL_ID", raising=False)
     with pytest.raises(ConfigError, match="DEBUG_CHANNEL_ID"):
         Config.from_env()
+
+
+def test_guild_id_must_be_a_server_id(monkeypatch):
+    monkeypatch.setenv("CIABOT_TOKEN", "t")
+    monkeypatch.setenv("CIABOT_GUILD_ID", "0")
+    with pytest.raises(ConfigError, match="CIABOT_GUILD_ID"):
+        Config.from_env()
+    monkeypatch.setenv("CIABOT_GUILD_ID", "abc")
+    with pytest.raises(ConfigError, match="CIABOT_GUILD_ID"):
+        Config.from_env()

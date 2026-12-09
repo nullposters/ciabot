@@ -28,7 +28,7 @@ Words match whatever their case or surrounding punctuation (`BOMB!` matches `bom
 
 ### Tallies
 
-A tally is a named counter with its own words, reaction and leaderboard. When a message contains one of a tally's words, the bot reacts with the tally's emoji and adds one to the author's count. That happens once per message, however many times the word appears. Tallies count even when redaction is off, paused or not allowed in the channel, and they ignore the bypass prefix. A reaction can be an emoji, a custom server emoji, or a short word spelled in letter emoji (🇧🇦🇩).
+A tally is a named counter with its own words, reaction and leaderboard. When a message contains one of a tally's words, the bot reacts with the tally's emoji and adds one to the author's count. That happens once per message, however many times the word appears. Tallies count even when redaction is off, paused or not allowed in the channel, and they ignore the bypass prefix. A reaction can be an emoji, a custom server emoji, or a word of up to 10 different letters in letter emoji (🇧🇦🇩). When creating a tally you can type the word as plain letters (`bad`) instead.
 
 Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad" running joke: anything containing "js" (nodejs, .jsx) gets 🇧🇦🇩, except messages with a link. Moderators can change or delete it, and once deleted it doesn't come back.
 
@@ -142,7 +142,7 @@ You can also run `docker compose up --build`, which builds the image from your c
 | Variable | Required | Meaning |
 | --- | --- | --- |
 | `CIABOT_TOKEN` | yes | The bot account's token (`DISCORD_TOKEN` also works) |
-| `CIABOT_GUILD_ID` | no | One server's ID, so slash commands appear there at once instead of within an hour (`CIABOT_DEV_GUILD_ID` also works) |
+| `CIABOT_GUILD_ID` | no | One server's ID, so slash commands appear there at once instead of within an hour (`CIABOT_DEV_GUILD_ID` also works). The bot must be in that server, invited with the `applications.commands` scope; if it isn't, the bot logs an error and runs without slash commands. Without this variable, the bot removes server-only commands left over from using it, so none show twice |
 | `IS_PRODUCTION` | no | `true` (default) or `false` |
 | `DEBUG_CHANNEL_ID` | when `IS_PRODUCTION=false` | The only channel a test bot acts in |
 | `LOG_DESTINATION`, `LOG_PORT` | no | A syslog server (for example Papertrail) to send logs to, as well as stdout |
@@ -154,8 +154,8 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 
 ## Spec gaps
 
-Matching, URL detection, chances, draw order, the censored text and the replay text (spec sections 3
-and 4.2 to 4.5) follow the spec exactly and pass every shared case. Where this bot differs from
+Matching, URL detection, chances, draw order, the censored text, the replay text, tally counting
+and reactions (spec sections 3, 4.2 to 4.5, 5.3 and 5.5) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
 **On purpose.** These are features of this bot, and staying:
@@ -172,7 +172,7 @@ and 4.2 to 4.5) follow the spec exactly and pass every shared case. Where this b
 | Spec | This bot |
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
-| 6: the commands in the table | Extra commands: `/cia help`, `/cia-admin styles reset`, `/tally cooldown`; `/cia status` also shows the random chances and the channel list |
+| 6: the commands in the table | Extra commands: `/cia help`, `/cia-admin styles reset`, `/tally cooldown`; `/cia status` also shows the random chances and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
 
 ## ɴᴜʟʟposting
 

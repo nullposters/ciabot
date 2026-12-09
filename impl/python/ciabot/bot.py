@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 import re
@@ -12,10 +13,10 @@ from discord import app_commands
 
 from .commands import register_commands
 from .config import Config
-from .matching import has_link, matches_any
 from .redaction import redact
 from .replay import ReplyTo, replay_text
 from .store import CachedWebhook, GuildSettings, Store
+from .tallies import counted, parse_reaction, spell
 
 logger = logging.getLogger(__name__)
 
@@ -24,23 +25,15 @@ LIB_REACTION_USER_ID = 284876500480557056
 LIB_REACTION_CHANCE = 0.2
 
 WEBHOOK_NAME = "CIABot"
-CUSTOM_EMOJI = re.compile(r"<a?:\w+:\d+>")
-REGIONAL_INDICATOR_A = 0x1F1E6
 # How often to repeat a warning about a missing permission in the same channel.
 WARNING_INTERVAL = 3600
-
-
-def letter_emoji(word: str) -> list[str]:
-    return [chr(REGIONAL_INDICATOR_A + ord(c) - ord("a")) for c in word.lower()]
+# Discord error code: the bot has no access to that server (not in it, or no applications.commands scope).
+MISSING_ACCESS = 50001
 
 
 def reaction_emoji(reaction: str) -> list[str | discord.PartialEmoji]:
-    """A tally's reaction as the emoji to add: a custom emoji, a word spelled in letters, or one emoji."""
-    if CUSTOM_EMOJI.fullmatch(reaction):
-        return [discord.PartialEmoji.from_str(reaction)]
-    if reaction.isascii() and reaction.isalpha():
-        return list(letter_emoji(reaction))
-    return [reaction]
+    """A tally's reaction as the emoji to add, in order (spec 5.5)."""
+    return [discord.PartialEmoji.from_str(e) if e.startswith("<") else e for e in parse_reaction(reaction)]
 
 
 def channel_ids(channel: discord.abc.Messageable) -> set[int]:
@@ -103,25 +96,71 @@ class CiaBot(discord.Client):
         self.rng = rng or random.Random()
         self.tree = app_commands.CommandTree(self)
         self._warned: dict[tuple[int, str], float] = {}
+        self._commands_checked: set[int] = set()
+        self._background: set[asyncio.Task] = set()
         register_commands(self.tree, store, config)
 
     async def setup_hook(self) -> None:
-        if self.config.guild_id:
-            # Commands synced to one server show up at once; global ones can take up to an hour.
-            guild = discord.Object(id=self.config.guild_id)
-            self.tree.copy_global_to(guild=guild)
-            synced = await self.tree.sync(guild=guild)
-        else:
-            synced = await self.tree.sync()
-        logger.info("Synced %d slash commands", len(synced))
+        await self.sync_commands()
+
+    async def sync_commands(self) -> None:
+        """Registers the slash commands. A failure is logged and the bot keeps running: redaction and
+        tallies don't need them, and crashing would only restart into the same error."""
+        guild = discord.Object(id=self.config.guild_id) if self.config.guild_id else None
+        try:
+            if guild:
+                # Commands synced to one server show up at once; global ones can take up to an hour.
+                self.tree.copy_global_to(guild=guild)
+                synced = await self.tree.sync(guild=guild)
+            else:
+                synced = await self.tree.sync()
+        except discord.HTTPException as e:
+            if guild and e.code == MISSING_ACCESS:
+                logger.error(
+                    "Can't register slash commands in server %s (CIABOT_GUILD_ID): the bot isn't in it, or was "
+                    "invited without the applications.commands scope. Invite it again, or leave CIABOT_GUILD_ID "
+                    "empty to register them everywhere. Running without slash commands.",
+                    guild.id,
+                )
+            else:
+                logger.error("Couldn't register slash commands; running without them: %s", e)
+            return
+        where = f"in server {guild.id}" if guild else "globally"
+        logger.info("Synced %d slash commands %s", len(synced), where)
+
+    def clear_stale_commands(self, guild: discord.abc.Snowflake) -> None:
+        """In global mode, removes server-only commands left over from running with CIABOT_GUILD_ID, so
+        no command shows twice (spec 2.1). Once per server per run, in the background."""
+        if self.config.guild_id or guild.id in self._commands_checked:
+            return
+        self._commands_checked.add(guild.id)
+        task = asyncio.create_task(self._clear_stale_commands(guild))
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _clear_stale_commands(self, guild: discord.abc.Snowflake) -> None:
+        try:
+            async with asyncio.timeout(30):
+                stale = await self.tree.fetch_commands(guild=guild)
+                if not stale:
+                    return
+                # Global mode never adds server-only commands, so this sends an empty list.
+                await self.tree.sync(guild=guild)
+        except (discord.HTTPException, TimeoutError) as e:
+            self._commands_checked.discard(guild.id)  # try again on the next on_ready
+            logger.error("Couldn't remove old slash commands from server %s: %s", guild.id, e)
+            return
+        logger.info("Removed %d old server-only slash commands from server %s", len(stale), guild.id)
 
     async def on_ready(self) -> None:
         for guild in self.guilds:
             self.store.ensure_guild(guild.id)
+            self.clear_stale_commands(guild)
         logger.info("Logged in as %s (ID: %s) in %d servers", self.user, self.user and self.user.id, len(self.guilds))
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
         self.store.ensure_guild(guild.id)
+        self.clear_stale_commands(guild)
         logger.info("Joined server %s (%s)", guild.name, guild.id)
 
     def warn_once(self, channel_id: int, problem: str) -> None:
@@ -149,35 +188,40 @@ class CiaBot(discord.Client):
         settings = self.store.ensure_guild(message.guild.id)
 
         # Tallies: independent of redaction (the bypass prefix, enabled, the pause and the channel
-        # list). Counted once per message.
-        reactions: list[str | discord.PartialEmoji] = []
-        for tally in self.store.tallies(message.guild.id):
-            if tally.skip_links and has_link(message.content):
-                continue
-            if matches_any(message.content, tally.terms):
-                self.store.count(tally, message.author.id)
-                reactions += reaction_emoji(tally.reaction)
+        # list). Counted once per message, at the message's own time (spec 5.3).
+        reactions: list[list[str | discord.PartialEmoji]] = []
+        sent_at = message.created_at.timestamp()
+        for tally in counted(message.content, self.store.tallies(message.guild.id)):
+            self.store.count(tally, message.author.id, now=sent_at)
+            try:
+                reactions.append(reaction_emoji(tally.reaction))
+            except ValueError as e:
+                logger.error("Tally %s in server %s has a bad reaction: %s", tally.name, tally.guild_id, e)
         if message.author.id == LIB_REACTION_USER_ID and self.rng.random() < LIB_REACTION_CHANCE:
-            reactions += letter_emoji("lib")
+            reactions.append(list(spell("lib")))
 
         replay = await self.run_redaction(message, settings)
         # If the message was replaced, the reactions go on the replacement.
         target = message.channel.get_partial_message(replay.id) if replay else message
         await self.react(target, reactions)
 
-    async def react(self, message: discord.Message | discord.PartialMessage, emoji: list) -> None:
+    async def react(self, message: discord.Message | discord.PartialMessage, reactions: list[list]) -> None:
+        """Adds each reaction's emoji in order. If one letter of a spelled word fails, the rest of that
+        word is skipped, so it never reads as a different word (spec 5.3)."""
         seen = set()
-        for e in emoji:
-            if str(e) in seen:
-                continue
-            seen.add(str(e))
-            try:
-                await message.add_reaction(e)
-            except discord.Forbidden:
-                self.warn_once(message.channel.id, "missing the Add Reactions or Use External Emojis permission")
-                return
-            except discord.HTTPException:
-                logger.exception("Could not react with %s to message %s", e, message.id)
+        for emoji in reactions:
+            for e in emoji:
+                if str(e) in seen:
+                    continue
+                seen.add(str(e))
+                try:
+                    await message.add_reaction(e)
+                except discord.Forbidden:
+                    self.warn_once(message.channel.id, "missing the Add Reactions or Use External Emojis permission")
+                    return
+                except discord.HTTPException:
+                    logger.exception("Could not react with %s to message %s", e, message.id)
+                    break
 
     async def run_redaction(self, message: discord.Message, settings: GuildSettings) -> discord.Message | None:
         """Redacts the message if it's picked. Returns the first message of the replacement, if any."""

@@ -21,6 +21,16 @@ def _optional_int(name: str) -> int | None:
         raise ConfigError(f"{name} must be a number, got {raw!r}") from e
 
 
+def _guild_id() -> int | None:
+    for name in ("CIABOT_GUILD_ID", "CIABOT_DEV_GUILD_ID"):
+        value = _optional_int(name)
+        if value is not None:
+            if value <= 0:
+                raise ConfigError(f"{name} must be a server ID, got {value}")
+            return value
+    return None
+
+
 def _bool(name: str, default: bool) -> bool:
     raw = os.getenv(name, "").strip().lower()
     if not raw:
@@ -56,7 +66,7 @@ class Config:
 
         return cls(
             token=token.strip(),
-            guild_id=_optional_int("CIABOT_GUILD_ID") or _optional_int("CIABOT_DEV_GUILD_ID"),
+            guild_id=_guild_id(),
             is_production=is_production,
             debug_channel_id=debug_channel_id,
             db_path=Path(os.getenv("CIABOT_DB") or "data/ciabot.db"),

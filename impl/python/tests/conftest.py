@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -98,6 +99,7 @@ def make_message(content="hello world", *, author_id=100, channel=None, **extra)
         stickers=[],
         poll=None,
         type=discord.MessageType.default,
+        created_at=datetime.now(UTC),
         reference=None,
         message_snapshots=[],
         delete=AsyncMock(),

@@ -206,7 +206,8 @@ def test_parse_pause():
 
 def test_parsers():
     assert parse_terms("Glow, dirty  bomb, glow") == [Term("Glow"), Term("dirty bomb")]
-    assert check_reaction("BAD") == "bad"
-    for bad in ("hello world", "aa", "x" * 21, ""):
+    # A plain word is taken as its letter emoji; the rest follows spec 5.5 (spec/cases/tally.json).
+    assert check_reaction(" BAD ") == check_reaction("🇧🇦🇩") == "🇧🇦🇩"
+    for bad in ("hello world", "aa", "x" * 11, "", ":smile:"):
         with pytest.raises(UserError):
             check_reaction(bad)
