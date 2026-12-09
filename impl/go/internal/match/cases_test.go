@@ -1,6 +1,7 @@
 package match
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"reflect"
@@ -32,7 +33,9 @@ func TestSharedCases(t *testing.T) {
 		t.Fatalf("reading shared cases: %v", err)
 	}
 	var file matchCaseFile
-	if err := json.Unmarshal(data, &file); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields() // a misspelled field must fail, not silently become empty
+	if err := dec.Decode(&file); err != nil {
 		t.Fatalf("parsing %s: %v", matchCasesPath, err)
 	}
 	if file.Version != 1 {

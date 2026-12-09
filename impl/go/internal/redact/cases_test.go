@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"reflect"
@@ -87,7 +88,9 @@ func loadRedactCases(t *testing.T) redactCaseFile {
 		t.Fatalf("reading shared cases: %v", err)
 	}
 	var file redactCaseFile
-	if err := json.Unmarshal(data, &file); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields() // a misspelled field must fail, not silently become empty
+	if err := dec.Decode(&file); err != nil {
 		t.Fatalf("parsing %s: %v", redactCasesPath, err)
 	}
 	if file.Version != 1 {
