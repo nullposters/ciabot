@@ -5,9 +5,9 @@ binary, SQLite for storage, one process serving any number of servers with per-s
 It implements the behavior contract in [spec/SPEC.md](../../spec/SPEC.md) and is tested against the
 shared cases in [spec/cases/](../../spec/cases/).
 
-> **Status:** the store, the matcher and redaction engine, and CI are merged. The bot connects and
-> answers `/cia status`; the cover-up pipeline (delete + webhook replay), the admin commands and the
-> tallies are next. The design is in [docs/REWRITE-PLAN.md](../../docs/REWRITE-PLAN.md).
+> **Status:** the store, the matcher and redaction engine, the cover-up pipeline (webhook replay +
+> delete) and CI are merged. The bot connects, redacts and answers `/cia status`; the admin commands
+> and the tallies are next. The design is in [docs/REWRITE-PLAN.md](../../docs/REWRITE-PLAN.md).
 
 All commands below run from this folder (`impl/go`).
 
