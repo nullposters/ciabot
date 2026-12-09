@@ -1,5 +1,6 @@
 # Build output
 /bin/
+/dist/
 
 # Local config and data: never commit
 .env

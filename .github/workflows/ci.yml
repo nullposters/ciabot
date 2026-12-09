@@ -1,24 +1,49 @@
+# Checks for every pull request. Release calls this too, so main is never released
+# without passing the same checks.
+#
+# Runs on GitHub-hosted runners with a read-only token and no secrets: a PR from a fork
+# can't reach anything worth stealing. Never switch this to pull_request_target.
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  test:
+  check:
+    name: build, vet, gofmt, test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - name: go mod verify
+        run: go mod verify
       - name: gofmt
-        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
-      - run: go vet ./...
-      - run: go test ./...
-      - name: Static linux/amd64 build
-        run: make build && file bin/ciabot
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed on:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: go build
+        run: go build ./...
+      - name: go test
+        run: go test ./...
+      # Same recipe the release uses, so a broken release build fails here first.
+      - name: Static linux/amd64 release build
+        run: |
+          make dist
+          file dist/ciabot-linux-amd64
+          file dist/ciabot-linux-amd64 | grep -q 'statically linked'
+          (cd dist && sha256sum -c ciabot-linux-amd64.sha256)
