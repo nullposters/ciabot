@@ -11,7 +11,15 @@ def test_new_server_gets_defaults_and_js_tally(store):
     assert (s.base_chance, s.escalation, s.max_chance) == (0.2, 0.15, 0.9)
     assert len(s.styles) == 15
     js = store.tally(1, "js")
-    assert js.terms == [Term("js", "substring")] and js.reaction == "bad" and js.skip_links
+    assert js.terms == [Term("js", "substring")] and js.reaction == "🇧🇦🇩" and js.skip_links
+
+
+def test_old_spelled_reactions_are_read_as_letters(store):
+    # Earlier versions stored "bad" for 🇧🇦🇩.
+    store.ensure_guild(1)
+    with store.db:
+        store.db.execute("UPDATE tallies SET reaction = 'bad' WHERE name = 'js'")
+    assert store.tally(1, "js").reaction == "🇧🇦🇩"
 
 
 def test_deleted_js_tally_does_not_come_back(tmp_path):
@@ -119,11 +127,11 @@ def test_deleting_a_tally_deletes_its_counts(store):
 def test_tally_limits(store):
     store.ensure_guild(1)
     with pytest.raises(ValidationError):
-        store.save_tally(Tally(1, "js", [Term("x")], "x"), new=True)
+        store.save_tally(Tally(1, "js", [Term("x")], "😀"), new=True)
     for i in range(MAX_TALLIES - 1):
-        store.save_tally(Tally(1, f"t{i}", [Term("x")], "x"), new=True)
+        store.save_tally(Tally(1, f"t{i}", [Term("x")], "😀"), new=True)
     with pytest.raises(ValidationError):
-        store.save_tally(Tally(1, "one-too-many", [Term("x")], "x"), new=True)
+        store.save_tally(Tally(1, "one-too-many", [Term("x")], "😀"), new=True)
 
 
 def test_webhook_cache_hides_token(store):

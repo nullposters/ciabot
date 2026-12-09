@@ -14,6 +14,7 @@ from typing import Any, Literal
 
 from .matching import Term
 from .redaction import DEFAULT_STYLES, Chances
+from .tallies import parse_reaction, spell
 
 logger = logging.getLogger(__name__)
 
@@ -31,7 +32,6 @@ MAX_BYPASS_PREFIX = 10
 TALLY_NAME_LENGTH = 32
 MAX_TALLY_WORDS = 50
 MAX_HEADER_LENGTH = 200
-MAX_REACTION_LENGTH = 100
 MAX_COOLDOWN = 7 * 86400
 
 MIGRATIONS = [
@@ -222,14 +222,22 @@ class Tally:
         if not 1 <= len(self.terms) <= MAX_TALLY_WORDS:
             problems.append(f"a tally needs 1 to {MAX_TALLY_WORDS} words")
         problems += term_problems(self.terms, "tally words")
-        if not self.reaction.strip() or len(self.reaction) > MAX_REACTION_LENGTH:
-            problems.append(f"the reaction must be 1 to {MAX_REACTION_LENGTH} characters")
+        try:
+            parse_reaction(self.reaction)
+        except ValueError as e:
+            problems.append(str(e))
         if len(self.header) > MAX_HEADER_LENGTH:
             problems.append(f"the header can be at most {MAX_HEADER_LENGTH} characters")
         if not 0 <= self.cooldown_s <= MAX_COOLDOWN:
             problems.append("the cooldown must be between 0 seconds and 7 days")
         if problems:
             raise ValidationError("; ".join(problems))
+
+
+def _upgrade_reaction(reaction: str) -> str:
+    """Earlier versions stored spelled-out reactions as plain words ("bad"); now they're the letter
+    emoji themselves (spec 5.5)."""
+    return spell(reaction) if reaction.isascii() and reaction.isalpha() else reaction
 
 
 def term_problems(terms: list[Term], what: str) -> list[str]:
@@ -252,7 +260,7 @@ class CachedWebhook:
 
 def default_tallies(guild_id: int) -> list[Tally]:
     """The Programmer ɴᴜʟʟposting "js bad" running joke: any mention of JS gets 🇧🇦🇩."""
-    return [Tally(guild_id, "js", [Term("js", "substring")], "bad", header="Biggest JS enjoyers", skip_links=True)]
+    return [Tally(guild_id, "js", [Term("js", "substring")], "🇧🇦🇩", header="Biggest JS enjoyers", skip_links=True)]
 
 
 class Store:
@@ -408,7 +416,7 @@ class Store:
             guild_id=row["guild_id"],
             name=row["name"],
             terms=[Term.from_json(t) for t in json.loads(row["words"])],
-            reaction=row["reaction"],
+            reaction=_upgrade_reaction(row["reaction"]),
             header=row["header"],
             cooldown_s=row["cooldown_s"],
             skip_links=bool(row["skip_links"]),

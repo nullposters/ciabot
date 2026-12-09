@@ -40,10 +40,10 @@ from .store import (
     Tally,
     ValidationError,
 )
+from .tallies import parse_reaction, spell
 
 logger = logging.getLogger(__name__)
 
-CUSTOM_EMOJI = re.compile(r"<a?:\w+:\d+>")
 TALLY_NAME = re.compile(rf"[a-z0-9_-]{{1,{TALLY_NAME_LENGTH}}}")
 PAUSE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
 MAX_PAUSE = 100 * 365 * 86400
@@ -98,16 +98,15 @@ def parse_pause(text: str) -> float | None:
 
 
 def check_reaction(reaction: str) -> str:
+    """A reaction as stored (spec 5.5). A plain word like `bad` is taken as its letter emoji, since
+    those are awkward to type."""
     reaction = reaction.strip()
-    if CUSTOM_EMOJI.fullmatch(reaction):
-        return reaction
     if reaction.isascii() and reaction.isalpha():
-        word = reaction.lower()
-        if len(word) > 20 or len(set(word)) != len(word):
-            raise UserError("A spelled-out reaction can be at most 20 letters, with no letter used twice.")
-        return word
-    if not reaction or len(reaction) > 32 or any(c.isascii() and (c.isalnum() or c.isspace()) for c in reaction):
-        raise UserError("The reaction must be one emoji, a custom emoji, or a short word like `bad`.")
+        reaction = spell(reaction)
+    try:
+        parse_reaction(reaction)
+    except ValueError as e:
+        raise UserError(f"{str(e).capitalize()}.") from e
     return reaction
 
 

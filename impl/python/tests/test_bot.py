@@ -1,5 +1,7 @@
+import asyncio
 import re
-from unittest.mock import MagicMock
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
@@ -295,7 +297,7 @@ def test_lib_reaction(bot, store):
 
 
 def test_reaction_emoji():
-    assert reaction_emoji("bad") == ["🇧", "🇦", "🇩"]
+    assert reaction_emoji("🇧🇦🇩") == ["🇧", "🇦", "🇩"]
     assert reaction_emoji("🟣") == ["🟣"]
     (custom,) = reaction_emoji("<:dotnet:123456789012345678>")
     assert custom.id == 123456789012345678 and custom.name == "dotnet"
@@ -305,3 +307,89 @@ def test_webhook_username():
     assert webhook_username("Discord Fan") == "Fan"
     assert webhook_username("clyde") == "Citizen"
     assert len(webhook_username("x" * 100)) == 80
+
+
+def forbidden():
+    response = type("R", (), {"status": 403, "reason": "Forbidden"})()
+    return discord.Forbidden(response, {"code": 50001, "message": "Missing Access"})
+
+
+def test_command_sync_failure_doesnt_stop_the_bot(tmp_path, store, caplog):
+    # A server the bot isn't in used to crash it at startup, and Docker restarted it into the same error.
+    b = CiaBot(make_config(tmp_path, guild_id=1111), store)
+    b.tree.sync = AsyncMock(side_effect=forbidden())
+    run(b.setup_hook())
+    assert "isn't in it" in caplog.text and "1111" in caplog.text
+
+    b = CiaBot(make_config(tmp_path), store)
+    b.tree.sync = AsyncMock(side_effect=forbidden())
+    run(b.setup_hook())
+    assert "Couldn't register slash commands" in caplog.text
+
+
+def test_global_mode_clears_stale_guild_commands(tmp_path, store, caplog):
+    b = CiaBot(make_config(tmp_path), store)
+    b.tree.fetch_commands = AsyncMock(side_effect=[["old", "old"], []])
+    b.tree.sync = AsyncMock(return_value=[])
+    with_stale, without = discord.Object(id=1), discord.Object(id=2)
+
+    async def go():
+        for guild in (with_stale, without, with_stale):  # the repeat is a reconnect: not checked again
+            b.clear_stale_commands(guild)
+        await asyncio.gather(*b._background)
+
+    caplog.set_level("INFO")
+    run(go())
+    assert b.tree.fetch_commands.await_count == 2
+    # Only the server that had some gets written to.
+    b.tree.sync.assert_awaited_once_with(guild=with_stale)
+    assert "Removed 2 old server-only slash commands from server 1" in caplog.text
+
+
+def test_failed_stale_check_is_retried(tmp_path, store):
+    b = CiaBot(make_config(tmp_path), store)
+    b.tree.fetch_commands = AsyncMock(side_effect=[forbidden(), []])
+    guild = discord.Object(id=1)
+
+    async def go():
+        b.clear_stale_commands(guild)
+        await asyncio.gather(*b._background)
+        b.clear_stale_commands(guild)
+        await asyncio.gather(*b._background)
+
+    run(go())
+    assert b.tree.fetch_commands.await_count == 2
+
+
+def test_guild_mode_leaves_server_commands_alone(tmp_path, store):
+    b = CiaBot(make_config(tmp_path, guild_id=1111), store)
+    b.tree.fetch_commands = AsyncMock()
+    b.clear_stale_commands(discord.Object(id=1))
+    b.tree.fetch_commands.assert_not_awaited()
+
+
+def test_tally_counts_at_the_message_time(bot, store):
+    never_redact(store)
+
+    def cooldown(t):
+        t.cooldown_s = 60
+        store.save_tally(t)
+
+    cooldown(store.tally(GUILD_ID, "js"))
+    first = make_message("nodejs", created_at=datetime(2026, 1, 1, 12, 0, tzinfo=UTC))
+    # Arriving late doesn't matter: 30 seconds after the first by Discord's clock is inside the cooldown.
+    second = make_message("nodejs", created_at=datetime(2026, 1, 1, 12, 0, 30, tzinfo=UTC))
+    third = make_message("nodejs", created_at=datetime(2026, 1, 1, 12, 1, 1, tzinfo=UTC))
+    for msg in (first, second, third):
+        run(bot.on_message(msg))
+    assert store.leaderboard(GUILD_ID, "js") == [(100, 2)]
+    # The reaction goes on whether or not the cooldown let it count.
+    assert second.add_reaction.await_count == 3
+
+
+def test_failed_letter_skips_the_rest_of_its_word(bot, store):
+    msg = make_message()
+    http_error = discord.HTTPException(response=type("R", (), {"status": 400, "reason": "x"})(), message="bad")
+    msg.add_reaction = AsyncMock(side_effect=[None, http_error, None])
+    run(bot.react(msg, [["🇧", "🇦", "🇩"], ["😀"]]))
+    assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "😀"]
