@@ -14,9 +14,10 @@ All commands below run from this folder (`impl/go`).
 ## Requirements
 
 - Go (the version in [go.mod](go.mod)) to build. Nothing is needed on the machine that runs it.
-- A Discord application with a bot user. In the [Developer Portal](https://discord.com/developers/applications),
-  on the **Bot** tab, switch on the **Message Content Intent** (privileged) and copy the token.
-  Use your own application and a test server for development; see [CONTRIBUTING.md](../../CONTRIBUTING.md).
+- A Discord application with a bot user and the **Message Content Intent** switched on; see
+  [Discord Developer Portal setup](#discord-developer-portal-setup). Use your own application and a
+  test server for development; see [CONTRIBUTING.md](../../CONTRIBUTING.md).
+- To run it as a service: Linux with systemd; see [Run under systemd](#run-under-systemd).
 
 ## Configuration
 
@@ -65,15 +66,136 @@ go run ./cmd/ciabot
 
 Logs go to stdout. `Ctrl+C` (SIGINT) or SIGTERM shuts it down cleanly.
 
-## Inviting the bot
+## Discord Developer Portal setup
 
-Gateway intents: Guilds, Guild Messages, Message Content. Permissions the bot will need once redaction
-and tallies are in: View Channels, Send Messages, Read Message History, Manage Messages, Manage Webhooks,
-Add Reactions, Use External Emojis. Administrator works too but isn't needed, and is a bigger blast radius
-if the token ever leaks.
+One application per running bot. For development, make your own and use your own test server.
+
+1. In the [Developer Portal](https://discord.com/developers/applications), click **New Application**
+   and name it.
+2. **Bot** tab: this is the bot user (Discord creates it with the application).
+   - Click **Reset Token** and copy the token into `DISCORD_TOKEN`. Discord shows it only once. Treat
+     it like a password: never commit it or paste it anywhere. If it leaks, reset it here right away.
+   - Under **Privileged Gateway Intents**, switch on **Message Content Intent** and save. Without it
+     Discord closes the connection (close code 4014) and the bot exits with an error. The bot doesn't
+     need the Presence or Server Members intents.
+   - Optional: switch off **Public Bot** so only you can add it to servers.
+3. **General Information** tab: copy the **Application ID** for the invite URL below.
+
+### Invite URL
+
+Replace `YOUR_APPLICATION_ID` and open the link while signed in as someone who can manage the server:
+
+```
+https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=537209920
+```
+
+The scopes are `bot` (join the server) and `applications.commands` (slash commands). `537209920`
+is exactly the permissions in [spec/SPEC.md](../../spec/SPEC.md#7-discord-permissions-and-intents) and
+[docs/REWRITE-PLAN.md](../../docs/REWRITE-PLAN.md#permissions), and nothing else:
+
+| Permission | Value | Why |
+|---|---|---|
+| View Channels | `1024` | See messages. |
+| Send Messages | `2048` | Command replies. |
+| Manage Messages | `8192` | Delete the original of a message it covers up (other users' messages). |
+| Read Message History | `65536` | Act on messages and quote the message they reply to. |
+| Add Reactions | `64` | Tally reactions. |
+| Use External Emojis | `262144` | Tally reactions with a custom emoji. |
+| Manage Webhooks | `536870912` | Create the per-channel webhook that replays a message under the author's name and avatar. |
+
+You can also pick these on the **OAuth2 → URL Generator** tab of the portal. Gateway intents aren't
+part of the URL; they're the toggle in step 2.
+
+**Administrator** works too but isn't required: Manage Messages is what lets the bot delete other
+people's messages. Granting Administrator means a leaked token hands over the whole server. If you
+take permissions away in a channel, the bot logs which one is missing and leaves messages alone there.
+
+Mod commands such as `/cia-admin` default to members with **Manage Messages**. Server admins can
+change who sees them under **Server Settings → Integrations**.
+
+## Run under systemd
+
+[deploy/ciabot.service.example](deploy/ciabot.service.example) is a generic, hardened unit: a
+throwaway user (`DynamicUser`), a read-only system except its own state directory, no capabilities,
+no new privileges, a system call filter, and outbound network only. The bot listens on no port, so
+there's nothing to open in a firewall. The paths below are examples; change them to suit your machine
+(and in the unit too).
+
+### 1. Get the binary
+
+Build it on any machine (see [Build](#build)), which gives you `bin/ciabot` for `linux/amd64`. Or
+download `ciabot-linux-amd64` from a [release](https://github.com/nullposters/ciabot/releases) and check it:
+
+```sh
+gh attestation verify ciabot-linux-amd64 --repo nullposters/ciabot
+sha256sum -c ciabot-linux-amd64.sha256
+```
+
+### 2. Install it
+
+On the machine that runs the bot:
+
+```sh
+sudo install -m 0755 bin/ciabot /usr/local/bin/ciabot
+```
+
+### 3. Fill in the env file
+
+```sh
+sudo install -d -m 0700 /etc/ciabot
+sudo install -m 0600 .env.example /etc/ciabot/ciabot.env
+sudoedit /etc/ciabot/ciabot.env
+```
+
+Set `DISCORD_TOKEN`. The other settings are in [Configuration](#configuration). Leave `CIABOT_DB`
+unset: systemd sets `STATE_DIRECTORY`, so the database goes to `/var/lib/ciabot/ciabot.db`, which is the
+only place the unit lets the bot write. systemd reads this file as root before it drops privileges,
+so it stays `root:root` with mode `0600`. Use plain `KEY=value` lines, as in `.env.example`.
+
+### 4. Install and start the unit
+
+```sh
+sudo install -m 0644 deploy/ciabot.service.example /etc/systemd/system/ciabot.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now ciabot
+```
+
+### 5. Check the logs
+
+The bot logs to stdout, which systemd sends to the journal:
+
+```sh
+systemctl status ciabot
+journalctl -u ciabot -f              # follow
+journalctl -u ciabot -b --no-pager   # since boot
+```
+
+A good start logs `starting ciabot` and then `connected to gateway`. `invalid configuration` means the
+env file is wrong; the unit doesn't restart on that (exit code 2), so fix the file and
+`sudo systemctl restart ciabot`. Any other crash restarts after 10 seconds.
+
+### Upgrading
+
+Install the new binary over the old one and restart:
+
+```sh
+sudo install -m 0755 bin/ciabot /usr/local/bin/ciabot
+sudo systemctl restart ciabot
+```
+
+### Notes
+
+- **Data:** with `DynamicUser`, systemd keeps the state directory at `/var/lib/private/ciabot` and
+  links `/var/lib/ciabot` to it. To back up, stop the service and copy `ciabot.db`, or use
+  `sqlite3 /var/lib/ciabot/ciabot.db ".backup ciabot-backup.db"` while it runs.
+- **More than one bot:** each instance needs its own application and token. Copy the unit under a
+  new name (e.g. `ciabot-test.service`) and give it its own `EnvironmentFile` and `StateDirectory`.
+- **Hardening score:** `systemd-analyze security ciabot` shows what the unit locks down. If you
+  loosen something for your setup, keep `ProtectSystem=strict` and leave the token file root-only.
 
 ## Commands
 
 | Command | Who | What |
 |---|---|---|
-| `/cia status` | anyone | What the agency is up to in this server. (Stub for now.) |
+| `/cia status` | anyone | What the agency is up to in this server. |
+| `/cia-admin ...` | mods (Manage Messages) | Pause and resume, trigger words, styles, chances and channels. |
