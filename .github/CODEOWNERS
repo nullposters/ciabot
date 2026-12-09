@@ -10,6 +10,13 @@
 
 /impl/go/   @gageway1
 /spec/      @gageway1
+
+# The release signing scripts and the pinned minisign public key decide what a host will
+# install. /impl/go/ already covers them; these lines keep them with the maintainer even if
+# /impl/go/ ever gets more owners. See impl/go/deploy/PULL-DEPLOY.md.
+/impl/go/deploy/    @gageway1
+/impl/go/scripts/   @gageway1
+
 /.github/   @gageway1
 
 /impl/python/   @isthistechsupport
