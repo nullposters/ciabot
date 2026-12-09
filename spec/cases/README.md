@@ -4,18 +4,20 @@
 
 These files are test cases that every implementation of the bot must pass. They pin down the two
 parts of its behavior that have to agree exactly across languages: **matching** (which words in a
-message count as triggers) and **redaction** (which of them get censored, and what the censored
-message looks like).
+message count as triggers, and whether a message contains a URL) and **redaction** (which of them
+get censored, and what the censored message looks like).
 
 | File | What it tests |
 | --- | --- |
 | [`match.json`](match.json) | The matcher: given terms and a message, which parts of the message match. |
+| [`url.json`](url.json) | URL detection for tallies: whether a message contains a URL. |
 | [`redact.json`](redact.json) | The redaction engine, driven by scripted random draws, plus the chance curve. |
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
-file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go` and
-`impl/go/internal/redact/cases_test.go`; use them as a reference.
+file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
+`impl/go/internal/match/url_cases_test.go` and `impl/go/internal/redact/cases_test.go`; use them as
+a reference.
 
 **Add a case here when you change matching or redaction behavior.** Language-specific tests (seeded
 random generators, statistics, internal APIs) stay in the implementation's own test suite.
@@ -49,6 +51,21 @@ after it.
 Matches are compared as **strings, not offsets**. Languages count positions differently (bytes,
 UTF-16 code units, code points), so comparing the matched text lets every implementation agree
 without converting offsets.
+
+## url.json
+
+```json
+{
+  "version": 1,
+  "cases": [
+    { "name": "plain link", "text": "see https://x.test/app.js", "want": true }
+  ]
+}
+```
+
+- `text`: the message.
+- `want`: whether it contains a URL by the rule in SPEC.md section 3.6: the URL rule of section 3.5
+  matching anywhere in the raw text, inside code too.
 
 ## redact.json
 

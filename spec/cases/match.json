@@ -589,6 +589,207 @@
         "bomb",
         "js"
       ]
+    },
+    {
+      "name": "term that is all punctuation",
+      "terms": [
+        {
+          "text": "!!"
+        }
+      ],
+      "text": "wow!!!",
+      "want": [
+        "!!"
+      ]
+    },
+    {
+      "name": "no-break space is whitespace",
+      "terms": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "dirty\u00a0bomb",
+      "want": [
+        "dirty\u00a0bomb"
+      ]
+    },
+    {
+      "name": "zero-width space is not whitespace",
+      "terms": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "dirty\u200bbomb",
+      "want": []
+    },
+    {
+      "name": "combining mark joins the word",
+      "terms": [
+        {
+          "text": "cafe"
+        }
+      ],
+      "text": "cafe\u0301 cafe",
+      "want": [
+        "cafe"
+      ]
+    },
+    {
+      "name": "scan resumes right after a match",
+      "terms": [
+        {
+          "text": "xa",
+          "mode": "substring"
+        },
+        {
+          "text": "aa",
+          "mode": "substring"
+        }
+      ],
+      "text": "xaaa",
+      "want": [
+        "xa",
+        "aa"
+      ]
+    },
+    {
+      "name": "leftmost beats a longer match further on",
+      "terms": [
+        {
+          "text": "bcd",
+          "mode": "substring"
+        },
+        {
+          "text": "ab",
+          "mode": "substring"
+        }
+      ],
+      "text": "abcd",
+      "want": [
+        "ab"
+      ]
+    },
+    {
+      "name": "longer opening fence closes at the first triple backtick",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "````py\nbomb```` bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "URL needs an ASCII word boundary before it",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "xhttps://bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "non-ASCII letter before a URL is a boundary",
+      "terms": [
+        {
+          "text": "bomb",
+          "mode": "substring"
+        }
+      ],
+      "text": "éhttps://x.test/bomb",
+      "want": []
+    },
+    {
+      "name": "domain without a scheme is text",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "bomb.example",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "ignores @here",
+      "terms": [
+        {
+          "text": "here"
+        }
+      ],
+      "text": "@here here",
+      "want": [
+        "here"
+      ]
+    },
+    {
+      "name": "mass mention needs a non-word character after it",
+      "terms": [
+        {
+          "text": "everyone",
+          "mode": "substring"
+        }
+      ],
+      "text": "@everyones",
+      "want": [
+        "everyone"
+      ]
+    },
+    {
+      "name": "malformed mentions are text",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "<@bomb> <#bomb> <t:bomb>",
+      "want": [
+        "bomb",
+        "bomb",
+        "bomb"
+      ]
+    },
+    {
+      "name": "timestamp style is one letter",
+      "terms": [
+        {
+          "text": "1"
+        }
+      ],
+      "text": "<t:-1:R> <t:1:RR>",
+      "want": [
+        "1"
+      ]
+    },
+    {
+      "name": "slash command names can have spaces",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "</bomb now:3>",
+      "want": []
+    },
+    {
+      "name": "animated emoji name is masked",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "<a:bomb:1>bomb",
+      "want": [
+        "bomb"
+      ]
     }
   ]
 }
