@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "max_length": 2000,
+  "cases": [
+    {
+      "name": "not a reply: the censored text as is",
+      "censored": "a `[CLASSIFIED]` b",
+      "want": "a `[CLASSIFIED]` b"
+    },
+    {
+      "name": "reply: quote line with the author mention",
+      "censored": "a `[CLASSIFIED]` b",
+      "reply": {
+        "guild_id": "111111111111111111",
+        "channel_id": "222222222222222222",
+        "message_id": "333333333333333333",
+        "author_id": "444444444444444444"
+      },
+      "want": "> ↪ Replying to <@444444444444444444>: https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333\na `[CLASSIFIED]` b"
+    },
+    {
+      "name": "reply to a webhook or unknown author: link only",
+      "censored": "a `[CLASSIFIED]` b",
+      "reply": {
+        "guild_id": "111111111111111111",
+        "channel_id": "222222222222222222",
+        "message_id": "333333333333333333"
+      },
+      "want": "> ↪ Replying to https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333\na `[CLASSIFIED]` b"
+    },
+    {
+      "name": "multi-line censored text keeps its lines",
+      "censored": "line one\na `[CLASSIFIED]` b",
+      "reply": {
+        "guild_id": "111111111111111111",
+        "channel_id": "222222222222222222",
+        "message_id": "333333333333333333",
+        "author_id": "444444444444444444"
+      },
+      "want": "> ↪ Replying to <@444444444444444444>: https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333\nline one\na `[CLASSIFIED]` b"
+    },
+    {
+      "name": "2000 code points fit",
+      "censored_repeat": {
+        "unit": "é",
+        "count": 2000
+      },
+      "want_length": 2000
+    },
+    {
+      "name": "2001 code points are too long",
+      "censored_repeat": {
+        "unit": "é",
+        "count": 2001
+      },
+      "too_long": true
+    },
+    {
+      "name": "length counts code points, not UTF-16 units",
+      "censored_repeat": {
+        "unit": "😀",
+        "count": 2000
+      },
+      "want_length": 2000
+    },
+    {
+      "name": "quote line counts toward the limit: exactly 2000",
+      "censored_repeat": {
+        "unit": "x",
+        "count": 1875
+      },
+      "reply": {
+        "guild_id": "111111111111111111",
+        "channel_id": "222222222222222222",
+        "message_id": "333333333333333333",
+        "author_id": "444444444444444444"
+      },
+      "want_length": 2000
+    },
+    {
+      "name": "quote line counts toward the limit: one over",
+      "censored_repeat": {
+        "unit": "x",
+        "count": 1876
+      },
+      "reply": {
+        "guild_id": "111111111111111111",
+        "channel_id": "222222222222222222",
+        "message_id": "333333333333333333",
+        "author_id": "444444444444444444"
+      },
+      "too_long": true
+    }
+  ]
+}

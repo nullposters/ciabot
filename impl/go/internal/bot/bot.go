@@ -38,6 +38,7 @@ const closeTimeout = 10 * time.Second
 // The caller owns st and closes it after Run returns.
 func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logger) error {
 	fatal := make(chan error, 1)
+	var client *disgobot.Client
 	client, err := disgo.New(cfg.Token,
 		disgobot.WithLogger(log),
 		disgobot.WithGatewayConfigOpts(
@@ -54,10 +55,11 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 				}
 			}),
 		),
-		// Guilds, channels and roles are enough for permission checks later;
-		// skip members, presences and messages to keep memory small.
+		// Guilds, channels, roles and the bot's own member are enough for permission
+		// checks; skip other members, presences and messages to keep memory small.
 		disgobot.WithCacheConfigOpts(
-			cache.WithCaches(cache.FlagGuilds, cache.FlagChannels, cache.FlagRoles),
+			cache.WithCaches(cache.FlagGuilds, cache.FlagChannels, cache.FlagRoles, cache.FlagMembers),
+			cache.WithMemberCachePolicy(isSelf(&client)),
 		),
 		disgobot.WithEventListeners(router(st, log)),
 		// Set up new servers (default settings and tallies) as the bot sees them.
@@ -74,7 +76,9 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 	if err != nil {
 		return fmt.Errorf("create client: %w", err)
 	}
+	stopPipeline := startPipeline(client, st, log)
 	defer func() {
+		stopPipeline()
 		closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
 		client.Close(closeCtx)

@@ -1,0 +1,333 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/rand/v2"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	disgobot "github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/cache"
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+
+	"github.com/nullposters/ciabot/impl/go/internal/match"
+	"github.com/nullposters/ciabot/impl/go/internal/redact"
+	"github.com/nullposters/ciabot/impl/go/internal/store"
+)
+
+// coverUpTimeout bounds one message's trip through the pipeline. Shutdown doesn't cancel it (it
+// waits instead), so a replay that went out is never left without its delete.
+const coverUpTimeout = 30 * time.Second
+
+// discordAPI is the part of Discord's REST API the pipeline uses. *rest.Rest implements it;
+// tests use a fake.
+type discordAPI interface {
+	GetWebhooks(channelID snowflake.ID, opts ...rest.RequestOpt) ([]discord.Webhook, error)
+	CreateWebhook(channelID snowflake.ID, create discord.WebhookCreate, opts ...rest.RequestOpt) (*discord.IncomingWebhook, error)
+	CreateWebhookMessage(webhookID snowflake.ID, token string, create discord.WebhookMessageCreate, params rest.CreateWebhookMessageParams, opts ...rest.RequestOpt) (*discord.Message, error)
+	DeleteWebhookMessage(webhookID snowflake.ID, token string, messageID snowflake.ID, threadID snowflake.ID, opts ...rest.RequestOpt) error
+	DeleteMessage(channelID snowflake.ID, messageID snowflake.ID, opts ...rest.RequestOpt) error
+}
+
+// webhookCache is the store's per-channel webhook cache.
+type webhookCache interface {
+	Webhook(ctx context.Context, channelID snowflake.ID) (store.Webhook, error)
+	PutWebhook(ctx context.Context, w store.Webhook) error
+	DeleteWebhook(ctx context.Context, channelID snowflake.ID) error
+}
+
+// settingsSource loads a server's settings.
+type settingsSource interface {
+	Settings(ctx context.Context, guildID snowflake.ID) (store.Settings, error)
+}
+
+// incoming is one new server message, as the pipeline sees it.
+type incoming struct {
+	GuildID snowflake.ID
+	Message discord.Message
+}
+
+// outcome is what the cover-up did with a message. Hooks get it so they can act on whichever
+// message is still visible.
+type outcome struct {
+	// Replay is the censored copy posted through the webhook. Nil when the message was left
+	// alone (not redacted, skipped, or the cover-up failed); the original is then still there.
+	Replay *discord.Message
+	// ThreadID is the thread the replay is in, or zero when it isn't in a thread.
+	ThreadID snowflake.ID
+}
+
+// messageHook runs after the cover-up for every message that passes considered: from a person,
+// a regular message or reply, in a server. Hooks see every such message, whatever the redaction
+// settings (bypass prefix, pause, enabled, channel lists): those only stop the cover-up.
+//
+// This is where tallies (#61) plug in: count from in.Message (author and original content),
+// and react on out.Replay when it is set (the original is gone then), else on the original.
+type messageHook func(ctx context.Context, in incoming, out outcome)
+
+// pipeline handles new server messages: the cover-up first, then the hooks.
+type pipeline struct {
+	settings settingsSource
+	webhooks webhookCache
+	api      discordAPI
+	channels channelSource
+	rng      redact.Rand
+	now      func() time.Time
+	log      *slog.Logger
+	hooks    []messageHook
+
+	// channelLocks serializes webhook setup per channel, so two messages at once don't create
+	// two webhooks.
+	channelLocks sync.Map // snowflake.ID -> *sync.Mutex
+}
+
+// globalRand draws from math/rand/v2's goroutine-safe global source.
+type globalRand struct{}
+
+func (globalRand) IntN(n int) int { return rand.IntN(n) }
+
+func newPipeline(st *store.Store, api discordAPI, channels channelSource, log *slog.Logger) *pipeline {
+	return &pipeline{
+		settings: st,
+		webhooks: st,
+		api:      api,
+		channels: channels,
+		rng:      globalRand{},
+		now:      time.Now,
+		log:      log,
+	}
+}
+
+// handle runs one message through the pipeline. It never returns an error: problems are logged
+// and never reach the channel.
+func (p *pipeline) handle(ctx context.Context, in incoming) {
+	if !considered(in.Message) {
+		return
+	}
+	out := p.coverUp(ctx, in)
+	for _, h := range p.hooks {
+		h(ctx, in, out)
+	}
+}
+
+// considered reports whether a message goes through the pipeline at all: sent by a person (not
+// a bot, not a webhook, which includes our own replays), a regular message or reply, not a
+// forward.
+func considered(m discord.Message) bool {
+	if m.Author.Bot || m.Author.System || m.WebhookID != nil {
+		return false
+	}
+	if m.Type != discord.MessageTypeDefault && m.Type != discord.MessageTypeReply {
+		return false
+	}
+	if len(m.MessageSnapshots) > 0 || (m.MessageReference != nil && m.MessageReference.Type == discord.MessageReferenceTypeForward) {
+		return false
+	}
+	return true
+}
+
+// skipReason says why the cover-up leaves a message alone, before looking for trigger words
+// (spec section 4.1). Empty means go on.
+func skipReason(s store.Settings, m discord.Message, ch channelInfo, now time.Time) string {
+	switch {
+	case s.BypassPrefix != "" && strings.HasPrefix(m.Content, s.BypassPrefix):
+		return "bypass prefix"
+	case len(m.Attachments) > 0 || len(m.StickerItems) > 0 || m.Poll != nil:
+		return "attachments, stickers or poll"
+	case !s.Enabled:
+		return "disabled"
+	case s.Paused(now):
+		return "paused"
+	case !channelAllowed(s, ch):
+		return "channel list"
+	case ch.ThreadID != 0 && ch.ForumPost && m.ID == ch.ThreadID:
+		return "forum post opener"
+	}
+	return ""
+}
+
+// channelAllowed applies the channel allow or deny list. A thread counts as its own channel or
+// as its parent: listing a channel covers the threads in it.
+func channelAllowed(s store.Settings, ch channelInfo) bool {
+	listed := func(id snowflake.ID) bool {
+		for _, c := range s.Channels {
+			if c == id {
+				return true
+			}
+		}
+		return false
+	}
+	in := listed(ch.ID) || (ch.ThreadID != 0 && listed(ch.WebhookChannelID))
+	switch s.ChannelMode {
+	case store.ChannelsAllow:
+		return in
+	case store.ChannelsDeny:
+		return !in
+	}
+	return true
+}
+
+// coverUp redacts a message and, when anything was redacted, replays the censored copy and
+// deletes the original. The replay goes out first: the original is only deleted once its
+// replacement exists, and if the delete fails the replay is taken back.
+func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
+	m := in.Message
+	log := p.log.With(
+		slog.String("guild_id", in.GuildID.String()),
+		slog.String("channel_id", m.ChannelID.String()),
+		slog.String("message_id", m.ID.String()),
+	)
+
+	settings, err := p.settings.Settings(ctx, in.GuildID)
+	if err != nil {
+		log.Error("cover-up: load settings", slog.Any("err", err))
+		return outcome{}
+	}
+	if len(settings.Words) == 0 {
+		return outcome{}
+	}
+
+	ch, err := p.channels.channel(ctx, in.GuildID, m.ChannelID)
+	if err != nil {
+		log.Error("cover-up: look up channel", slog.Any("err", err))
+		return outcome{}
+	}
+	if reason := skipReason(settings, m, ch, p.now()); reason != "" {
+		log.Debug("cover-up: skipped", slog.String("reason", reason))
+		return outcome{}
+	}
+
+	res := redact.RedactWith(m.Content, match.New(terms(settings.Words)), redact.Chances{
+		Base:       settings.BaseChance,
+		Escalation: settings.Escalation,
+		Max:        settings.MaxChance,
+	}, settings.Styles, p.rng)
+	if !res.Changed {
+		return outcome{}
+	}
+
+	content, ok := buildReplay(res.Text, replyTo(in.GuildID, m))
+	if !ok {
+		log.Info("cover-up: censored message too long to replay, left alone")
+		return outcome{}
+	}
+
+	if missing := ch.missing(discord.PermissionManageMessages, discord.PermissionManageWebhooks); len(missing) > 0 {
+		log.Warn("cover-up: missing permissions, message left alone",
+			slog.String("missing", strings.Join(missing, ", ")),
+			slog.String("webhook_channel_id", ch.WebhookChannelID.String()))
+		return outcome{}
+	}
+
+	name, avatar := replayIdentity(in.GuildID, m)
+	replay, hook, err := p.replay(ctx, ch, discord.WebhookMessageCreate{
+		Content:         content,
+		Username:        name,
+		AvatarURL:       avatar,
+		AllowedMentions: noMentions(),
+	})
+	if err != nil {
+		log.Error("cover-up: replay failed, message left alone",
+			slog.String("webhook_channel_id", ch.WebhookChannelID.String()),
+			slog.String("missing", permissionHint(err, "Manage Webhooks")),
+			slog.Any("err", safeErr(err)))
+		return outcome{}
+	}
+
+	if err := p.api.DeleteMessage(m.ChannelID, m.ID, rest.WithCtx(ctx)); err != nil {
+		log.Error("cover-up: delete original failed, taking the replay back",
+			slog.String("missing", permissionHint(err, "Manage Messages")),
+			slog.Any("err", safeErr(err)))
+		if err := p.api.DeleteWebhookMessage(hook.ID, hook.Token, replay.ID, ch.ThreadID, rest.WithCtx(ctx)); err != nil {
+			log.Error("cover-up: take back replay", slog.String("replay_id", replay.ID.String()), slog.Any("err", safeErr(err)))
+		}
+		return outcome{}
+	}
+	log.Info("cover-up: message redacted",
+		slog.Int("found", res.Found), slog.Int("redacted", res.Redacted),
+		slog.String("replay_id", replay.ID.String()))
+	return outcome{Replay: replay, ThreadID: ch.ThreadID}
+}
+
+// terms converts stored trigger words to matcher terms.
+func terms(words []store.Word) []match.Term {
+	out := make([]match.Term, len(words))
+	for i, w := range words {
+		out[i] = match.Term{Text: w.Text, Mode: match.Mode(w.Mode)}
+	}
+	return out
+}
+
+// noMentions disables every ping in a replay, whatever its text says. Parse must be an empty
+// list, not null.
+func noMentions() *discord.AllowedMentions {
+	return &discord.AllowedMentions{Parse: []discord.AllowedMentionType{}}
+}
+
+// permissionHint names the permission a REST error points at, for the log.
+func permissionHint(err error, perm string) string {
+	if rest.IsJSONErrorCode(err, rest.JSONErrorCodeLackPermissionsToPerformAction, rest.JSONErrorCodeMissingAccess) {
+		return perm
+	}
+	return ""
+}
+
+// safeErr makes an error safe to log. A transport error (*url.Error) quotes the request URL, and
+// a webhook URL holds the webhook token, which must never be logged. Discord's own errors
+// (*rest.Error) print only their code and message.
+func safeErr(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s request failed: %w", ue.Op, ue.Err)
+	}
+	return err
+}
+
+// startPipeline sends every new server message through a pipeline, each in its own goroutine
+// so slow REST calls don't hold up the gateway. The returned stop function stops taking new
+// messages and waits for the ones in flight; call it before closing the client.
+func startPipeline(client *disgobot.Client, st *store.Store, log *slog.Logger) (stop func()) {
+	p := newPipeline(st, client.Rest, newCacheChannels(client.Caches, client.Rest), log)
+	var (
+		mu      sync.Mutex
+		stopped bool
+		wg      sync.WaitGroup
+	)
+	client.AddEventListeners(disgobot.NewListenerFunc(func(e *events.GuildMessageCreate) {
+		mu.Lock()
+		defer mu.Unlock()
+		if stopped {
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), coverUpTimeout)
+			defer cancel()
+			p.handle(ctx, incoming{GuildID: e.GuildID, Message: e.Message})
+		}()
+	}))
+	return func() {
+		mu.Lock()
+		stopped = true
+		mu.Unlock()
+		wg.Wait()
+	}
+}
+
+// isSelf is a member cache policy that keeps only the bot's own member, which permission
+// checks need. Nothing else about members is cached.
+func isSelf(client **disgobot.Client) cache.Policy[discord.Member] {
+	return func(m discord.Member) bool {
+		c := *client
+		return c != nil && m.User.ID != 0 && m.User.ID == c.ID()
+	}
+}
