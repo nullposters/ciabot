@@ -2,13 +2,13 @@
 
 A community rewrite of CIABot in Python with [discord.py](https://discordpy.readthedocs.io/). It
 follows [spec/SPEC.md](../../spec/SPEC.md) and passes every shared case in
-[spec/cases/](../../spec/cases/) (`tests/test_spec_cases.py`). Like every implementation other than
-[impl/go](../go/), it isn't the production bot and nothing in this repo deploys it: the kit below is
-for running your own copy on your own server.
+[spec/cases/](../../spec/cases/) (`tests/test_spec_cases.py`). It runs in production on its
+maintainer's own server, set up with the kit in [Running it](#running-it). CI never publishes or
+deploys anything: the server builds the bot from its own checkout.
 
 > **Where it differs from the spec.** Matching and redaction (spec sections 3 and 4.2 to 4.4) match
-> exactly. The rest is a full working bot, built before the spec existed, and it still differs in
-> places: see [Spec gaps](#spec-gaps).
+> exactly. A few features go beyond the spec on purpose, and some details still differ: see
+> [Spec gaps](#spec-gaps).
 
 The glowiest bot in all of Discord. Every so often "the government" deletes your message and replays a censored copy under your own name and avatar. It also keeps per-word reaction tallies with leaderboards, ~~and props up based puppet dictators in South American countries~~.
 
@@ -28,7 +28,7 @@ Words match whatever their case or surrounding punctuation (`BOMB!` matches `bom
 
 ### Tallies
 
-A tally is a named counter with its own words, reaction and leaderboard. When a message contains one of a tally's words, the bot reacts with the tally's emoji and adds one to the author's count. That happens once per message, however many times the word appears. Tallies ignore the bypass prefix. A reaction can be an emoji, a custom server emoji, or a short word spelled in letter emoji (🇧🇦🇩).
+A tally is a named counter with its own words, reaction and leaderboard. When a message contains one of a tally's words, the bot reacts with the tally's emoji and adds one to the author's count. That happens once per message, however many times the word appears. Tallies count even when redaction is off, paused or not allowed in the channel, and they ignore the bypass prefix. A reaction can be an emoji, a custom server emoji, or a short word spelled in letter emoji (🇧🇦🇩).
 
 Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad" running joke: anything containing "js" (nodejs, .jsx) gets 🇧🇦🇩, except messages with a link. Moderators can change or delete it, and once deleted it doesn't come back.
 
@@ -39,12 +39,12 @@ Everyone can use `/cia status`, `/cia help`, `/cia styles list`, `/tally list` a
 | Command | What it does |
 | --- | --- |
 | `/cia status` | Whether the bot is on, its chances, and how many words, styles and tallies there are |
-| `/cia pause duration:2h` | Pauses the bot in this server: `30m`, `2h`, `1d 12h` or `forever` |
+| `/cia pause duration:2h` | Pauses redaction in this server: `30m`, `2h`, `1d 12h` or `forever`. Tallies keep counting |
 | `/cia resume` | Ends a pause |
 | `/cia set` | Any of: `enabled`, `bypass_prefix`, `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %) |
 | `/cia words add\|remove\|list` | Trigger words, separated by commas; `match:substring` to match inside words |
 | `/cia styles add\|remove\|list\|reset` | What redacted words are replaced with |
-| `/cia channels allow\|deny\|clear\|list` | With any allowed channels, the bot only acts there. It never acts in denied channels. Threads follow their channel. |
+| `/cia channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`). There's one list, so switching between allow and deny starts a new one. `clear` takes channels off, and an empty list means everywhere. Threads follow their channel. Tallies count everywhere |
 | `/tally create name words reaction` | Optional: `match:substring`, `header` |
 | `/tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown, each person counts at most once per that many seconds. |
 | `/tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
@@ -156,21 +156,28 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 ## Spec gaps
 
 Matching, URL detection, chances, draw order and the censored text (spec sections 3 and 4.2 to 4.4)
-follow the spec exactly and pass every shared case. These parts of this bot still differ from
-[SPEC.md](../../spec/SPEC.md), mostly because they were built before it:
+follow the spec exactly and pass every shared case. Where this bot differs from
+[SPEC.md](../../spec/SPEC.md):
+
+**On purpose.** These are features of this bot, and staying:
+
+- **Random redaction.** 0.5% of messages without trigger words get words redacted anyway. With it
+  on, a message without trigger words can take draws, which spec section 4.3 doesn't allow; with
+  `/cia set random_chance:0` this bot follows the spec exactly.
+- **Replay before delete** (spec 4.5 deletes first). The bot posts the censored copy and deletes the
+  original only once that worked, so a failed post loses nothing. Without Manage Webhooks it posts
+  the copy itself rather than leaving the message alone, and it splits copies over 2000 characters.
+- **The 🇱🇮🇧 reaction** on one specific user's messages, 20% of the time.
+
+**Not done yet:**
 
 | Spec | This bot |
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `CIABOT_ADMIN_ID`, `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
-| 2.2: one `channels` list with `channel_mode` `all`, `allow` or `deny` | Separate allow and deny lists |
 | 2.2: an empty bypass prefix turns it off; at most 200 trigger words; 1 to 50 styles, no backticks, no duplicates | Prefix must be 1 to 10 characters; up to 500 trigger words; up to 100 styles |
-| 4.3: no draws other than the roll and the style pick | Random redaction: 0.5% of messages without trigger words get words redacted anyway (set it to 0 to match the spec) |
 | 4.1: skip list | Also skips stickers, polls and empty messages |
-| 4.5: delete, then replay; a missing permission leaves the message alone | Replays first and deletes the original only if that worked; without Manage Webhooks it posts the copy as itself; splits copies over 2000 characters |
-| 5.3: pause, `enabled` and the channel lists stop redaction only | They stop tallies too |
 | 5.1: 1 to 50 words per tally | The 50-word cap isn't enforced |
 | 6: mod commands use `default_member_permissions` | Checks Manage Messages in code, and the owner (`CIABOT_ADMIN_ID`) can use every command. Extra commands: `/cia help`, `/cia styles reset`, `/tally cooldown` |
-| (not in the spec) | Reacts 🇱🇮🇧 to one specific user's messages 20% of the time |
 
 ## ɴᴜʟʟposting
 

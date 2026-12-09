@@ -100,24 +100,25 @@ class CiaBot(discord.Client):
             self._warned[key] = now
             logger.warning("Channel %s: %s", channel_id, problem)
 
-    def is_active_in(self, channel: discord.abc.Messageable, settings: GuildSettings) -> bool:
-        ids = channel_ids(channel)
-        if not self.config.is_production and self.config.debug_channel_id not in ids:
-            return False
+    def in_test_scope(self, channel: discord.abc.Messageable) -> bool:
+        """A test instance (IS_PRODUCTION=false) acts only in its debug channel."""
+        return self.config.is_production or self.config.debug_channel_id in channel_ids(channel)
+
+    def redacts_in(self, channel: discord.abc.Messageable, settings: GuildSettings) -> bool:
+        """enabled, the pause and the channel list stop redaction. Tallies ignore them."""
         if not settings.enabled or settings.is_paused():
             return False
-        if ids & settings.denied_channels:
-            return False
-        return not settings.allowed_channels or bool(ids & settings.allowed_channels)
+        return settings.redacts_in(channel_ids(channel))
 
     async def on_message(self, message: discord.Message) -> None:
         if message.author.bot or message.webhook_id or message.guild is None:
             return
-        settings = self.store.ensure_guild(message.guild.id)
-        if not self.is_active_in(message.channel, settings):
+        if not self.in_test_scope(message.channel):
             return
+        settings = self.store.ensure_guild(message.guild.id)
 
-        # Tallies: independent of redaction and of the bypass prefix. Counted once per message.
+        # Tallies: independent of redaction (the bypass prefix, enabled, the pause and the channel
+        # list). Counted once per message.
         reactions: list[str | discord.PartialEmoji] = []
         for tally in self.store.tallies(message.guild.id):
             if tally.skip_links and has_link(message.content):
@@ -149,6 +150,8 @@ class CiaBot(discord.Client):
 
     async def run_redaction(self, message: discord.Message, settings: GuildSettings) -> discord.Message | None:
         """Redacts the message if it's picked. Returns the first message of the replacement, if any."""
+        if not self.redacts_in(message.channel, settings):
+            return None
         content = message.content
         if not content or content.startswith(settings.bypass_prefix):
             return None

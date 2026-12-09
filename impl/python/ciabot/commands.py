@@ -18,7 +18,16 @@ from discord import app_commands
 from .config import Config
 from .matching import Term
 from .redaction import DEFAULT_STYLES, MAX_MESSAGE_LENGTH
-from .store import FOREVER, MAX_STYLE_LENGTH, MAX_TERM_LENGTH, TALLY_NAME_LENGTH, Store, Tally, ValidationError
+from .store import (
+    FOREVER,
+    MAX_STYLE_LENGTH,
+    MAX_TERM_LENGTH,
+    TALLY_NAME_LENGTH,
+    GuildSettings,
+    Store,
+    Tally,
+    ValidationError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +101,15 @@ def tally_name(name: str) -> str:
 
 def pct(fraction: float) -> str:
     return f"{fraction * 100:g}%"
+
+
+def describe_channels(s: GuildSettings) -> str:
+    listed = ", ".join(f"<#{c}>" for c in sorted(s.channels))
+    if s.channel_mode == "allow":
+        return f"only in {listed}"
+    if s.channel_mode == "deny":
+        return f"everywhere except {listed}"
+    return "everywhere"
 
 
 def clip(text: str) -> str:
@@ -178,12 +196,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             state = f"**paused** until <t:{int(s.paused_until)}:f>"
         else:
             state = "**on**"
-        if s.allowed_channels:
-            where = "only in " + ", ".join(f"<#{c}>" for c in sorted(s.allowed_channels))
-        else:
-            where = "everywhere"
-        if s.denied_channels:
-            where += ", except " + ", ".join(f"<#{c}>" for c in sorted(s.denied_channels))
+        where = describe_channels(s)
         lines = [
             f"The agency is {state}.",
             f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · Tallies: {len(store.tallies(s.guild_id))}",
@@ -191,7 +204,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             f"+{pct(s.escalation)} for each next one, up to {pct(s.max_chance)}.",
             f"Other messages are picked {pct(s.random_chance)} of the time; "
             f"then each word with {pct(s.random_word_chance)}.",
-            f"Bypass prefix: `{s.bypass_prefix}` · Channels: {where}",
+            f"Bypass prefix: `{s.bypass_prefix}` · Redacting {where}",
         ]
         if not config.is_production:
             lines.append(f"Test instance: only acting in <#{config.debug_channel_id}>.")
@@ -212,7 +225,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 lines.append(f"`/{command.qualified_name}`: {command.description}")
         await reply(interaction, "\n".join(lines))
 
-    @cia.command(name="pause", description="Pauses the bot in this server")
+    @cia.command(name="pause", description="Pauses redaction in this server (tallies keep counting)")
     @app_commands.describe(duration='For example "30m", "2h", "1d" or "forever"')
     async def pause(interaction: discord.Interaction, duration: str):
         seconds = parse_duration(duration)
@@ -339,53 +352,47 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     channels_help = "Channel IDs or #channel mentions; their threads are included"
 
-    @channels.command(name="allow", description="The bot only acts in allowed channels, if there are any")
+    def set_list(interaction: discord.Interaction, mode: str, channels: str) -> str:
+        ids = parse_channel_ids(channels) or {interaction.channel_id}
+        switched = []
+
+        def change(s):
+            if s.channel_mode != mode:
+                switched.append(s.channel_mode)
+                s.channel_mode, s.channels = mode, set()
+            s.channels |= ids
+
+        update(interaction, change)
+        s = store.guild(interaction.guild_id)
+        note = " (this replaced the old channel list)" if switched and switched[0] != "all" else ""
+        return f"Redacting {describe_channels(s)}{note}. Tallies count everywhere."
+
+    @channels.command(name="allow", description="Redact only in the listed channels")
     @app_commands.describe(channels=channels_help)
     async def channels_allow(interaction: discord.Interaction, channels: str):
-        ids = parse_channel_ids(channels) or {interaction.channel_id}
+        await reply(interaction, set_list(interaction, "allow", channels))
 
-        def change(s):
-            s.allowed_channels |= ids
-            s.denied_channels -= ids
-
-        update(interaction, change)
-        await reply(interaction, "Allowed: " + ", ".join(f"<#{i}>" for i in sorted(ids)))
-
-    @channels.command(name="deny", description="The bot never acts in denied channels")
+    @channels.command(name="deny", description="Redact everywhere except the listed channels")
     @app_commands.describe(channels=channels_help)
     async def channels_deny(interaction: discord.Interaction, channels: str):
-        ids = parse_channel_ids(channels) or {interaction.channel_id}
+        await reply(interaction, set_list(interaction, "deny", channels))
 
-        def change(s):
-            s.denied_channels |= ids
-            s.allowed_channels -= ids
-
-        update(interaction, change)
-        await reply(interaction, "Denied: " + ", ".join(f"<#{i}>" for i in sorted(ids)))
-
-    @channels.command(name="clear", description="Takes channels off both lists, or clears both lists")
-    @app_commands.describe(channels="Leave empty to clear both lists")
+    @channels.command(name="clear", description="Takes channels off the list, or clears it")
+    @app_commands.describe(channels="Leave empty to clear the list and redact everywhere")
     async def channels_clear(interaction: discord.Interaction, channels: str | None = None):
         ids = parse_channel_ids(channels or "")
 
         def change(s):
-            if ids:
-                s.allowed_channels -= ids
-                s.denied_channels -= ids
-            else:
-                s.allowed_channels, s.denied_channels = set(), set()
+            s.channels = s.channels - ids if ids else set()
+            if not s.channels:
+                s.channel_mode = "all"
 
         update(interaction, change)
-        await reply(interaction, "Cleared." if not ids else "Cleared: " + ", ".join(f"<#{i}>" for i in sorted(ids)))
+        await reply(interaction, f"Redacting {describe_channels(store.guild(interaction.guild_id))}.")
 
-    @channels.command(name="list", description="Shows the allowed and denied channels")
+    @channels.command(name="list", description="Shows where the bot redacts")
     async def channels_list(interaction: discord.Interaction):
-        s = store.guild(interaction.guild_id)
-
-        def fmt(ids):
-            return ", ".join(f"<#{i}>" for i in sorted(ids)) or "none"
-
-        await reply(interaction, f"Allowed: {fmt(s.allowed_channels)}\nDenied: {fmt(s.denied_channels)}")
+        await reply(interaction, f"Redacting {describe_channels(store.guild(interaction.guild_id))}.")
 
     tree.add_command(cia)
 

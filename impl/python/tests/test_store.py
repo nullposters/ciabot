@@ -31,7 +31,8 @@ def test_settings_round_trip(tmp_path):
 
     def change(s):
         s.triggers.append(Term("glow"))
-        s.denied_channels.add(123456789012345678)
+        s.channel_mode = "deny"
+        s.channels.add(123456789012345678)
         s.base_chance = 0.5
 
     store.update_guild(1, change)
@@ -39,7 +40,7 @@ def test_settings_round_trip(tmp_path):
     store = Store(path)
     s = store.ensure_guild(1)
     assert s.triggers == [Term("glow")]
-    assert s.denied_channels == {123456789012345678}
+    assert (s.channel_mode, s.channels) == ("deny", {123456789012345678})
     assert s.base_chance == 0.5
 
 
@@ -57,6 +58,33 @@ def test_invalid_update_changes_nothing(store):
 def test_unknown_and_bad_stored_values_fall_back_to_defaults():
     s = GuildSettings.from_json(1, {"base_chance": "lots", "future_field": 1, "bypass_prefix": "!!"})
     assert s.base_chance == 0.2 and s.bypass_prefix == "!!"
+
+
+def test_channel_rules():
+    s = GuildSettings(1)
+    assert s.redacts_in({5})
+    s.channel_mode, s.channels = "allow", {5}
+    assert s.redacts_in({5, 9}) and not s.redacts_in({9})
+    s.channel_mode = "deny"
+    assert not s.redacts_in({5, 9}) and s.redacts_in({9})
+    s.channels = {0} | set(range(1, 501))
+    s.channel_mode = "sometimes"
+    with pytest.raises(ValidationError) as e:
+        s.validate()
+    assert "channel mode" in str(e.value) and "at most 500" in str(e.value) and "isn't a channel ID" in str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("old", "mode", "channels"),
+    [
+        ({"allowed_channels": [1, 2], "denied_channels": [2, 3]}, "allow", {1}),
+        ({"allowed_channels": [], "denied_channels": [3]}, "deny", {3}),
+        ({"allowed_channels": [], "denied_channels": []}, "all", set()),
+    ],
+)
+def test_old_channel_lists_are_upgraded(old, mode, channels):
+    s = GuildSettings.from_json(1, old)
+    assert (s.channel_mode, s.channels) == (mode, channels)
 
 
 def test_counts_and_leaderboard(store):

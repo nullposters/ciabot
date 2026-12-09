@@ -95,13 +95,25 @@ def test_styles(tree, store):
 
 
 def test_channels(tree, store):
-    call(tree, "cia channels allow", "<#123456789012345678> 223456789012345678")
-    call(tree, "cia channels deny", "223456789012345678")
+    A, B, C = 123456789012345678, 223456789012345678, 323456789012345678
+    msg = call(tree, "cia channels allow", f"<#{A}> {B}")
+    assert msg.startswith("Redacting only in") and "replaced" not in msg
     s = store.guild(GUILD_ID)
-    assert s.allowed_channels == {123456789012345678} and s.denied_channels == {223456789012345678}
+    assert (s.channel_mode, s.channels) == ("allow", {A, B})
+    # Switching to deny starts a new list, and says so.
+    assert "replaced the old channel list" in call(tree, "cia channels deny", str(C))
+    s = store.guild(GUILD_ID)
+    assert (s.channel_mode, s.channels) == ("deny", {C})
+    call(tree, "cia channels deny", str(A))
+    assert store.guild(GUILD_ID).channels == {A, C}
+    call(tree, "cia channels clear", f"{A} {C}")
+    s = store.guild(GUILD_ID)
+    # An emptied list means everywhere, never "nowhere".
+    assert (s.channel_mode, s.channels) == ("all", set())
+    call(tree, "cia channels allow", str(A))
     call(tree, "cia channels clear")
-    s = store.guild(GUILD_ID)
-    assert not s.allowed_channels and not s.denied_channels
+    assert store.guild(GUILD_ID).channel_mode == "all"
+    assert call(tree, "cia channels list", mod=False) == "Redacting everywhere."
 
 
 def test_tallies(tree, store):

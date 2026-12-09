@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .matching import Term
 from .redaction import DEFAULT_STYLES, Chances
@@ -20,6 +20,9 @@ logger = logging.getLogger(__name__)
 # Pausing "forever" pauses until the year 3000.
 FOREVER = 32503680000.0
 MAX_TALLIES = 25
+MAX_CHANNELS = 500
+ChannelMode = Literal["all", "allow", "deny"]
+CHANNEL_MODES: tuple[ChannelMode, ...] = ("all", "allow", "deny")
 MAX_TERMS = 500
 MAX_STYLES = 100
 MAX_TERM_LENGTH = 100
@@ -78,9 +81,10 @@ class GuildSettings:
     triggers: list[Term] = field(default_factory=list)
     styles: list[str] = field(default_factory=lambda: list(DEFAULT_STYLES))
     bypass_prefix: str = ">>"
-    # When not empty, the bot only acts in these channels (and their threads).
-    allowed_channels: set[int] = field(default_factory=set)
-    denied_channels: set[int] = field(default_factory=set)
+    # Where redaction happens: "all" ignores the list, "allow" only in the listed channels,
+    # "deny" everywhere but them. A listed channel covers its threads. Tallies ignore this.
+    channel_mode: ChannelMode = "all"
+    channels: set[int] = field(default_factory=set)
     # Unix time until which the bot is paused in this server; FOREVER until resumed.
     paused_until: float = 0
 
@@ -96,6 +100,14 @@ class GuildSettings:
 
     def is_paused(self, now: float | None = None) -> bool:
         return self.paused_until > (time.time() if now is None else now)
+
+    def redacts_in(self, channel_ids: set[int]) -> bool:
+        """Whether the channel list lets redaction happen in a channel (given with its parent)."""
+        if self.channel_mode == "allow":
+            return bool(channel_ids & self.channels)
+        if self.channel_mode == "deny":
+            return not channel_ids & self.channels
+        return True
 
     def validate(self) -> None:
         problems = []
@@ -116,20 +128,26 @@ class GuildSettings:
             problems.append(f"there can be at most {MAX_TERMS} trigger words")
         if any(len(t.text) > MAX_TERM_LENGTH for t in self.triggers):
             problems.append(f"trigger words can be at most {MAX_TERM_LENGTH} characters")
+        if self.channel_mode not in CHANNEL_MODES:
+            problems.append(f"the channel mode must be one of {', '.join(CHANNEL_MODES)}")
+        if len(self.channels) > MAX_CHANNELS:
+            problems.append(f"there can be at most {MAX_CHANNELS} channels in the list")
+        if 0 in self.channels:
+            problems.append("0 isn't a channel ID")
         if problems:
             raise ValidationError("; ".join(problems))
 
     def to_json(self) -> dict[str, Any]:
         data = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "guild_id"}
         data["triggers"] = [t.to_json() for t in self.triggers]
-        data["allowed_channels"] = sorted(self.allowed_channels)
-        data["denied_channels"] = sorted(self.denied_channels)
+        data["channels"] = sorted(self.channels)
         return data
 
     @classmethod
     def from_json(cls, guild_id: int, raw: dict[str, Any]) -> GuildSettings:
         """Decodes over the defaults, so fields added later start at their default."""
         settings = cls(guild_id)
+        raw = _upgrade_channel_lists(raw)
         for f in fields(cls):
             if f.name == "guild_id" or f.name not in raw:
                 continue
@@ -137,8 +155,11 @@ class GuildSettings:
             try:
                 if f.name == "triggers":
                     value = [Term.from_json(t) for t in value]
-                elif f.name.endswith("_channels"):
+                elif f.name == "channels":
                     value = {int(v) for v in value}
+                elif f.name == "channel_mode":
+                    if value not in CHANNEL_MODES:
+                        raise ValueError(value)
                 elif f.name == "styles":
                     value = [str(s) for s in value]
                 elif f.name == "enabled":
@@ -152,6 +173,24 @@ class GuildSettings:
                 continue
             setattr(settings, f.name, value)
         return settings
+
+
+def _upgrade_channel_lists(raw: dict[str, Any]) -> dict[str, Any]:
+    """Settings saved before channel_mode had separate allowed and denied lists. An allow list
+    took precedence (only those channels, minus denied ones), so it becomes the new list."""
+    if "channel_mode" in raw or not ({"allowed_channels", "denied_channels"} & raw.keys()):
+        return raw
+    raw = dict(raw)
+    try:
+        allowed = {int(v) for v in raw.pop("allowed_channels", [])}
+        denied = {int(v) for v in raw.pop("denied_channels", [])}
+    except (TypeError, ValueError):
+        return raw
+    if allowed:
+        raw["channel_mode"], raw["channels"] = "allow", sorted(allowed - denied)
+    elif denied:
+        raw["channel_mode"], raw["channels"] = "deny", sorted(denied)
+    return raw
 
 
 @dataclass

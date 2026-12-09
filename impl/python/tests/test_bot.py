@@ -147,16 +147,17 @@ def test_ignores_bots_webhooks_and_dms(bot, store):
 
 def test_channel_lists_cover_threads(bot, store):
     always_redact(store, "secret")
-    store.update_guild(GUILD_ID, lambda s: s.denied_channels.add(500))
+    store.update_guild(GUILD_ID, lambda s: (setattr(s, "channel_mode", "deny"), s.channels.add(500)))
     msg = make_message("secret js", channel=make_thread(make_channel(500)))
     run(bot.on_message(msg))
     assert msg.channel.parent.webhook.sent == []
-    msg.add_reaction.assert_not_awaited()
+    # The channel list stops redaction only: the js tally still counts.
+    msg.add_reaction.assert_awaited()
 
 
 def test_allow_list(bot, store):
     always_redact(store, "secret")
-    store.update_guild(GUILD_ID, lambda s: s.allowed_channels.add(600))
+    store.update_guild(GUILD_ID, lambda s: (setattr(s, "channel_mode", "allow"), s.channels.add(600)))
     outside, inside = (
         make_message("secret", channel=make_channel(500)),
         make_message("secret", channel=make_channel(600)),
@@ -169,12 +170,15 @@ def test_allow_list(bot, store):
 def test_pause_and_disable(bot, store):
     always_redact(store, "secret")
     store.update_guild(GUILD_ID, lambda s: setattr(s, "paused_until", 2**40))
-    msg = make_message("secret")
+    msg = make_message("secret js")
     run(bot.on_message(msg))
     assert msg.channel.webhook.sent == []
     store.update_guild(GUILD_ID, lambda s: (setattr(s, "paused_until", 0), setattr(s, "enabled", False)))
     run(bot.on_message(msg))
     assert msg.channel.webhook.sent == []
+    # Pausing and turning redaction off don't stop tallies.
+    assert msg.add_reaction.await_count > 0
+    assert store.leaderboard(GUILD_ID, "js")[0][1] == 2
 
 
 def test_test_instance_only_acts_in_debug_channel(tmp_path, store):
