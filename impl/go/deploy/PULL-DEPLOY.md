@@ -127,19 +127,21 @@ readlink /var/lib/ciabot-updater/current            # what the bot runs
 ```
 
 `skipping unsigned release` is normal: CI publishes releases that nobody has signed yet.
-`update failed ... refusing release` means a release carried a signature that didn't check out
-(wrong key, edited binary, checksum or trusted comment mismatch). Nothing was installed and the bot
-keeps running what it ran. The unit shows as failed until a later run succeeds; find out who
-uploaded that signature.
+`refusing release` means a release carried a signature that didn't check out (wrong key, edited
+binary, checksum or trusted comment mismatch). That release is never installed. The updater still
+installs an older, valid signed release if there is one newer than what runs, but the run exits with
+an error, so the unit shows as failed and keeps failing while that release exists. Find out who
+uploaded that signature and delete it or the release.
 
 The updater never installs a release older than the current one, and needs no root.
 
 ## Rollback
 
 ```sh
-sudo systemctl stop ciabot-updater.timer             # otherwise the next run reinstalls the newer release
 sudo -u ciabot-updater /usr/local/bin/ciabot-updater -rollback -state-dir /var/lib/ciabot-updater
 ```
 
 This points `current` back at `previous` (and `previous` at the release you left); the `.path` unit
-restarts the bot. Start the timer again once a fixed release is signed.
+restarts the bot. It also writes the release you left to `/var/lib/ciabot-updater/hold`: later runs
+won't reinstall it or anything older. The next signed release newer than that is installed as usual
+and clears the hold. To reinstall the held release after all, delete `hold`.

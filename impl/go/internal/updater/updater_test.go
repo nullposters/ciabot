@@ -417,3 +417,79 @@ func TestParseSHA256File(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdateAfterRollbackDoesNotReinstallTheHeldRelease(t *testing.T) {
+	k := newTestKey(t)
+	g := newFakeGitHub(t, signedRelease(k, "r1", "bin-1"))
+	dir := t.TempDir()
+	u := newUpdater(t, g, k, dir)
+	if _, err := u.Update(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	g.releases = append(g.releases, signedRelease(k, "r2", "bin-2"))
+	if _, err := u.Update(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := u.Update(context.Background())
+
+	if err != nil || res != (Result{Tag: "r1"}) {
+		t.Fatalf("Update after rollback = %+v, %v", res, err)
+	}
+	eqState(t, readState(t, dir), state{current: rel("r1"), previous: rel("r2"), releases: []string{"r1", "r2"}, binary: "bin-1"})
+}
+
+func TestUpdateAfterRollbackInstallsANewerReleaseAndClearsTheHold(t *testing.T) {
+	k := newTestKey(t)
+	g := newFakeGitHub(t, signedRelease(k, "r1", "bin-1"))
+	dir := t.TempDir()
+	u := newUpdater(t, g, k, dir)
+	if _, err := u.Update(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	g.releases = append(g.releases, signedRelease(k, "r2", "bin-2"))
+	if _, err := u.Update(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := u.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	g.releases = append(g.releases, signedRelease(k, "r3", "bin-3"))
+
+	res, err := u.Update(context.Background())
+
+	if err != nil || res != (Result{Updated: true, Tag: "r3", Previous: "r1"}) {
+		t.Fatalf("Update = %+v, %v", res, err)
+	}
+	eqState(t, readState(t, dir), state{current: rel("r3"), previous: rel("r1"), releases: []string{"r1", "r3"}, binary: "bin-3"})
+	if _, err := os.Stat(filepath.Join(dir, "hold")); !os.IsNotExist(err) {
+		t.Fatalf("hold file still there: %v", err)
+	}
+}
+
+// A bad signature on the newest release (e.g. junk uploaded by someone without the key)
+// is refused and reported, but doesn't block a valid signed release behind it.
+func TestUpdateFallsBackPastARefusedRelease(t *testing.T) {
+	k := newTestKey(t)
+	other := newTestKey(t)
+	g := newFakeGitHub(t, signedRelease(k, "r1", "bin-1"))
+	dir := t.TempDir()
+	u := newUpdater(t, g, k, dir)
+	if _, err := u.Update(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	g.releases = append(g.releases, signedRelease(k, "r2", "bin-2"), signedRelease(other, "r9", "evil"))
+
+	res, err := u.Update(context.Background())
+
+	if err == nil || !strings.Contains(err.Error(), "refusing release r9") {
+		t.Fatalf("err = %v, want the r9 refusal reported", err)
+	}
+	if res != (Result{Updated: true, Tag: "r2", Previous: "r1"}) {
+		t.Fatalf("result = %+v", res)
+	}
+	eqState(t, readState(t, dir), state{current: rel("r2"), previous: rel("r1"), releases: []string{"r1", "r2"}, binary: "bin-2"})
+}

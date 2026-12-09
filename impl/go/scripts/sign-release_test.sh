@@ -58,6 +58,9 @@ run_sign() {
   set -e
 }
 
+refused() { [[ $status -ne 0 && ! -f "$box/uploaded.minisig" ]]; }
+refused_before_any_call() { [[ $status -ne 0 && ! -f "$box/log" ]]; }
+
 check() { # check <name> <condition...>
   local name="$1"; shift
   if "$@"; then echo "ok   $name"; else echo "FAIL $name"; echo "$out" | sed 's/^/     /'; fails=$((fails + 1)); fi
@@ -75,34 +78,46 @@ check "exit 0" test "$status" -eq 0
 
 setup "binary"
 run_sign n r12
-check "answer no: nothing signed" test "$status" -ne 0 -a ! -f "$box/uploaded.minisig"
+check "answer no: nothing signed" refused
 check "answer no: minisign not run" bash -c "! grep -q 'minisign -S' '$box/log'"
 
 setup "binary" "$(printf '%064d' 0)  ciabot-linux-amd64"
 run_sign y r12
-check "checksum mismatch refused" test "$status" -ne 0 -a ! -f "$box/uploaded.minisig"
+check "checksum mismatch refused" refused
 check "checksum mismatch: says why" grep -q "checksum mismatch" <<<"$out"
 
 setup "binary"
 touch "$box/bad-attestation"
 run_sign y r12
-check "failed attestation refused" test "$status" -ne 0 -a ! -f "$box/uploaded.minisig"
+check "failed attestation refused" refused
 
 setup "binary"
 touch "$box/already"
 run_sign y r12
 check "already signed refused" grep -q "already has" <<<"$out"
+check "already signed: nothing uploaded" refused
+
+setup "binary" ""
+: > "$box/release/ciabot-linux-amd64.sha256"
+run_sign y r12
+check "empty checksum file refused" grep -q "malformed" <<<"$out"
+
+setup "binary"
+rm "$box/home/.minisign/minisign.key"
+run_sign y r12
+check "missing secret key refused" grep -q "no secret key" <<<"$out"
 
 setup "binary"
 run_sign y v1.0
-check "bad tag refused" test "$status" -ne 0 -a ! -f "$box/log"
+check "bad tag refused" refused_before_any_call
 
 setup "binary"
-cp "$here/../deploy/minisign.pub" "$box/deploy/minisign.pub"
+printf 'untrusted comment: PLACEHOLDER - not a key
+PLACEHOLDER-REPLACE-ME
+' > "$box/deploy/minisign.pub"
 run_sign y r12
-if grep -q PLACEHOLDER "$box/deploy/minisign.pub"; then
-  check "placeholder public key refused" grep -q "placeholder" <<<"$out"
-fi
+check "placeholder public key refused" grep -q "placeholder" <<<"$out"
+check "placeholder: nothing uploaded" refused
 
 [[ $fails -eq 0 ]] || { echo "$fails failed"; exit 1; }
 echo "all passed"

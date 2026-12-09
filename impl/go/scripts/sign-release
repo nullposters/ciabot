@@ -44,7 +44,7 @@ sha256() {
 }
 
 existing="$(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name')"
-if grep -qx "$ASSET.minisig" <<<"$existing"; then
+if grep -qxF "$ASSET.minisig" <<<"$existing"; then
   die "$tag already has $ASSET.minisig"
 fi
 
@@ -55,8 +55,10 @@ cd "$work"
 echo "Downloading $ASSET from $REPO release $tag"
 gh release download "$tag" --repo "$REPO" --pattern "$ASSET" --pattern "$ASSET.sha256"
 
-read -r want name < "$ASSET.sha256"
+want="" name=""
+read -r want name < "$ASSET.sha256" || true
 name="${name#\*}"
+[[ "$want" =~ ^[0-9a-f]{64}$ ]] || die "$ASSET.sha256 is malformed"
 got="$(sha256 "$ASSET")"
 [[ "$name" == "$ASSET" ]] || die "$ASSET.sha256 is for '$name'"
 [[ "$want" == "$got" ]] || die "checksum mismatch: $ASSET.sha256 says $want, file is $got"

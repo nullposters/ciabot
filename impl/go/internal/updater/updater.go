@@ -32,6 +32,7 @@ const (
 	releasesDir = "releases"
 	currentLink = "current"
 	prevLink    = "previous"
+	holdFile    = "hold"
 
 	maxBinarySize = 128 << 20
 	maxSmallFile  = 4 << 10
@@ -107,40 +108,63 @@ func (u *Updater) Update(ctx context.Context) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	curNum := tagNumber(cur)
-	var cand *release
-	for i := range rels {
-		r := &rels[i]
-		if r.Draft || r.num <= curNum {
+	// Never go back to the current release or older, nor to a release rolled back from.
+	floor := tagNumber(cur)
+	held := u.heldTag()
+	if n := tagNumber(held); n > floor {
+		floor = n
+	}
+	// Try signed candidates newest first. One that fails verification is refused and
+	// reported, but doesn't block an older, valid signed release that is still newer than
+	// current (each signature names its own tag, so falling back can't mix releases up).
+	var refused []error
+	for _, r := range rels {
+		if r.Draft || r.num <= floor {
 			continue
 		}
 		_, hasBin := r.find(u.Asset)
 		_, hasSum := r.find(u.Asset + ".sha256")
 		_, hasSig := r.find(u.Asset + ".minisig")
 		if !hasBin || !hasSum {
+			u.Log.Info("skipping incomplete release", slog.String("tag", r.TagName))
 			continue
 		}
 		if !hasSig {
 			u.Log.Info("skipping unsigned release", slog.String("tag", r.TagName))
 			continue
 		}
-		cand = r
-		break
+		bin, err := u.verifiedRelease(ctx, r)
+		if err != nil {
+			err = fmt.Errorf("refusing release %s: %w", r.TagName, err)
+			u.Log.Error("refused release", slog.String("tag", r.TagName), slog.Any("err", err))
+			refused = append(refused, err)
+			continue
+		}
+		if err := u.install(r.TagName, bin); err != nil {
+			return res, errors.Join(append(refused, fmt.Errorf("install %s: %w", r.TagName, err))...)
+		}
+		if held != "" {
+			_ = os.Remove(filepath.Join(u.StateDir, holdFile))
+		}
+		u.Log.Info("switched to release", slog.String("tag", r.TagName), slog.String("previous", cur))
+		return Result{Updated: true, Tag: r.TagName, Previous: cur}, errors.Join(refused...)
 	}
-	if cand == nil {
-		u.Log.Info("no newer signed release", slog.String("current", cur))
-		return res, nil
+	if len(refused) == 0 {
+		u.Log.Info("no newer signed release", slog.String("current", cur), slog.String("held", held))
 	}
+	return res, errors.Join(refused...)
+}
 
-	bin, err := u.verifiedRelease(ctx, *cand)
+// heldTag returns the tag recorded by Rollback: it and anything older are never reinstalled.
+func (u *Updater) heldTag() string {
+	b, err := os.ReadFile(filepath.Join(u.StateDir, holdFile))
 	if err != nil {
-		return res, fmt.Errorf("refusing release %s: %w", cand.TagName, err)
+		return ""
 	}
-	if err := u.install(cand.TagName, bin); err != nil {
-		return res, fmt.Errorf("install %s: %w", cand.TagName, err)
+	if t := strings.TrimSpace(string(b)); tagNumber(t) > 0 {
+		return t
 	}
-	u.Log.Info("switched to release", slog.String("tag", cand.TagName), slog.String("previous", cur))
-	return Result{Updated: true, Tag: cand.TagName, Previous: cur}, nil
+	return ""
 }
 
 // listReleases returns the repo's releases with a r<N> tag, newest first.
@@ -313,7 +337,9 @@ func (u *Updater) install(tag string, bin []byte) error {
 	return nil
 }
 
-// Rollback points current at previous and previous at the old current.
+// Rollback points current at previous and previous at the old current, and records the
+// old current in the hold file so later runs don't reinstall it (or anything older). A
+// signed release newer than the held one is installed as usual and clears the hold.
 func (u *Updater) Rollback() (Result, error) {
 	cur, _ := u.linkTag(currentLink)
 	prev, err := u.linkTag(prevLink)
@@ -322,6 +348,12 @@ func (u *Updater) Rollback() (Result, error) {
 	}
 	if _, err := os.Stat(filepath.Join(u.StateDir, releasesDir, prev, BinaryName)); err != nil {
 		return Result{Tag: cur}, fmt.Errorf("previous release %s is missing: %w", prev, err)
+	}
+	// Hold back the release we leave, or the next run would simply reinstall it.
+	if cur != "" {
+		if err := writeFileAtomic(filepath.Join(u.StateDir, holdFile), []byte(cur+"\n")); err != nil {
+			return Result{Tag: cur}, err
+		}
 	}
 	if err := u.setLink(currentLink, prev); err != nil {
 		return Result{Tag: cur}, err
@@ -402,6 +434,20 @@ func writeFileSync(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return os.Chmod(path, mode) // umask-independent
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	_ = os.Remove(tmp)
+	if err := writeFileSync(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	syncDir(filepath.Dir(path))
+	return nil
 }
 
 func syncDir(dir string) {

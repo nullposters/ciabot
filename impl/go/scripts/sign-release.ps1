@@ -10,6 +10,7 @@
 # Needs: gh (signed in, with write access to the repo) and minisign on PATH.
 # The secret key path comes from $env:MINISIGN_SECRET_KEY (default: minisign's own default,
 # ~/.minisign/minisign.key). Never commit the secret key or put it anywhere else.
+#Requires -Version 7
 param(
     [Parameter(Mandatory = $true)][string]$Tag
 )
@@ -57,9 +58,9 @@ try {
     Write-Host "Downloading $Asset from $Repo release $Tag"
     Invoke-Checked { gh release download $Tag --repo $Repo --pattern $Asset --pattern "$Asset.sha256" }
 
-    $line = (Get-Content -LiteralPath "$Asset.sha256" -TotalCount 1).Trim()
-    $want, $name = $line -split '\s+', 2
-    $name = $name.TrimStart('*')
+    $line = "$(Get-Content -LiteralPath "$Asset.sha256" -TotalCount 1)".Trim()
+    if ($line -notmatch '^([0-9a-fA-F]{64})\s+\*?(\S+)$') { Stop-Signing "$Asset.sha256 is malformed" }
+    $want, $name = $Matches[1], $Matches[2]
     $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $Asset).Hash.ToLowerInvariant()
     if ($name -ne $Asset) { Stop-Signing "$Asset.sha256 is for '$name'" }
     if ($want.ToLowerInvariant() -ne $got) { Stop-Signing "checksum mismatch: $Asset.sha256 says $want, file is $got" }
