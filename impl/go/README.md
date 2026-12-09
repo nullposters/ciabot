@@ -27,7 +27,7 @@ runs (`.env` is gitignored).
 |---|---|---|
 | `DISCORD_TOKEN` | yes | Bot token. Never logged. |
 | `CIABOT_DB` | no | SQLite database file. Default `$STATE_DIRECTORY/ciabot.db` when systemd sets `STATE_DIRECTORY`, else `./ciabot.db`. |
-| `CIABOT_DEV_GUILD_ID` | no | Register slash commands in this one server (instant) instead of globally (can take a while to appear). For development. |
+| `CIABOT_DEV_GUILD_ID` | no | Register slash commands in this one server (instant) instead of globally (can take a while to appear). For development. Without it, the bot removes any server-only commands left over from dev mode in each server it is in, so commands don't show twice. |
 
 Per-server settings (trigger words, chances, tallies, pause) live in the database and are changed with
 slash commands, not env vars.
