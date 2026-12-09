@@ -87,7 +87,7 @@ without converting offsets.
     redacted), `changed` is whether at least one occurrence was redacted, `found` is how many
     trigger occurrences the message has, and `redacted` is how many of them were redacted.
 
-Strings use the JSON escape `​` for the zero-width space so it is visible in the file.
+Strings use the JSON escape `\u200b` for the zero-width space so it is visible in the file.
 
 ### Chance formula
 
@@ -125,5 +125,5 @@ These are what the expected `want.text` values encode:
   part is replaced (for a substring trigger, the rest of the word stays).
 - Backticks inside a style are removed and the style is trimmed; a style that is empty after that
   becomes `[REDACTED]`.
-- A zero-width space (`​`) is put between a replacement and any backtick directly before or
+- A zero-width space (`\u200b`) is put between a replacement and any backtick directly before or
   after it, including another replacement's, so code spans don't merge.
