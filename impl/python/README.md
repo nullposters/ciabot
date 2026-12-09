@@ -34,7 +34,19 @@ Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad
 
 ### Embed fixes
 
-Instagram links barely preview in Discord. When a message links to an Instagram post or reel, the bot replies with the same link on an embed-fixer site (`kkinstagram.com` by default), which Discord previews with the picture or video, and hides the original's broken preview. It leaves alone links in code, links in `<…>` (Discord's "no preview" syntax) and spoilered links. If the message also links somewhere else, its other previews stay. Like tallies, this ignores the redaction settings. Fixer sites come and go: if one stops working, switch with `/cia-admin embeds`.
+Links to Instagram, Twitter, TikTok, Reddit and Bluesky barely preview in Discord. When a message links to one of them, the bot replies with the same link on an embed-fixer site, which Discord previews with the picture or video, and hides the original's broken preview. It leaves alone links in code, links in `<…>` (Discord's "no preview" syntax) and spoilered links. If the message also links somewhere else, its other previews stay. Like tallies, this ignores the redaction settings.
+
+Every server starts with these fixes, and mods can change, remove or add any site with `/cia-admin embeds`:
+
+| Site | Fixer |
+| --- | --- |
+| Instagram (`instagram.com`) | `kkinstagram.com` |
+| Twitter (`twitter.com` and `x.com`) | `fxtwitter.com` |
+| TikTok (`tiktok.com`) | `tnktok.com` |
+| Reddit (`reddit.com`) | `rxddit.com` |
+| Bluesky (`bsky.app`) | `bskx.app` |
+
+A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fixed link keeps the path and drops what comes after `?`, which on these sites is tracking; add a site with `keep_query:true` if it needs it. Fixer sites come and go: if one stops working, `/cia-admin embeds add` the site again with another fixer.
 
 ## Commands
 
@@ -42,12 +54,12 @@ Instagram links barely preview in Discord. When a message links to an Instagram 
 
 | Command | What it does |
 | --- | --- |
-| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words, styles and tallies there are, the bypass prefix, where it redacts, and the embed fixes |
+| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words, styles and tallies there are, the bypass prefix, where it redacts, and how many sites get embed fixes |
 | `/cia help` | How to use the bot, and every command |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
 | `/cia-admin set` | Any of: `enabled`, `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %). The reply shows each old and new value |
-| `/cia-admin embeds site:instagram host:kkinstagram.com` | Which embed-fixer site to use for a site's links; `host:off` turns them off |
+| `/cia-admin embeds add\|remove\|list` | Embed fixes. `add site:instagram.com host:kkinstagram.com` adds a site or changes its fixer (a pasted link works for `site`); optional `keep_query:true`. Up to 20 sites |
 | `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case |
 | `/cia-admin styles add\|remove\|list\|reset` | What redacted words are replaced with. The last style can't be removed |
 | `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel. Tallies count everywhere |

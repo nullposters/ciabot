@@ -7,6 +7,7 @@ from discord import app_commands
 
 from ciabot.bot import CiaBot
 from ciabot.commands import UserError, check_reaction, parse_pause, parse_terms
+from ciabot.embeds import Rule
 from ciabot.matching import Term
 from ciabot.store import FOREVER
 
@@ -49,7 +50,8 @@ def channel(channel_id):
 def test_command_names(tree):
     names = {c.qualified_name for c in tree.walk_commands() if isinstance(c, app_commands.Command)}
     assert {"cia status", "cia help", "leaderboard"} <= names
-    assert {"cia-admin pause", "cia-admin resume", "cia-admin set", "cia-admin embeds"} <= names
+    assert {"cia-admin pause", "cia-admin resume", "cia-admin set"} <= names
+    assert {"cia-admin embeds add", "cia-admin embeds remove", "cia-admin embeds list"} <= names
     for group in ("words", "styles", "channels"):
         assert {f"cia-admin {group} list"} <= names
     assert {"cia-admin channels allow", "cia-admin channels deny", "cia-admin channels clear"} <= names
@@ -187,8 +189,11 @@ def test_tallies(tree, store):
 
 
 def test_help_lists_commands(tree):
-    text = call(tree, "cia help")
-    assert "`/cia-admin pause`" in text and "`/tally create`" in text and "`/cia status`" in text
+    text, kwargs = call_full(tree, "cia help")
+    # Longer than one message, so the whole help comes as a file.
+    full = kwargs["file"].fp.read().decode() if "file" in kwargs else text
+    assert "`/cia-admin pause`" in full and "`/tally create`" in full and "`/cia status`" in full
+    assert "`/cia-admin embeds add`" in full
 
 
 def test_parse_pause():
@@ -214,14 +219,26 @@ def test_parsers():
 
 
 def test_embeds(tree, store):
-    assert "instagram → kkinstagram.com" in call(tree, "cia status")
-    assert call(tree, "cia-admin embeds", "instagram", " https://InstagramFix.com/ ") == (
-        "Instagram embed fixes: kkinstagram.com → instagramfix.com"
+    assert "Embed fixes: 6 sites" in call(tree, "cia status")
+    listed = call(tree, "cia-admin embeds list")
+    assert "- instagram.com → kkinstagram.com (drops the query)" in listed and "x.com → fxtwitter.com" in listed
+    # A pasted link works for the site; an existing site's rule is replaced.
+    text = call(tree, "cia-admin embeds add", "https://www.instagram.com/reel/x/", " https://InstagramFix.com/ ")
+    assert text == "Embed fix for instagram.com: kkinstagram.com (drops the query) → instagramfix.com (drops the query)"
+    assert store.guild(GUILD_ID).embed_fixes[0] == Rule("instagram.com", "instagramfix.com")
+    assert call(tree, "cia-admin embeds add", "youtube.com", "yt.example", keep_query=True) == (
+        "Added the embed fix youtube.com → yt.example (keeps the query)."
     )
-    assert store.guild(GUILD_ID).embed_fixes == {"instagram": "instagramfix.com"}
-    assert "isn't a host name" in call(tree, "cia-admin embeds", "instagram", "not a host")
-    assert "instagram itself" in call(tree, "cia-admin embeds", "instagram", "instagram.com")
-    assert store.guild(GUILD_ID).embed_fixes == {"instagram": "instagramfix.com"}
-    assert call(tree, "cia-admin embeds", "instagram", "OFF").endswith("instagramfix.com → off")
-    assert store.guild(GUILD_ID).embed_fixes == {}
-    assert "instagram → off" in call(tree, "cia status")
+    assert "isn't a domain" in call(tree, "cia-admin embeds add", "not a site", "kk.com")
+    assert "not a fixer" in call(tree, "cia-admin embeds add", "instagram.com", "m.instagram.com")
+    assert len(store.guild(GUILD_ID).embed_fixes) == 7
+    assert call(tree, "cia-admin embeds remove", "WWW.TikTok.com") == "Links to tiktok.com aren't fixed anymore."
+    assert "has no embed fix" in call(tree, "cia-admin embeds remove", "tiktok.com")
+    assert [r.site for r in store.guild(GUILD_ID).embed_fixes] == [
+        "instagram.com",
+        "twitter.com",
+        "x.com",
+        "reddit.com",
+        "bsky.app",
+        "youtube.com",
+    ]

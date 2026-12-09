@@ -69,7 +69,7 @@ is re-seeded, so a deleted default tally stays deleted.
 | `channels` | list of channel IDs | empty | At most 500, no zero IDs, no duplicates. |
 | `paused_until` | timestamp | none | Redaction paused until then. |
 | `paused_forever` | bool | `false` | Redaction paused until resumed. |
-| `embed_fixes` | map of site → host | `instagram` → `kkinstagram.com` | **planned (#90)**. Keys are the sites of section 8.1; each value is a fixer host (section 8.3). A site that isn't in the map is off. A server whose settings were stored before this setting existed gets the default. |
+| `embed_fixes` | list of rules | the default rules (section 8.1) | **planned (#90)**. The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
 
 A change that breaks any rule MUST be rejected as a whole; nothing is saved. Two concurrent changes
 to one server's settings MUST NOT overwrite each other (each applies to the latest saved state).
@@ -392,14 +392,14 @@ the user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|
-| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`). Once section 8 is built, also each site's embed fix (`instagram → kkinstagram.com`, or `off`). |
+| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`). Once section 8 is built, also the number of embed-fix rules. |
 | `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
 | `/cia-admin resume` | mods | built | End a pause. |
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
 | `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled. |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
-| `/cia-admin embeds site: host:` | mods | planned (#90) | Set a site's embed fixer host, or turn the site off (section 8). |
+| `/cia-admin embeds add\|remove\|list` | mods | planned (#90) | Edit the embed-fix rules (section 8). |
 | `/tally create name: words: reaction: [match:]` | mods | built | Create a tally; `words` comma-separated; `match:substring` opt-in. |
 | `/tally words-add\|words-remove` | mods | built | Edit a tally's words. |
 | `/tally reaction` | mods | built | Change the reaction. |
@@ -440,9 +440,11 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   **`channels clear [channel:]`** removes that channel, or empties the list when no channel is
   given; an empty list sets `channel_mode` back to `all`. **`channels list`** shows the mode and the
   channels.
-- **`embeds site: host:`** (planned, #90) sets the site's fixer host (section 8.3). `site` is a
-  choice of the sites in section 8.1. `host:off` (any case) removes the site from `embed_fixes`,
-  turning it off. The reply shows the old and new value.
+- **`embeds add site: host: [keep_query:]`** (planned, #90) reads `site` and `host` as in section
+  8.4; `keep_query` defaults to `false`. If the site already has a rule, the new one replaces it
+  and the reply shows the old and new rule; otherwise it is added. **`embeds remove site:`** removes
+  the site's rule (`site` read the same way); a site without one is refused. **`embeds list`** shows
+  the rules in order.
 - Lists too long for one message (2000 characters) are sent as an attached text file.
 
 ### 6.2 Tally commands
@@ -497,11 +499,35 @@ with the message.
 **planned (#90)**
 
 Some sites' links show little or no preview in Discord. Embed-fixer services serve the same post at
-another host with a preview Discord can show. For each site that has a fixer host in the server's
-`embed_fixes` (section 2.2), the bot replies to messages that link to that site with the fixed
-links, and hides the original message's preview. Shared cases: [`cases/embed.json`](cases/embed.json).
+another domain, with a preview Discord can show. Mods list rules in the server's `embed_fixes`
+(section 2.2); the bot replies to messages linking to a listed site with the fixed links, and hides
+the original message's preview. Shared cases: [`cases/embed.json`](cases/embed.json).
 
-### 8.1 Sites and links
+### 8.1 Rules
+
+A rule has:
+
+| Field | Meaning |
+|---|---|
+| `site` | The domain whose links are fixed, like `instagram.com`. It also covers every subdomain (`www.instagram.com`, `m.instagram.com`). |
+| `host` | The fixer's domain, like `kkinstagram.com`. |
+| `keep_query` | Whether the fixed link keeps the link's query string (`?...`). Default `false`: on the sites fixers cover, the post is in the path and the query is tracking (`?igsh=...`, `?s=20`). Set it for sites that need the query. |
+
+Every site is handled the same way; none is built in. A new server starts with these rules, all
+dropping the query. They are ordinary rules that mods can change or remove:
+
+| Site | `site` | `host` |
+|---|---|---|
+| Instagram | `instagram.com` | `kkinstagram.com` |
+| Twitter | `twitter.com` | `fxtwitter.com` |
+| Twitter (its newer domain) | `x.com` | `fxtwitter.com` |
+| TikTok | `tiktok.com` | `tnktok.com` |
+| Reddit | `reddit.com` | `rxddit.com` |
+| Bluesky | `bsky.app` | `bskx.app` |
+
+Fixer services come and go; when one stops working, mods replace its host with `embeds add`.
+
+### 8.2 Links
 
 A **link** is a match of the URL rule of section 3.5 in the message text. A link is skipped when:
 
@@ -510,17 +536,24 @@ A **link** is a match of the URL rule of section 3.5 in the message text. A link
 - it starts inside a spoiler. Spoilers are found left to right on the text outside code spans: a
   `||` opens one and the next `||` closes it (delimiters included); an unclosed `||` is plain text.
 
-Each remaining link is checked against the sites, case-insensitively for the scheme and host:
+Each remaining link is fixed like this:
 
-| Site | A link to it | Fixed link |
-|---|---|---|
-| `instagram` | `http(s)://` + host `instagram.com`, `www.instagram.com` or `m.instagram.com` + `/`, optionally a profile segment (1 to 30 of `A-Z`, `a-z`, `0-9`, `.`, `_`) and `/`, then a kind `p`, `reel`, `reels` or `tv` (lowercase), `/`, and an ID: the longest run of `A-Z`, `a-z`, `0-9`, `_`, `-` (at least one) | `https://` + fixer host + `/` + kind + `/` + ID + `/`, where kind `reels` is written `reel` |
+1. **Trailing punctuation** that ends the sentence rather than the link is dropped: while the
+   link ends with one of `` . , : ; ! ? ' " * _ ~ > ``, or with `)` or `]` and has more of that
+   bracket than of its opening one, drop that last rune. So `(see https://x.test/a).` links to
+   `https://x.test/a`.
+2. **Parts.** After `http://` or `https://` (any case) comes the **authority**, up to the first
+   `/`, `?` or `#` or the end; then the **path**, up to the first `?` or `#`; then the **query**
+   (with its `?`), up to the first `#`; the rest is the fragment.
+3. **Host.** The link's host is the authority lowercased. An authority with `@` or `:` (user info
+   or a port) matches no rule.
+4. **Rule.** A rule matches when the host equals its `site` or ends with `.` + `site`. When several
+   match, the one with the longest `site` wins. No rule: the link is not fixed.
+5. **Path.** A path that is empty or just `/` (the site's front page) is not fixed.
+6. The fixed link is `https://` + the rule's `host` + the path, exactly as written, + the query if
+   the rule keeps it. The fragment is always dropped.
 
-Everything after the ID (more path, a query string such as tracking parameters, a fragment, trailing
-punctuation) is dropped. A link that matches no site, or a site the server has no fixer host for,
-is left alone. Profiles, stories and other pages are not posts and are left alone.
-
-### 8.2 Which messages, and what the bot does
+### 8.3 Which messages, and what the bot does
 
 Messages the pipeline doesn't look at (section 4.1, items 1, 2 and 8: bots, webhooks including the
 bot's own replays, system messages, forwards, DMs) are left alone. Otherwise embed fixes are
@@ -540,12 +573,14 @@ affect them. Edited messages are not looked at again.
    limit of 5 counts as not fixed. Suppressing removes all of a message's previews, so a message
    that also links elsewhere keeps them. If hiding fails, log it and keep the reply.
 
-### 8.3 Fixer hosts
+### 8.4 Reading sites and hosts
 
-A fixer host value is read with surrounding whitespace trimmed and lowercased; a leading `https://`
-or `http://` and one trailing `/` are dropped. The result MUST be a DNS name: two or more labels
-joined by `.`, each 1 to 63 of `a-z`, `0-9`, `-`, not starting or ending with `-`, 253 characters
-at most in all. It MUST NOT be one of the site's own hosts. Anything else is refused.
+What a mod types for a `site` or `host` is read as: surrounding whitespace trimmed, lowercased, a
+leading `http://` or `https://` dropped, then everything from the first `/` on dropped (so a pasted
+URL works). For a `site`, a leading `www.` is then dropped too. The result MUST be a domain: two or
+more labels joined by `.`, each 1 to 63 of `a-z`, `0-9`, `-`, not starting or ending with `-`, 253
+characters at most in all. A `host` MUST NOT be the rule's `site` or a subdomain of it. Anything
+else is refused.
 
 ## 9. Changing the spec
 

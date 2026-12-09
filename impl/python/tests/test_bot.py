@@ -447,7 +447,7 @@ def test_embed_fix_can_be_turned_off(fixer, store):
     never_redact(store)
 
     def off(s):
-        s.embed_fixes = {}
+        s.embed_fixes = []
 
     store.update_guild(GUILD_ID, off)
     msg = make_message(REEL, channel=make_channel(perms=CAN_FIX))
