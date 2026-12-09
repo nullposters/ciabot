@@ -6,8 +6,8 @@ It implements the behavior contract in [spec/SPEC.md](../../spec/SPEC.md) and is
 shared cases in [spec/cases/](../../spec/cases/).
 
 > **Status:** the store, the matcher and redaction engine, the cover-up pipeline (webhook replay +
-> delete) and CI are merged. The bot connects, redacts and answers `/cia status`; the admin commands
-> and the tallies are next. The design is in [docs/REWRITE-PLAN.md](../../docs/REWRITE-PLAN.md).
+> delete), CI and the commands (`/cia status` for anyone, `/cia-admin` for mods) are built. The
+> tallies are next. The design is in [docs/REWRITE-PLAN.md](../../docs/REWRITE-PLAN.md).
 
 All commands below run from this folder (`impl/go`).
 

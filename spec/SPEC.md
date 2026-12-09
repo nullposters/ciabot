@@ -359,19 +359,21 @@ user ID. Leaderboard text MUST NOT ping the listed users.
 
 All commands are slash commands, usable in servers only (not in DMs). **Mods** are members with
 Discord's Manage Messages permission: mod commands set `default_member_permissions` to Manage
-Messages, so server admins can re-assign them per role in Server Settings → Integrations. Replies
-are ephemeral unless noted, never ping anyone, and on failure show a short friendly message
-(details go to the log, never to the user).
+Messages, so server admins can re-assign them per role in Server Settings → Integrations. Discord
+applies permissions per top-level command, so commands for anyone and mod commands are separate
+top-level commands: `/cia` for anyone, `/cia-admin` for mods. Replies are ephemeral unless noted,
+never ping anyone, and on failure show a short friendly message (details go to the log, never to
+the user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|
 | `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`). |
-| `/cia pause duration:` | mods | planned (#60) | Pause redaction for a duration, or `forever`. |
-| `/cia resume` | mods | planned (#60) | End a pause. |
-| `/cia words add\|remove\|list` | mods | planned (#60) | Edit trigger words (optional match mode on add). |
-| `/cia styles add\|remove\|list` | mods | planned (#60) | Edit redaction styles. |
-| `/cia set` | mods | planned (#60) | Set chances, bypass prefix, enabled. |
-| `/cia channels allow\|deny\|clear\|list` | mods | planned (#60) | Edit the channel allow or deny list. |
+| `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
+| `/cia-admin resume` | mods | built | End a pause. |
+| `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
+| `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
+| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled. |
+| `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
 | `/tally create name: words: reaction: [match:]` | mods | planned (#61) | Create a tally; `words` comma-separated; `match:substring` opt-in. |
 | `/tally words-add\|words-remove` | mods | planned (#61) | Edit a tally's words. |
 | `/tally reaction` | mods | planned (#61) | Change the reaction. |
@@ -383,6 +385,34 @@ are ephemeral unless noted, never ping anyone, and on failure show a short frien
 
 Tally name options autocomplete from the server's tallies. Settings changes follow the rules in
 section 2.2 and section 5.1; a rejected change says what was wrong in plain words.
+
+### 6.1 Settings commands
+
+Every `/cia-admin` change applies to the server's latest saved settings and is checked against
+section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists each problem.
+
+- **`pause duration:`** `forever` (any case), or whole numbers with units `s`, `m`, `h`, `d` (24
+  hours) or `w` (7 days), optionally combined and spaced: `30m`, `1h30m`, `2d 12h`. Case and
+  surrounding spaces are ignored. The total MUST be more than zero and at most 100 years (longer:
+  use `forever`). A duration sets `paused_until` to now plus the duration and clears
+  `paused_forever`; `forever` sets `paused_forever` and clears `paused_until`. The reply shows when
+  the pause ends.
+- **`resume`** clears `paused_until` and `paused_forever`. Resuming when not paused is not an error.
+- **`words add text: [match:]`** trims the text and collapses inner whitespace to single spaces.
+  `match` is `word` (default) or `substring`. A word already listed (case-insensitive) is refused.
+  **`words remove text:`** removes the listed word equal to the text, compared the same way.
+- **`styles add text:` / `styles remove text:`** trim the text; styles compare exactly. Removing the
+  last style is refused.
+- **`set`** takes any of `base_chance`, `escalation`, `max_chance` (0–100), `bypass_prefix` and
+  `enabled`; at least one is required. `bypass_prefix:off` (any case) turns the bypass off. The
+  reply lists each old and new value.
+- **`channels allow channel:` / `channels deny channel:`** add the channel to the list and set
+  `channel_mode` to `allow` or `deny`. Adding to the other mode while the list is non-empty is
+  refused (clear the list first), as is adding a listed channel. Threads can't be picked.
+  **`channels clear [channel:]`** removes that channel, or empties the list when no channel is
+  given; an empty list sets `channel_mode` back to `all`. **`channels list`** shows the mode and the
+  channels.
+- Lists too long for one message (2000 characters) are sent as an attached text file.
 
 ## 7. Discord permissions and intents
 
