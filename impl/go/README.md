@@ -6,8 +6,8 @@ It implements the behavior contract in [spec/SPEC.md](../../spec/SPEC.md) and is
 shared cases in [spec/cases/](../../spec/cases/).
 
 > **Status:** the store, the matcher and redaction engine, the cover-up pipeline (webhook replay +
-> delete), CI and the commands (`/cia status` for anyone, `/cia-admin` for mods) are built. The
-> tallies are next. The design is in [docs/REWRITE-PLAN.md](../../docs/REWRITE-PLAN.md).
+> delete), tallies with leaderboards, CI and the commands are built. The design is in
+> [docs/REWRITE-PLAN.md](../../docs/REWRITE-PLAN.md).
 
 All commands below run from this folder (`impl/go`).
 
@@ -67,8 +67,7 @@ Logs go to stdout. `Ctrl+C` (SIGINT) or SIGTERM shuts it down cleanly.
 
 ## Inviting the bot
 
-Gateway intents: Guilds, Guild Messages, Message Content. Permissions the bot will need once redaction
-and tallies are in: View Channels, Send Messages, Read Message History, Manage Messages, Manage Webhooks,
+Gateway intents: Guilds, Guild Messages, Message Content. Permissions the bot needs: View Channels, Send Messages, Read Message History, Manage Messages, Manage Webhooks,
 Add Reactions, Use External Emojis. Administrator works too but isn't needed, and is a bigger blast radius
 if the token ever leaks.
 
@@ -76,4 +75,11 @@ if the token ever leaks.
 
 | Command | Who | What |
 |---|---|---|
-| `/cia status` | anyone | What the agency is up to in this server. (Stub for now.) |
+| `/cia status` | anyone | What the agency is up to in this server. |
+| `/leaderboard tally:` | anyone | A tally's top 10, under its header. Visible to the channel. |
+| `/cia-admin pause\|resume\|words\|styles\|set\|channels` | mods | Redaction settings. |
+| `/tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
+
+Mods are members with Manage Messages; server admins can change who may use `/cia-admin` and
+`/tally` in Server Settings > Integrations. Every server starts with the `js` tally. Exact
+behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 5 and 6.

@@ -13,11 +13,13 @@ get censored, and what the censored message looks like).
 | [`url.json`](url.json) | URL detection for tallies: whether a message contains a URL. |
 | [`redact.json`](redact.json) | The redaction engine, driven by scripted random draws, plus the chance curve. |
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
+| [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
-`impl/go/internal/match/url_cases_test.go` and `impl/go/internal/redact/cases_test.go`; use them as
-a reference.
+`impl/go/internal/match/url_cases_test.go`, `impl/go/internal/redact/cases_test.go`,
+`impl/go/internal/bot/cases_test.go` (replay) and `impl/go/internal/bot/tally_cases_test.go`; use
+them as a reference.
 
 **Add a case here when you change matching or redaction behavior.** Language-specific tests (seeded
 random generators, statistics, internal APIs) stay in the implementation's own test suite.
@@ -174,3 +176,46 @@ Each case builds the text of one replay (SPEC.md section 4.5) from an already ce
   - `want_length`: the replay text's length in code points (for long texts);
   - `too_long: true`: the replay is longer than `max_length` code points, so the message is left
     alone.
+
+## tally.json
+
+```json
+{
+  "version": 1,
+  "default_tallies": [
+    {
+      "name": "js",
+      "words": [{ "text": "js", "mode": "substring" }],
+      "reaction": "🇧🇦🇩",
+      "header": "Biggest JS enjoyers",
+      "cooldown_s": 0,
+      "skip_urls": true
+    }
+  ],
+  "counting": [
+    {
+      "name": "js skips a message with a URL",
+      "tallies": [{ "name": "js", "words": [{ "text": "js", "mode": "substring" }], "skip_urls": true }],
+      "text": "see https://x.test/app.js",
+      "want": []
+    }
+  ],
+  "reactions": [
+    { "name": "word in letter emoji", "reaction": "🇧🇦🇩", "want": ["🇧", "🇦", "🇩"] },
+    { "name": "plain text", "reaction": "bad", "invalid": true }
+  ]
+}
+```
+
+- `default_tallies`: the tallies every new server starts with (SPEC.md section 5.2). An
+  implementation's own defaults must equal them. `cooldown_s` is in seconds.
+- `counting` tests which tallies count a message (SPEC.md section 5.3, without the cooldown):
+  - `tallies`: the server's tallies, in order. `words` are like `terms` in `match.json`;
+    `skip_urls` left out means `false`. Fields that don't affect counting may be left out.
+  - `text`: the message.
+  - `want`: the names of the tallies that count it, in the order of `tallies`. A tally counts a
+    message at most once, so no name appears twice.
+- `reactions` tests how a reaction value is read (SPEC.md section 5.5). Exactly one of:
+  - `want`: the reactions added, in order. A custom emoji is given as written (`<:name:id>`);
+    how it is sent to Discord is up to the implementation.
+  - `invalid: true`: the value is refused.

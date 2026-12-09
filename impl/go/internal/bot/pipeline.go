@@ -72,8 +72,9 @@ type outcome struct {
 // a regular message or reply, in a server. Hooks see every such message, whatever the redaction
 // settings (bypass prefix, pause, enabled, channel lists): those only stop the cover-up.
 //
-// This is where tallies (#61) plug in: count from in.Message (author and original content),
-// and react on out.Replay when it is set (the original is gone then), else on the original.
+// Tallies plug in here (tallyCounter.hook): they count from in.Message (author and original
+// content), and react on out.Replay when it is set (the original is gone then), else on the
+// original.
 type messageHook func(ctx context.Context, in incoming, out outcome)
 
 // pipeline handles new server messages: the cover-up first, then the hooks.
@@ -313,6 +314,8 @@ func safeErr(err error) error {
 // messages and waits for the ones in flight; call it before closing the client.
 func startPipeline(client *disgobot.Client, st *store.Store, log *slog.Logger) (stop func()) {
 	p := newPipeline(st, client.Rest, newCacheChannels(client.Caches, client.Rest), redactSecrets(log))
+	tallies := &tallyCounter{tallies: st, api: client.Rest, now: time.Now, log: p.log}
+	p.hooks = append(p.hooks, tallies.hook)
 	var (
 		mu      sync.Mutex
 		stopped bool

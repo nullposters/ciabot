@@ -28,6 +28,8 @@ func commandSet(st *store.Store, log *slog.Logger) []slashCommand {
 	return []slashCommand{
 		ciaCommand(st, log),
 		adminCommand(st, log),
+		tallyCommand(st, log),
+		leaderboardCommand(st, log),
 	}
 }
 

@@ -297,10 +297,7 @@ retries the replay once. The webhook token is a secret and MUST NOT be logged.
 parent for threads), it leaves the message alone and logs which permission is missing. Errors
 never reach the channel.
 
-## 5. Tallies and leaderboards (planned (#61))
-
-Storage of tallies and counts is built in the mainline; reactions, counting from messages and the
-commands are planned (#61).
+## 5. Tallies and leaderboards
 
 ### 5.1 Tallies
 
@@ -310,8 +307,8 @@ A tally is a named counter in one server:
 |---|---|
 | name | 1–32 chars of `a-z`, `0-9`, `-`, `_`. Unique per server; can't be renamed. |
 | words | 1–50 terms, same rules and match modes as trigger words. |
-| reaction | Not blank, at most 100 runes. One unicode emoji, one custom server emoji, or a short word spelled in regional-indicator letters (e.g. 🇧🇦🇩, added as one reaction per letter, in order). |
-| header | At most 200 runes; shown above the leaderboard. |
+| reaction | Not blank, at most 100 runes. One unicode emoji, one custom server emoji, or a short word spelled in regional-indicator letters (e.g. 🇧🇦🇩, added as one reaction per letter, in order). See 5.5. |
+| header | At most 200 runes, surrounding whitespace trimmed; shown above the leaderboard. Empty by default. |
 | cooldown | Whole seconds, 0 (off, the default) to 7 days. |
 | skip URLs | Messages containing a URL (section 3.6) don't count. |
 
@@ -331,7 +328,7 @@ Every new server gets one tally, on purpose:
 | skip URLs | yes |
 
 This is the community's "js bad" running joke: any mention of JS, even inside another word
-(`adjust`), gets BAD. Substring mode is deliberate; implementations MUST NOT "fix" it to word mode.
+(`nodejs`, `.jsx`), gets BAD. Substring mode is deliberate; implementations MUST NOT "fix" it to word mode.
 Messages with a URL are skipped so links to `.js` files don't count.
 
 ### 5.3 Counting
@@ -339,21 +336,48 @@ Messages with a URL are skipped so links to `.js` files don't count.
 For each message and each tally whose words match the message (section 3):
 
 1. If the tally skips URLs and the message contains one, do nothing for that tally.
-2. React on the message with the tally's reaction.
-3. Add 1 to the author's count for that tally: **once per message**, however many times its words
-   appear.
-4. With a cooldown, a message less than `cooldown` seconds after the author's last *counted*
+2. Add 1 to the author's count for that tally: **once per message**, however many times its words
+   appear. The time of a message is its Discord timestamp.
+3. With a cooldown, a message less than `cooldown` seconds after the author's last *counted*
    message for that tally is not counted (the last-counted time doesn't move).
+4. React with the tally's reaction, whether or not the cooldown let the message count. If the
+   cover-up replaced the message (section 4.5), the reaction goes on the replay, since the original
+   is gone; the count still goes to the original author. The letters of a spelled word are added
+   in order; if one fails, the rest of that word is skipped.
 
-Tallies are independent of redaction: the bypass prefix, pause, `enabled` and the channel lists
-stop redaction, not tallies. Messages from bots and webhooks (including the bot's own replays) are
-not counted.
+Words are matched against the message text as sent, with the matcher of section 3 (so text in code,
+mentions and URLs never matches). Tallies are independent of redaction: the bypass prefix, pause,
+`enabled`, the channel lists and attachments stop redaction, not tallies. Messages the pipeline
+doesn't look at (section 4.1, items 1, 2 and 8: bots, webhooks including the bot's own replays,
+system messages, forwards, DMs) are not counted. Edited messages are not looked at again. A failure
+to count or react is logged and never shown in the channel. Shared cases:
+[`cases/tally.json`](cases/tally.json).
 
 ### 5.4 Leaderboard
 
 The leaderboard of a tally is its top 10 users by count (users with count 0 are not listed), under
-the tally's header. Ties go to the user whose last counted message is earlier, then to the lower
-user ID. Leaderboard text MUST NOT ping the listed users.
+the tally's header, or `<name> leaderboard` when the header is empty. Ties go to the user whose last
+counted message is earlier, then to the lower user ID. Users are shown as mentions (so their names
+show), but the leaderboard MUST NOT ping them. With no counts yet it says so. Unlike other command
+replies, the leaderboard is visible to the whole channel.
+
+### 5.5 Reactions
+
+A reaction value is read with surrounding whitespace trimmed, as one of:
+
+- **Custom emoji**: `<:name:id>` or, animated, `<a:name:id>` (name 2-32 of `A-Z`, `a-z`, `0-9`,
+  `_`; id 1-20 digits). One reaction.
+- **Spelled word**: only regional-indicator letters (U+1F1E6 to U+1F1FF), 1 to 10 of them, each
+  letter at most once (Discord can't add the same reaction twice). One reaction per letter, in
+  order. A pair of these letters also reads as a flag (🇧🇦), which is why they are
+  added one by one.
+- **Unicode emoji**: anything else that has at least one non-ASCII rune, and no whitespace, no
+  ASCII letters and no ASCII punctuation other than `#` and `*` (digits, `#` and `*` appear in
+  keycap emoji). One reaction. This check is loose on purpose; Discord has the final say when the
+  bot reacts.
+
+Anything else is refused. Shared cases: the `reactions` section of
+[`cases/tally.json`](cases/tally.json).
 
 ## 6. Commands
 
@@ -361,7 +385,7 @@ All commands are slash commands, usable in servers only (not in DMs). **Mods** a
 Discord's Manage Messages permission: mod commands set `default_member_permissions` to Manage
 Messages, so server admins can re-assign them per role in Server Settings → Integrations. Discord
 applies permissions per top-level command, so commands for anyone and mod commands are separate
-top-level commands: `/cia` for anyone, `/cia-admin` for mods. Replies are ephemeral unless noted,
+top-level commands: `/cia` and `/leaderboard` for anyone, `/cia-admin` and `/tally` for mods. Replies are ephemeral unless noted,
 never ping anyone, and on failure show a short friendly message (details go to the log, never to
 the user).
 
@@ -374,14 +398,16 @@ the user).
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
 | `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled. |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
-| `/tally create name: words: reaction: [match:]` | mods | planned (#61) | Create a tally; `words` comma-separated; `match:substring` opt-in. |
-| `/tally words-add\|words-remove` | mods | planned (#61) | Edit a tally's words. |
-| `/tally reaction` | mods | planned (#61) | Change the reaction. |
-| `/tally header text:` | mods | planned (#61) | Change the leaderboard header. |
-| `/tally delete` | mods | planned (#61) | Delete the tally and its counts. |
-| `/tally reset` | mods | planned (#61) | Clear counts, keep configuration. |
-| `/tally list` | mods | planned (#61) | List the server's tallies. |
-| `/leaderboard tally:` | anyone | planned (#61) | Show the leaderboard (section 5.4). |
+| `/tally create name: words: reaction: [match:]` | mods | built | Create a tally; `words` comma-separated; `match:substring` opt-in. |
+| `/tally words-add\|words-remove` | mods | built | Edit a tally's words. |
+| `/tally reaction` | mods | built | Change the reaction. |
+| `/tally header [text:]` | mods | built | Change the leaderboard header; no text clears it. |
+| `/tally cooldown duration:` | mods | built | Set the per-user cooldown, or `off`. |
+| `/tally skip-urls enabled:` | mods | built | Choose whether messages with a URL count. |
+| `/tally delete` | mods | built | Delete the tally and its counts. |
+| `/tally reset` | mods | built | Clear counts, keep configuration. |
+| `/tally list` | mods | built | List the server's tallies. |
+| `/leaderboard tally:` | anyone | built | Show the leaderboard (section 5.4), visible to the channel. |
 
 Tally name options autocomplete from the server's tallies. Settings changes follow the rules in
 section 2.2 and section 5.1; a rejected change says what was wrong in plain words.
@@ -413,6 +439,30 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   given; an empty list sets `channel_mode` back to `all`. **`channels list`** shows the mode and the
   channels.
 - Lists too long for one message (2000 characters) are sent as an attached text file.
+
+### 6.2 Tally commands
+
+Every `/tally` change applies to the tally's latest saved state and is checked against section 5.1
+as a whole; if any rule fails, nothing is saved and the reply lists each problem.
+
+- Tally names typed in options are read with surrounding whitespace trimmed and lower-cased. A name
+  that doesn't exist is refused (it doesn't create one).
+- **`create name: words: reaction: [match:]`** `words` is comma-separated; each word is trimmed with
+  inner whitespace collapsed, and empty entries are dropped. All words get the `match` mode: `word`
+  (default) or `substring`. The reaction follows section 5.5. Creating a tally whose name exists, or
+  a 26th tally, is refused. New tallies have no header, no cooldown and count messages with URLs.
+- **`words-add tally: words: [match:]`** adds the words (comma-separated, same rules) with the
+  `match` mode; a word already in the tally (case-insensitive) is refused.
+  **`words-remove tally: words:`** removes them; a word not in the tally is refused, and so is
+  removing the last word (delete the tally instead).
+- **`reaction tally: reaction:`** sets the reaction (section 5.5).
+- **`header tally: [text:]`** sets the header, trimmed; leaving `text` out clears it.
+- **`cooldown tally: duration:`** `off` or `0` turns it off; otherwise whole numbers with units as
+  for `pause` (section 6.1), at most 7 days (`1w`).
+- **`skip-urls tally: enabled:`** sets the skip-URLs flag.
+- **`delete tally:`** deletes the tally and its counts; **`reset tally:`** clears its counts and
+  keeps its configuration. **`list`** shows each tally with its reaction, words (substring ones
+  marked) and, when set, cooldown and URL skipping.
 
 ## 7. Discord permissions and intents
 

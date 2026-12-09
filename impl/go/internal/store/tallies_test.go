@@ -447,3 +447,72 @@ func TestCreateTallyCap(t *testing.T) {
 		t.Fatalf("other guild: %v", err)
 	}
 }
+
+func TestModifyTally(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	if err := s.CreateTally(ctx, guild, dotnet()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Increment(ctx, guild, "dotnet", 7, t0); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("saves the change and keeps counts", func(t *testing.T) {
+		got, err := s.ModifyTally(ctx, guild, "dotnet", func(tl *Tally) error {
+			tl.Words = append(tl.Words, Word{Text: "c#"})
+			tl.Name = "renamed" // ignored: names can't change
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := dotnet()
+		want.Words = append(want.Words, Word{Text: "c#"})
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("ModifyTally() = %+v, want %+v", got, want)
+		}
+		if stored, _ := s.Tally(ctx, guild, "dotnet"); !reflect.DeepEqual(stored, want) {
+			t.Errorf("stored %+v, want %+v", stored, want)
+		}
+		if _, err := s.Tally(ctx, guild, "renamed"); !errors.Is(err, ErrNotFound) {
+			t.Errorf("tally was renamed: %v", err)
+		}
+		board, _ := s.Leaderboard(ctx, guild, "dotnet", 10)
+		if !reflect.DeepEqual(board, []LeaderboardEntry{{UserID: 7, Count: 1}}) {
+			t.Errorf("leaderboard = %v, want the count kept", board)
+		}
+	})
+	t.Run("fn error saves nothing", func(t *testing.T) {
+		before, _ := s.Tally(ctx, guild, "dotnet")
+		boom := errors.New("boom")
+		_, err := s.ModifyTally(ctx, guild, "dotnet", func(tl *Tally) error {
+			tl.Header = "changed"
+			return boom
+		})
+		if !errors.Is(err, boom) {
+			t.Errorf("err = %v, want boom", err)
+		}
+		if after, _ := s.Tally(ctx, guild, "dotnet"); !reflect.DeepEqual(before, after) {
+			t.Errorf("tally changed: %+v", after)
+		}
+	})
+	t.Run("invalid result saves nothing", func(t *testing.T) {
+		_, err := s.ModifyTally(ctx, guild, "dotnet", func(tl *Tally) error {
+			tl.Words = nil
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "at least one word") {
+			t.Errorf("err = %v, want a validation error", err)
+		}
+		if after, _ := s.Tally(ctx, guild, "dotnet"); len(after.Words) != 3 {
+			t.Errorf("words = %v, want unchanged", after.Words)
+		}
+	})
+	t.Run("missing tally", func(t *testing.T) {
+		_, err := s.ModifyTally(ctx, guild, "nope", func(*Tally) error { return nil })
+		if !errors.Is(err, ErrNotFound) {
+			t.Errorf("err = %v, want ErrNotFound", err)
+		}
+	})
+}

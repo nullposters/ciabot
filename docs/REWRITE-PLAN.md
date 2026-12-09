@@ -92,7 +92,7 @@ Tallies work independently of redaction and of the bypass prefix (`>>` stops red
   emoji (🇧🇦🇩).
 - Seeded default tally **`js`**: word `js` in **substring** mode, reaction 🇧🇦🇩. The Programmer
   ɴᴜʟʟposting "js bad" running joke: JS mentioned, even by accident inside another word
-  ("adjust"), gets BAD. Messages containing a URL are skipped for this tally (as the old bot did),
+  ("nodejs"), gets BAD. Messages containing a URL are skipped for this tally (as the old bot did),
   so links with `.js` in them don't count.
 - Per-tally leaderboard header text, set by mods.
 - Optional per-tally cooldown per user (default off) in case someone farms it.

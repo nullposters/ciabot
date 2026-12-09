@@ -24,11 +24,12 @@ func TestIntents(t *testing.T) {
 
 func TestCommands(t *testing.T) {
 	cmds := Commands()
-	if len(cmds) != 2 {
-		t.Fatalf("got %d commands, want 2", len(cmds))
+	var names []string
+	for _, c := range cmds {
+		names = append(names, c.CommandName())
 	}
-	if admin, ok := cmds[1].(discord.SlashCommandCreate); !ok || admin.Name != "cia-admin" {
-		t.Errorf("second command = %+v, want cia-admin", cmds[1])
+	if !slices.Equal(names, []string{"cia", "cia-admin", "tally", "leaderboard"}) {
+		t.Fatalf("commands = %v, want [cia cia-admin tally leaderboard]", names)
 	}
 	cia, ok := cmds[0].(discord.SlashCommandCreate)
 	if !ok {
