@@ -47,9 +47,9 @@ def spell(word: str) -> str:
 
 def show_reaction(value: str) -> str:
     """A reaction as text in a reply. Two letters in a row read as a flag (🇱🇮 is Liechtenstein),
-    so a spelled word's letters are kept apart by a zero-width space, which Discord shows as
-    separate letters. Reactions themselves are added one letter at a time, so they never pair up."""
-    return "\u200b".join(value) if value and all(is_letter(c) for c in value) else value
+    so a spelled word's letters are kept apart by spaces: 🇱 🇮 🇧. (Discord still pairs them across
+    a zero-width space.) Reactions themselves are added one letter at a time, so they never pair up."""
+    return " ".join(value) if value and all(is_letter(c) for c in value) else value
 
 
 def parse_reaction(value: str) -> list[str]:

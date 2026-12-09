@@ -317,7 +317,7 @@ def test_embed_fix_changes_name_the_query_only_when_it_changes(tree):
 
 
 # How replies show 🇱🇮🇧: letters kept apart so 🇱🇮 doesn't read as a flag.
-LIB = "🇱\u200b🇮\u200b🇧"
+LIB = "🇱 🇮 🇧"
 
 
 def person(user_id):
@@ -369,8 +369,8 @@ def test_reactions_switch_and_status(tree, store):
 
 
 def test_spelled_reactions_never_show_as_flags(tree, store):
-    assert show_reaction("🇧🇦🇩") == "🇧\u200b🇦\u200b🇩"
+    assert show_reaction("🇧🇦🇩") == "🇧 🇦 🇩"
     for value in ("👀", "<:dotnet:123456789012345678>", "🇺"):
         assert show_reaction(value) == value
     store.ensure_guild(GUILD_ID)  # seeds the js tally, which reacts with 🇧🇦🇩
-    assert "🇧\u200b🇦\u200b🇩" in call(tree, "cia-admin tally list")
+    assert "🇧 🇦 🇩" in call(tree, "cia-admin tally list")
