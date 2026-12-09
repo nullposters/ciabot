@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "plain link",
+      "text": "see https://x.test/app.js",
+      "want": true
+    },
+    {
+      "name": "http and any case",
+      "text": "HTTP://X.TEST",
+      "want": true
+    },
+    {
+      "name": "inside code too",
+      "text": "`https://x.test/app.js`",
+      "want": true
+    },
+    {
+      "name": "in angle brackets",
+      "text": "<https://x.test>",
+      "want": true
+    },
+    {
+      "name": "non-ASCII letter before is a boundary",
+      "text": "éhttps://x.test",
+      "want": true
+    },
+    {
+      "name": "other schemes are not URLs",
+      "text": "ftp://x.test",
+      "want": false
+    },
+    {
+      "name": "domain without a scheme",
+      "text": "x.test/app.js",
+      "want": false
+    },
+    {
+      "name": "needs an ASCII word boundary before",
+      "text": "xhttps://x.test",
+      "want": false
+    },
+    {
+      "name": "needs something after the scheme",
+      "text": "https:// x",
+      "want": false
+    }
+  ]
+}

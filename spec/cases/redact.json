@@ -87,6 +87,16 @@
       },
       "n": 4,
       "want": 50
+    },
+    {
+      "name": "max below base caps the first word",
+      "chances": {
+        "base": 50,
+        "escalation": 10,
+        "max": 30
+      },
+      "n": 0,
+      "want": 30
     }
   ],
   "cases": [

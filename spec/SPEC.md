@@ -168,7 +168,8 @@ Examples: `` `x`bomb `` matches `bomb` (the code span ends the word); `dirty `x`
 ### 3.6 URL detection for tallies
 
 Separately from masking, "the message contains a URL" means the URL rule in 3.5 matches anywhere in
-the raw text, **inside code too**. Used by tallies with the skip-URLs flag (section 5).
+the raw text, **inside code too**. Used by tallies with the skip-URLs flag (section 5). Shared cases:
+[`cases/url.json`](cases/url.json).
 
 ## 4. Redaction ("the cover-up")
 
