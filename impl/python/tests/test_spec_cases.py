@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ciabot.matching import MODES, Term, find
+from ciabot.matching import MODES, Term, find, has_link
 from ciabot.redaction import DEFAULT_STYLES, Chances, redact_triggers
 
 CASES = Path(__file__).resolve().parents[3] / "spec" / "cases"
@@ -24,6 +24,7 @@ def load(name):
 
 MATCH = load("match.json")
 REDACT = load("redact.json")
+URL = load("url.json")
 
 
 def terms(raw):
@@ -69,6 +70,11 @@ def test_defaults_match_the_spec():
 def test_match(case):
     text = case["text"]
     assert [text[s:e] for s, e, _ in find(text, terms(case["terms"]))] == case["want"]
+
+
+@pytest.mark.parametrize("case", URL["cases"], ids=lambda c: c["name"])
+def test_url(case):
+    assert has_link(case["text"]) is case["want"]
 
 
 @pytest.mark.parametrize("case", REDACT["chances"], ids=lambda c: c["name"])
