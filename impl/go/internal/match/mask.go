@@ -25,6 +25,20 @@ func HasURL(text string) bool {
 	return urlRe.MatchString(text)
 }
 
+// URLs returns the byte ranges of every URL in text (the URL rule of spec section 3.5), code
+// included. Embed fixes use it to find links.
+func URLs(text string) [][2]int {
+	var out [][2]int
+	for _, s := range urlRe.FindAllStringIndex(text, -1) {
+		out = append(out, [2]int{s[0], s[1]})
+	}
+	return out
+}
+
+// CodeSpans returns the byte ranges of fenced code blocks and inline code, delimiters included,
+// as Mask finds them.
+func CodeSpans(text string) [][2]int { return codeSpans(text) }
+
 // maskByte replaces masked bytes. It is neither whitespace nor a word rune, so a masked region
 // ends a word but can't be part of a phrase's whitespace.
 const maskByte = 0

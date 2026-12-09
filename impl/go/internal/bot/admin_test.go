@@ -27,6 +27,7 @@ func runChange(t *testing.T, s store.Settings, change settingsChange) (store.Set
 	s.Words = slices.Clone(s.Words)
 	s.Styles = slices.Clone(s.Styles)
 	s.Channels = slices.Clone(s.Channels)
+	s.EmbedFixes = slices.Clone(s.EmbedFixes)
 	msg, err := change(&s)
 	return s, msg, err
 }
@@ -74,6 +75,7 @@ func TestAdminCommandCreate(t *testing.T) {
 		"words":    {"add", "remove", "list"},
 		"styles":   {"add", "remove", "list"},
 		"channels": {"allow", "deny", "clear", "list"},
+		"embeds":   {"add", "remove", "list"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("subcommands = %v, want %v", got, want)
@@ -88,10 +90,14 @@ func TestRouterHandlesAdminCommands(t *testing.T) {
 		"/cia-admin/words/add", "/cia-admin/words/remove", "/cia-admin/words/list",
 		"/cia-admin/styles/add", "/cia-admin/styles/remove", "/cia-admin/styles/list",
 		"/cia-admin/channels/allow", "/cia-admin/channels/deny", "/cia-admin/channels/clear", "/cia-admin/channels/list",
+		"/cia-admin/embeds/add", "/cia-admin/embeds/remove", "/cia-admin/embeds/list",
 	} {
 		if !r.Match(p, discord.InteractionTypeApplicationCommand, slash) {
 			t.Errorf("router has no handler for %s", p)
 		}
+	}
+	if !r.Match("/cia-admin/embeds/remove", discord.InteractionTypeAutocomplete, slash) {
+		t.Error("router has no autocomplete for /cia-admin/embeds/remove")
 	}
 	if r.Match("/cia-admin/words/nope", discord.InteractionTypeApplicationCommand, slash) {
 		t.Error("router matched an unknown subcommand")

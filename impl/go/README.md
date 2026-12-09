@@ -67,8 +67,10 @@ Logs go to stdout. `Ctrl+C` (SIGINT) or SIGTERM shuts it down cleanly.
 
 ## Inviting the bot
 
-Gateway intents: Guilds, Guild Messages, Message Content. Permissions the bot needs: View Channels, Send Messages, Read Message History, Manage Messages, Manage Webhooks,
-Add Reactions, Use External Emojis. Administrator works too but isn't needed, and is a bigger blast radius
+Gateway intents: Guilds, Guild Messages, Message Content. Permissions the bot needs: View Channels, Send Messages, Send Messages in Threads, Read Message History,
+Manage Messages, Manage Webhooks, Add Reactions, Use External Emojis, Embed Links. Embed fixes need Embed Links
+to reply with a preview and Manage Messages to hide the original's; a bot invited before them needs Embed Links
+(and Send Messages in Threads, for threads) added to its role. Administrator works too but isn't needed, and is a bigger blast radius
 if the token ever leaks.
 
 ## Commands
@@ -78,8 +80,9 @@ if the token ever leaks.
 | `/cia status` | anyone | What the agency is up to in this server. |
 | `/leaderboard tally:` | anyone | A tally's top 10, under its header. Visible to the channel. |
 | `/cia-admin pause\|resume\|words\|styles\|set\|channels` | mods | Redaction settings. |
+| `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds:` | mods | Embed fixes: the bot replies to Instagram, Twitter/X, TikTok, Reddit and Bluesky links with a fixer link that previews, and hides the original's preview. |
 | `/tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
 
 Mods are members with Manage Messages; server admins can change who may use `/cia-admin` and
 `/tally` in Server Settings > Integrations. Every server starts with the `js` tally. Exact
-behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 5 and 6.
+behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 5, 6 and 8.

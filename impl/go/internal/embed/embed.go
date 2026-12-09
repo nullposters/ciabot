@@ -1,0 +1,252 @@
+// Package embed finds links to sites whose posts barely preview in Discord and rewrites them to
+// an embed-fixer host that previews properly (spec section 8). It is pure: no Discord, no store.
+package embed
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/nullposters/ciabot/impl/go/internal/match"
+)
+
+// Limits from the spec.
+const (
+	// MaxLinks is the most fixed links one reply holds.
+	MaxLinks = 5
+	// MaxRules is the most embed-fix rules a server can have.
+	MaxRules = 20
+	// MaxDomainLen is the longest site or host, in characters.
+	MaxDomainLen = 253
+)
+
+// Rule fixes links to Site (or any of its subdomains) by moving them to Host.
+type Rule struct {
+	Site string
+	Host string
+	// KeepQuery keeps the link's query string (?...). By default it's dropped, since on the
+	// sites fixers cover it's tracking.
+	KeepQuery bool
+}
+
+// DefaultRules returns the rules a new server starts with (spec section 8.1), in order.
+func DefaultRules() []Rule {
+	return []Rule{
+		{Site: "instagram.com", Host: "kkinstagram.com"},
+		{Site: "twitter.com", Host: "fxtwitter.com"},
+		{Site: "x.com", Host: "fxtwitter.com"},
+		{Site: "tiktok.com", Host: "tnktok.com"},
+		{Site: "reddit.com", Host: "rxddit.com"},
+		{Site: "bsky.app", Host: "bskx.app"},
+	}
+}
+
+// Fixes is what the bot does with one message.
+type Fixes struct {
+	// Links are the fixed links, in message order, without repeats, at most MaxLinks.
+	Links []string
+	// HidePreviews: every link that can show a preview was fixed, so the message's previews can
+	// be hidden. Never true without links.
+	HidePreviews bool
+}
+
+// Find returns the fixed links for a message and whether its previews can be hidden (spec
+// sections 8.2 and 8.3).
+func Find(text string, rules []Rule) Fixes {
+	code := match.CodeSpans(text)
+	spoilers := spoilerSpans(text, code)
+	var links []string
+	allFixed := true
+	for _, u := range match.URLs(text) {
+		start := u[0]
+		if inside(start, code) || (start > 0 && text[start-1] == '<') {
+			continue // shows no preview
+		}
+		fixed, ok := "", false
+		if !inside(start, spoilers) {
+			fixed, ok = FixLink(text[u[0]:u[1]], rules)
+		}
+		switch {
+		case !ok:
+			allFixed = false
+		case slices.Contains(links, fixed):
+		case len(links) < MaxLinks:
+			links = append(links, fixed)
+		default:
+			allFixed = false
+		}
+	}
+	return Fixes{Links: links, HidePreviews: len(links) > 0 && allFixed}
+}
+
+func inside(pos int, spans [][2]int) bool {
+	for _, s := range spans {
+		if s[0] <= pos && pos < s[1] {
+			return true
+		}
+	}
+	return false
+}
+
+// spoilerSpans finds ||spoilers|| left to right outside code: a || opens one and the next ||
+// closes it. An unclosed || is plain text.
+func spoilerSpans(text string, code [][2]int) [][2]int {
+	var marks []int
+	for i := 0; i < len(text); {
+		if k := slices.IndexFunc(code, func(s [2]int) bool { return s[0] == i }); k >= 0 {
+			i = code[k][1]
+		} else if strings.HasPrefix(text[i:], "||") {
+			marks = append(marks, i)
+			i += 2
+		} else {
+			i++
+		}
+	}
+	var spans [][2]int
+	for k := 0; k+1 < len(marks); k += 2 {
+		spans = append(spans, [2]int{marks[k], marks[k+1] + 2})
+	}
+	return spans
+}
+
+// trailing are dropped from the end of a link: they end the sentence, not the link.
+const trailing = ".,:;!?'\"*_~>"
+
+// trim drops trailing punctuation the way Discord does, so "(see https://x.test/a)." links to
+// https://x.test/a. A closing bracket is dropped only when the link has more of it than of its
+// opening one.
+func trim(link string) string {
+	for link != "" {
+		last := link[len(link)-1]
+		var opening byte
+		switch last {
+		case ')':
+			opening = '('
+		case ']':
+			opening = '['
+		}
+		unbalanced := opening != 0 && strings.Count(link, string(last)) > strings.Count(link, string(opening))
+		if !strings.ContainsRune(trailing, rune(last)) && !unbalanced {
+			break
+		}
+		link = link[:len(link)-1]
+	}
+	return link
+}
+
+var schemeRe = regexp.MustCompile(`(?i)^https?://`)
+
+// FixLink returns the fixed link for a link that a rule matches (spec section 8.2), or false.
+func FixLink(link string, rules []Rule) (string, bool) {
+	link = trim(link)
+	loc := schemeRe.FindStringIndex(link)
+	if loc == nil {
+		return "", false
+	}
+	rest := link[loc[1]:]
+	end := len(rest)
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		end = i
+	}
+	authority, rest := rest[:end], rest[end:]
+	if i := strings.IndexByte(rest, '#'); i >= 0 {
+		rest = rest[:i] // the fragment is always dropped
+	}
+	path, query := rest, ""
+	if i := strings.IndexByte(rest, '?'); i >= 0 {
+		path, query = rest[:i], rest[i:]
+	}
+
+	host := strings.ToLower(authority)
+	if strings.ContainsAny(host, "@:") || path == "" || path == "/" {
+		return "", false
+	}
+	var best *Rule
+	for i, r := range rules {
+		if (host == r.Site || strings.HasSuffix(host, "."+r.Site)) && (best == nil || len(r.Site) > len(best.Site)) {
+			best = &rules[i]
+		}
+	}
+	if best == nil {
+		return "", false
+	}
+	if !best.KeepQuery {
+		query = ""
+	}
+	return "https://" + best.Host + path + query, true
+}
+
+var domainRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+
+// domain reads a domain from what a mod typed: a bare domain or a URL (spec section 8.4).
+func domain(value string) (string, error) {
+	trimmed := strings.TrimSpace(value)
+	d := strings.ToLower(trimmed)
+	if loc := schemeRe.FindStringIndex(d); loc != nil {
+		d = d[loc[1]:]
+	}
+	d, _, _ = strings.Cut(d, "/")
+	if d == "" {
+		return "", errors.New("the site or host can't be empty")
+	}
+	if len(d) > MaxDomainLen || !domainRe.MatchString(d) {
+		return "", fmt.Errorf("%q isn't a domain like instagram.com", trimmed)
+	}
+	return d, nil
+}
+
+// ParseSite reads a rule's site as stored: its domain, without a leading www.
+func ParseSite(value string) (string, error) {
+	d, err := domain(value)
+	if err != nil {
+		return "", err
+	}
+	site := strings.TrimPrefix(d, "www.")
+	if !domainRe.MatchString(site) {
+		return "", fmt.Errorf("%q isn't a domain like instagram.com", strings.TrimSpace(value))
+	}
+	return site, nil
+}
+
+// ParseHost reads a rule's fixer host as stored. It can't be the site or under it.
+func ParseHost(value, site string) (string, error) {
+	host, err := domain(value)
+	if err != nil {
+		return "", err
+	}
+	if host == site || strings.HasSuffix(host, "."+site) {
+		return "", fmt.Errorf("%s is part of %s itself, not a fixer", host, site)
+	}
+	return host, nil
+}
+
+// Problems lists what's wrong with a server's rules (spec sections 2.2 and 8.4).
+func Problems(rules []Rule) []error {
+	var errs []error
+	if len(rules) > MaxRules {
+		errs = append(errs, fmt.Errorf("at most %d embed-fix sites, got %d", MaxRules, len(rules)))
+	}
+	seen := make(map[string]bool, len(rules))
+	for _, r := range rules {
+		if seen[r.Site] {
+			errs = append(errs, fmt.Errorf("embed-fix site %s is listed twice", r.Site))
+		}
+		seen[r.Site] = true
+		site, err := ParseSite(r.Site)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		host, err := ParseHost(r.Host, site)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if site != r.Site || host != r.Host {
+			errs = append(errs, fmt.Errorf("the embed fix for %s must be written like instagram.com → kkinstagram.com", r.Site))
+		}
+	}
+	return errs
+}

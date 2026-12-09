@@ -158,6 +158,7 @@ func statusMessage(s store.Settings, tallies int, now time.Time) discord.Message
 	fmt.Fprintf(&b, "**Chances:** %d%% for the first trigger word, +%d per extra word, at most %d%%\n",
 		s.BaseChance, s.Escalation, s.MaxChance)
 	fmt.Fprintf(&b, "**Trigger words:** %d · **Styles:** %d · **Tallies:** %d\n", len(s.Words), len(s.Styles), tallies)
-	fmt.Fprintf(&b, "**Bypass:** %s", bypass)
+	fmt.Fprintf(&b, "**Bypass:** %s\n", bypass)
+	fmt.Fprintf(&b, "**Embed fixes:** %s, %s", pluralCount(len(s.EmbedFixes), "site"), onOffText(s.EmbedsEnabled))
 	return reply(b.String())
 }

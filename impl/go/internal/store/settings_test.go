@@ -29,6 +29,15 @@ func TestDefaultSettings(t *testing.T) {
 			"[DATA EXPUNGED]", "[MESSAGE SCRUBBED BY THE CCP]", "[BLOCKED BY CIA]",
 			"[REMOVED FOR NATIONAL SECURITY]", "[THIS WORD DOES NOT EXIST]", "████████", "********",
 		},
+		EmbedsEnabled: true,
+		EmbedFixes: []EmbedFix{
+			{Site: "instagram.com", Host: "kkinstagram.com"},
+			{Site: "twitter.com", Host: "fxtwitter.com"},
+			{Site: "x.com", Host: "fxtwitter.com"},
+			{Site: "tiktok.com", Host: "tnktok.com"},
+			{Site: "reddit.com", Host: "rxddit.com"},
+			{Site: "bsky.app", Host: "bskx.app"},
+		},
 	}
 	got := DefaultSettings()
 	if !reflect.DeepEqual(got, want) {
@@ -42,7 +51,9 @@ func TestDefaultSettings(t *testing.T) {
 func TestDefaultSettingsAreIndependentCopies(t *testing.T) {
 	a := DefaultSettings()
 	a.Styles[0] = "changed"
-	if DefaultSettings().Styles[0] != "[REDACTED]" {
+	a.EmbedFixes[0].Host = "changed.test"
+	b := DefaultSettings()
+	if b.Styles[0] != "[REDACTED]" || b.EmbedFixes[0].Host != "kkinstagram.com" {
 		t.Error("changing one DefaultSettings() result changed the next")
 	}
 }
@@ -84,6 +95,22 @@ func TestSettingsValidate(t *testing.T) {
 		{"unknown channel mode", func(s *Settings) { s.ChannelMode = "maybe" }, `unknown channel mode "maybe"`},
 		{"zero channel", func(s *Settings) { s.Channels = []snowflake.ID{0} }, "channel ID is zero"},
 		{"duplicate channel", func(s *Settings) { s.Channels = []snowflake.ID{5, 5} }, "channel 5 is listed twice"},
+		{"no embed fixes", func(s *Settings) { s.EmbedFixes = nil }, ""},
+		{"duplicate embed site", func(s *Settings) {
+			s.EmbedFixes = append(s.EmbedFixes, EmbedFix{Site: "instagram.com", Host: "other.example"})
+		}, "embed-fix site instagram.com is listed twice"},
+		{"embed host under its site", func(s *Settings) {
+			s.EmbedFixes = []EmbedFix{{Site: "instagram.com", Host: "dd.instagram.com"}}
+		}, "part of instagram.com itself"},
+		{"embed site not normalized", func(s *Settings) {
+			s.EmbedFixes = []EmbedFix{{Site: "www.instagram.com", Host: "kkinstagram.com"}}
+		}, "must be written like"},
+		{"too many embed fixes", func(s *Settings) {
+			s.EmbedFixes = make([]EmbedFix, 21)
+			for i := range s.EmbedFixes {
+				s.EmbedFixes[i] = EmbedFix{Site: fmt.Sprintf("s%d.test", i), Host: "fix.example"}
+			}
+		}, "at most 20 embed-fix sites"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -170,6 +197,8 @@ func TestSettingsRoundTrip(t *testing.T) {
 		Channels:      []snowflake.ID{222222222222222222, 333333333333333333},
 		PausedUntil:   time.Date(2030, 5, 6, 7, 8, 9, 0, time.UTC),
 		PausedForever: false,
+		EmbedsEnabled: false,
+		EmbedFixes:    []EmbedFix{{Site: "youtube.com", Host: "yt.example", KeepQuery: true}},
 	}
 	if err := s.SaveSettings(ctx, guild, want); err != nil {
 		t.Fatal(err)
@@ -252,6 +281,26 @@ func TestSettingsMissingFieldsGetDefaults(t *testing.T) {
 	want.BaseChance = 33
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Settings() =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func TestSettingsNoEmbedFixesStaysEmpty(t *testing.T) {
+	// Removing every rule must not bring the defaults back on the next load.
+	s := openTemp(t)
+	ctx := context.Background()
+	for _, fixes := range [][]EmbedFix{nil, {}} {
+		st := DefaultSettings()
+		st.EmbedFixes = fixes
+		if err := s.SaveSettings(ctx, guild, st); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.Settings(ctx, guild)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.EmbedFixes == nil || len(got.EmbedFixes) != 0 {
+			t.Errorf("saved %#v, loaded %#v; want an empty, non-nil list", fixes, got.EmbedFixes)
+		}
 	}
 }
 

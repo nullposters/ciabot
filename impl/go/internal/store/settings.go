@@ -11,6 +11,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/disgoorg/snowflake/v2"
+
+	"github.com/nullposters/ciabot/impl/go/internal/embed"
 )
 
 // MatchMode says how a trigger or tally word matches message text.
@@ -32,6 +34,33 @@ func (m MatchMode) Valid() bool { return m == "" || m == MatchWord || m == Match
 type Word struct {
 	Text string    `json:"text"`
 	Mode MatchMode `json:"mode,omitempty"`
+}
+
+// EmbedFix is an embed-fix rule (spec section 8.1): links to Site, or any of its subdomains,
+// are fixed by moving them to Host. KeepQuery keeps the link's query string.
+type EmbedFix struct {
+	Site      string `json:"site"`
+	Host      string `json:"host"`
+	KeepQuery bool   `json:"keep_query"`
+}
+
+// DefaultEmbedFixes returns the embed-fix rules a new server starts with.
+func DefaultEmbedFixes() []EmbedFix {
+	rules := embed.DefaultRules()
+	out := make([]EmbedFix, len(rules))
+	for i, r := range rules {
+		out[i] = EmbedFix(r)
+	}
+	return out
+}
+
+// EmbedRules converts stored embed-fix rules to the embed package's.
+func EmbedRules(fixes []EmbedFix) []embed.Rule {
+	out := make([]embed.Rule, len(fixes))
+	for i, f := range fixes {
+		out[i] = embed.Rule(f)
+	}
+	return out
 }
 
 // ChannelMode says how Settings.Channels is applied.
@@ -113,6 +142,11 @@ type Settings struct {
 	// PausedForever pauses it until resumed.
 	PausedUntil   time.Time `json:"paused_until,omitzero"`
 	PausedForever bool      `json:"paused_forever,omitempty"`
+	// EmbedsEnabled turns embed fixes on or off; off keeps the rules.
+	EmbedsEnabled bool `json:"embeds_enabled"`
+	// EmbedFixes are the embed-fix rules, in order. A server stored before they existed gets
+	// the defaults (decodeSettings decodes over them).
+	EmbedFixes []EmbedFix `json:"embed_fixes"`
 }
 
 // DefaultSettings returns the settings of a server that hasn't changed anything.
@@ -126,6 +160,9 @@ func DefaultSettings() Settings {
 		BypassPrefix: DefaultBypassPrefix,
 		Words:        []Word{},
 		Styles:       DefaultStyles(),
+		// Embed fixes are independent of redaction and on by default.
+		EmbedsEnabled: true,
+		EmbedFixes:    DefaultEmbedFixes(),
 	}
 }
 
@@ -195,6 +232,7 @@ func (s Settings) Validate() error {
 		}
 		seenCh[id] = true
 	}
+	errs = append(errs, embed.Problems(EmbedRules(s.EmbedFixes))...)
 	return errors.Join(errs...)
 }
 
@@ -249,6 +287,9 @@ func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 	if st.Words == nil {
 		st.Words = []Word{}
 	}
+	if st.EmbedFixes == nil {
+		st.EmbedFixes = []EmbedFix{}
+	}
 	return st, nil
 }
 
@@ -298,6 +339,9 @@ func saveSettings(ctx context.Context, db execer, guildID snowflake.ID, st Setti
 	}
 	if st.Words == nil {
 		st.Words = []Word{}
+	}
+	if st.EmbedFixes == nil {
+		st.EmbedFixes = []EmbedFix{} // stored as [], so it never decodes back to the defaults
 	}
 	raw, err := json.Marshal(st)
 	if err != nil {

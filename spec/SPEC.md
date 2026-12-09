@@ -71,7 +71,8 @@ is re-seeded, so a deleted default tally stays deleted.
 | `channels` | list of channel IDs | empty | At most 500, no zero IDs, no duplicates. |
 | `paused_until` | timestamp | none | Redaction paused until then. |
 | `paused_forever` | bool | `false` | Redaction paused until resumed. |
-| `embed_fixes` | list of rules | the default rules (section 8.1) | **planned (#90)**. The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
+| `embeds_enabled` | bool | `true` | Off: no embed fixes (section 8); the rules are kept. Independent of `enabled`. |
+| `embed_fixes` | list of rules | the default rules (section 8.1) | The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
 | `reactions` | list of rules | empty | **planned (#99)**. The reaction rules of section 9.1: at most 25, no two with the same user and reaction. |
 
 A change that breaks any rule MUST be rejected as a whole; nothing is saved. Two concurrent changes
@@ -399,14 +400,14 @@ user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|
-| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`). Once section 8 is built, also the number of embed-fix rules. |
+| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on. |
 | `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
 | `/cia-admin resume` | mods | built | End a pause. |
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
-| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled. |
+| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds. |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
-| `/cia-admin embeds add\|remove\|list` | mods | planned (#90) | Edit the embed-fix rules (section 8). |
+| `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
 | `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
 | `/tally create name: words: reaction: [match:]` | mods | built | Create a tally; `words` comma-separated; `match:substring` opt-in. |
 | `/tally words-add\|words-remove` | mods | built | Edit a tally's words. |
@@ -439,16 +440,16 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   **`words remove text:`** removes the listed word equal to the text, compared the same way.
 - **`styles add text:` / `styles remove text:`** trim the text; styles compare exactly. Removing the
   last style is refused.
-- **`set`** takes any of `base_chance`, `escalation`, `max_chance` (0–100), `bypass_prefix` and
-  `enabled`; at least one is required. `bypass_prefix:off` (any case) turns the bypass off. The
-  reply lists each old and new value.
+- **`set`** takes any of `base_chance`, `escalation`, `max_chance` (0–100), `bypass_prefix`,
+  `enabled` and `embeds` (sets `embeds_enabled`); at least one is required. `bypass_prefix:off`
+  (any case) turns the bypass off. The reply lists each old and new value.
 - **`channels allow channel:` / `channels deny channel:`** add the channel to the list and set
   `channel_mode` to `allow` or `deny`. Adding to the other mode while the list is non-empty is
   refused (clear the list first), as is adding a listed channel. Threads can't be picked.
   **`channels clear [channel:]`** removes that channel, or empties the list when no channel is
   given; an empty list sets `channel_mode` back to `all`. **`channels list`** shows the mode and the
   channels.
-- **`embeds add site: host: [keep_query:]`** (planned, #90) reads `site` and `host` as in section
+- **`embeds add site: host: [keep_query:]`** reads `site` and `host` as in section
   8.4; `keep_query` defaults to `false`. If the site already has a rule, the new one replaces it
   and the reply shows the old and new rule; otherwise it is added. **`embeds remove site:`** removes
   the site's rule (`site` read the same way); a site without one is refused. **`embeds list`** shows
@@ -493,7 +494,8 @@ Bot permissions needed:
 | Permission | Why |
 |---|---|
 | View Channels | see messages |
-| Send Messages | command replies |
+| Send Messages | command replies and embed-fix replies |
+| Send Messages in Threads | embed-fix replies in threads (section 8) |
 | Read Message History | act on messages and reply quotes |
 | Manage Messages | delete other users' messages |
 | Manage Webhooks | create the per-channel webhook for replays |
@@ -510,8 +512,6 @@ on in the Developer Portal). `GuildMembers` is not needed: the author's nickname
 with the message.
 
 ## 8. Embed fixes
-
-**planned (#90)**
 
 Some sites' links show little or no preview in Discord. Embed-fixer services serve the same post at
 another domain, with a preview Discord can show. Mods list rules in the server's `embed_fixes`
@@ -571,9 +571,9 @@ Each remaining link is fixed like this:
 ### 8.3 Which messages, and what the bot does
 
 Messages the pipeline doesn't look at (section 4.1, items 1, 2 and 8: bots, webhooks including the
-bot's own replays, system messages, forwards, DMs) are left alone. Otherwise embed fixes are
-independent of redaction: `enabled`, the pause, the bypass prefix and the channel lists don't
-affect them. Edited messages are not looked at again.
+bot's own replays, system messages, forwards, DMs) are left alone, and so is every message while
+`embeds_enabled` is off. Otherwise embed fixes are independent of redaction: `enabled`, the pause,
+the bypass prefix and the channel lists don't affect them. Edited messages are not looked at again.
 
 1. Collect the fixed links in message order, dropping exact repeats, and keep the first 5. With
    none, stop.
