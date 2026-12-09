@@ -77,6 +77,14 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 	if err != nil {
 		return fmt.Errorf("create client: %w", err)
 	}
+	if cfg.DevGuildID == 0 {
+		// Global mode: drop guild-scoped commands left over from dev mode, or they show twice.
+		stale := &staleCommands{api: client.Rest, appID: client.ApplicationID, log: log}
+		client.AddEventListeners(
+			disgobot.NewListenerFunc(func(e *events.GuildReady) { stale.check(ctx, e.GuildID) }),
+			disgobot.NewListenerFunc(func(e *events.GuildJoin) { stale.check(ctx, e.GuildID) }),
+		)
+	}
 	stopPipeline := startPipeline(client, st, log)
 	defer func() {
 		stopPipeline()

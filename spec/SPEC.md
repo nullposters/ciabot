@@ -45,7 +45,7 @@ Process-wide configuration comes only from the environment.
 |---|---|---|
 | `DISCORD_TOKEN` | yes | Bot token. Surrounding whitespace is trimmed. Missing or blank: the bot MUST refuse to start. The token MUST NOT be logged or printed. |
 | `CIABOT_DB` | no | Where the implementation keeps its data (for a file-based store, the file path). Default: `$STATE_DIRECTORY/ciabot.db` when `STATE_DIRECTORY` is set (the first entry if it is a list), else `./ciabot.db`. Implementations with a non-file store SHOULD still honor this variable as their data location. |
-| `CIABOT_DEV_GUILD_ID` | no | A server ID. When set, slash commands are registered in that one server only (appears instantly) instead of globally. Not a valid non-zero ID: refuse to start. |
+| `CIABOT_DEV_GUILD_ID` | no | A server ID. When set, slash commands are registered in that one server only (appears instantly) instead of globally. When unset, once per run for each server the bot is in or joins, remove any server-only slash commands the bot still has there (left over from running with this set), so commands don't show twice; servers with none are not written to. Not a valid non-zero ID: refuse to start. |
 
 Invalid configuration MUST stop the bot at startup with a clear message naming the bad variable.
 
