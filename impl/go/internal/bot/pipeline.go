@@ -27,6 +27,9 @@ import (
 // waits instead), so a replay that went out is never left without its delete.
 const coverUpTimeout = 30 * time.Second
 
+// cleanupTimeout bounds deleting the original (or taking the replay back) once the replay is out.
+const cleanupTimeout = 10 * time.Second
+
 // discordAPI is the part of Discord's REST API the pipeline uses. *rest.Rest implements it;
 // tests use a fake.
 type discordAPI interface {
@@ -114,8 +117,18 @@ func (p *pipeline) handle(ctx context.Context, in incoming) {
 	}
 	out := p.coverUp(ctx, in)
 	for _, h := range p.hooks {
-		h(ctx, in, out)
+		p.runHook(ctx, h, in, out)
 	}
+}
+
+// runHook runs one hook; a panic in it is logged instead of taking the bot down.
+func (p *pipeline) runHook(ctx context.Context, h messageHook, in incoming, out outcome) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.log.Error("message hook panicked", slog.String("message_id", in.Message.ID.String()), slog.Any("panic", r))
+		}
+	}()
+	h(ctx, in, out)
 }
 
 // considered reports whether a message goes through the pipeline at all: sent by a person (not
@@ -242,6 +255,10 @@ func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
 		return outcome{}
 	}
 
+	// The replay is out: finish the job (delete, or take the replay back) even if ctx ran out
+	// meanwhile, so the channel is never left with both messages.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
 	if err := p.api.DeleteMessage(m.ChannelID, m.ID, rest.WithCtx(ctx)); err != nil {
 		log.Error("cover-up: delete original failed, taking the replay back",
 			slog.String("missing", permissionHint(err, "Manage Messages")),
@@ -295,7 +312,7 @@ func safeErr(err error) error {
 // so slow REST calls don't hold up the gateway. The returned stop function stops taking new
 // messages and waits for the ones in flight; call it before closing the client.
 func startPipeline(client *disgobot.Client, st *store.Store, log *slog.Logger) (stop func()) {
-	p := newPipeline(st, client.Rest, newCacheChannels(client.Caches, client.Rest), log)
+	p := newPipeline(st, client.Rest, newCacheChannels(client.Caches, client.Rest), redactSecrets(log))
 	var (
 		mu      sync.Mutex
 		stopped bool

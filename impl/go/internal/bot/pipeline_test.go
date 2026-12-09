@@ -810,3 +810,18 @@ func TestSafeErrDropsURL(t *testing.T) {
 		t.Errorf("safeErr(rest error) = %q", got)
 	}
 }
+
+func TestHookPanicIsContained(t *testing.T) {
+	h := newHarness(t, allPerms())
+	ran := false
+	h.p.hooks = []messageHook{
+		func(context.Context, incoming, outcome) { panic("tally bug") },
+		func(context.Context, incoming, outcome) { ran = true },
+	}
+
+	h.run(message("hello"))
+
+	if !ran || !strings.Contains(h.logs.String(), "message hook panicked") {
+		t.Errorf("later hook ran = %v, log:\n%s", ran, h.logs)
+	}
+}

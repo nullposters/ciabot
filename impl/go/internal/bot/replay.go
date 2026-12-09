@@ -162,7 +162,7 @@ func (p *pipeline) webhook(ctx context.Context, channelID, stale snowflake.ID) (
 }
 
 // ownWebhook reports whether a listed webhook is a replay webhook the bot can use: an incoming
-// webhook named CIABot whose token Discord shows us (it only does for the bot's own webhooks).
+// webhook named CIABot that comes with its token (without one the bot can't post through it).
 func ownWebhook(h discord.Webhook) (store.Webhook, bool) {
 	var iw discord.IncomingWebhook
 	switch v := h.(type) {
