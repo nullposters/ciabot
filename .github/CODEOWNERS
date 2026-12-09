@@ -12,4 +12,6 @@
 /spec/      @gageway1
 /.github/   @gageway1
 
-# /impl/python/ @their-github-handle
+/impl/python/   @isthistechsupport
+
+# /impl/microservice-hell/ @their-github-handle
