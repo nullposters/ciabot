@@ -40,10 +40,12 @@ func parsePause(s string) (d time.Duration, forever bool, err error) {
 		start := i
 		var n time.Duration
 		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
-			n = n*10 + time.Duration(s[i]-'0')
-			if n > maxPause {
+			digit := time.Duration(s[i] - '0')
+			// Check before multiplying so n can't overflow.
+			if n > (maxPause-digit)/10 {
 				return 0, false, tooLong()
 			}
+			n = n*10 + digit
 			i++
 		}
 		if i == start || i == len(s) {

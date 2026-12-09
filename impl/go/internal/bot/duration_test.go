@@ -23,6 +23,7 @@ func TestParsePause(t *testing.T) {
 		{in: "2W", want: 14 * day},
 		{in: "90m", want: 90 * time.Minute},
 		{in: "36500d", want: maxPause},
+		{in: "0000000000000000000000000002h", want: 2 * time.Hour},
 	}
 	for _, tt := range tests {
 		t.Run(tt.in, func(t *testing.T) {
@@ -35,7 +36,8 @@ func TestParsePause(t *testing.T) {
 }
 
 func TestParsePauseRejects(t *testing.T) {
-	for _, in := range []string{"", "  ", "soon", "10", "h", "5x", "1.5h", "-1h", "1h-", "0m", "0d0h", "36501d", "99999999999999999999w"} {
+	for _, in := range []string{"", "  ", "soon", "10", "h", "5x", "1.5h", "-1h", "1h-", "0m", "0d0h", "36501d", "99999999999999999999w",
+		"31536000000000000000s", "9787516600300943786s", "3153600000000000001s", "00000000000000000000000000000000000000000000000001h0s99999999999999999999999999999m"} {
 		t.Run(in, func(t *testing.T) {
 			_, _, err := parsePause(in)
 			var ue userError

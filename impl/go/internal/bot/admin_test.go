@@ -19,10 +19,10 @@ import (
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
-func ptr[T any](v T) *T { return &v }
+func ptrTo[T any](v T) *T { return &v }
 
-// run applies change to a copy of s and returns the copy, the reply and the error.
-func run(t *testing.T, s store.Settings, change settingsChange) (store.Settings, string, error) {
+// runChange applies change to a copy of s and returns the copy, the reply and the error.
+func runChange(t *testing.T, s store.Settings, change settingsChange) (store.Settings, string, error) {
 	t.Helper()
 	s.Words = slices.Clone(s.Words)
 	s.Styles = slices.Clone(s.Styles)
@@ -105,7 +105,7 @@ func TestPauseChange(t *testing.T) {
 	t.Run("duration", func(t *testing.T) {
 		in := store.DefaultSettings()
 		in.PausedForever = true
-		got, msg, err := run(t, in, pauseChange("1h30m", now))
+		got, msg, err := runChange(t, in, pauseChange("1h30m", now))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,7 +120,7 @@ func TestPauseChange(t *testing.T) {
 	t.Run("forever", func(t *testing.T) {
 		in := store.DefaultSettings()
 		in.PausedUntil = until
-		got, msg, err := run(t, in, pauseChange("forever", now))
+		got, msg, err := runChange(t, in, pauseChange("forever", now))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -134,14 +134,14 @@ func TestPauseChange(t *testing.T) {
 	t.Run("notes when switched off", func(t *testing.T) {
 		in := store.DefaultSettings()
 		in.Enabled = false
-		_, msg, _ := run(t, in, pauseChange("forever", now))
+		_, msg, _ := runChange(t, in, pauseChange("forever", now))
 		if !strings.HasSuffix(msg, "Note: redaction is switched off (`/cia-admin set enabled:True` turns it on).") {
 			t.Errorf("msg = %q", msg)
 		}
 	})
 	t.Run("bad duration changes nothing", func(t *testing.T) {
 		in := store.DefaultSettings()
-		got, _, err := run(t, in, pauseChange("soon", now))
+		got, _, err := runChange(t, in, pauseChange("soon", now))
 		wantUserError(t, err, `"soon"`)
 		if !reflect.DeepEqual(got, in) {
 			t.Errorf("settings changed: %+v", got)
@@ -165,7 +165,7 @@ func TestResumeChange(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			in := store.DefaultSettings()
 			tt.edit(&in)
-			got, msg, err := run(t, in, resumeChange(now))
+			got, msg, err := runChange(t, in, resumeChange(now))
 			if err != nil || msg != tt.want {
 				t.Errorf("got %q, %v; want %q", msg, err, tt.want)
 			}
@@ -181,7 +181,7 @@ func TestAddWord(t *testing.T) {
 	base.Words = []store.Word{{Text: "Bomb"}}
 
 	t.Run("whole word, normalized", func(t *testing.T) {
-		got, msg, err := run(t, base, addWord("  dirty \t  bomb ", "word"))
+		got, msg, err := runChange(t, base, addWord("  dirty \t  bomb ", "word"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -194,7 +194,7 @@ func TestAddWord(t *testing.T) {
 		}
 	})
 	t.Run("substring", func(t *testing.T) {
-		got, msg, err := run(t, base, addWord("js", "substring"))
+		got, msg, err := runChange(t, base, addWord("js", "substring"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -206,24 +206,24 @@ func TestAddWord(t *testing.T) {
 		}
 	})
 	t.Run("markdown is escaped in the reply", func(t *testing.T) {
-		_, msg, _ := run(t, store.DefaultSettings(), addWord("*_x_*", ""))
+		_, msg, _ := runChange(t, store.DefaultSettings(), addWord("*_x_*", ""))
 		if msg != `Added trigger word **\*\_x\_\*** (whole word). 1 trigger word` {
 			t.Errorf("msg = %q", msg)
 		}
 	})
 	t.Run("duplicate, any case", func(t *testing.T) {
-		got, _, err := run(t, base, addWord("BOMB", ""))
+		got, _, err := runChange(t, base, addWord("BOMB", ""))
 		wantUserError(t, err, "**Bomb** is already a trigger word.")
 		if len(got.Words) != 1 {
 			t.Errorf("Words = %v", got.Words)
 		}
 	})
 	t.Run("empty", func(t *testing.T) {
-		_, _, err := run(t, base, addWord("   ", ""))
+		_, _, err := runChange(t, base, addWord("   ", ""))
 		wantUserError(t, err, "can't be empty")
 	})
 	t.Run("unknown mode", func(t *testing.T) {
-		_, _, err := run(t, base, addWord("x", "regex"))
+		_, _, err := runChange(t, base, addWord("x", "regex"))
 		wantUserError(t, err, "Unknown match mode")
 	})
 }
@@ -232,7 +232,7 @@ func TestRemoveWord(t *testing.T) {
 	base := store.DefaultSettings()
 	base.Words = []store.Word{{Text: "bomb"}, {Text: "Dirty Bomb"}, {Text: "js", Mode: store.MatchSubstring}}
 
-	got, msg, err := run(t, base, removeWord(" dirty   BOMB "))
+	got, msg, err := runChange(t, base, removeWord(" dirty   BOMB "))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +244,7 @@ func TestRemoveWord(t *testing.T) {
 		t.Errorf("msg = %q", msg)
 	}
 
-	_, _, err = run(t, base, removeWord("nope"))
+	_, _, err = runChange(t, base, removeWord("nope"))
 	wantUserError(t, err, "**nope** isn't a trigger word.")
 }
 
@@ -252,7 +252,7 @@ func TestAddAndRemoveStyle(t *testing.T) {
 	base := store.DefaultSettings()
 	base.Styles = []string{"[REDACTED]", "[GONE]"}
 
-	got, msg, err := run(t, base, addStyle(" [NOPE] "))
+	got, msg, err := runChange(t, base, addStyle(" [NOPE] "))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,10 +260,10 @@ func TestAddAndRemoveStyle(t *testing.T) {
 		t.Errorf("Styles = %v, msg = %q", got.Styles, msg)
 	}
 
-	_, _, err = run(t, base, addStyle("[GONE]"))
+	_, _, err = runChange(t, base, addStyle("[GONE]"))
 	wantUserError(t, err, "`[GONE]` is already a style.")
 
-	got, msg, err = run(t, base, removeStyle("[GONE]"))
+	got, msg, err = runChange(t, base, removeStyle("[GONE]"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,20 +271,20 @@ func TestAddAndRemoveStyle(t *testing.T) {
 		t.Errorf("Styles = %v, msg = %q", got.Styles, msg)
 	}
 
-	_, _, err = run(t, base, removeStyle("[gone]"))
+	_, _, err = runChange(t, base, removeStyle("[gone]"))
 	wantUserError(t, err, "isn't a style")
 
 	last := store.DefaultSettings()
 	last.Styles = []string{"[REDACTED]"}
-	_, _, err = run(t, last, removeStyle("[REDACTED]"))
+	_, _, err = runChange(t, last, removeStyle("[REDACTED]"))
 	wantUserError(t, err, "last style")
 }
 
 func TestSetChange(t *testing.T) {
 	t.Run("several options", func(t *testing.T) {
 		in := store.DefaultSettings()
-		got, msg, err := run(t, in, setChange(setOptions{
-			BaseChance: ptr(30), MaxChance: ptr(100), BypassPrefix: ptr(" !! "), Enabled: ptr(false),
+		got, msg, err := runChange(t, in, setChange(setOptions{
+			BaseChance: ptrTo(30), MaxChance: ptrTo(100), BypassPrefix: ptrTo(" !! "), Enabled: ptrTo(false),
 		}))
 		if err != nil {
 			t.Fatal(err)
@@ -300,19 +300,19 @@ func TestSetChange(t *testing.T) {
 		}
 	})
 	t.Run("bypass off", func(t *testing.T) {
-		got, msg, err := run(t, store.DefaultSettings(), setChange(setOptions{BypassPrefix: ptr("OFF")}))
+		got, msg, err := runChange(t, store.DefaultSettings(), setChange(setOptions{BypassPrefix: ptrTo("OFF")}))
 		if err != nil || got.BypassPrefix != "" || msg != "Saved.\nBypass prefix: `>>` → off" {
 			t.Errorf("got %q, %q, %v", got.BypassPrefix, msg, err)
 		}
 	})
 	t.Run("escalation", func(t *testing.T) {
-		got, _, err := run(t, store.DefaultSettings(), setChange(setOptions{Escalation: ptr(0)}))
+		got, _, err := runChange(t, store.DefaultSettings(), setChange(setOptions{Escalation: ptrTo(0)}))
 		if err != nil || got.Escalation != 0 {
 			t.Errorf("Escalation = %d, %v", got.Escalation, err)
 		}
 	})
 	t.Run("nothing given", func(t *testing.T) {
-		_, _, err := run(t, store.DefaultSettings(), setChange(setOptions{}))
+		_, _, err := runChange(t, store.DefaultSettings(), setChange(setOptions{}))
 		wantUserError(t, err, "Nothing to change")
 	})
 }
@@ -320,7 +320,7 @@ func TestSetChange(t *testing.T) {
 func TestListChannel(t *testing.T) {
 	const a, b = snowflake.ID(111), snowflake.ID(222)
 
-	got, msg, err := run(t, store.DefaultSettings(), listChannel(store.ChannelsAllow, a))
+	got, msg, err := runChange(t, store.DefaultSettings(), listChannel(store.ChannelsAllow, a))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func TestListChannel(t *testing.T) {
 		t.Errorf("msg = %q", msg)
 	}
 
-	got, msg, err = run(t, got, listChannel(store.ChannelsAllow, b))
+	got, msg, err = runChange(t, got, listChannel(store.ChannelsAllow, b))
 	if err != nil || !slices.Equal(got.Channels, []snowflake.ID{a, b}) {
 		t.Fatalf("channels %v, %v", got.Channels, err)
 	}
@@ -339,18 +339,18 @@ func TestListChannel(t *testing.T) {
 		t.Errorf("msg = %q", msg)
 	}
 
-	_, _, err = run(t, got, listChannel(store.ChannelsAllow, a))
+	_, _, err = runChange(t, got, listChannel(store.ChannelsAllow, a))
 	wantUserError(t, err, "<#111> is already on the list.")
 
-	_, _, err = run(t, got, listChannel(store.ChannelsDeny, 333))
+	_, _, err = runChange(t, got, listChannel(store.ChannelsDeny, 333))
 	wantUserError(t, err, "an allow list right now")
 
-	got, msg, err = run(t, store.DefaultSettings(), listChannel(store.ChannelsDeny, a))
+	got, msg, err = runChange(t, store.DefaultSettings(), listChannel(store.ChannelsDeny, a))
 	if err != nil || got.ChannelMode != store.ChannelsDeny || msg != "Added <#111>. The agency now ignores 1 listed channel." {
 		t.Errorf("deny: %q %v %q %v", got.ChannelMode, got.Channels, msg, err)
 	}
 
-	_, _, err = run(t, store.DefaultSettings(), listChannel(store.ChannelsDeny, 0))
+	_, _, err = runChange(t, store.DefaultSettings(), listChannel(store.ChannelsDeny, 0))
 	wantUserError(t, err, "Pick a channel")
 }
 
@@ -358,7 +358,7 @@ func TestClearChannels(t *testing.T) {
 	base := store.DefaultSettings()
 	base.ChannelMode, base.Channels = store.ChannelsDeny, []snowflake.ID{1, 2}
 
-	got, msg, err := run(t, base, clearChannels(0))
+	got, msg, err := runChange(t, base, clearChannels(0))
 	if err != nil || got.ChannelMode != store.ChannelsAll || got.Channels != nil {
 		t.Errorf("clear all: %q %v %v", got.ChannelMode, got.Channels, err)
 	}
@@ -366,7 +366,7 @@ func TestClearChannels(t *testing.T) {
 		t.Errorf("msg = %q", msg)
 	}
 
-	got, msg, err = run(t, base, clearChannels(1))
+	got, msg, err = runChange(t, base, clearChannels(1))
 	if err != nil || got.ChannelMode != store.ChannelsDeny || !slices.Equal(got.Channels, []snowflake.ID{2}) {
 		t.Errorf("clear one: %q %v %v", got.ChannelMode, got.Channels, err)
 	}
@@ -374,7 +374,7 @@ func TestClearChannels(t *testing.T) {
 		t.Errorf("msg = %q", msg)
 	}
 
-	got, msg, _ = run(t, got, clearChannels(2))
+	got, msg, _ = runChange(t, got, clearChannels(2))
 	if got.ChannelMode != store.ChannelsAll || len(got.Channels) != 0 {
 		t.Errorf("clear last: %q %v", got.ChannelMode, got.Channels)
 	}
@@ -382,7 +382,7 @@ func TestClearChannels(t *testing.T) {
 		t.Errorf("msg = %q", msg)
 	}
 
-	_, _, err = run(t, base, clearChannels(9))
+	_, _, err = runChange(t, base, clearChannels(9))
 	wantUserError(t, err, "<#9> isn't on the list.")
 }
 
@@ -478,7 +478,7 @@ func TestApplyChange(t *testing.T) {
 		}
 	})
 	t.Run("rejects what validation rejects, saves nothing", func(t *testing.T) {
-		_, err := applyChange(ctx, st, guild, setChange(setOptions{BaseChance: ptr(95), BypassPrefix: ptr("way too long!")}))
+		_, err := applyChange(ctx, st, guild, setChange(setOptions{BaseChance: ptrTo(95), BypassPrefix: ptrTo("way too long!")}))
 		var ue userError
 		if !errors.As(err, &ue) {
 			t.Fatalf("err = %v, want userError", err)

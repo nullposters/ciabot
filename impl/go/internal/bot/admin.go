@@ -302,7 +302,7 @@ func addWord(text, match string) settingsChange {
 		if mode == store.MatchSubstring {
 			how = "substring"
 		}
-		return fmt.Sprintf("Added trigger word **%s** (%s). %s", escapeMarkdown(text), how, count(len(s.Words), "trigger word")), nil
+		return fmt.Sprintf("Added trigger word **%s** (%s). %s", escapeMarkdown(text), how, pluralCount(len(s.Words), "trigger word")), nil
 	}
 }
 
@@ -314,7 +314,7 @@ func removeWord(text string) settingsChange {
 		}
 		removed := s.Words[i].Text
 		s.Words = slices.Delete(s.Words, i, i+1)
-		return fmt.Sprintf("Removed trigger word **%s**. %s", escapeMarkdown(removed), count(len(s.Words), "trigger word")), nil
+		return fmt.Sprintf("Removed trigger word **%s**. %s", escapeMarkdown(removed), pluralCount(len(s.Words), "trigger word")), nil
 	}
 }
 
@@ -328,10 +328,10 @@ func addStyle(text string) settingsChange {
 	return func(s *store.Settings) (string, error) {
 		text = strings.TrimSpace(text)
 		if slices.Contains(s.Styles, text) {
-			return "", userErrorf("%s is already a style.", codeSpan(text))
+			return "", userErrorf("%s is already a style.", styleSpan(text))
 		}
 		s.Styles = append(s.Styles, text)
-		return fmt.Sprintf("Added style %s. %s", codeSpan(text), count(len(s.Styles), "style")), nil
+		return fmt.Sprintf("Added style %s. %s", styleSpan(text), pluralCount(len(s.Styles), "style")), nil
 	}
 }
 
@@ -340,13 +340,13 @@ func removeStyle(text string) settingsChange {
 		text = strings.TrimSpace(text)
 		i := slices.Index(s.Styles, text)
 		if i < 0 {
-			return "", userErrorf("%s isn't a style. `/cia-admin styles list` shows them.", codeSpan(text))
+			return "", userErrorf("%s isn't a style. `/cia-admin styles list` shows them.", styleSpan(text))
 		}
 		if len(s.Styles) == 1 {
 			return "", userErrorf("That's the last style, and at least one is needed. Add another first.")
 		}
 		s.Styles = slices.Delete(s.Styles, i, i+1)
-		return fmt.Sprintf("Removed style %s. %s", codeSpan(text), count(len(s.Styles), "style")), nil
+		return fmt.Sprintf("Removed style %s. %s", styleSpan(text), pluralCount(len(s.Styles), "style")), nil
 	}
 }
 
@@ -400,7 +400,7 @@ func setChange(o setOptions) settingsChange {
 			s.BypassPrefix = p
 		}
 		if o.Enabled != nil {
-			lines = append(lines, fmt.Sprintf("Redaction: %s → %s", onOff(s.Enabled), onOff(*o.Enabled)))
+			lines = append(lines, fmt.Sprintf("Redaction: %s → %s", onOffText(s.Enabled), onOffText(*o.Enabled)))
 			s.Enabled = *o.Enabled
 		}
 		if len(lines) == 0 {
@@ -414,10 +414,10 @@ func bypassText(p string) string {
 	if p == "" {
 		return "off"
 	}
-	return codeSpan(p)
+	return styleSpan(p)
 }
 
-func onOff(b bool) string {
+func onOffText(b bool) string {
 	if b {
 		return "on"
 	}
@@ -441,9 +441,9 @@ func listChannel(mode store.ChannelMode, id snowflake.ID) settingsChange {
 		s.ChannelMode = mode
 		s.Channels = append(s.Channels, id)
 		if mode == store.ChannelsAllow {
-			return fmt.Sprintf("Added <#%s>. The agency now works only in %s.", id, count(len(s.Channels), "listed channel")), nil
+			return fmt.Sprintf("Added <#%s>. The agency now works only in %s.", id, pluralCount(len(s.Channels), "listed channel")), nil
 		}
-		return fmt.Sprintf("Added <#%s>. The agency now ignores %s.", id, count(len(s.Channels), "listed channel")), nil
+		return fmt.Sprintf("Added <#%s>. The agency now ignores %s.", id, pluralCount(len(s.Channels), "listed channel")), nil
 	}
 }
 
@@ -464,7 +464,7 @@ func clearChannels(id snowflake.ID) settingsChange {
 			s.ChannelMode, s.Channels = store.ChannelsAll, nil
 			return fmt.Sprintf("Removed <#%s>. The list is empty, so the agency works in every channel.", id), nil
 		}
-		return fmt.Sprintf("Removed <#%s>. %s left on the %s list.", id, count(len(s.Channels), "channel"), s.ChannelMode), nil
+		return fmt.Sprintf("Removed <#%s>. %s left on the %s list.", id, pluralCount(len(s.Channels), "channel"), s.ChannelMode), nil
 	}
 }
 
@@ -485,15 +485,15 @@ func wordsList(s store.Settings) discord.MessageCreate {
 			plain[i] += " (substring)"
 		}
 	}
-	return listMessage(count(len(s.Words), "trigger word"), items, plain, "No trigger words yet. Add one with `/cia-admin words add`.", "trigger-words.txt")
+	return listMessage(pluralCount(len(s.Words), "trigger word"), items, plain, "No trigger words yet. Add one with `/cia-admin words add`.", "trigger-words.txt")
 }
 
 func stylesList(s store.Settings) discord.MessageCreate {
 	items := make([]string, len(s.Styles))
 	for i, st := range s.Styles {
-		items[i] = codeSpan(st)
+		items[i] = styleSpan(st)
 	}
-	return listMessage(count(len(s.Styles), "style"), items, s.Styles, "No styles.", "styles.txt")
+	return listMessage(pluralCount(len(s.Styles), "style"), items, s.Styles, "No styles.", "styles.txt")
 }
 
 func channelsList(s store.Settings) discord.MessageCreate {
@@ -528,8 +528,8 @@ func listMessage(title string, items, plain []string, empty, filename string) di
 	return m
 }
 
-// count is "1 thing" or "n things".
-func count(n int, thing string) string {
+// pluralCount is "1 thing" or "n things".
+func pluralCount(n int, thing string) string {
 	if n == 1 {
 		return "1 " + thing
 	}
@@ -551,9 +551,9 @@ func escapeMarkdown(s string) string {
 	return b.String()
 }
 
-// codeSpan shows a style the way a replay does, in backticks. Styles can't
+// styleSpan shows a style the way a replay does, in backticks. Styles can't
 // contain backticks (store validation), so the span can't break.
-func codeSpan(s string) string {
+func styleSpan(s string) string {
 	if s == "" || strings.Contains(s, "`") {
 		return escapeMarkdown(s)
 	}
