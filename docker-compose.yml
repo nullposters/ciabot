@@ -1,5 +1,5 @@
-# On the server: `docker compose pull && docker compose up -d` runs the image CI published.
-# On your own machine: `docker compose up --build` builds it from this folder instead.
+# On a server: deploy/setup-server.sh, or `docker compose pull && docker compose up -d`.
+# On your own machine: `docker compose up --build` builds the image from this folder instead.
 services:
   ciabot:
     image: ghcr.io/nullposters/ciabot:${CIABOT_IMAGE_TAG:-latest}
@@ -8,12 +8,28 @@ services:
     env_file: .env
     volumes:
       - ciabot-data:/data
+    # Hardening: the bot only needs to write its database in /data.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 64
     logging:
       # Rotate logs so they never fill the disk (or a Raspberry Pi's SD card).
       driver: local
       options:
         max-size: "10m"
         max-file: "3"
+
+networks:
+  default:
+    driver_opts:
+      # deploy/egress-rules.sh limits where containers on bridges named br-ciabot* can connect.
+      com.docker.network.bridge.name: ${CIABOT_BRIDGE:-br-ciabot}
 
 volumes:
   ciabot-data:

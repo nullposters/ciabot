@@ -1,6 +1,7 @@
 #!/bin/sh
-# Sets up a Linux server (an Oracle Cloud VM, a Raspberry Pi, any VPS) to run CIABot, and
-# installs a cron job that keeps it updated. Safe to run again. Run it as your normal
+# Sets up a Linux server (an Oracle Cloud VM, a Raspberry Pi, any VPS) to run CIABot:
+# Docker, the bot's container, network limits for it, and a cron job that keeps it updated.
+# Safe to run again. Run it as your normal
 # user (it uses sudo where needed) from the cloned repository:
 #
 #   git clone https://github.com/nullposters/ciabot.git ~/ciabot
@@ -59,7 +60,51 @@ else
     $DOCKER compose up --detach --build --remove-orphans
 fi
 
-# 5. Updates: check for a new image every 10 minutes.
+# 5. Limit where the bot's container can connect (see deploy/egress-rules.sh).
+#    Set CIABOT_SKIP_EGRESS=1 to leave this out.
+if [ "${CIABOT_SKIP_EGRESS:-0}" != 1 ]; then
+    say "Limiting the bot's network access to the public internet"
+    sudo install -m 0755 deploy/egress-rules.sh /usr/local/sbin/ciabot-egress
+    sudo tee /etc/systemd/system/ciabot-egress.service > /dev/null << 'UNIT'
+[Unit]
+Description=Limit where CIABot's containers can connect
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ciabot-egress apply
+ExecStop=/usr/local/sbin/ciabot-egress remove
+
+[Install]
+WantedBy=multi-user.target docker.service
+UNIT
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now ciabot-egress.service > /dev/null
+    sudo systemctl restart ciabot-egress.service
+
+    # From inside the bot's container: Discord must work, the metadata service must not.
+    check='
+import urllib.request
+urllib.request.urlopen("https://discord.com/api/v10/gateway", timeout=15)
+try:
+    urllib.request.urlopen("http://169.254.169.254/", timeout=5)
+    raise SystemExit("metadata reachable")
+except OSError:
+    pass
+'
+    if $DOCKER compose run --rm --no-deps --entrypoint python ciabot -c "$check"; then
+        say "Network check passed: Discord reachable, private networks and the metadata service blocked."
+    else
+        sudo systemctl disable --now ciabot-egress.service > /dev/null 2>&1 || true
+        say "WARNING: the network check failed, so the egress rules are turned OFF again."
+        say "The bot still runs. Look at 'sudo /usr/local/sbin/ciabot-egress status' and the output above."
+    fi
+fi
+
+# 6. Updates: check for a new image every 10 minutes.
 cron_line="*/10 * * * * $REPO_DIR/deploy/update.sh >> $HOME/ciabot-update.log 2>&1"
 (crontab -l 2> /dev/null | grep -vF "$REPO_DIR/deploy/update.sh" || true; echo "$cron_line") | crontab -
 

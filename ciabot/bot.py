@@ -1,17 +1,20 @@
-"""The Discord client and what it does with each message."""
+"""The Discord client: what it does with each message."""
 
 from __future__ import annotations
 
 import logging
 import random
+import re
+import time
 
 import discord
 from discord import app_commands
 
 from .commands import register_commands
 from .config import Config
+from .matching import has_link, matches_any
 from .redaction import redact, split_message
-from .settings import SettingsStore
+from .store import CachedWebhook, GuildSettings, Store
 
 logger = logging.getLogger(__name__)
 
@@ -19,11 +22,28 @@ logger = logging.getLogger(__name__)
 LIB_REACTION_USER_ID = 284876500480557056
 LIB_REACTION_CHANCE = 0.2
 
+WEBHOOK_NAME = "CIABot"
+CUSTOM_EMOJI = re.compile(r"<a?:\w+:\d+>")
 REGIONAL_INDICATOR_A = 0x1F1E6
+# How often to repeat a warning about a missing permission in the same channel.
+WARNING_INTERVAL = 3600
+
+
+def letter_emoji(word: str) -> list[str]:
+    return [chr(REGIONAL_INDICATOR_A + ord(c) - ord("a")) for c in word.lower()]
+
+
+def reaction_emoji(reaction: str) -> list[str | discord.PartialEmoji]:
+    """A tally's reaction as the emoji to add: a custom emoji, a word spelled in letters, or one emoji."""
+    if CUSTOM_EMOJI.fullmatch(reaction):
+        return [discord.PartialEmoji.from_str(reaction)]
+    if reaction.isascii() and reaction.isalpha():
+        return list(letter_emoji(reaction))
+    return [reaction]
 
 
 def channel_ids(channel: discord.abc.Messageable) -> set[int]:
-    """The channel's ID, plus its parent's for a thread, so listing a channel also covers its threads."""
+    """The channel's ID, plus its parent's for a thread, so a channel's settings also cover its threads."""
     ids = {channel.id}
     parent_id = getattr(channel, "parent_id", None)
     if parent_id:
@@ -31,15 +51,27 @@ def channel_ids(channel: discord.abc.Messageable) -> set[int]:
     return ids
 
 
+def webhook_username(name: str) -> str:
+    # Discord refuses webhook names containing "discord" or "clyde", and longer than 80 characters.
+    cleaned = re.sub(r"discord|clyde", "", name, flags=re.IGNORECASE).strip()
+    return (cleaned or "Citizen")[:80]
+
+
+# A text-only bot: don't warn that voice libraries are missing.
+discord.VoiceClient.warn_nacl = False
+discord.VoiceClient.warn_dave = False
+
+
 class CiaBot(discord.Client):
-    def __init__(self, config: Config, store: SettingsStore, rng: random.Random | None = None):
+    def __init__(self, config: Config, store: Store, rng: random.Random | None = None):
         intents = discord.Intents.default()
         intents.message_content = True
-        super().__init__(intents=intents)
+        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
         self.config = config
         self.store = store
         self.rng = rng or random.Random()
         self.tree = app_commands.CommandTree(self)
+        self._warned: dict[tuple[int, str], float] = {}
         register_commands(self.tree, store, config)
 
     async def setup_hook(self) -> None:
@@ -53,62 +85,166 @@ class CiaBot(discord.Client):
         logger.info("Synced %d slash commands", len(synced))
 
     async def on_ready(self) -> None:
-        logger.info("Logged in as %s (ID: %s)", self.user, self.user and self.user.id)
+        for guild in self.guilds:
+            self.store.ensure_guild(guild.id)
+        logger.info("Logged in as %s (ID: %s) in %d servers", self.user, self.user and self.user.id, len(self.guilds))
 
-    @property
-    def debug_channel_id(self) -> int | None:
-        return self.store.settings.debug_channel_id or self.config.debug_channel_id
+    async def on_guild_join(self, guild: discord.Guild) -> None:
+        self.store.ensure_guild(guild.id)
+        logger.info("Joined server %s (%s)", guild.name, guild.id)
 
-    def is_allowed_in_channel(self, message: discord.Message) -> bool:
-        settings = self.store.settings
-        ids = channel_ids(message.channel)
-        if not self.config.is_production and self.debug_channel_id not in ids:
+    def warn_once(self, channel_id: int, problem: str) -> None:
+        key = (channel_id, problem)
+        now = time.monotonic()
+        if now - self._warned.get(key, -WARNING_INTERVAL) >= WARNING_INTERVAL:
+            self._warned[key] = now
+            logger.warning("Channel %s: %s", channel_id, problem)
+
+    def is_active_in(self, channel: discord.abc.Messageable, settings: GuildSettings) -> bool:
+        ids = channel_ids(channel)
+        if not self.config.is_production and self.config.debug_channel_id not in ids:
             return False
-        if ids & settings.channel_blacklist:
+        if not settings.enabled or settings.is_paused():
             return False
-        return not settings.is_timed_out()
+        if ids & settings.denied_channels:
+            return False
+        return not settings.allowed_channels or bool(ids & settings.allowed_channels)
 
     async def on_message(self, message: discord.Message) -> None:
-        if message.author.bot or message.guild is None:
+        if message.author.bot or message.webhook_id or message.guild is None:
             return
-        if not self.is_allowed_in_channel(message):
+        settings = self.store.ensure_guild(message.guild.id)
+        if not self.is_active_in(message.channel, settings):
             return
-        await self.run_reactions(message)
-        # Last, because it may delete the message.
-        await self.run_redaction(message)
 
-    async def run_reactions(self, message: discord.Message) -> None:
-        content = message.content.lower()
-        if "http" in content:
-            return
-        if "js" in content:
-            await self.react_with_letters(message, "bad")
+        # Tallies: independent of redaction and of the bypass prefix. Counted once per message.
+        reactions: list[str | discord.PartialEmoji] = []
+        for tally in self.store.tallies(message.guild.id):
+            if tally.skip_links and has_link(message.content):
+                continue
+            if matches_any(message.content, tally.terms):
+                self.store.count(tally, message.author.id)
+                reactions += reaction_emoji(tally.reaction)
         if message.author.id == LIB_REACTION_USER_ID and self.rng.random() < LIB_REACTION_CHANCE:
-            await self.react_with_letters(message, "lib")
+            reactions += letter_emoji("lib")
 
-    async def react_with_letters(self, message: discord.Message, text: str) -> None:
-        try:
-            for letter in text.upper():
-                await message.add_reaction(chr(REGIONAL_INDICATOR_A + ord(letter) - ord("A")))
-        except discord.HTTPException:
-            logger.exception("Could not react to message %s", message.id)
+        replay = await self.run_redaction(message, settings)
+        # If the message was replaced, the reactions go on the replacement.
+        target = message.channel.get_partial_message(replay.id) if replay else message
+        await self.react(target, reactions)
 
-    async def run_redaction(self, message: discord.Message) -> None:
-        settings = self.store.settings
-        if not message.content or message.content.startswith(settings.bypass_prefix):
-            return
-        # Deleting a message with attachments or stickers would lose them.
-        if message.attachments or message.stickers:
-            return
-        if settings.channel_whitelist and not (channel_ids(message.channel) & settings.channel_whitelist):
-            return
+    async def react(self, message: discord.Message | discord.PartialMessage, emoji: list) -> None:
+        seen = set()
+        for e in emoji:
+            if str(e) in seen:
+                continue
+            seen.add(str(e))
+            try:
+                await message.add_reaction(e)
+            except discord.Forbidden:
+                self.warn_once(message.channel.id, "missing the Add Reactions or Use External Emojis permission")
+                return
+            except discord.HTTPException:
+                logger.exception("Could not react with %s to message %s", e, message.id)
 
-        redacted = redact(message.content, settings, self.rng)
+    async def run_redaction(self, message: discord.Message, settings: GuildSettings) -> discord.Message | None:
+        """Redacts the message if it's picked. Returns the first message of the replacement, if any."""
+        content = message.content
+        if not content or content.startswith(settings.bypass_prefix):
+            return None
+        # Deleting would lose the attachment, sticker or poll.
+        if message.attachments or message.stickers or getattr(message, "poll", None):
+            return None
+
+        redacted = redact(content, settings.triggers, settings.chances, settings.styles, self.rng)
         if redacted is None:
-            return
+            return None
 
-        logger.info("Redacting message %s from %s", message.id, message.author.id)
-        chunks = split_message(f"{message.author.mention}:\n{redacted}")
+        me = message.guild.me
+        if not message.channel.permissions_for(me).manage_messages:
+            # Without it the original can't be deleted, so leave the message alone.
+            self.warn_once(message.channel.id, "missing the Manage Messages permission; not redacting here")
+            return None
+
+        logger.info("Redacting message %s from %s in %s", message.id, message.author.id, message.guild.id)
+        # Post the replacement first, and delete the original only once that worked,
+        # so a failed post never loses the message.
+        try:
+            first = await self.replay(message, redacted)
+        except discord.HTTPException:
+            logger.exception("Could not post the replacement for message %s; leaving it alone", message.id)
+            return None
+
+        try:
+            await message.delete()
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            logger.exception("Posted the replacement but could not delete message %s", message.id)
+        return first
+
+    async def replay(self, message: discord.Message, text: str) -> discord.Message:
+        """Posts the censored text under the author's name and avatar through a channel webhook.
+        Falls back to a normal message naming the author when webhooks aren't available."""
+        channel = message.channel
+        thread = channel if isinstance(channel, discord.Thread) else None
+        # Webhooks belong to channels; a thread's messages go through its parent's webhook.
+        parent = thread.parent if thread else channel
+
+        webhook = await self.webhook_for(parent) if parent is not None else None
+        if webhook is None:
+            return await self.send_as_bot(message, text)
+
+        quote = ""
+        if message.reference and message.reference.message_id and message.type == discord.MessageType.reply:
+            replied = message.reference.resolved
+            who = f" {replied.author.display_name}" if isinstance(replied, discord.Message) else ""
+            quote = f"> ↪ Replying to{who}: {message.reference.jump_url}\n"
+
+        author = message.author
+        kwargs = dict(
+            username=webhook_username(author.display_name),
+            avatar_url=author.display_avatar.url,
+            allowed_mentions=discord.AllowedMentions.none(),
+            wait=True,
+        )
+        if thread:
+            kwargs["thread"] = thread
+
+        chunks = split_message(quote + text)
+        try:
+            first = await webhook.send(chunks[0], **kwargs)
+        except discord.NotFound:
+            # The webhook was deleted: make a new one and try once more.
+            self.store.forget_webhook(parent.id)
+            webhook = await self.webhook_for(parent)
+            if webhook is None:
+                return await self.send_as_bot(message, text)
+            first = await webhook.send(chunks[0], **kwargs)
+        for chunk in chunks[1:]:
+            await webhook.send(chunk, **kwargs)
+        return first
+
+    async def webhook_for(self, channel) -> discord.Webhook | None:
+        cached = self.store.webhook(channel.id)
+        if cached:
+            return discord.Webhook.partial(cached.id, cached.token, client=self)
+        if not hasattr(channel, "create_webhook"):
+            return None
+        if not channel.permissions_for(channel.guild.me).manage_webhooks:
+            self.warn_once(channel.id, "missing the Manage Webhooks permission; posting replacements as the bot")
+            return None
+        try:
+            # Reuse a webhook this bot made earlier, so they don't pile up if the database is reset.
+            existing = [w for w in await channel.webhooks() if w.user and w.user.id == self.user.id and w.token]
+            webhook = existing[0] if existing else await channel.create_webhook(name=WEBHOOK_NAME)
+        except discord.HTTPException:
+            logger.exception("Could not set up a webhook in channel %s", channel.id)
+            return None
+        self.store.save_webhook(channel.id, CachedWebhook(webhook.id, webhook.token))
+        return webhook
+
+    async def send_as_bot(self, message: discord.Message, text: str) -> discord.Message:
         reference = None
         if message.type == discord.MessageType.reply and message.reference:
             reference = discord.MessageReference(
@@ -116,24 +252,11 @@ class CiaBot(discord.Client):
                 channel_id=message.reference.channel_id,
                 fail_if_not_exists=False,
             )
-
-        # Post the redacted copy first, and delete the original only once that worked,
-        # so a failed send never loses the message.
-        try:
-            for i, chunk in enumerate(chunks):
-                await message.channel.send(
-                    chunk,
-                    # The copy must not ping anyone again, @everyone included.
-                    allowed_mentions=discord.AllowedMentions.none(),
-                    reference=reference if i == 0 else None,
-                )
-        except discord.HTTPException:
-            logger.exception("Could not post the redacted copy of message %s; leaving it alone", message.id)
-            return
-
-        try:
-            await message.delete()
-        except discord.NotFound:
-            pass
-        except discord.HTTPException:
-            logger.exception("Posted the redacted copy but could not delete message %s", message.id)
+        chunks = split_message(f"{message.author.mention}:\n{text}")
+        first = None
+        for i, chunk in enumerate(chunks):
+            sent = await message.channel.send(
+                chunk, allowed_mentions=discord.AllowedMentions.none(), reference=reference if i == 0 else None
+            )
+            first = first or sent
+        return first

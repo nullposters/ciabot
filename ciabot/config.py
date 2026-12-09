@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -30,19 +30,20 @@ def _bool(name: str, default: bool) -> bool:
 
 @dataclass(frozen=True)
 class Config:
-    token: str
+    # Kept out of repr() so the token never ends up in logs.
+    token: str = field(repr=False)
     admin_id: int | None
     guild_id: int | None
     is_production: bool
     debug_channel_id: int | None
-    settings_path: Path
+    db_path: Path
     log_destination: str | None
     log_port: int
 
     @classmethod
     def from_env(cls) -> Config:
-        # CIABOT_SECRET is the token's original name, kept for old .env files.
-        token = os.getenv("CIABOT_TOKEN") or os.getenv("CIABOT_SECRET") or ""
+        # CIABOT_SECRET is the token's original name; DISCORD_TOKEN is the Go version's.
+        token = os.getenv("CIABOT_TOKEN") or os.getenv("DISCORD_TOKEN") or os.getenv("CIABOT_SECRET") or ""
         if not token.strip():
             raise ConfigError("CIABOT_TOKEN is not set")
 
@@ -57,10 +58,10 @@ class Config:
         return cls(
             token=token.strip(),
             admin_id=_optional_int("CIABOT_ADMIN_ID"),
-            guild_id=_optional_int("CIABOT_GUILD_ID"),
+            guild_id=_optional_int("CIABOT_GUILD_ID") or _optional_int("CIABOT_DEV_GUILD_ID"),
             is_production=is_production,
             debug_channel_id=debug_channel_id,
-            settings_path=Path(os.getenv("CIABOT_SETTINGS_PATH") or "data/settings.json"),
+            db_path=Path(os.getenv("CIABOT_DB") or "data/ciabot.db"),
             log_destination=os.getenv("LOG_DESTINATION") or None,
             log_port=_optional_int("LOG_PORT") or 514,
         )

@@ -1,70 +1,91 @@
-"""Pure redaction logic: deciding whether a message is redacted, and how. No Discord calls here."""
+"""Decides what gets redacted in a message, and how. Pure functions: no Discord calls here."""
 
 from __future__ import annotations
 
 import random
-import re
+from dataclasses import dataclass
 
-from .settings import Settings, normalize_word
+from .matching import Term, find, word_spans
 
-REDACTIONS = (
-    "`[REDACTED]`",
-    "`[EXPUNGED]`",
-    "`[CLASSIFIED]`",
-    "`[REDACTED BY CIA]`",
-    "`[REDACTED BY FBI]`",
-    "`[REDACTED BY NSA]`",
-    "`[REDACTED BY DHS]`",
-    "`[REDACTED BY MI6]`",
-    "`[REDACTED BY KGB]`",
-    "`********`",
-    "`████████`",
+DEFAULT_STYLES = (
+    "[REDACTED]",
+    "[REDACTED BY CIA]",
+    "[REDACTED BY FBI]",
+    "[REDACTED BY NSA]",
+    "[REDACTED BY MI6]",
+    "[REDACTED BY KGB]",
+    "[EXPUNGED]",
+    "[CLASSIFIED]",
+    "[DATA EXPUNGED]",
+    "[MESSAGE SCRUBBED BY THE CCP]",
+    "[BLOCKED BY CIA]",
+    "[REMOVED FOR NATIONAL SECURITY]",
+    "[THIS WORD DOES NOT EXIST]",
+    "████████",
+    "********",
 )
 
 # Discord rejects messages longer than this.
 MAX_MESSAGE_LENGTH = 2000
+ZERO_WIDTH_SPACE = "​"
 
 
-def tokenize(content: str) -> list[str]:
-    """Splits text into words and the whitespace between them, so joining the tokens gives back the exact text."""
-    return [t for t in re.split(r"(\s+)", content) if t]
+@dataclass(frozen=True)
+class Chances:
+    """All chances are fractions from 0 to 1."""
+
+    # Trigger word n (0-based) in a message is redacted with min(base + n * escalation, max).
+    base: float = 0.20
+    escalation: float = 0.15
+    max: float = 0.90
+    # A message without trigger words is picked with `random`; each of its words is then
+    # redacted with `random_word`, and at least one always is. 0 turns this off.
+    random: float = 0.005
+    random_word: float = 0.08
+
+    def for_trigger(self, n: int) -> float:
+        return max(0.0, min(self.base + n * self.escalation, self.max, 1.0))
 
 
-def word_indices(tokens: list[str]) -> list[int]:
-    return [i for i, t in enumerate(tokens) if not t.isspace()]
+def redact(
+    text: str,
+    triggers: list[Term],
+    chances: Chances,
+    styles: list[str] | tuple[str, ...],
+    rng: random.Random | None = None,
+) -> str | None:
+    """Returns the censored text, or None when the message is left alone.
 
-
-def trigger_word_indices(tokens: list[str], trigger_words: set[str]) -> list[int]:
-    if not trigger_words:
-        return []
-    return [i for i in word_indices(tokens) if normalize_word(tokens[i]) in trigger_words]
-
-
-def redact(content: str, settings: Settings, rng: random.Random | None = None) -> str | None:
-    """Returns the redacted text, or None when the message is left alone.
-
-    A message with trigger words is always redacted: each trigger word is redacted with
-    trigger_word_chance. Any other message is picked with selection_chance, and then each of
-    its words is redacted with redaction_chance. At least one word is always redacted.
+    With trigger words, each one is rolled for in order, with rising chances, and zero
+    redactions is a normal outcome. Without, the message may be picked at random.
+    Code, links, mentions, timestamps and custom emoji are never redacted.
     """
     rng = rng or random.Random()
-    tokens = tokenize(content)
-    words = word_indices(tokens)
-    if not words:
-        return None
+    styles = [s for s in styles if s.strip()] or list(DEFAULT_STYLES)
 
-    triggers = trigger_word_indices(tokens, settings.trigger_words)
-    if triggers:
-        candidates, chance = triggers, settings.trigger_word_chance
-    elif rng.random() < settings.selection_chance:
-        candidates, chance = words, settings.redaction_chance
+    matches = find(text, triggers)
+    if matches:
+        spans = [(s, e) for n, (s, e, _) in enumerate(matches) if rng.random() < chances.for_trigger(n)]
+    elif chances.random > 0 and rng.random() < chances.random:
+        words = word_spans(text)
+        if not words:
+            return None
+        spans = [w for w in words if rng.random() < chances.random_word] or [rng.choice(words)]
     else:
         return None
+    if not spans:
+        return None
 
-    chosen = [i for i in candidates if rng.random() < chance] or [rng.choice(candidates)]
-    for i in chosen:
-        tokens[i] = rng.choice(REDACTIONS)
-    return "".join(tokens)
+    out = text
+    for start, end in reversed(spans):
+        replacement = f"`{rng.choice(styles).replace('`', '')}`"
+        # Keep the replacement from merging with a backtick right next to it.
+        if start > 0 and out[start - 1] == "`":
+            replacement = ZERO_WIDTH_SPACE + replacement
+        if end < len(out) and out[end] == "`":
+            replacement += ZERO_WIDTH_SPACE
+        out = out[:start] + replacement + out[end:]
+    return out
 
 
 def split_message(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:

@@ -1,0 +1,350 @@
+"""SQLite storage: per-server settings, tallies and their counts, and the webhook cache."""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import sqlite3
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+from .matching import Term
+from .redaction import DEFAULT_STYLES, Chances
+
+logger = logging.getLogger(__name__)
+
+# Pausing "forever" pauses until the year 3000.
+FOREVER = 32503680000.0
+MAX_TALLIES = 25
+MAX_TERMS = 500
+MAX_STYLES = 100
+MAX_TERM_LENGTH = 100
+MAX_STYLE_LENGTH = 100
+TALLY_NAME_LENGTH = 32
+
+MIGRATIONS = [
+    """
+    CREATE TABLE guild_settings (
+        guild_id   INTEGER PRIMARY KEY,
+        settings   TEXT NOT NULL,
+        updated_at REAL NOT NULL
+    );
+    CREATE TABLE tallies (
+        guild_id   INTEGER NOT NULL,
+        name       TEXT NOT NULL,
+        words      TEXT NOT NULL,
+        reaction   TEXT NOT NULL,
+        header     TEXT NOT NULL DEFAULT '',
+        cooldown_s INTEGER NOT NULL DEFAULT 0,
+        skip_links INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (guild_id, name)
+    );
+    CREATE TABLE tally_counts (
+        guild_id INTEGER NOT NULL,
+        tally    TEXT NOT NULL,
+        user_id  INTEGER NOT NULL,
+        count    INTEGER NOT NULL,
+        last_at  REAL NOT NULL,
+        PRIMARY KEY (guild_id, tally, user_id),
+        FOREIGN KEY (guild_id, tally) REFERENCES tallies (guild_id, name) ON DELETE CASCADE ON UPDATE CASCADE
+    );
+    CREATE TABLE webhooks (
+        channel_id INTEGER PRIMARY KEY,
+        webhook_id INTEGER NOT NULL,
+        token      TEXT NOT NULL
+    );
+    """,
+]
+
+
+class ValidationError(ValueError):
+    """Settings that can't be saved. The message lists every problem, for showing to a moderator."""
+
+
+@dataclass
+class GuildSettings:
+    guild_id: int
+    enabled: bool = True
+    base_chance: float = Chances.base
+    escalation: float = Chances.escalation
+    max_chance: float = Chances.max
+    random_chance: float = Chances.random
+    random_word_chance: float = Chances.random_word
+    triggers: list[Term] = field(default_factory=list)
+    styles: list[str] = field(default_factory=lambda: list(DEFAULT_STYLES))
+    bypass_prefix: str = ">>"
+    # When not empty, the bot only acts in these channels (and their threads).
+    allowed_channels: set[int] = field(default_factory=set)
+    denied_channels: set[int] = field(default_factory=set)
+    # Unix time until which the bot is paused in this server; FOREVER until resumed.
+    paused_until: float = 0
+
+    @property
+    def chances(self) -> Chances:
+        return Chances(self.base_chance, self.escalation, self.max_chance, self.random_chance, self.random_word_chance)
+
+    def is_paused(self, now: float | None = None) -> bool:
+        return self.paused_until > (time.time() if now is None else now)
+
+    def validate(self) -> None:
+        problems = []
+        for name in ("base_chance", "escalation", "max_chance", "random_chance", "random_word_chance"):
+            if not 0 <= getattr(self, name) <= 1:
+                problems.append(f"{name.replace('_', ' ')} must be between 0% and 100%")
+        if self.max_chance < self.base_chance:
+            problems.append("the max chance can't be lower than the base chance")
+        if not 1 <= len(self.bypass_prefix) <= 10:
+            problems.append("the bypass prefix must be 1 to 10 characters")
+        if not self.styles:
+            problems.append("there must be at least one style")
+        if len(self.styles) > MAX_STYLES:
+            problems.append(f"there can be at most {MAX_STYLES} styles")
+        if any(len(s) > MAX_STYLE_LENGTH for s in self.styles):
+            problems.append(f"styles can be at most {MAX_STYLE_LENGTH} characters")
+        if len(self.triggers) > MAX_TERMS:
+            problems.append(f"there can be at most {MAX_TERMS} trigger words")
+        if any(len(t.text) > MAX_TERM_LENGTH for t in self.triggers):
+            problems.append(f"trigger words can be at most {MAX_TERM_LENGTH} characters")
+        if problems:
+            raise ValidationError("; ".join(problems))
+
+    def to_json(self) -> dict[str, Any]:
+        data = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "guild_id"}
+        data["triggers"] = [t.to_json() for t in self.triggers]
+        data["allowed_channels"] = sorted(self.allowed_channels)
+        data["denied_channels"] = sorted(self.denied_channels)
+        return data
+
+    @classmethod
+    def from_json(cls, guild_id: int, raw: dict[str, Any]) -> GuildSettings:
+        """Decodes over the defaults, so fields added later start at their default."""
+        settings = cls(guild_id)
+        for f in fields(cls):
+            if f.name == "guild_id" or f.name not in raw:
+                continue
+            value = raw[f.name]
+            try:
+                if f.name == "triggers":
+                    value = [Term.from_json(t) for t in value]
+                elif f.name.endswith("_channels"):
+                    value = {int(v) for v in value}
+                elif f.name == "styles":
+                    value = [str(s) for s in value]
+                elif f.name == "enabled":
+                    value = bool(value)
+                elif f.name == "bypass_prefix":
+                    value = str(value)
+                else:
+                    value = float(value)
+            except (TypeError, ValueError, KeyError):
+                logger.warning("Ignoring invalid stored value for %s in server %s", f.name, guild_id)
+                continue
+            setattr(settings, f.name, value)
+        return settings
+
+
+@dataclass
+class Tally:
+    guild_id: int
+    name: str
+    terms: list[Term]
+    # One unicode emoji, a custom emoji (<:name:id>), or a short word spelled in letter emoji.
+    reaction: str
+    header: str = ""
+    cooldown_s: int = 0
+    # Ignore messages that contain a link (so links to .js files don't count as "js").
+    skip_links: bool = False
+
+
+@dataclass(frozen=True)
+class CachedWebhook:
+    id: int
+    token: str = field(repr=False)
+
+
+def default_tallies(guild_id: int) -> list[Tally]:
+    """The Programmer ɴᴜʟʟposting "js bad" running joke: any mention of JS gets 🇧🇦🇩."""
+    return [Tally(guild_id, "js", [Term("js", "substring")], "bad", skip_links=True)]
+
+
+class Store:
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+        if str(path) != ":memory:":
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(str(path), isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode = WAL")
+        self.db.execute("PRAGMA busy_timeout = 5000")
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self._migrate()
+        self._guilds: dict[int, GuildSettings] = {}
+        self._tallies: dict[int, list[Tally]] = {}
+
+    def close(self) -> None:
+        self.db.close()
+
+    def _migrate(self) -> None:
+        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        if version > len(MIGRATIONS):
+            raise RuntimeError(
+                f"{self.path} was written by a newer version of the bot (schema {version}); refusing to touch it"
+            )
+        for number, sql in enumerate(MIGRATIONS[version:], start=version + 1):
+            # executescript commits first, so wrap each migration and its version bump ourselves.
+            self.db.executescript(f"BEGIN;\n{sql}\nPRAGMA user_version = {number};\nCOMMIT;")
+            logger.info("Database migrated to schema %d", number)
+
+    # Server settings
+
+    def ensure_guild(self, guild_id: int) -> GuildSettings:
+        """Loads a server's settings. The first time a server is seen, stores the defaults and
+        the default tallies; deleting a default tally later doesn't bring it back."""
+        if guild_id in self._guilds:
+            return self._guilds[guild_id]
+        row = self.db.execute("SELECT settings FROM guild_settings WHERE guild_id = ?", (guild_id,)).fetchone()
+        if row:
+            settings = GuildSettings.from_json(guild_id, json.loads(row["settings"]))
+        else:
+            settings = GuildSettings(guild_id)
+            with self.db:
+                self.db.execute("BEGIN")
+                self._write_guild(settings)
+                for tally in default_tallies(guild_id):
+                    self._write_tally(tally)
+            logger.info("Set up server %s with the default settings", guild_id)
+        self._guilds[guild_id] = settings
+        return settings
+
+    guild = ensure_guild
+
+    def update_guild(self, guild_id: int, change: Callable[[GuildSettings], Any]) -> GuildSettings:
+        """Applies a change to a copy, validates it and saves it. On any error nothing changes."""
+        updated = copy.deepcopy(self.ensure_guild(guild_id))
+        change(updated)
+        updated.validate()
+        with self.db:
+            self.db.execute("BEGIN")
+            self._write_guild(updated)
+        self._guilds[guild_id] = updated
+        return updated
+
+    def _write_guild(self, settings: GuildSettings) -> None:
+        self.db.execute(
+            "INSERT INTO guild_settings (guild_id, settings, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT (guild_id) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at",
+            (settings.guild_id, json.dumps(settings.to_json()), time.time()),
+        )
+
+    # Tallies
+
+    def tallies(self, guild_id: int) -> list[Tally]:
+        if guild_id not in self._tallies:
+            rows = self.db.execute("SELECT * FROM tallies WHERE guild_id = ? ORDER BY name", (guild_id,)).fetchall()
+            self._tallies[guild_id] = [self._tally_from_row(r) for r in rows]
+        return self._tallies[guild_id]
+
+    def tally(self, guild_id: int, name: str) -> Tally | None:
+        return next((t for t in self.tallies(guild_id) if t.name == name), None)
+
+    def save_tally(self, tally: Tally, *, new: bool = False) -> None:
+        if new and self.tally(tally.guild_id, tally.name):
+            raise ValidationError(f"there is already a tally called {tally.name}")
+        if new and len(self.tallies(tally.guild_id)) >= MAX_TALLIES:
+            raise ValidationError(f"a server can have at most {MAX_TALLIES} tallies")
+        with self.db:
+            self.db.execute("BEGIN")
+            self._write_tally(tally)
+        self._tallies.pop(tally.guild_id, None)
+
+    def delete_tally(self, guild_id: int, name: str) -> bool:
+        with self.db:
+            self.db.execute("BEGIN")
+            deleted = self.db.execute("DELETE FROM tallies WHERE guild_id = ? AND name = ?", (guild_id, name)).rowcount
+        self._tallies.pop(guild_id, None)
+        return bool(deleted)
+
+    def reset_tally(self, guild_id: int, name: str) -> None:
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute("DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", (guild_id, name))
+
+    def count(self, tally: Tally, user_id: int, now: float | None = None) -> bool:
+        """Adds one to the user's count, unless they're within the tally's cooldown. Call once per message."""
+        now = time.time() if now is None else now
+        with self.db:
+            self.db.execute("BEGIN")
+            row = self.db.execute(
+                "SELECT last_at FROM tally_counts WHERE guild_id = ? AND tally = ? AND user_id = ?",
+                (tally.guild_id, tally.name, user_id),
+            ).fetchone()
+            if row and tally.cooldown_s and now - row["last_at"] < tally.cooldown_s:
+                return False
+            self.db.execute(
+                "INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?) "
+                "ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, last_at = excluded.last_at",
+                (tally.guild_id, tally.name, user_id, now),
+            )
+        return True
+
+    def leaderboard(self, guild_id: int, name: str, limit: int = 10) -> list[tuple[int, int]]:
+        """(user_id, count), highest first; ties go to whoever reached the count first."""
+        rows = self.db.execute(
+            "SELECT user_id, count FROM tally_counts WHERE guild_id = ? AND tally = ? "
+            "ORDER BY count DESC, last_at ASC, user_id ASC LIMIT ?",
+            (guild_id, name, limit),
+        ).fetchall()
+        return [(r["user_id"], r["count"]) for r in rows]
+
+    def _write_tally(self, t: Tally) -> None:
+        self.db.execute(
+            "INSERT INTO tallies (guild_id, name, words, reaction, header, cooldown_s, skip_links) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (guild_id, name) DO UPDATE SET "
+            "words = excluded.words, reaction = excluded.reaction, header = excluded.header, "
+            "cooldown_s = excluded.cooldown_s, skip_links = excluded.skip_links",
+            (
+                t.guild_id,
+                t.name,
+                json.dumps([term.to_json() for term in t.terms]),
+                t.reaction,
+                t.header,
+                t.cooldown_s,
+                int(t.skip_links),
+            ),
+        )
+
+    @staticmethod
+    def _tally_from_row(row: sqlite3.Row) -> Tally:
+        return Tally(
+            guild_id=row["guild_id"],
+            name=row["name"],
+            terms=[Term.from_json(t) for t in json.loads(row["words"])],
+            reaction=row["reaction"],
+            header=row["header"],
+            cooldown_s=row["cooldown_s"],
+            skip_links=bool(row["skip_links"]),
+        )
+
+    # Webhook cache
+
+    def webhook(self, channel_id: int) -> CachedWebhook | None:
+        row = self.db.execute("SELECT webhook_id, token FROM webhooks WHERE channel_id = ?", (channel_id,)).fetchone()
+        return CachedWebhook(row["webhook_id"], row["token"]) if row else None
+
+    def save_webhook(self, channel_id: int, webhook: CachedWebhook) -> None:
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute(
+                "INSERT INTO webhooks (channel_id, webhook_id, token) VALUES (?, ?, ?) ON CONFLICT (channel_id) "
+                "DO UPDATE SET webhook_id = excluded.webhook_id, token = excluded.token",
+                (channel_id, webhook.id, webhook.token),
+            )
+
+    def forget_webhook(self, channel_id: int) -> None:
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute("DELETE FROM webhooks WHERE channel_id = ?", (channel_id,))

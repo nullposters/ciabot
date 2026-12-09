@@ -3,44 +3,136 @@ import time
 import pytest
 from discord import app_commands
 
-from ciabot.commands import is_admin, parse_channel_ids, parse_words, register_commands
+from ciabot.bot import CiaBot
+from ciabot.commands import UserError, check_reaction, parse_channel_ids, parse_duration, parse_terms
+from ciabot.matching import Term
+from ciabot.store import FOREVER
 
-from .conftest import make_config, make_interaction, make_member, run
+from .conftest import GUILD_ID, make_config, make_interaction, run
 
 
 @pytest.fixture
-def tree_and_store(tmp_path, store):
-    tree = app_commands.CommandTree.__new__(app_commands.CommandTree)
-    commands = {}
-    tree.command = lambda name, description: _collector(commands, name, description)
-    tree.get_commands = lambda: list(commands.values())
-    register_commands(tree, store, make_config(tmp_path, admin_id=1))
-    return commands, store
+def tree(tmp_path, store):
+    return CiaBot(make_config(tmp_path, admin_id=1), store).tree
 
 
-def _collector(commands, name, description):
-    def decorator(func):
-        cmd = app_commands.Command(name=name, description=description, callback=func)
-        commands[name] = cmd
-        return cmd
+def command(tree, path):
+    names = path.split()
+    cmd = tree.get_command(names[0])
+    for name in names[1:]:
+        cmd = cmd.get_command(name)
+    return cmd
 
-    return decorator
 
-
-def call(commands, name, user, *args):
-    interaction = make_interaction(user)
-    run(commands[name].callback(interaction, *args))
+def call(tree, path, *args, mod=True, **kwargs):
+    interaction = make_interaction(manage_messages=mod)
+    try:
+        run(command(tree, path).callback(interaction, *args, **kwargs))
+    except UserError as e:
+        return f"ERROR: {e}"
     return interaction.response.send_message.call_args.args[0]
 
 
-def test_is_admin():
-    assert is_admin(make_member(1), admin_id=1)
-    assert is_admin(make_member(administrator=True), admin_id=1)
-    assert is_admin(make_member(manage_messages=True), admin_id=1)
-    assert is_admin(make_member(roles=["Moderators"]), admin_id=1)
-    assert is_admin(make_member(roles=["mod"]), admin_id=1)
-    assert not is_admin(make_member(roles=["Modern Art Fans"]), admin_id=1)
-    assert not is_admin(make_member(), admin_id=1)
+def test_command_names(tree):
+    names = {c.qualified_name for c in tree.walk_commands() if isinstance(c, app_commands.Command)}
+    assert {"cia status", "cia pause", "cia resume", "cia set", "cia words add", "cia channels allow"} <= names
+    assert {"tally create", "tally words-add", "tally cooldown", "leaderboard"} <= names
+    # Issue #34: settings are changed with set, not change-*.
+    assert not [n for n in names if "change" in n]
+
+
+def test_settings_need_manage_messages(tree, store):
+    assert "Manage Messages" in call(tree, "cia words add", "glow", mod=False)
+    assert store.guild(GUILD_ID).triggers == []
+    # The bot's owner (CIABOT_ADMIN_ID=1) can always.
+    interaction = make_interaction(user_id=1)
+    run(command(tree, "cia words add").callback(interaction, "glow"))
+    assert store.guild(GUILD_ID).triggers == [Term("glow")]
+
+
+def test_status_is_for_everyone(tree):
+    text = call(tree, "cia status", mod=False)
+    assert "**on**" in text and "20%" in text and "Tallies: 1" in text
+
+
+def test_pause_and_resume(tree, store):
+    call(tree, "cia pause", "2h")
+    assert store.guild(GUILD_ID).paused_until == pytest.approx(time.time() + 7200, abs=5)
+    assert "paused" in call(tree, "cia status", mod=False)
+    call(tree, "cia pause", "forever")
+    assert store.guild(GUILD_ID).paused_until == FOREVER
+    call(tree, "cia resume")
+    assert not store.guild(GUILD_ID).is_paused()
+
+
+def test_set_validates_everything(tree, store):
+    msg = call(tree, "cia set", base_chance=95.0)
+    assert msg.startswith("ERROR: Nothing was changed") and "max chance" in msg
+    call(tree, "cia set", base_chance=30.0, random_chance=0.0, bypass_prefix="!!")
+    s = store.guild(GUILD_ID)
+    assert (s.base_chance, s.random_chance, s.bypass_prefix) == (0.3, 0.0, "!!")
+    assert call(tree, "cia set").startswith("ERROR: Pick at least one")
+
+
+def test_words(tree, store):
+    call(tree, "cia words add", "Glow, dirty  bomb")
+    call(tree, "cia words add", "js", match="substring")
+    assert store.guild(GUILD_ID).triggers == [Term("glow"), Term("dirty bomb"), Term("js", "substring")]
+    call(tree, "cia words remove", "glow")
+    assert "dirty bomb" in call(tree, "cia words list")
+
+
+def test_styles(tree, store):
+    call(tree, "cia styles add", "`[REDACTED BY THE ILLUMINATI]`")
+    assert "[REDACTED BY THE ILLUMINATI]" in store.guild(GUILD_ID).styles
+    call(tree, "cia styles remove", "[REDACTED BY THE ILLUMINATI]")
+    assert call(tree, "cia styles remove", "nope").startswith("ERROR")
+    for style in list(store.guild(GUILD_ID).styles):
+        result = call(tree, "cia styles remove", style)
+    assert "at least one style" in result
+    call(tree, "cia styles reset")
+    assert len(store.guild(GUILD_ID).styles) == 15
+
+
+def test_channels(tree, store):
+    call(tree, "cia channels allow", "<#123456789012345678> 223456789012345678")
+    call(tree, "cia channels deny", "223456789012345678")
+    s = store.guild(GUILD_ID)
+    assert s.allowed_channels == {123456789012345678} and s.denied_channels == {223456789012345678}
+    call(tree, "cia channels clear")
+    s = store.guild(GUILD_ID)
+    assert not s.allowed_channels and not s.denied_channels
+
+
+def test_tallies(tree, store):
+    call(tree, "tally create", "DotNet", ".net, dotnet", "<:dotnet:123456789012345678>", header="Kings of Microsoft")
+    t = store.tally(GUILD_ID, "dotnet")
+    assert t.terms == [Term(".net"), Term("dotnet")] and t.header == "Kings of Microsoft"
+    assert call(tree, "tally create", "dotnet", "x", "bad").startswith("ERROR")
+    call(tree, "tally words-add", "dotnet", "csharp")
+    call(tree, "tally cooldown", "dotnet", 60)
+    assert store.tally(GUILD_ID, "dotnet").cooldown_s == 60
+    store.count(store.tally(GUILD_ID, "dotnet"), 5)
+    board = call(tree, "leaderboard", "dotnet", mod=False)
+    assert board.startswith("Kings of Microsoft") and "<@5>: 1" in board
+    call(tree, "tally delete", "dotnet")
+    assert store.tally(GUILD_ID, "dotnet") is None
+    assert call(tree, "leaderboard", "dotnet", mod=False).startswith("ERROR: There's no tally")
+
+
+def test_help_lists_commands(tree):
+    text = call(tree, "cia help", mod=False)
+    assert "`/cia pause`" in text and "`/tally create`" in text
+
+
+def test_parse_duration():
+    assert parse_duration("2h") == 7200
+    assert parse_duration("1d 12h") == 129600
+    assert parse_duration("90") == 5400
+    assert parse_duration("forever") is None
+    for bad in ("soon", "0m", ""):
+        with pytest.raises(UserError):
+            parse_duration(bad)
 
 
 def test_parsers():
@@ -48,77 +140,8 @@ def test_parsers():
         123456789012345678,
         223456789012345678,
     }
-    assert parse_words("Glow, CIA  fed") == {"glow", "cia", "fed"}
-
-
-def test_timeout_needs_admin(tree_and_store):
-    commands, store = tree_and_store
-    assert "permission" in call(commands, "bot-timeout", make_member(), 30)
-    assert not store.settings.is_timed_out()
-
-    call(commands, "bot-timeout", make_member(administrator=True), 30)
-    assert store.settings.timeout_expiration == pytest.approx(time.time() + 1800, abs=5)
-
-    assert "already" in call(commands, "bot-timeout", make_member(administrator=True), 30)
-    call(commands, "end-timeout", make_member(administrator=True))
-    assert not store.settings.is_timed_out()
-
-
-def test_timeout_range_is_declared(tree_and_store):
-    # Discord itself rejects values outside the declared range before the command runs.
-    commands, _ = tree_and_store
-    (duration,) = commands["bot-timeout"].parameters
-    assert (duration.min_value, duration.max_value) == (5, 360)
-
-
-def test_selection_chance_command_changes_selection_chance(tree_and_store):
-    commands, store = tree_and_store
-    call(commands, "set-selected-chance", make_member(administrator=True), 2.5)
-    assert store.settings.selection_chance == 0.025
-    saved = store.path.read_text()
-    assert '"selection_chance": 0.025' in saved
-
-
-def test_whitelist_commands(tree_and_store):
-    commands, store = tree_and_store
-    admin = make_member(administrator=True)
-    call(commands, "add-channels-to-whitelist", admin, "<#123456789012345678> 223456789012345678")
-    assert store.settings.channel_whitelist == {123456789012345678, 223456789012345678}
-    call(commands, "remove-channels-from-whitelist", admin, "123456789012345678")
-    assert store.settings.channel_whitelist == {223456789012345678}
-
-
-def test_trigger_words_are_normalized(tree_and_store):
-    commands, store = tree_and_store
-    call(commands, "add-trigger-words", make_member(administrator=True), "Glow, FED")
-    assert store.settings.trigger_words == {"glow", "fed"}
-
-
-def test_failed_save_rolls_back(tree_and_store, monkeypatch):
-    commands, store = tree_and_store
-
-    def broken_save():
-        raise OSError("read-only file system")
-
-    monkeypatch.setattr(store, "save", broken_save)
-    msg = call(commands, "add-trigger-words", make_member(administrator=True), "glow")
-    assert "nothing was changed" in msg
-    assert store.settings.trigger_words == set()
-
-
-def test_help_lists_real_command_names(tree_and_store):
-    commands, _ = tree_and_store
-    text = call(commands, "help", make_member())
-    for name in commands:
-        assert f"`/{name}`" in text
-    assert "/add-trigger-word`" not in text
-
-
-def test_setting_commands_use_set_verb(tree_and_store):
-    # Issue #34: settings are changed with set-* commands, not change-*.
-    commands, _ = tree_and_store
-    assert not [name for name in commands if name.startswith("change-")]
-    assert {"set-bypass-prefix", "set-selected-chance", "set-redacted-chance", "set-trigger-word-chance"} <= set(
-        commands
-    )
-    assert "set-debug-channel-id" in commands
+    assert parse_terms("Glow, dirty bomb, glow") == [Term("glow"), Term("dirty bomb")]
+    assert check_reaction("BAD") == "bad"
+    for bad in ("hello world", "aa", "x" * 21, ""):
+        with pytest.raises(UserError):
+            check_reaction(bad)
