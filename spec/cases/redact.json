@@ -1,0 +1,658 @@
+{
+  "version": 1,
+  "default_chances": {
+    "base": 20,
+    "escalation": 15,
+    "max": 90
+  },
+  "default_styles": [
+    "[REDACTED]",
+    "[REDACTED BY CIA]",
+    "[REDACTED BY FBI]",
+    "[REDACTED BY NSA]",
+    "[REDACTED BY MI6]",
+    "[REDACTED BY KGB]",
+    "[EXPUNGED]",
+    "[CLASSIFIED]",
+    "[DATA EXPUNGED]",
+    "[MESSAGE SCRUBBED BY THE CCP]",
+    "[BLOCKED BY CIA]",
+    "[REMOVED FOR NATIONAL SECURITY]",
+    "[THIS WORD DOES NOT EXIST]",
+    "████████",
+    "********"
+  ],
+  "chances": [
+    {
+      "name": "first word gets base",
+      "n": 0,
+      "want": 20
+    },
+    {
+      "name": "second word escalates",
+      "n": 1,
+      "want": 35
+    },
+    {
+      "name": "third word escalates again",
+      "n": 2,
+      "want": 50
+    },
+    {
+      "name": "capped at max",
+      "n": 5,
+      "want": 90
+    },
+    {
+      "name": "far past max stays capped",
+      "n": 100,
+      "want": 90
+    },
+    {
+      "name": "max above 100 clamps to 100",
+      "chances": {
+        "base": 90,
+        "escalation": 50,
+        "max": 150
+      },
+      "n": 1,
+      "want": 100
+    },
+    {
+      "name": "negative clamps to 0",
+      "chances": {
+        "base": 10,
+        "escalation": -20,
+        "max": 90
+      },
+      "n": 1,
+      "want": 0
+    },
+    {
+      "name": "zero chances never redact",
+      "chances": {
+        "base": 0,
+        "escalation": 0,
+        "max": 0
+      },
+      "n": 3,
+      "want": 0
+    },
+    {
+      "name": "no escalation",
+      "chances": {
+        "base": 50,
+        "escalation": 0,
+        "max": 90
+      },
+      "n": 4,
+      "want": 50
+    }
+  ],
+  "cases": [
+    {
+      "name": "no trigger uses no randomness",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "hello there",
+      "draws": [],
+      "want": {
+        "text": "hello there",
+        "changed": false,
+        "found": 0,
+        "redacted": 0
+      }
+    },
+    {
+      "name": "trigger only in code is ignored",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "`bomb`",
+      "draws": [],
+      "want": {
+        "text": "`bomb`",
+        "changed": false,
+        "found": 0,
+        "redacted": 0
+      }
+    },
+    {
+      "name": "zero redactions is a normal outcome",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "bomb bomb bomb",
+      "draws": [
+        20,
+        35,
+        50
+      ],
+      "want": {
+        "text": "bomb bomb bomb",
+        "changed": false,
+        "found": 3,
+        "redacted": 0
+      }
+    },
+    {
+      "name": "escalation: a roll that misses the first word hits the third",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "bomb, bomb and bomb!",
+      "draws": [
+        40,
+        40,
+        40,
+        1
+      ],
+      "want": {
+        "text": "bomb, bomb and `[B]`!",
+        "changed": true,
+        "found": 3,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "every word redacted",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "bomb bomb",
+      "draws": [
+        99,
+        0,
+        99,
+        2
+      ],
+      "want": {
+        "text": "`[A]` `[C]`",
+        "changed": true,
+        "found": 2,
+        "redacted": 2
+      }
+    },
+    {
+      "name": "first word hits at base chance",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "a BOMB.",
+      "draws": [
+        19,
+        0
+      ],
+      "want": {
+        "text": "a `[A]`.",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "zero chance never redacts",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 0,
+        "escalation": 0,
+        "max": 0
+      },
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "bomb",
+      "draws": [
+        0
+      ],
+      "want": {
+        "text": "bomb",
+        "changed": false,
+        "found": 1,
+        "redacted": 0
+      }
+    },
+    {
+      "name": "only the matched part of a substring trigger is replaced",
+      "triggers": [
+        {
+          "text": "js",
+          "mode": "substring"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "nodejs",
+      "draws": [
+        0,
+        0
+      ],
+      "want": {
+        "text": "node`[A]`",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "phrase replaced as a whole",
+      "triggers": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "a dirty  bomb here",
+      "draws": [
+        0,
+        1
+      ],
+      "want": {
+        "text": "a `[B]` here",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "chance counts trigger occurrences across different words",
+      "triggers": [
+        {
+          "text": "bomb"
+        },
+        {
+          "text": "terrorist"
+        }
+      ],
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "bomb terrorist",
+      "draws": [
+        25,
+        25,
+        0
+      ],
+      "want": {
+        "text": "bomb `[A]`",
+        "changed": true,
+        "found": 2,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "backticks in a style are removed",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "`[X]`"
+      ],
+      "text": "bomb",
+      "draws": [
+        0,
+        0
+      ],
+      "want": {
+        "text": "`[X]`",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "style that is only backticks falls back",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "``"
+      ],
+      "text": "bomb",
+      "draws": [
+        0,
+        0
+      ],
+      "want": {
+        "text": "`[REDACTED]`",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "empty styles use the defaults",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "text": "bomb",
+      "draws": [
+        0,
+        14
+      ],
+      "want": {
+        "text": "`********`",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "mentions and URLs survive untouched",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[A]",
+        "[B]",
+        "[C]"
+      ],
+      "text": "<@1> bomb https://x.test/bomb",
+      "draws": [
+        0,
+        0
+      ],
+      "want": {
+        "text": "<@1> `[A]` https://x.test/bomb",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "code span before",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[R]"
+      ],
+      "text": "`x`bomb",
+      "draws": [
+        0,
+        0
+      ],
+      "want": {
+        "text": "`x`\u200b`[R]`",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "code span after",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[R]"
+      ],
+      "text": "bomb`x`",
+      "draws": [
+        0,
+        0
+      ],
+      "want": {
+        "text": "`[R]`\u200b`x`",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "unclosed backtick before",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[R]"
+      ],
+      "text": "a`bomb",
+      "draws": [
+        0,
+        0
+      ],
+      "want": {
+        "text": "a`\u200b`[R]`",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "unclosed fence before",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[R]"
+      ],
+      "text": "```bomb",
+      "draws": [
+        0,
+        0
+      ],
+      "want": {
+        "text": "```\u200b`[R]`",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    },
+    {
+      "name": "adjacent replacements",
+      "triggers": [
+        {
+          "text": "js",
+          "mode": "substring"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[R]"
+      ],
+      "text": "jsjs",
+      "draws": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "want": {
+        "text": "`[R]`\u200b`[R]`",
+        "changed": true,
+        "found": 2,
+        "redacted": 2
+      }
+    },
+    {
+      "name": "no padding without a backtick",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[R]"
+      ],
+      "text": "bomb-bomb",
+      "draws": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "want": {
+        "text": "`[R]`-`[R]`",
+        "changed": true,
+        "found": 2,
+        "redacted": 2
+      }
+    },
+    {
+      "name": "multi-byte text around",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "chances": {
+        "base": 100,
+        "escalation": 0,
+        "max": 100
+      },
+      "styles": [
+        "[R]"
+      ],
+      "text": "ünï bomb 💣",
+      "draws": [
+        0,
+        0
+      ],
+      "want": {
+        "text": "ünï `[R]` 💣",
+        "changed": true,
+        "found": 1,
+        "redacted": 1
+      }
+    }
+  ]
+}

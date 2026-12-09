@@ -9,7 +9,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
 
-	"github.com/nullposters/ciabot/internal/store"
+	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
 // Commands is every application command the bot registers.

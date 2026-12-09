@@ -12,7 +12,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/gateway"
 
-	"github.com/nullposters/ciabot/internal/store"
+	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
 func TestIntents(t *testing.T) {

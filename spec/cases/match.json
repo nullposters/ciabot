@@ -1,0 +1,594 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "no terms",
+      "terms": [],
+      "text": "bomb",
+      "want": []
+    },
+    {
+      "name": "empty text",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "",
+      "want": []
+    },
+    {
+      "name": "no match",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "nothing to see here",
+      "want": []
+    },
+    {
+      "name": "whole word",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "a bomb here",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "case-insensitive text",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "A BoMb",
+      "want": [
+        "BoMb"
+      ]
+    },
+    {
+      "name": "case-insensitive term",
+      "terms": [
+        {
+          "text": "BOMB"
+        }
+      ],
+      "text": "bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "punctuation after",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "bomb!",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "punctuation around",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "(bomb), \"bomb\"... bomb's",
+      "want": [
+        "bomb",
+        "bomb",
+        "bomb"
+      ]
+    },
+    {
+      "name": "start and end of text",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "bomb bomb",
+      "want": [
+        "bomb",
+        "bomb"
+      ]
+    },
+    {
+      "name": "newlines are boundaries",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "x\nbomb\ny",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "not inside a longer word",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "bombastic",
+      "want": []
+    },
+    {
+      "name": "not at the end of a word",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "atombomb",
+      "want": []
+    },
+    {
+      "name": "underscore joins words",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "bomb_squad",
+      "want": []
+    },
+    {
+      "name": "digits join words",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "bomb2",
+      "want": []
+    },
+    {
+      "name": "non-ASCII letters join words",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "bombé",
+      "want": []
+    },
+    {
+      "name": "mode word is the default",
+      "terms": [
+        {
+          "text": "js",
+          "mode": "word"
+        }
+      ],
+      "text": "nodejs js",
+      "want": [
+        "js"
+      ]
+    },
+    {
+      "name": "substring inside a word",
+      "terms": [
+        {
+          "text": "js",
+          "mode": "substring"
+        }
+      ],
+      "text": "nodejs",
+      "want": [
+        "js"
+      ]
+    },
+    {
+      "name": "substring every occurrence",
+      "terms": [
+        {
+          "text": "js",
+          "mode": "substring"
+        }
+      ],
+      "text": "JS, nodejs and .jsx",
+      "want": [
+        "JS",
+        "js",
+        "js"
+      ]
+    },
+    {
+      "name": "phrase",
+      "terms": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "a dirty bomb!",
+      "want": [
+        "dirty bomb"
+      ]
+    },
+    {
+      "name": "phrase across any whitespace",
+      "terms": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "dirty \n\t bomb",
+      "want": [
+        "dirty \n\t bomb"
+      ]
+    },
+    {
+      "name": "phrase term whitespace collapsed",
+      "terms": [
+        {
+          "text": "  dirty   bomb "
+        }
+      ],
+      "text": "dirty bomb",
+      "want": [
+        "dirty bomb"
+      ]
+    },
+    {
+      "name": "phrase needs both words",
+      "terms": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "dirty bombs",
+      "want": []
+    },
+    {
+      "name": "phrase is not two words apart",
+      "terms": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "dirty old bomb",
+      "want": []
+    },
+    {
+      "name": "longest term wins",
+      "terms": [
+        {
+          "text": "dirty"
+        },
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "dirty bomb",
+      "want": [
+        "dirty bomb"
+      ]
+    },
+    {
+      "name": "no overlaps",
+      "terms": [
+        {
+          "text": "aa",
+          "mode": "substring"
+        }
+      ],
+      "text": "aaaaa",
+      "want": [
+        "aa",
+        "aa"
+      ]
+    },
+    {
+      "name": "punctuation edge needs no boundary",
+      "terms": [
+        {
+          "text": ".net"
+        }
+      ],
+      "text": "asp.net and .NET",
+      "want": [
+        ".net",
+        ".NET"
+      ]
+    },
+    {
+      "name": "word edge after punctuation edge",
+      "terms": [
+        {
+          "text": ".net"
+        }
+      ],
+      "text": ".network",
+      "want": []
+    },
+    {
+      "name": "blank term never matches",
+      "terms": [
+        {
+          "text": "   "
+        }
+      ],
+      "text": "   ",
+      "want": []
+    },
+    {
+      "name": "unicode case folding",
+      "terms": [
+        {
+          "text": "ÜBER"
+        }
+      ],
+      "text": "über alles",
+      "want": [
+        "über"
+      ]
+    },
+    {
+      "name": "ignores inline code",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "`bomb` bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "ignores double-backtick code",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "``a ` bomb`` bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "ignores code blocks",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "```go\nbomb()\n``` bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "unclosed backtick is text",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "`bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "unclosed fence is text",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "```bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "ignores URLs",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "https://example.com/bomb bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "ignores URLs in angle brackets",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "<http://x.test/bomb> bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "ignores URLs in substring mode",
+      "terms": [
+        {
+          "text": "js",
+          "mode": "substring"
+        }
+      ],
+      "text": "see https://x.test/app.js",
+      "want": []
+    },
+    {
+      "name": "ignores user mentions",
+      "terms": [
+        {
+          "text": "123"
+        }
+      ],
+      "text": "<@123> <@!123> 123",
+      "want": [
+        "123"
+      ]
+    },
+    {
+      "name": "ignores role and channel mentions",
+      "terms": [
+        {
+          "text": "42"
+        }
+      ],
+      "text": "<@&42> <#42>",
+      "want": []
+    },
+    {
+      "name": "ignores mass mentions",
+      "terms": [
+        {
+          "text": "everyone"
+        }
+      ],
+      "text": "@everyone everyone",
+      "want": [
+        "everyone"
+      ]
+    },
+    {
+      "name": "ignores custom emoji",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "<:bomb:123> <a:bomb:456> bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "ignores slash command mentions",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "</bomb:123>",
+      "want": []
+    },
+    {
+      "name": "ignores timestamps",
+      "terms": [
+        {
+          "text": "1700000000"
+        }
+      ],
+      "text": "<t:1700000000:R>",
+      "want": []
+    },
+    {
+      "name": "unicode emoji are not masked",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "💣 bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "word right after code",
+      "terms": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "`x`bomb",
+      "want": [
+        "bomb"
+      ]
+    },
+    {
+      "name": "phrase never spans code",
+      "terms": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "dirty `x` bomb",
+      "want": []
+    },
+    {
+      "name": "phrase never spans a mention",
+      "terms": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "dirty <@1> bomb",
+      "want": []
+    },
+    {
+      "name": "phrase never spans a URL",
+      "terms": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "dirty https://x.test bomb",
+      "want": []
+    },
+    {
+      "name": "phrase never spans emoji",
+      "terms": [
+        {
+          "text": "dirty bomb"
+        }
+      ],
+      "text": "dirty <:e:1> bomb",
+      "want": []
+    },
+    {
+      "name": "term in masked syntax never matches",
+      "terms": [
+        {
+          "text": "`bomb`"
+        }
+      ],
+      "text": "`bomb`",
+      "want": []
+    },
+    {
+      "name": "empty term is skipped among others",
+      "terms": [
+        {
+          "text": ""
+        },
+        {
+          "text": "bomb"
+        },
+        {
+          "text": "js",
+          "mode": "substring"
+        }
+      ],
+      "text": "ünïcode bomb nodejs",
+      "want": [
+        "bomb",
+        "js"
+      ]
+    }
+  ]
+}

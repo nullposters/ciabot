@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nullposters/ciabot/internal/match"
+	"github.com/nullposters/ciabot/impl/go/internal/match"
 )
 
 // script is a Rand that returns fixed values in order, so a test can say exactly which rolls hit.

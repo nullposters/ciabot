@@ -1,5 +1,8 @@
-# Checks for every pull request. Release calls this too, so main is never released
-# without passing the same checks.
+# Checks for pull requests that touch the Go implementation or the shared spec. Release calls
+# this too, so main is never released without passing the same checks.
+#
+# Path-filtered: PRs that only touch another implementation (impl/<name>/) or docs don't run it.
+# Other implementations get their own workflow from impl-template.yml.example.
 #
 # Runs on GitHub-hosted runners with a read-only token and no secrets: a PR from a fork
 # can't reach anything worth stealing. Never switch this to pull_request_target.
@@ -7,6 +10,10 @@ name: CI
 
 on:
   pull_request:
+    paths:
+      - "impl/go/**"
+      - "spec/**"
+      - ".github/workflows/ci.yml"
   workflow_call:
 
 permissions:
@@ -17,13 +24,17 @@ jobs:
     name: build, vet, gofmt, test
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: impl/go
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          go-version-file: impl/go/go.mod
+          cache-dependency-path: impl/go/go.sum
       - name: go mod verify
         run: go mod verify
       - name: gofmt
@@ -38,6 +49,7 @@ jobs:
         run: go vet ./...
       - name: go build
         run: go build ./...
+      # Includes the shared cases in spec/cases (loaded by the match and redact tests).
       - name: go test
         run: go test ./...
       # Same recipe the release uses, so a broken release build fails here first.

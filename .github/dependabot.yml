@@ -1,8 +1,13 @@
 # Keeps the commit-SHA pins in .github/workflows current (Dependabot updates the SHA and
-# the version comment together).
+# the version comment together), and the Go implementation's modules.
+# A new implementation adds its own ecosystem entry pointing at impl/<name>.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: gomod
+    directory: /impl/go
     schedule:
       interval: weekly

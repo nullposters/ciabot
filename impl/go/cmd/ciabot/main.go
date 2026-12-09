@@ -10,9 +10,9 @@ import (
 
 	"github.com/disgoorg/disgo"
 
-	"github.com/nullposters/ciabot/internal/bot"
-	"github.com/nullposters/ciabot/internal/config"
-	"github.com/nullposters/ciabot/internal/store"
+	"github.com/nullposters/ciabot/impl/go/internal/bot"
+	"github.com/nullposters/ciabot/impl/go/internal/config"
+	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".

@@ -16,8 +16,8 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
-	"github.com/nullposters/ciabot/internal/config"
-	"github.com/nullposters/ciabot/internal/store"
+	"github.com/nullposters/ciabot/impl/go/internal/config"
+	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
 // Intents are the gateway intents the bot asks for. MessageContent is privileged:
