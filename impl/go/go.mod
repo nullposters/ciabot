@@ -1,4 +1,4 @@
-module github.com/nullposters/ciabot
+module github.com/nullposters/ciabot/impl/go
 
 go 1.27.4
 

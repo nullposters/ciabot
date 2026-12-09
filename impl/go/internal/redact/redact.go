@@ -6,7 +6,7 @@ package redact
 import (
 	"strings"
 
-	"github.com/nullposters/ciabot/internal/match"
+	"github.com/nullposters/ciabot/impl/go/internal/match"
 )
 
 // Chances are percentages (0–100). Trigger word n (0-based, in message order) is redacted with
