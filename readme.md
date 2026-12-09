@@ -13,7 +13,7 @@ own folder, and they all follow one behavior contract.
 |---|---|
 | [`impl/go/`](impl/go/) | The mainline Go implementation. The only one that runs as the production bot. |
 | [`impl/python/`](impl/python/) | A community Python rewrite, maintained by @isthistechsupport. |
-| [`impl/microservice-hell/`](impl/microservice-hell/) | A "high-availability" microservice rewrite. A joke. Looking for a maintainer. |
+| [`impl/microservice-hell/`](impl/microservice-hell/) | A "high-availability" microservice rewrite. A joke. Planning is underway in [issue #78](https://github.com/nullposters/ciabot/issues/78). |
 | [`spec/`](spec/) | The behavior contract ([SPEC.md](spec/SPEC.md)) and the shared test cases every implementation must pass ([cases/](spec/cases/)). |
 | [`docs/`](docs/) | Design notes, including the [Go rewrite plan](docs/REWRITE-PLAN.md). |
 

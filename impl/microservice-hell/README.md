@@ -8,12 +8,14 @@ over-engineered, and it still has to pass every case in [spec/cases/](../../spec
 implementing [spec/SPEC.md](../../spec/SPEC.md). That's the bit: it behaves exactly like the small
 Go binary, it just costs a lot more.
 
-The target is a highly available Kubernetes deployment operated by the implementation owner, using
-a separate Discord application. [impl/go](../go/) runs the production bot. Repository CI for a
-community implementation is limited to checks under the [contribution rules](../../CONTRIBUTING.md).
+The target is an owner-operated Cloudflare Workers deployment using a separate Discord application.
+The design splits the bot into private Workers and runs selected Go components as WebAssembly.
+[impl/go](../go/) runs the production bot. Repository CI for a community implementation is limited
+to checks under the [contribution rules](../../CONTRIBUTING.md).
 
 **Status.** Planning is underway in [issue #78](https://github.com/nullposters/ciabot/issues/78).
 
-- [Go feature inventory and proposed service boundaries](.codex/go-feature-inventory.md)
+- [Staged Cloudflare implementation plan](.codex/cloudflare-implementation-plan.md)
+- [Go feature inventory](.codex/go-feature-inventory.md)
 - [Agent workflow](AGENTS.md)
 - [Reusable prompts](.codex/prompts/)
