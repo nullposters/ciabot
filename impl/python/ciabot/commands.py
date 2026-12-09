@@ -44,7 +44,7 @@ from .store import (
     Tally,
     ValidationError,
 )
-from .tallies import parse_reaction, spell
+from .tallies import parse_reaction, show_reaction, spell
 
 logger = logging.getLogger(__name__)
 
@@ -481,7 +481,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         await reply(interaction, "\n".join(lines), filename="embed-fixes.txt")
 
     def describe_rule(r: ReactionRule) -> str:
-        return f"<@{r.user_id}> gets {r.reaction} {r.chance}% of the time"
+        return f"<@{r.user_id}> gets {show_reaction(r.reaction)} {r.chance}% of the time"
 
     @reactions_group.command(name="add", description="Reacts to someone's messages, or changes how often")
     @app_commands.describe(
@@ -501,7 +501,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             for i, old in enumerate(s.reactions):
                 if (old.user_id, old.reaction) == (rule.user_id, rule.reaction):
                     s.reactions[i] = rule
-                    return f"<@{rule.user_id}> {rule.reaction}: {old.chance}% → {rule.chance}%"
+                    return f"<@{rule.user_id}> {show_reaction(rule.reaction)}: {old.chance}% → {rule.chance}%"
             s.reactions.append(rule)
             return f"Added: {describe_rule(rule)}."
 
@@ -515,9 +515,13 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         def change(s):
             gone = [r for r in s.reactions if r.user_id == user.id and wanted in (None, r.reaction)]
             if not gone:
-                raise UserError(f"<@{user.id}> doesn't get {wanted}." if wanted else f"<@{user.id}> gets no reactions.")
+                raise UserError(
+                    f"<@{user.id}> doesn't get {show_reaction(wanted)}."
+                    if wanted
+                    else f"<@{user.id}> gets no reactions."
+                )
             s.reactions = [r for r in s.reactions if r not in gone]
-            return ", ".join(r.reaction for r in gone)
+            return ", ".join(show_reaction(r.reaction) for r in gone)
 
         await reply(interaction, f"<@{user.id}> no longer gets {update(interaction, change)}.")
 
@@ -742,7 +746,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             if t.skip_links:
                 extras.append("ignores messages with links")
             suffix = f" ({', '.join(extras)})" if extras else ""
-            lines.append(f"**{t.name}** {t.reaction}: {', '.join(map(str, t.terms))}{suffix}")
+            lines.append(f"**{t.name}** {show_reaction(t.reaction)}: {', '.join(map(str, t.terms))}{suffix}")
         await reply(interaction, "\n".join(lines), filename="tallies.txt")
 
     @tally.command(name="words-add", description="Adds words to a tally")
@@ -777,7 +781,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         t = get_tally(interaction, name)
         t.reaction = check_reaction(reaction)
         save_tally(t)
-        await reply(interaction, f"`{t.name}` now reacts with {t.reaction}.")
+        await reply(interaction, f"`{t.name}` now reacts with {show_reaction(t.reaction)}.")
 
     @tally.command(name="header", description="Changes the text above a tally's leaderboard")
     @app_commands.autocomplete(name=tally_names)

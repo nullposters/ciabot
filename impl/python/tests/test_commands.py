@@ -10,6 +10,7 @@ from ciabot.commands import UserError, check_reaction, parse_pause, parse_terms
 from ciabot.embeds import Rule
 from ciabot.matching import Term
 from ciabot.store import FOREVER
+from ciabot.tallies import show_reaction
 
 from .conftest import GUILD_ID, make_config, make_interaction, run
 
@@ -315,17 +316,21 @@ def test_embed_fix_changes_name_the_query_only_when_it_changes(tree):
     assert unchanged == "Embed fix for x.com: no change"
 
 
+# How replies show 🇱🇮🇧: letters kept apart so 🇱🇮 doesn't read as a flag.
+LIB = "🇱\u200b🇮\u200b🇧"
+
+
 def person(user_id):
     return SimpleNamespace(id=user_id)
 
 
 def test_reactions(tree, store):
     assert call(tree, "cia-admin reactions list") == "No reactions to people yet: `/cia-admin reactions add`."
-    assert call(tree, "cia-admin reactions add", person(7), "lib", 20) == "Added: <@7> gets 🇱🇮🇧 20% of the time."
+    assert call(tree, "cia-admin reactions add", person(7), "lib", 20) == f"Added: <@7> gets {LIB} 20% of the time."
     call(tree, "cia-admin reactions add", person(7), "👀")
     call(tree, "cia-admin reactions add", person(8), "<:dotnet:123456789012345678>", 5)
     # The same user and reaction again changes the chance, in place.
-    assert call(tree, "cia-admin reactions add", person(7), "🇱🇮🇧", 50) == "<@7> 🇱🇮🇧: 20% → 50%"
+    assert call(tree, "cia-admin reactions add", person(7), "🇱🇮🇧", 50) == f"<@7> {LIB}: 20% → 50%"
     assert [(r.user_id, r.reaction, r.chance) for r in store.guild(GUILD_ID).reactions] == [
         (7, "🇱🇮🇧", 50),
         (7, "👀", 100),
@@ -334,7 +339,7 @@ def test_reactions(tree, store):
     text, kwargs = call_full(tree, "cia-admin reactions list")
     assert text.splitlines() == [
         "3 reactions:",
-        "- <@7> gets 🇱🇮🇧 50% of the time",
+        f"- <@7> gets {LIB} 50% of the time",
         "- <@7> gets 👀 100% of the time",
         "- <@8> gets <:dotnet:123456789012345678> 5% of the time",
     ]
@@ -342,7 +347,7 @@ def test_reactions(tree, store):
     assert call(tree, "cia-admin reactions add", person(7), "not an emoji").startswith("ERROR")
     assert call(tree, "cia-admin reactions remove", person(7), "🐍") == "ERROR: <@7> doesn't get 🐍."
     assert call(tree, "cia-admin reactions remove", person(9)) == "ERROR: <@9> gets no reactions."
-    assert call(tree, "cia-admin reactions remove", person(7), "lib") == "<@7> no longer gets 🇱🇮🇧."
+    assert call(tree, "cia-admin reactions remove", person(7), "lib") == f"<@7> no longer gets {LIB}."
     call(tree, "cia-admin reactions add", person(7), "🐍")
     assert call(tree, "cia-admin reactions remove", person(7)) == "<@7> no longer gets 👀, 🐍."
     assert [r.user_id for r in store.guild(GUILD_ID).reactions] == [8]
@@ -361,3 +366,11 @@ def test_reactions_switch_and_status(tree, store):
     assert call(tree, "cia-admin set", reactions=False) == "Reactions: on → off"
     assert not store.guild(GUILD_ID).reactions_enabled
     assert "Reactions: 0, off" in call(tree, "cia status")
+
+
+def test_spelled_reactions_never_show_as_flags(tree, store):
+    assert show_reaction("🇧🇦🇩") == "🇧\u200b🇦\u200b🇩"
+    for value in ("👀", "<:dotnet:123456789012345678>", "🇺"):
+        assert show_reaction(value) == value
+    store.ensure_guild(GUILD_ID)  # seeds the js tally, which reacts with 🇧🇦🇩
+    assert "🇧\u200b🇦\u200b🇩" in call(tree, "cia-admin tally list")
