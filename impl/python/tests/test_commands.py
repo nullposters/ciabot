@@ -224,7 +224,7 @@ def test_embeds(tree, store):
     assert "- instagram.com → kkinstagram.com (drops the query)" in listed and "x.com → fxtwitter.com" in listed
     # A pasted link works for the site; an existing site's rule is replaced.
     text = call(tree, "cia-admin embeds add", "https://www.instagram.com/reel/x/", " https://InstagramFix.com/ ")
-    assert text == "Embed fix for instagram.com: kkinstagram.com (drops the query) → instagramfix.com (drops the query)"
+    assert text == "Embed fix for instagram.com: kkinstagram.com → instagramfix.com"
     assert store.guild(GUILD_ID).embed_fixes[0] == Rule("instagram.com", "instagramfix.com")
     assert call(tree, "cia-admin embeds add", "youtube.com", "yt.example", keep_query=True) == (
         "Added the embed fix youtube.com → yt.example (keeps the query)."
@@ -256,3 +256,14 @@ def test_custom_command_name(tmp_path, store):
     text, kwargs = call_full(tree, "nsa help")
     full = kwargs["file"].fp.read().decode() if "file" in kwargs else text
     assert "`/nsa-admin` and `/tally`" in full and "`/nsa-admin embeds add`" in full and "/cia" not in full
+
+
+def test_embed_fix_changes_name_the_query_only_when_it_changes(tree):
+    assert call(tree, "cia-admin embeds add", "x.com", "vxtwitter.com") == (
+        "Embed fix for x.com: fxtwitter.com → vxtwitter.com"
+    )
+    assert call(tree, "cia-admin embeds add", "x.com", "vxtwitter.com", keep_query=True) == (
+        "Embed fix for x.com: vxtwitter.com (drops the query) → vxtwitter.com (keeps the query)"
+    )
+    unchanged = call(tree, "cia-admin embeds add", "x.com", "vxtwitter.com", keep_query=True)
+    assert unchanged == "Embed fix for x.com: no change"
