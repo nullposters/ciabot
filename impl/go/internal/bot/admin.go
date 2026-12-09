@@ -1,0 +1,561 @@
+package bot
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/handler"
+	"github.com/disgoorg/omit"
+	"github.com/disgoorg/snowflake/v2"
+
+	"github.com/nullposters/ciabot/impl/go/internal/store"
+)
+
+// adminCommandName is the mod-only command. It is separate from /cia because
+// Discord applies default_member_permissions to a whole top-level command, and
+// /cia status is for everyone.
+const adminCommandName = "cia-admin"
+
+// maxReplyLen is Discord's message content limit. Longer lists go in a file.
+const maxReplyLen = 2000
+
+// channelTypes are the channels the allow and deny lists take: anything people
+// post messages in, except threads.
+var channelTypes = []discord.ChannelType{
+	discord.ChannelTypeGuildText,
+	discord.ChannelTypeGuildNews,
+	discord.ChannelTypeGuildVoice,
+	discord.ChannelTypeGuildStageVoice,
+	discord.ChannelTypeGuildForum,
+	discord.ChannelTypeGuildMedia,
+}
+
+func adminCommand(st *store.Store, log *slog.Logger) slashCommand {
+	a := admin{st: st, log: log, now: time.Now}
+	return slashCommand{
+		create: adminCommandCreate(),
+		routes: func(r handler.Router) {
+			r.Command("/pause", a.mutate("pause", func(d discord.SlashCommandInteractionData, now time.Time) settingsChange {
+				return pauseChange(d.String("duration"), now)
+			}))
+			r.Command("/resume", a.mutate("resume", func(_ discord.SlashCommandInteractionData, now time.Time) settingsChange {
+				return resumeChange(now)
+			}))
+			r.Command("/words/add", a.mutate("words add", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return addWord(d.String("text"), d.String("match"))
+			}))
+			r.Command("/words/remove", a.mutate("words remove", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return removeWord(d.String("text"))
+			}))
+			r.Command("/words/list", a.view("words list", wordsList))
+			r.Command("/styles/add", a.mutate("styles add", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return addStyle(d.String("text"))
+			}))
+			r.Command("/styles/remove", a.mutate("styles remove", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return removeStyle(d.String("text"))
+			}))
+			r.Command("/styles/list", a.view("styles list", stylesList))
+			r.Command("/set", a.mutate("set", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return setChange(setOptionsFrom(d))
+			}))
+			r.Command("/channels/allow", a.mutate("channels allow", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return listChannel(store.ChannelsAllow, d.Snowflake("channel"))
+			}))
+			r.Command("/channels/deny", a.mutate("channels deny", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return listChannel(store.ChannelsDeny, d.Snowflake("channel"))
+			}))
+			r.Command("/channels/clear", a.mutate("channels clear", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				id, _ := d.OptSnowflake("channel")
+				return clearChannels(id)
+			}))
+			r.Command("/channels/list", a.view("channels list", channelsList))
+		},
+	}
+}
+
+func adminCommandCreate() discord.SlashCommandCreate {
+	str := func(name, desc string, required bool, maxLen int) discord.ApplicationCommandOptionString {
+		return discord.ApplicationCommandOptionString{Name: name, Description: desc, Required: required, MaxLength: &maxLen}
+	}
+	percent := func(name, desc string) discord.ApplicationCommandOptionInt {
+		lo, hi := 0, 100
+		return discord.ApplicationCommandOptionInt{Name: name, Description: desc, MinValue: &lo, MaxValue: &hi}
+	}
+	channel := func(desc string, required bool) discord.ApplicationCommandOptionChannel {
+		return discord.ApplicationCommandOptionChannel{Name: "channel", Description: desc, Required: required, ChannelTypes: channelTypes}
+	}
+	sub := func(name, desc string, opts ...discord.ApplicationCommandOption) discord.ApplicationCommandOptionSubCommand {
+		return discord.ApplicationCommandOptionSubCommand{Name: name, Description: desc, Options: opts}
+	}
+
+	return discord.SlashCommandCreate{
+		Name:        adminCommandName,
+		Description: "Agency settings for this server (mods)",
+		Contexts:    guildOnly,
+		// Mods only by default; server admins can re-assign it per role or channel
+		// in Server Settings > Integrations.
+		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageMessages),
+		Options: []discord.ApplicationCommandOption{
+			sub("pause", "Pause redaction for a while, or forever",
+				str("duration", "How long: 30m, 2h, 1d12h, 2w, or forever", true, 50)),
+			sub("resume", "End a pause"),
+			discord.ApplicationCommandOptionSubCommandGroup{
+				Name:        "words",
+				Description: "Trigger words",
+				Options: []discord.ApplicationCommandOptionSubCommand{
+					sub("add", "Add a trigger word or phrase",
+						str("text", "The word or phrase", true, store.MaxWordLen),
+						discord.ApplicationCommandOptionString{
+							Name:        "match",
+							Description: "Whole words only (default) or anywhere, inside other words too",
+							Choices: []discord.ApplicationCommandOptionChoiceString{
+								{Name: "whole word", Value: string(store.MatchWord)},
+								{Name: "substring", Value: string(store.MatchSubstring)},
+							},
+						}),
+					sub("remove", "Remove a trigger word or phrase",
+						str("text", "The word or phrase", true, store.MaxWordLen)),
+					sub("list", "List the trigger words"),
+				},
+			},
+			discord.ApplicationCommandOptionSubCommandGroup{
+				Name:        "styles",
+				Description: "Redaction styles (what a redacted word is replaced with)",
+				Options: []discord.ApplicationCommandOptionSubCommand{
+					sub("add", "Add a redaction style",
+						str("text", "The replacement text, e.g. [REDACTED BY CIA]", true, store.MaxStyleLen)),
+					sub("remove", "Remove a redaction style",
+						str("text", "The replacement text", true, store.MaxStyleLen)),
+					sub("list", "List the redaction styles"),
+				},
+			},
+			sub("set", "Change chances, the bypass prefix, or switch redaction on or off",
+				percent("base_chance", "Chance (%) the first trigger word in a message is redacted"),
+				percent("escalation", "Added to the chance (%) for each further trigger word"),
+				percent("max_chance", "Highest chance (%) for any one word"),
+				str("bypass_prefix", "Messages starting with this are never redacted; off turns it off", false, store.MaxBypassPrefix),
+				discord.ApplicationCommandOptionBool{Name: "enabled", Description: "Switch redaction on or off"}),
+			discord.ApplicationCommandOptionSubCommandGroup{
+				Name:        "channels",
+				Description: "Where the agency works",
+				Options: []discord.ApplicationCommandOptionSubCommand{
+					sub("allow", "Work only in the listed channels; adds a channel to the list",
+						channel("Channel to add", true)),
+					sub("deny", "Work everywhere except the listed channels; adds a channel to the list",
+						channel("Channel to add", true)),
+					sub("clear", "Remove one channel from the list, or empty it",
+						channel("Channel to remove; leave out to empty the list", false)),
+					sub("list", "Show where the agency works"),
+				},
+			},
+		},
+	}
+}
+
+// admin holds what the /cia-admin handlers need.
+type admin struct {
+	st  *store.Store
+	log *slog.Logger
+	now func() time.Time
+}
+
+// settingsChange edits a server's settings in place and returns the reply for
+// the mod. A userError rejects the change with that text.
+type settingsChange func(s *store.Settings) (string, error)
+
+// applyChange runs change on the server's latest settings in one transaction.
+// The result must pass the store's validation; if it doesn't, or change fails,
+// nothing is saved. Validation problems come back as a userError.
+func applyChange(ctx context.Context, st *store.Store, guildID snowflake.ID, change settingsChange) (string, error) {
+	var msg string
+	_, err := st.UpdateSettings(ctx, guildID, func(s *store.Settings) error {
+		m, err := change(s)
+		if err != nil {
+			return err
+		}
+		if err := s.Validate(); err != nil {
+			return rejected(err)
+		}
+		msg = m
+		return nil
+	})
+	return msg, err
+}
+
+// rejected turns validation errors into a userError listing each problem.
+func rejected(err error) error {
+	problems := strings.Split(err.Error(), "\n")
+	if len(problems) == 1 {
+		return userErrorf("Not saved: %s.", escapeMarkdown(problems[0]))
+	}
+	var b strings.Builder
+	b.WriteString("Not saved:")
+	for _, p := range problems {
+		b.WriteString("\n- " + escapeMarkdown(p))
+	}
+	return userError{msg: b.String()}
+}
+
+// mutate handles a settings-changing subcommand.
+func (a admin) mutate(what string, mk func(discord.SlashCommandInteractionData, time.Time) settingsChange) handler.CommandHandler {
+	return func(e *handler.CommandEvent) error {
+		guildID := e.GuildID()
+		if guildID == nil {
+			return e.CreateMessage(errorMessage())
+		}
+		msg, err := applyChange(e.Ctx, a.st, *guildID, mk(e.SlashCommandInteractionData(), a.now()))
+		if err != nil {
+			return e.CreateMessage(failureReply(a.log, "/cia-admin "+what, guildID.String(), err))
+		}
+		a.log.Info("settings changed",
+			slog.String("command", what),
+			slog.String("guild_id", guildID.String()),
+			slog.String("user_id", e.User().ID.String()),
+		)
+		return e.CreateMessage(reply(msg))
+	}
+}
+
+// view handles a read-only subcommand.
+func (a admin) view(what string, render func(store.Settings) discord.MessageCreate) handler.CommandHandler {
+	return func(e *handler.CommandEvent) error {
+		guildID := e.GuildID()
+		if guildID == nil {
+			return e.CreateMessage(errorMessage())
+		}
+		s, err := a.st.Settings(e.Ctx, *guildID)
+		if err != nil {
+			return e.CreateMessage(failureReply(a.log, "/cia-admin "+what, guildID.String(), err))
+		}
+		return e.CreateMessage(render(s))
+	}
+}
+
+// pauseChange pauses redaction for the duration in arg (see parsePause).
+func pauseChange(arg string, now time.Time) settingsChange {
+	return func(s *store.Settings) (string, error) {
+		d, forever, err := parsePause(arg)
+		if err != nil {
+			return "", err
+		}
+		var msg string
+		if forever {
+			s.PausedForever, s.PausedUntil = true, time.Time{}
+			msg = "Redaction paused until someone runs `/cia-admin resume`."
+		} else {
+			until := now.Add(d)
+			s.PausedForever, s.PausedUntil = false, until
+			msg = fmt.Sprintf("Redaction paused until <t:%d:f> (<t:%d:R>).", until.Unix(), until.Unix())
+		}
+		return msg + offNote(*s), nil
+	}
+}
+
+// resumeChange ends any pause.
+func resumeChange(now time.Time) settingsChange {
+	return func(s *store.Settings) (string, error) {
+		was := s.Paused(now)
+		s.PausedForever, s.PausedUntil = false, time.Time{}
+		if !was {
+			return "Redaction wasn't paused." + offNote(*s), nil
+		}
+		return "Redaction resumed." + offNote(*s), nil
+	}
+}
+
+// offNote reminds the mod that redaction is switched off altogether.
+func offNote(s store.Settings) string {
+	if s.Enabled {
+		return ""
+	}
+	return " Note: redaction is switched off (`/cia-admin set enabled:True` turns it on)."
+}
+
+// normalizeWord trims a word and collapses inner whitespace, as matching does.
+func normalizeWord(text string) string { return strings.Join(strings.Fields(text), " ") }
+
+func addWord(text, match string) settingsChange {
+	return func(s *store.Settings) (string, error) {
+		text := normalizeWord(text)
+		if text == "" {
+			return "", userErrorf("The word can't be empty.")
+		}
+		var mode store.MatchMode
+		switch store.MatchMode(match) {
+		case "", store.MatchWord:
+		case store.MatchSubstring:
+			mode = store.MatchSubstring
+		default:
+			return "", userErrorf("Unknown match mode %q: use whole word or substring.", match)
+		}
+		if i := findWord(s.Words, text); i >= 0 {
+			return "", userErrorf("**%s** is already a trigger word.", escapeMarkdown(s.Words[i].Text))
+		}
+		s.Words = append(s.Words, store.Word{Text: text, Mode: mode})
+		how := "whole word"
+		if mode == store.MatchSubstring {
+			how = "substring"
+		}
+		return fmt.Sprintf("Added trigger word **%s** (%s). %s", escapeMarkdown(text), how, count(len(s.Words), "trigger word")), nil
+	}
+}
+
+func removeWord(text string) settingsChange {
+	return func(s *store.Settings) (string, error) {
+		i := findWord(s.Words, normalizeWord(text))
+		if i < 0 {
+			return "", userErrorf("**%s** isn't a trigger word. `/cia-admin words list` shows them.", escapeMarkdown(normalizeWord(text)))
+		}
+		removed := s.Words[i].Text
+		s.Words = slices.Delete(s.Words, i, i+1)
+		return fmt.Sprintf("Removed trigger word **%s**. %s", escapeMarkdown(removed), count(len(s.Words), "trigger word")), nil
+	}
+}
+
+// findWord returns the index of text in words, compared case-insensitively
+// (matching is case-insensitive), or -1.
+func findWord(words []store.Word, text string) int {
+	return slices.IndexFunc(words, func(w store.Word) bool { return strings.EqualFold(normalizeWord(w.Text), text) })
+}
+
+func addStyle(text string) settingsChange {
+	return func(s *store.Settings) (string, error) {
+		text = strings.TrimSpace(text)
+		if slices.Contains(s.Styles, text) {
+			return "", userErrorf("%s is already a style.", codeSpan(text))
+		}
+		s.Styles = append(s.Styles, text)
+		return fmt.Sprintf("Added style %s. %s", codeSpan(text), count(len(s.Styles), "style")), nil
+	}
+}
+
+func removeStyle(text string) settingsChange {
+	return func(s *store.Settings) (string, error) {
+		text = strings.TrimSpace(text)
+		i := slices.Index(s.Styles, text)
+		if i < 0 {
+			return "", userErrorf("%s isn't a style. `/cia-admin styles list` shows them.", codeSpan(text))
+		}
+		if len(s.Styles) == 1 {
+			return "", userErrorf("That's the last style, and at least one is needed. Add another first.")
+		}
+		s.Styles = slices.Delete(s.Styles, i, i+1)
+		return fmt.Sprintf("Removed style %s. %s", codeSpan(text), count(len(s.Styles), "style")), nil
+	}
+}
+
+// setOptions are the /cia-admin set options; nil means not given.
+type setOptions struct {
+	BaseChance, Escalation, MaxChance *int
+	BypassPrefix                      *string
+	Enabled                           *bool
+}
+
+func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
+	var o setOptions
+	if v, ok := d.OptInt("base_chance"); ok {
+		o.BaseChance = &v
+	}
+	if v, ok := d.OptInt("escalation"); ok {
+		o.Escalation = &v
+	}
+	if v, ok := d.OptInt("max_chance"); ok {
+		o.MaxChance = &v
+	}
+	if v, ok := d.OptString("bypass_prefix"); ok {
+		o.BypassPrefix = &v
+	}
+	if v, ok := d.OptBool("enabled"); ok {
+		o.Enabled = &v
+	}
+	return o
+}
+
+// setChange applies the given options. A bypass prefix of "off" (any case)
+// turns the bypass off.
+func setChange(o setOptions) settingsChange {
+	return func(s *store.Settings) (string, error) {
+		var lines []string
+		pct := func(name string, field *int, v *int) {
+			if v != nil {
+				lines = append(lines, fmt.Sprintf("%s: %d%% → %d%%", name, *field, *v))
+				*field = *v
+			}
+		}
+		pct("Base chance", &s.BaseChance, o.BaseChance)
+		pct("Escalation", &s.Escalation, o.Escalation)
+		pct("Max chance", &s.MaxChance, o.MaxChance)
+		if o.BypassPrefix != nil {
+			p := strings.TrimSpace(*o.BypassPrefix)
+			if strings.EqualFold(p, "off") {
+				p = ""
+			}
+			lines = append(lines, fmt.Sprintf("Bypass prefix: %s → %s", bypassText(s.BypassPrefix), bypassText(p)))
+			s.BypassPrefix = p
+		}
+		if o.Enabled != nil {
+			lines = append(lines, fmt.Sprintf("Redaction: %s → %s", onOff(s.Enabled), onOff(*o.Enabled)))
+			s.Enabled = *o.Enabled
+		}
+		if len(lines) == 0 {
+			return "", userErrorf("Nothing to change: pick at least one option.")
+		}
+		return "Saved.\n" + strings.Join(lines, "\n"), nil
+	}
+}
+
+func bypassText(p string) string {
+	if p == "" {
+		return "off"
+	}
+	return codeSpan(p)
+}
+
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
+}
+
+// listChannel adds id to the channel list in mode (allow or deny). It won't mix
+// modes: switching needs the other list cleared first, so nothing is lost by
+// accident.
+func listChannel(mode store.ChannelMode, id snowflake.ID) settingsChange {
+	return func(s *store.Settings) (string, error) {
+		if id == 0 {
+			return "", userErrorf("Pick a channel.")
+		}
+		if s.ChannelMode != mode && len(s.Channels) > 0 {
+			return "", userErrorf("The channel list is %s list right now. Empty it with `/cia-admin channels clear` first.", modeName(s.ChannelMode))
+		}
+		if slices.Contains(s.Channels, id) {
+			return "", userErrorf("<#%s> is already on the list.", id)
+		}
+		s.ChannelMode = mode
+		s.Channels = append(s.Channels, id)
+		if mode == store.ChannelsAllow {
+			return fmt.Sprintf("Added <#%s>. The agency now works only in %s.", id, count(len(s.Channels), "listed channel")), nil
+		}
+		return fmt.Sprintf("Added <#%s>. The agency now ignores %s.", id, count(len(s.Channels), "listed channel")), nil
+	}
+}
+
+// clearChannels removes id from the channel list, or empties it when id is 0.
+// An empty list means the agency works everywhere.
+func clearChannels(id snowflake.ID) settingsChange {
+	return func(s *store.Settings) (string, error) {
+		if id == 0 {
+			s.ChannelMode, s.Channels = store.ChannelsAll, nil
+			return "Channel list emptied. The agency works in every channel.", nil
+		}
+		i := slices.Index(s.Channels, id)
+		if i < 0 {
+			return "", userErrorf("<#%s> isn't on the list.", id)
+		}
+		s.Channels = slices.Delete(s.Channels, i, i+1)
+		if len(s.Channels) == 0 {
+			s.ChannelMode, s.Channels = store.ChannelsAll, nil
+			return fmt.Sprintf("Removed <#%s>. The list is empty, so the agency works in every channel.", id), nil
+		}
+		return fmt.Sprintf("Removed <#%s>. %s left on the %s list.", id, count(len(s.Channels), "channel"), s.ChannelMode), nil
+	}
+}
+
+func modeName(m store.ChannelMode) string {
+	if m == store.ChannelsAllow {
+		return "an allow"
+	}
+	return "a deny"
+}
+
+func wordsList(s store.Settings) discord.MessageCreate {
+	items := make([]string, len(s.Words))
+	plain := make([]string, len(s.Words))
+	for i, w := range s.Words {
+		items[i], plain[i] = escapeMarkdown(w.Text), w.Text
+		if w.Mode == store.MatchSubstring {
+			items[i] += " (substring)"
+			plain[i] += " (substring)"
+		}
+	}
+	return listMessage(count(len(s.Words), "trigger word"), items, plain, "No trigger words yet. Add one with `/cia-admin words add`.", "trigger-words.txt")
+}
+
+func stylesList(s store.Settings) discord.MessageCreate {
+	items := make([]string, len(s.Styles))
+	for i, st := range s.Styles {
+		items[i] = codeSpan(st)
+	}
+	return listMessage(count(len(s.Styles), "style"), items, s.Styles, "No styles.", "styles.txt")
+}
+
+func channelsList(s store.Settings) discord.MessageCreate {
+	if s.ChannelMode == store.ChannelsAll || len(s.Channels) == 0 {
+		return reply("The agency works in every channel.")
+	}
+	items := make([]string, len(s.Channels))
+	plain := make([]string, len(s.Channels))
+	for i, id := range s.Channels {
+		items[i], plain[i] = "<#"+id.String()+">", id.String()
+	}
+	title := "The agency works only in these channels"
+	if s.ChannelMode == store.ChannelsDeny {
+		title = "The agency works everywhere except these channels"
+	}
+	return listMessage(title, items, plain, "", "channels.txt")
+}
+
+// listMessage shows a titled bullet list, or the empty text when there are no
+// items. If the list doesn't fit in one message, it's attached as a text file
+// of the plain items instead.
+func listMessage(title string, items, plain []string, empty, filename string) discord.MessageCreate {
+	if len(items) == 0 {
+		return reply(empty)
+	}
+	content := "**" + title + ":**\n- " + strings.Join(items, "\n- ")
+	if len([]rune(content)) <= maxReplyLen {
+		return reply(content)
+	}
+	m := reply("**" + title + "** (attached, too long for one message)")
+	m.Files = []*discord.File{discord.NewFile(filename, "", bytes.NewReader([]byte(strings.Join(plain, "\n")+"\n")))}
+	return m
+}
+
+// count is "1 thing" or "n things".
+func count(n int, thing string) string {
+	if n == 1 {
+		return "1 " + thing
+	}
+	return fmt.Sprintf("%d %ss", n, thing)
+}
+
+// markdownChars are escaped by escapeMarkdown.
+const markdownChars = "\\*_~`|>#-[]()<:"
+
+// escapeMarkdown backslash-escapes Discord markdown so user text shows as typed.
+func escapeMarkdown(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if strings.ContainsRune(markdownChars, r) {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// codeSpan shows a style the way a replay does, in backticks. Styles can't
+// contain backticks (store validation), so the span can't break.
+func codeSpan(s string) string {
+	if s == "" || strings.Contains(s, "`") {
+		return escapeMarkdown(s)
+	}
+	return "`" + s + "`"
+}
