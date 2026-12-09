@@ -59,16 +59,17 @@ A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fix
 | `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
-| `/cia-admin set` | Any of: `enabled`, `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %). The reply shows each old and new value |
+| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds` (switches; turning one off keeps its settings and counts), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %). The reply shows each old and new value |
 | `/cia-admin embeds add\|remove\|list` | Embed fixes. `add site:instagram.com host:kkinstagram.com` adds a site or changes its fixer (a pasted link works for `site`); optional `keep_query:true`. Up to 20 sites |
 | `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case |
 | `/cia-admin styles add\|remove\|list\|reset` | What redacted words are replaced with. The last style can't be removed |
-| `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel. Tallies count everywhere |
+| `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel |
+| `/cia-admin channels scope covers` | `redaction` (default): the list only limits redaction, and tallies and embed fixes work everywhere. `everything`: the bot does nothing at all outside the list |
 | `/cia-admin tally create name words reaction` | Words separated by commas. Optional: `match:substring`, `header` |
 | `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown, each person counts at most once per that many seconds |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
 
-Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies.
+Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies or embed fixes; they have their own switches (`tallies`, `embeds`).
 
 ## Setting up the Discord bot account
 
@@ -154,6 +155,14 @@ ruff check . && ruff format .
 
 You can also run `docker compose up --build`, which builds the image from your checkout. Use a separate test bot and a test server for development.
 
+### Several bots in one server
+
+Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_NAME` (say `/cia` and `/nsa`), and its own database: on the same machine, a different `COMPOSE_PROJECT_NAME` and `CIABOT_BRIDGE` in its `.env`. The bots ignore each other's messages, but each one acts on everyone else's, so split the work between them so nothing happens twice:
+
+- **By feature:** `/nsa-admin set enabled:False tallies:False` leaves `/nsa` only fixing embeds, and `/cia-admin set embeds:False` leaves those to it.
+- **By channel:** give each its own channels with `channels allow` or `channels deny`, and `channels scope covers:everything` so the list covers tallies and embed fixes too.
+- **A test bot:** `IS_PRODUCTION=false` and `DEBUG_CHANNEL_ID` keep it in one channel; set the same `DEBUG_CHANNEL_ID` on the real bot and it stays out of that channel.
+
 ## Environment variables
 
 | Variable | Required | Meaning |
@@ -162,7 +171,7 @@ You can also run `docker compose up --build`, which builds the image from your c
 | `CIABOT_GUILD_ID` | no | One server's ID, so slash commands appear there at once instead of within an hour (`CIABOT_DEV_GUILD_ID` also works). The bot must be in that server, invited with the `applications.commands` scope; if it isn't, the bot logs an error and runs without slash commands. Without this variable, the bot removes server-only commands left over from using it, so none show twice |
 | `CIABOT_COMMAND_NAME` | no | The name of the bot's commands: `nsa` gives `/nsa` and `/nsa-admin` instead of `/cia` and `/cia-admin`. Up to 26 of `a-z`, `0-9`, `-`, `_`. The old commands are replaced on the next start (globally that can take up to an hour). Custom permissions set on the old `/cia-admin` in Server Settings → Integrations don't carry over |
 | `IS_PRODUCTION` | no | `true` (default) or `false` |
-| `DEBUG_CHANNEL_ID` | when `IS_PRODUCTION=false` | The only channel a test bot acts in |
+| `DEBUG_CHANNEL_ID` | when `IS_PRODUCTION=false` | The only channel a test bot acts in. Set on the real bot too, it leaves that channel alone, so a test bot can have it to itself |
 | `LOG_DESTINATION`, `LOG_PORT` | no | A syslog server (for example Papertrail) to send logs to, as well as stdout |
 | `COMPOSE_PROJECT_NAME` | no | `ciabot` by default; only change it for a second copy of the bot on the same machine |
 | `CIABOT_BRIDGE` | no | The Docker bridge name; only change it for a second copy of the bot on the same machine |
@@ -190,7 +199,7 @@ and reactions, and embed fixes (spec sections 3, 4.2 to 4.5, 5.3, 5.5 and 8) fol
 | Spec | This bot |
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
-| 6: the commands in the table | Tallies are `/cia-admin tally …` and the leaderboard is `/cia leaderboard`, instead of their own `/tally` and `/leaderboard` (`CIABOT_COMMAND_NAME` still can't be `tally` or `leaderboard`). Extra commands: `/cia help`, `/cia-admin styles reset`, `/cia-admin tally cooldown`; `/cia status` also shows the random chances and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
+| 6: the commands in the table | Tallies are `/cia-admin tally …` and the leaderboard is `/cia leaderboard`, instead of their own `/tally` and `/leaderboard` (`CIABOT_COMMAND_NAME` still can't be `tally` or `leaderboard`). Extra commands: `/cia help`, `/cia-admin styles reset`, `/cia-admin tally cooldown`; `/cia-admin set tallies|embeds` switches and `/cia-admin channels scope` (the spec has neither); `/cia status` also shows the random chances and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
 
 ## ɴᴜʟʟposting
 

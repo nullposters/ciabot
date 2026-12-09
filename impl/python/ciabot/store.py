@@ -25,6 +25,8 @@ MAX_TALLIES = 25
 MAX_CHANNELS = 500
 ChannelMode = Literal["all", "allow", "deny"]
 CHANNEL_MODES: tuple[ChannelMode, ...] = ("all", "allow", "deny")
+ChannelsCover = Literal["redaction", "everything"]
+CHANNELS_COVER: tuple[ChannelsCover, ...] = ("redaction", "everything")
 MAX_TERMS = 200
 MAX_STYLES = 50
 MAX_TERM_LENGTH = 100
@@ -88,9 +90,15 @@ class GuildSettings:
     styles: list[str] = field(default_factory=lambda: list(DEFAULT_STYLES))
     bypass_prefix: str = ">>"
     # Where redaction happens: "all" ignores the list, "allow" only in the listed channels,
-    # "deny" everywhere but them. A listed channel covers its threads. Tallies ignore this.
+    # "deny" everywhere but them. A listed channel covers its threads. With channels_cover
+    # "everything", the list also decides where tallies count and embeds get fixed; with
+    # "redaction", those happen everywhere.
     channel_mode: ChannelMode = "all"
     channels: set[int] = field(default_factory=set)
+    channels_cover: ChannelsCover = "redaction"
+    # Switches for the features other than redaction (enabled is redaction's switch).
+    tallies_enabled: bool = True
+    embeds_enabled: bool = True
     # Unix time until which the bot is paused in this server; FOREVER until resumed.
     paused_until: float = 0
     # Embed-fix rules (spec 8), in order.
@@ -116,6 +124,10 @@ class GuildSettings:
         if self.channel_mode == "deny":
             return not channel_ids & self.channels
         return True
+
+    def works_in(self, channel_ids: set[int]) -> bool:
+        """Whether the bot does anything at all in a channel (given with its parent)."""
+        return self.channels_cover == "redaction" or self.redacts_in(channel_ids)
 
     def validate(self) -> None:
         problems = []
@@ -145,6 +157,8 @@ class GuildSettings:
         problems += term_problems(self.triggers, "trigger words")
         if self.channel_mode not in CHANNEL_MODES:
             problems.append(f"the channel mode must be one of {', '.join(CHANNEL_MODES)}")
+        if self.channels_cover not in CHANNELS_COVER:
+            problems.append(f"the channel list must cover one of {', '.join(CHANNELS_COVER)}")
         if len(self.channels) > MAX_CHANNELS:
             problems.append(f"there can be at most {MAX_CHANNELS} channels in the list")
         if 0 in self.channels:
@@ -179,7 +193,10 @@ class GuildSettings:
                         raise ValueError(value)
                 elif f.name == "styles":
                     value = [str(s) for s in value]
-                elif f.name == "enabled":
+                elif f.name == "channels_cover":
+                    if value not in CHANNELS_COVER:
+                        raise ValueError(value)
+                elif f.name in ("enabled", "tallies_enabled", "embeds_enabled"):
                     value = bool(value)
                 elif f.name == "bypass_prefix":
                     value = str(value)

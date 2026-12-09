@@ -37,6 +37,7 @@ from .store import (
     MAX_STYLE_LENGTH,
     MAX_TERM_LENGTH,
     TALLY_NAME_LENGTH,
+    ChannelsCover,
     GuildSettings,
     Store,
     Tally,
@@ -157,6 +158,20 @@ def describe_channels(s: GuildSettings) -> str:
     return "everywhere"
 
 
+def describe_scope(s: GuildSettings) -> str:
+    """Where the bot works, as a sentence."""
+    where = describe_channels(s)
+    if s.channels_cover == "everything":
+        return f"Working {where}: the channel list covers everything the bot does."
+    if s.channel_mode == "all":
+        return "Working everywhere."
+    return f"Redacting {where}. Tallies and embed fixes work everywhere."
+
+
+def on_off(value: bool) -> str:
+    return "on" if value else "off"
+
+
 async def reply(interaction: discord.Interaction, text: str, *, public: bool = False, filename: str = "") -> None:
     """Sends text, or, when it doesn't fit in one message, its first line with the rest attached
     as a text file (spec 6.1)."""
@@ -244,12 +259,16 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             f"+{pct(s.escalation)} for each next one, up to {pct(s.max_chance)}.",
             f"Other messages are picked {pct(s.random_chance)} of the time; "
             f"then each word with {pct(s.random_word_chance)}.",
-            f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · Tallies: {len(store.tallies(s.guild_id))}",
-            f"Bypass prefix: {bypass_text(s.bypass_prefix)} · Redacting {describe_channels(s)}",
-            f"Embed fixes: {len(s.embed_fixes)} sites",
+            f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · "
+            f"Bypass prefix: {bypass_text(s.bypass_prefix)}",
+            f"Tallies: {len(store.tallies(s.guild_id))}, {on_off(s.tallies_enabled)} · "
+            f"Embed fixes: {len(s.embed_fixes)} sites, {on_off(s.embeds_enabled)}",
+            describe_scope(s),
         ]
         if not config.is_production:
             lines.append(f"Test instance: only acting in <#{config.debug_channel_id}>.")
+        elif config.debug_channel_id:
+            lines.append(f"Leaving <#{config.debug_channel_id}> to the test instance.")
         await reply(interaction, "\n".join(lines))
 
     @cia.command(name="help", description="Shows how to use the bot")
@@ -322,9 +341,11 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         was_paused = update(interaction, change)
         await reply(interaction, "The agency is back at work." if was_paused else "Redaction wasn't paused.")
 
-    @admin.command(name="set", description="Changes chances, the bypass prefix, or switches redaction on or off")
+    @admin.command(name="set", description="Changes chances, the bypass prefix, or switches features on or off")
     @app_commands.describe(
         enabled="Switch redaction on or off",
+        tallies="Switch tallies on or off (off: no counting or reactions; the counts are kept)",
+        embeds="Switch embed fixes on or off (the sites are kept)",
         bypass_prefix="Messages starting with this are never redacted; off turns it off",
         base_chance="% chance the first trigger word in a message is redacted",
         escalation="% added for each further trigger word in the same message",
@@ -335,6 +356,8 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     async def set_command(
         interaction: discord.Interaction,
         enabled: bool | None = None,
+        tallies: bool | None = None,
+        embeds: bool | None = None,
         bypass_prefix: app_commands.Range[str, 1, MAX_BYPASS_PREFIX] | None = None,
         base_chance: WholePercent | None = None,
         escalation: WholePercent | None = None,
@@ -348,6 +371,8 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 bypass_prefix = ""
         changes = {
             "enabled": enabled,
+            "tallies_enabled": tallies,
+            "embeds_enabled": embeds,
             "bypass_prefix": bypass_prefix,
             "base_chance": base_chance,
             "escalation": escalation,
@@ -359,11 +384,13 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         if not changes:
             raise UserError("Nothing to change: pick at least one option.")
 
+        labels = {"enabled": "Redaction", "tallies_enabled": "Tallies", "embeds_enabled": "Embed fixes"}
+
         def show(key, value):
             if key == "bypass_prefix":
                 return bypass_text(value)
-            if key == "enabled":
-                return "on" if value else "off"
+            if key in labels:
+                return on_off(value)
             return pct(value)
 
         def change(s):
@@ -372,7 +399,8 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 old = getattr(s, key)
                 new = value / 100 if key.endswith("chance") or key == "escalation" else value
                 setattr(s, key, new)
-                lines.append(f"{key.replace('_', ' ').capitalize()}: {show(key, old)} → {show(key, new)}")
+                label = labels.get(key) or key.replace("_", " ").capitalize()
+                lines.append(f"{label}: {show(key, old)} → {show(key, new)}")
             return "\n".join(lines)
 
         await reply(interaction, update(interaction, change))
@@ -544,16 +572,16 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 raise UserError(f"<#{channel.id}> is already on the list.")
             s.channel_mode = mode
             s.channels.add(channel.id)
-            return describe_channels(s)
+            return describe_scope(s)
 
-        return f"Redacting {update(interaction, change)}. Tallies count everywhere."
+        return update(interaction, change)
 
-    @channels.command(name="allow", description="Redact only in the listed channels (and their threads)")
+    @channels.command(name="allow", description="Works only in the listed channels (and their threads)")
     @app_commands.describe(channel="A channel or forum; its threads follow it")
     async def channels_allow(interaction: discord.Interaction, channel: ListChannel):
         await reply(interaction, add_channel(interaction, "allow", channel))
 
-    @channels.command(name="deny", description="Redact everywhere except the listed channels (and their threads)")
+    @channels.command(name="deny", description="Works everywhere except the listed channels (and their threads)")
     @app_commands.describe(channel="A channel or forum; its threads follow it")
     async def channels_deny(interaction: discord.Interaction, channel: ListChannel):
         await reply(interaction, add_channel(interaction, "deny", channel))
@@ -570,18 +598,32 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 s.channels.discard(channel.id)
             if not s.channels:
                 s.channel_mode = "all"
-            return describe_channels(s)
+            return describe_scope(s)
 
-        await reply(interaction, f"Redacting {update(interaction, change)}.")
+        await reply(interaction, update(interaction, change))
+
+    @channels.command(name="scope", description="Whether the channel list covers only redaction, or everything")
+    @app_commands.describe(
+        covers="redaction (default): tallies and embed fixes work everywhere; everything: they don't"
+    )
+    async def channels_scope(interaction: discord.Interaction, covers: ChannelsCover):
+        def change(s):
+            s.channels_cover = covers
+            return describe_scope(s)
+
+        await reply(interaction, update(interaction, change))
 
     @channels.command(name="list", description="Shows where the agency works")
     async def channels_list(interaction: discord.Interaction):
         s = store.guild(interaction.guild_id)
         if s.channel_mode == "all":
-            await reply(interaction, "Redacting everywhere: the channel list is empty.")
+            await reply(interaction, "Working everywhere: the channel list is empty.")
             return
-        title = "Redacting only in:" if s.channel_mode == "allow" else "Redacting everywhere except:"
-        lines = [title] + [f"- <#{c}>" for c in sorted(s.channels)]
+        what = "Working" if s.channels_cover == "everything" else "Redacting"
+        where = "only in" if s.channel_mode == "allow" else "everywhere except"
+        lines = [f"{what} {where}:"] + [f"- <#{c}>" for c in sorted(s.channels)]
+        if s.channels_cover == "redaction":
+            lines.append(f"Tallies and embed fixes work everywhere (`/{admin_name} channels scope` changes that).")
         await reply(interaction, "\n".join(lines), filename="channels.txt")
 
     # /cia-admin tally: reaction counters

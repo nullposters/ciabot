@@ -487,3 +487,51 @@ def test_forwards_and_system_messages_are_not_looked_at(fixer, store):
         msg.channel.send.assert_not_awaited()
         msg.add_reaction.assert_not_awaited()
     assert store.leaderboard(GUILD_ID, "js") == []
+
+
+def test_switches_stop_tallies_and_embed_fixes(fixer, store):
+    never_redact(store)
+
+    def off(s):
+        s.tallies_enabled = s.embeds_enabled = False
+
+    store.update_guild(GUILD_ID, off)
+    tallied, linked = make_message("nodejs"), make_message(REEL, channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(tallied))
+    run(fixer.on_message(linked))
+    tallied.add_reaction.assert_not_awaited()
+    linked.channel.send.assert_not_awaited()
+    assert store.leaderboard(GUILD_ID, "js") == []
+
+
+def test_channel_list_can_cover_everything(fixer, store):
+    always_redact(store, "secret")
+
+    def everything(s):
+        s.channel_mode, s.channels, s.channels_cover = "deny", {500}, "everything"
+
+    store.update_guild(GUILD_ID, everything)
+    denied = make_thread(make_channel(500, perms=CAN_FIX))
+    tallied, linked = make_message("secret js", channel=denied), make_message(REEL, channel=denied)
+    run(fixer.on_message(tallied))
+    run(fixer.on_message(linked))
+    assert denied.parent.webhook.sent == []
+    tallied.add_reaction.assert_not_awaited()
+    denied.send.assert_not_awaited()
+    assert store.leaderboard(GUILD_ID, "js") == []
+    # Outside the denied channel, everything still happens.
+    other = make_channel(600, perms=CAN_FIX)
+    run(fixer.on_message(make_message("secret js", channel=other)))
+    run(fixer.on_message(make_message(REEL, channel=other)))
+    assert other.webhook.sent and other.send.await_count == 1
+    assert store.leaderboard(GUILD_ID, "js") == [(100, 1)]
+
+
+def test_production_leaves_the_debug_channel_to_the_test_instance(tmp_path, store):
+    always_redact(store, "secret")
+    bot = CiaBot(make_config(tmp_path, debug_channel_id=42), store)
+    elsewhere, debug = make_message("secret"), make_message("secret js", channel=make_channel(42))
+    run(bot.on_message(elsewhere))
+    run(bot.on_message(debug))
+    assert elsewhere.channel.webhook.sent and debug.channel.webhook.sent == []
+    debug.add_reaction.assert_not_awaited()
