@@ -124,12 +124,17 @@ there's nothing to open in a firewall. The paths below are examples; change them
 ### 1. Get the binary
 
 Build it on any machine (see [Build](#build)), which gives you `bin/ciabot` for `linux/amd64`. Or
-download `ciabot-linux-amd64` from a [release](https://github.com/nullposters/ciabot/releases) and check it:
+download `ciabot-linux-amd64` and its `.sha256` from a [release](https://github.com/nullposters/ciabot/releases),
+check them, and put the binary where step 2 expects it:
 
 ```sh
 gh attestation verify ciabot-linux-amd64 --repo nullposters/ciabot
 sha256sum -c ciabot-linux-amd64.sha256
+mkdir -p bin && cp ciabot-linux-amd64 bin/ciabot
 ```
+
+Releases are published as unsigned pre-releases; one is approved for deployment once the maintainer
+attaches its `.minisig` signature. Building it yourself is always an option.
 
 ### 2. Install it
 
@@ -172,11 +177,20 @@ journalctl -u ciabot -b --no-pager   # since boot
 
 A good start logs `starting ciabot` and then `connected to gateway`. `invalid configuration` means the
 env file is wrong; the unit doesn't restart on that (exit code 2), so fix the file and
-`sudo systemctl restart ciabot`. Any other crash restarts after 10 seconds.
+`sudo systemctl restart ciabot`.
+
+Any other exit restarts after 30 seconds, up to 5 times in 10 minutes. A wrong token or a switched-off
+Message Content intent also exits (code 1) and won't fix itself, so the cap keeps it from logging in to
+Discord over and over. Once it gives up, `systemctl status` shows it failed. Fix the cause, then:
+
+```sh
+sudo systemctl reset-failed ciabot
+sudo systemctl restart ciabot
+```
 
 ### Upgrading
 
-Install the new binary over the old one and restart:
+Install the new binary over the old one (as in steps 1 and 2) and restart:
 
 ```sh
 sudo install -m 0755 bin/ciabot /usr/local/bin/ciabot
@@ -186,8 +200,9 @@ sudo systemctl restart ciabot
 ### Notes
 
 - **Data:** with `DynamicUser`, systemd keeps the state directory at `/var/lib/private/ciabot` and
-  links `/var/lib/ciabot` to it. To back up, stop the service and copy `ciabot.db`, or use
-  `sqlite3 /var/lib/ciabot/ciabot.db ".backup ciabot-backup.db"` while it runs.
+  links `/var/lib/ciabot` to it. To back up, stop the service and copy `ciabot.db`, or, if the
+  `sqlite3` command-line tool is installed (the bot itself doesn't need it), run
+  `sudo sqlite3 /var/lib/ciabot/ciabot.db ".backup ciabot-backup.db"` while it runs.
 - **More than one bot:** each instance needs its own application and token. Copy the unit under a
   new name (e.g. `ciabot-test.service`) and give it its own `EnvironmentFile` and `StateDirectory`.
 - **Hardening score:** `systemd-analyze security ciabot` shows what the unit locks down. If you
