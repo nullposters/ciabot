@@ -108,7 +108,7 @@ func TestStatusMessage(t *testing.T) {
 			if got.Flags != discord.MessageFlagEphemeral {
 				t.Errorf("Flags = %v, want ephemeral", got.Flags)
 			}
-			if got.AllowedMentions == nil || !reflect.DeepEqual(*got.AllowedMentions, discord.AllowedMentions{}) {
+			if got.AllowedMentions == nil || !reflect.DeepEqual(got.AllowedMentions, noMentions()) {
 				t.Errorf("AllowedMentions = %+v, want none", got.AllowedMentions)
 			}
 		})

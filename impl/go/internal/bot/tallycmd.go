@@ -256,7 +256,7 @@ func createTally(ctx context.Context, st *store.Store, guildID snowflake.ID, nam
 		return "", err
 	}
 	return fmt.Sprintf("Created tally **%s**: messages with %s get %s. `/leaderboard tally:%s` shows the counts.",
-		escapeMarkdown(name), wordsSummary(t.Words), t.Reaction, name), nil
+		escapeMarkdown(name), wordsBrief(t.Words), t.Reaction, name), nil
 }
 
 func (a tallyAdmin) delete(e *handler.CommandEvent) error {
@@ -345,6 +345,18 @@ func wordsSummary(words []store.Word) string {
 	return strings.Join(parts, ", ")
 }
 
+// maxBriefWords is how many words a reply names before summing up the rest, so a reply about
+// many long words stays under Discord's message limit.
+const maxBriefWords = 10
+
+// wordsBrief is wordsSummary for replies: at most maxBriefWords words, then "and n more".
+func wordsBrief(words []store.Word) string {
+	if len(words) <= maxBriefWords {
+		return wordsSummary(words)
+	}
+	return fmt.Sprintf("%s and %d more", wordsSummary(words[:maxBriefWords]), len(words)-maxBriefWords)
+}
+
 func plainWords(words []store.Word) string {
 	parts := make([]string, len(words))
 	for i, w := range words {
@@ -400,7 +412,7 @@ func addTallyWords(words, matchMode string) tallyChange {
 			added = append(added, store.Word{Text: w, Mode: mode})
 		}
 		t.Words = append(t.Words, added...)
-		return fmt.Sprintf("Added %s to **%s**. It has %s.", wordsSummary(added), escapeMarkdown(t.Name), pluralCount(len(t.Words), "word")), nil
+		return fmt.Sprintf("Added %s to **%s**. It has %s.", wordsBrief(added), escapeMarkdown(t.Name), pluralCount(len(t.Words), "word")), nil
 	}
 }
 
@@ -422,7 +434,7 @@ func removeTallyWords(words string) tallyChange {
 		if len(t.Words) == 0 {
 			return "", userErrorf("That would leave **%s** with no words. To get rid of it, use `/tally delete`.", escapeMarkdown(t.Name))
 		}
-		return fmt.Sprintf("Removed %s from **%s**. It has %s.", wordsSummary(removed), escapeMarkdown(t.Name), pluralCount(len(t.Words), "word")), nil
+		return fmt.Sprintf("Removed %s from **%s**. It has %s.", wordsBrief(removed), escapeMarkdown(t.Name), pluralCount(len(t.Words), "word")), nil
 	}
 }
 
@@ -519,7 +531,7 @@ func leaderboardMessage(t store.Tally, entries []store.LeaderboardEntry) discord
 	}
 	return discord.MessageCreate{
 		Content:         b.String(),
-		AllowedMentions: &discord.AllowedMentions{},
+		AllowedMentions: noMentions(),
 	}
 }
 

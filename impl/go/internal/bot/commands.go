@@ -81,7 +81,7 @@ func reply(content string) discord.MessageCreate {
 	return discord.MessageCreate{
 		Content:         content,
 		Flags:           discord.MessageFlagEphemeral,
-		AllowedMentions: &discord.AllowedMentions{},
+		AllowedMentions: noMentions(),
 	}
 }
 

@@ -308,7 +308,7 @@ A tally is a named counter in one server:
 | name | 1–32 chars of `a-z`, `0-9`, `-`, `_`. Unique per server; can't be renamed. |
 | words | 1–50 terms, same rules and match modes as trigger words. |
 | reaction | Not blank, at most 100 runes. One unicode emoji, one custom server emoji, or a short word spelled in regional-indicator letters (e.g. 🇧🇦🇩, added as one reaction per letter, in order). See 5.5. |
-| header | At most 200 runes, surrounding whitespace trimmed; shown above the leaderboard. Empty by default. |
+| header | At most 200 runes, surrounding whitespace trimmed; shown above the leaderboard as written (Markdown and custom emoji work, nobody is pinged). Empty by default. |
 | cooldown | Whole seconds, 0 (off, the default) to 7 days. |
 | skip URLs | Messages containing a URL (section 3.6) don't count. |
 

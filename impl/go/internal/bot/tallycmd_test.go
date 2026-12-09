@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -321,8 +322,9 @@ func TestLeaderboardMessage(t *testing.T) {
 	if m.Flags.Has(discord.MessageFlagEphemeral) {
 		t.Error("leaderboard is ephemeral, want it visible to the channel")
 	}
-	if m.AllowedMentions == nil || len(m.AllowedMentions.Parse) != 0 || len(m.AllowedMentions.Users) != 0 || len(m.AllowedMentions.Roles) != 0 {
-		t.Errorf("AllowedMentions = %+v, want nobody pinged", m.AllowedMentions)
+	// Discord needs "parse": [] (not null) to ping nobody.
+	if raw, err := json.Marshal(m.AllowedMentions); err != nil || !strings.Contains(string(raw), `"parse":[]`) || strings.Contains(string(raw), `"users":[1`) {
+		t.Errorf("AllowedMentions = %s, %v; want an empty parse list", raw, err)
 	}
 
 	plain := store.Tally{Name: "dot_net"}
@@ -387,5 +389,34 @@ func TestTallyChoices(t *testing.T) {
 	}
 	if got := names(tallyChoices(tallies, "zzz")); len(got) != 0 {
 		t.Errorf("choices for zzz = %v", got)
+	}
+}
+
+func TestReplyPingsNobody(t *testing.T) {
+	raw, err := json.Marshal(reply("<@1> @everyone").AllowedMentions)
+	if err != nil || !strings.Contains(string(raw), `"parse":[]`) {
+		t.Errorf("AllowedMentions = %s, %v; want an empty parse list", raw, err)
+	}
+}
+
+func TestLongWordListsStayUnderTheMessageLimit(t *testing.T) {
+	base := store.Tally{Name: "long", Words: []store.Word{{Text: "seed"}}, Reaction: bad}
+	var words []string
+	for i := range store.MaxTallyWords - 1 {
+		words = append(words, fmt.Sprintf("a_b-c_d-e_f-g_h-i%02d", i)) // escaping doubles most of these
+	}
+	got, msg, err := runTallyChange(base, addTallyWords(strings.Join(words, ","), "substring"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Words) != store.MaxTallyWords {
+		t.Errorf("words = %d, want %d", len(got.Words), store.MaxTallyWords)
+	}
+	if n := len([]rune(msg)); n > maxReplyLen || !strings.Contains(msg, "and 39 more") {
+		t.Errorf("reply is %d characters, want at most %d and a summary:\n%s", n, maxReplyLen, msg)
+	}
+	_, msg, err = runTallyChange(got, removeTallyWords(strings.Join(words, ",")))
+	if err != nil || len([]rune(msg)) > maxReplyLen || !strings.Contains(msg, "and 39 more") {
+		t.Errorf("remove reply = %q, %v", msg, err)
 	}
 }
