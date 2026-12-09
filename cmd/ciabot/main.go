@@ -12,6 +12,7 @@ import (
 
 	"github.com/nullposters/ciabot/internal/bot"
 	"github.com/nullposters/ciabot/internal/config"
+	"github.com/nullposters/ciabot/internal/store"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -32,6 +33,17 @@ func run() int {
 	}
 	log.Info("starting ciabot", slog.String("version", version), slog.String("disgo", disgo.Version), slog.Any("config", cfg))
 
+	st, err := store.Open(context.Background(), cfg.DBPath)
+	if err != nil {
+		log.Error("cannot open the database", slog.String("db", cfg.DBPath), slog.Any("err", err))
+		return 1
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			log.Error("close database", slog.Any("err", err))
+		}
+	}()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// After the first signal, stop catching them: a second Ctrl+C kills the process
@@ -41,7 +53,7 @@ func run() int {
 		stop()
 	}()
 
-	if err := bot.Run(ctx, cfg, log); err != nil {
+	if err := bot.Run(ctx, cfg, st, log); err != nil {
 		log.Error("bot stopped with an error", slog.Any("err", err))
 		return 1
 	}
