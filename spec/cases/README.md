@@ -14,14 +14,14 @@ get censored, and what the censored message looks like).
 | [`redact.json`](redact.json) | The redaction engine, driven by scripted random draws, plus the chance curve. |
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 | [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
-| [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. **planned (#90)**: Go runs it once section 8 is built. |
+| [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. |
 | [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. **planned (#99)**: Go runs it once section 9 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
 `impl/go/internal/match/url_cases_test.go`, `impl/go/internal/redact/cases_test.go`,
-`impl/go/internal/bot/cases_test.go` (replay) and `impl/go/internal/bot/tally_cases_test.go`; use
-them as a reference.
+`impl/go/internal/bot/cases_test.go` (replay), `impl/go/internal/bot/tally_cases_test.go` and
+`impl/go/internal/embed/cases_test.go`; use them as a reference.
 
 **Add a case here when you change matching or redaction behavior.** Language-specific tests (seeded
 random generators, statistics, internal APIs) stay in the implementation's own test suite.

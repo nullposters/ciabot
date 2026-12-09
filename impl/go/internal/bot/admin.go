@@ -75,6 +75,14 @@ func adminCommand(st *store.Store, log *slog.Logger) slashCommand {
 				return clearChannels(id)
 			}))
 			r.Command("/channels/list", a.view("channels list", channelsList))
+			r.Command("/embeds/add", a.mutate("embeds add", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return addEmbedFix(d.String("site"), d.String("host"), d.Bool("keep_query"))
+			}))
+			r.Command("/embeds/remove", a.mutate("embeds remove", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return removeEmbedFix(d.String("site"))
+			}))
+			r.Command("/embeds/list", a.view("embeds list", embedFixesList))
+			r.Autocomplete("/embeds/remove", embedSiteAutocomplete(st, log))
 		},
 	}
 }
@@ -135,12 +143,13 @@ func adminCommandCreate() discord.SlashCommandCreate {
 					sub("list", "List the redaction styles"),
 				},
 			},
-			sub("set", "Change chances, the bypass prefix, or switch redaction on or off",
+			sub("set", "Change chances, the bypass prefix, or switch redaction or embed fixes on or off",
 				percent("base_chance", "Chance (%) the first trigger word in a message is redacted"),
 				percent("escalation", "Added to the chance (%) for each further trigger word"),
 				percent("max_chance", "Highest chance (%) for any one word"),
 				str("bypass_prefix", "Messages starting with this are never redacted; off turns it off", false, store.MaxBypassPrefix),
-				discord.ApplicationCommandOptionBool{Name: "enabled", Description: "Switch redaction on or off"}),
+				discord.ApplicationCommandOptionBool{Name: "enabled", Description: "Switch redaction on or off"},
+				discord.ApplicationCommandOptionBool{Name: "embeds", Description: "Switch embed fixes on or off (the sites are kept)"}),
 			discord.ApplicationCommandOptionSubCommandGroup{
 				Name:        "channels",
 				Description: "Where the agency works",
@@ -152,6 +161,22 @@ func adminCommandCreate() discord.SlashCommandCreate {
 					sub("clear", "Remove one channel from the list, or empty it",
 						channel("Channel to remove; leave out to empty the list", false)),
 					sub("list", "Show where the agency works"),
+				},
+			},
+			discord.ApplicationCommandOptionSubCommandGroup{
+				Name:        "embeds",
+				Description: "Embed fixes: replies with links that preview properly",
+				Options: []discord.ApplicationCommandOptionSubCommand{
+					sub("add", "Fix a site's links with an embed fixer, or change its fixer",
+						str("site", "The site whose links to fix, like instagram.com (a pasted link works too)", true, maxDomainInput),
+						str("host", "The embed fixer, like kkinstagram.com", true, maxDomainInput),
+						discord.ApplicationCommandOptionBool{Name: "keep_query", Description: "Keep what comes after ? in links (default: no, it's usually tracking)"}),
+					sub("remove", "Stop fixing a site's links",
+						discord.ApplicationCommandOptionString{
+							Name: "site", Description: "The site", Required: true, Autocomplete: true,
+							MaxLength: ptr(maxDomainInput),
+						}),
+					sub("list", "List the embed fixes"),
 				},
 			},
 		},
@@ -354,7 +379,7 @@ func removeStyle(text string) settingsChange {
 type setOptions struct {
 	BaseChance, Escalation, MaxChance *int
 	BypassPrefix                      *string
-	Enabled                           *bool
+	Enabled, Embeds                   *bool
 }
 
 func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
@@ -373,6 +398,9 @@ func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
 	}
 	if v, ok := d.OptBool("enabled"); ok {
 		o.Enabled = &v
+	}
+	if v, ok := d.OptBool("embeds"); ok {
+		o.Embeds = &v
 	}
 	return o
 }
@@ -402,6 +430,10 @@ func setChange(o setOptions) settingsChange {
 		if o.Enabled != nil {
 			lines = append(lines, fmt.Sprintf("Redaction: %s → %s", onOffText(s.Enabled), onOffText(*o.Enabled)))
 			s.Enabled = *o.Enabled
+		}
+		if o.Embeds != nil {
+			lines = append(lines, fmt.Sprintf("Embed fixes: %s → %s", onOffText(s.EmbedsEnabled), onOffText(*o.Embeds)))
+			s.EmbedsEnabled = *o.Embeds
 		}
 		if len(lines) == 0 {
 			return "", userErrorf("Nothing to change: pick at least one option.")
@@ -527,6 +559,8 @@ func listMessage(title string, items, plain []string, empty, filename string) di
 	m.Files = []*discord.File{discord.NewFile(filename, "", bytes.NewReader([]byte(strings.Join(plain, "\n")+"\n")))}
 	return m
 }
+
+func ptr[T any](v T) *T { return &v }
 
 // pluralCount is "1 thing" or "n things".
 func pluralCount(n int, thing string) string {
