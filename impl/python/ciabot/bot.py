@@ -13,7 +13,8 @@ from discord import app_commands
 from .commands import register_commands
 from .config import Config
 from .matching import has_link, matches_any
-from .redaction import redact, split_message
+from .redaction import redact
+from .replay import ReplyTo, replay_text
 from .store import CachedWebhook, GuildSettings, Store
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,36 @@ def webhook_username(name: str) -> str:
 # A text-only bot: don't warn that voice libraries are missing.
 discord.VoiceClient.warn_nacl = False
 discord.VoiceClient.warn_dave = False
+
+
+def skip_reason(message: discord.Message) -> str | None:
+    """Why the message must never be redacted (spec 4.1), or None. Settings are checked elsewhere."""
+    if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+        return "system message"
+    reference = message.reference
+    if message.message_snapshots or (reference and reference.type == discord.MessageReferenceType.forward):
+        return "forwarded message"
+    # Deleting would lose the attachment, sticker or poll.
+    if message.attachments or message.stickers or getattr(message, "poll", None):
+        return "has attachments, stickers or a poll"
+    channel = message.channel
+    # A forum or media post's opening message has the thread's ID.
+    in_post = isinstance(channel, discord.Thread) and isinstance(channel.parent, discord.ForumChannel)
+    if in_post and message.id == channel.id:
+        return "opens a forum or media post"
+    return None
+
+
+def reply_to(message: discord.Message) -> ReplyTo | None:
+    """The message this one replied to, for the replay's quote line."""
+    ref = message.reference
+    if message.type != discord.MessageType.reply or ref is None or ref.message_id is None:
+        return None
+    replied = ref.resolved
+    author_id = None
+    if isinstance(replied, discord.Message) and not replied.webhook_id:
+        author_id = replied.author.id
+    return ReplyTo(ref.guild_id or message.guild.id, ref.channel_id, ref.message_id, author_id)
 
 
 class CiaBot(discord.Client):
@@ -152,11 +183,10 @@ class CiaBot(discord.Client):
         """Redacts the message if it's picked. Returns the first message of the replacement, if any."""
         if not self.redacts_in(message.channel, settings):
             return None
+        if skip_reason(message):
+            return None
         content = message.content
         if not content or content.startswith(settings.bypass_prefix):
-            return None
-        # Deleting would lose the attachment, sticker or poll.
-        if message.attachments or message.stickers or getattr(message, "poll", None):
             return None
 
         redacted = redact(content, settings.triggers, settings.chances, settings.styles, self.rng)
@@ -178,17 +208,26 @@ class CiaBot(discord.Client):
             logger.exception("Could not post the replacement for message %s; leaving it alone", message.id)
             return None
 
+        if first is None:
+            return None
         try:
             await message.delete()
         except discord.NotFound:
-            pass
+            pass  # someone else deleted it already
         except discord.HTTPException:
-            logger.exception("Posted the replacement but could not delete message %s", message.id)
+            # Leave the channel as it was: take the replacement down again.
+            logger.exception("Could not delete message %s; removing its replacement", message.id)
+            try:
+                await first.delete()
+            except discord.HTTPException:
+                logger.exception("Could not remove the replacement %s either", first.id)
+            return None
         return first
 
-    async def replay(self, message: discord.Message, text: str) -> discord.Message:
+    async def replay(self, message: discord.Message, censored: str) -> discord.Message | None:
         """Posts the censored text under the author's name and avatar through a channel webhook.
-        Falls back to a normal message naming the author when webhooks aren't available."""
+        Falls back to a normal message naming the author when webhooks aren't available.
+        Returns None, posting nothing, when the replay would be too long for one message."""
         channel = message.channel
         thread = channel if isinstance(channel, discord.Thread) else None
         # Webhooks belong to channels; a thread's messages go through its parent's webhook.
@@ -196,14 +235,12 @@ class CiaBot(discord.Client):
 
         webhook = await self.webhook_for(parent) if parent is not None else None
         if webhook is None:
-            return await self.send_as_bot(message, text)
+            return await self.send_as_bot(message, censored)
 
-        quote = ""
-        if message.reference and message.reference.message_id and message.type == discord.MessageType.reply:
-            replied = message.reference.resolved
-            who = f" {replied.author.display_name}" if isinstance(replied, discord.Message) else ""
-            quote = f"> ↪ Replying to{who}: {message.reference.jump_url}\n"
-
+        text = replay_text(censored, reply_to(message))
+        if text is None:
+            logger.info("The replacement for message %s would be too long; leaving it alone", message.id)
+            return None
         author = message.author
         kwargs = dict(
             username=webhook_username(author.display_name),
@@ -213,20 +250,15 @@ class CiaBot(discord.Client):
         )
         if thread:
             kwargs["thread"] = thread
-
-        chunks = split_message(quote + text)
         try:
-            first = await webhook.send(chunks[0], **kwargs)
+            return await webhook.send(text, **kwargs)
         except discord.NotFound:
             # The webhook was deleted: make a new one and try once more.
             self.store.forget_webhook(parent.id)
             webhook = await self.webhook_for(parent)
             if webhook is None:
-                return await self.send_as_bot(message, text)
-            first = await webhook.send(chunks[0], **kwargs)
-        for chunk in chunks[1:]:
-            await webhook.send(chunk, **kwargs)
-        return first
+                return await self.send_as_bot(message, censored)
+            return await webhook.send(text, **kwargs)
 
     async def webhook_for(self, channel) -> discord.Webhook | None:
         cached = self.store.webhook(channel.id)
@@ -247,7 +279,9 @@ class CiaBot(discord.Client):
         self.store.save_webhook(channel.id, CachedWebhook(webhook.id, webhook.token))
         return webhook
 
-    async def send_as_bot(self, message: discord.Message, text: str) -> discord.Message:
+    async def send_as_bot(self, message: discord.Message, censored: str) -> discord.Message | None:
+        """Not in the spec: without a webhook, the bot posts the copy itself, naming the author and
+        replying where the original replied."""
         reference = None
         if message.type == discord.MessageType.reply and message.reference:
             reference = discord.MessageReference(
@@ -255,11 +289,8 @@ class CiaBot(discord.Client):
                 channel_id=message.reference.channel_id,
                 fail_if_not_exists=False,
             )
-        chunks = split_message(f"{message.author.mention}:\n{text}")
-        first = None
-        for i, chunk in enumerate(chunks):
-            sent = await message.channel.send(
-                chunk, allowed_mentions=discord.AllowedMentions.none(), reference=reference if i == 0 else None
-            )
-            first = first or sent
-        return first
+        text = replay_text(f"{message.author.mention}:\n{censored}")
+        if text is None:
+            logger.info("The replacement for message %s would be too long; leaving it alone", message.id)
+            return None
+        return await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none(), reference=reference)

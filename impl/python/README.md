@@ -6,7 +6,7 @@ follows [spec/SPEC.md](../../spec/SPEC.md) and passes every shared case in
 maintainer's own server, set up with the kit in [Running it](#running-it). CI never publishes or
 deploys anything: the server builds the bot from its own checkout.
 
-> **Where it differs from the spec.** Matching and redaction (spec sections 3 and 4.2 to 4.4) match
+> **Where it differs from the spec.** Matching, redaction and replays (spec sections 3 and 4) match
 > exactly. A few features go beyond the spec on purpose, and some details still differ: see
 > [Spec gaps](#spec-gaps).
 
@@ -21,8 +21,8 @@ One running bot serves any number of servers, each with its own settings.
 - **Trigger words.** Moderators choose them per server (`/cia words add`). The bot rolls for each trigger word in a message, in order, and each later one is more likely to be redacted: 20% for the first, +15 points for each next one, up to 90%. With three trigger words, that's 20%, 35% and 50%. Not redacting anything is a normal outcome.
 - **Random messages.** A message with no trigger words is picked 0.5% of the time. In a picked message, each word is redacted with 8%, and at least one always is. Set the chance to 0 to turn this off.
 - **The replacement.** Each redacted word becomes a randomly picked style, like `` `[REDACTED BY CIA]` `` or `` `[MESSAGE SCRUBBED BY THE CCP]` ``; moderators can edit the list. The bot posts the censored copy through a channel webhook, under the author's server nickname and avatar. A reply starts with a quote line linking the message it replied to. The censored copy never pings anyone.
-- **Nothing gets lost.** The bot posts the copy first and deletes the original only once that worked. Long messages are split to fit Discord's 2000-character limit. Without the Manage Webhooks permission, the copy is posted by the bot itself, naming the author. Without Manage Messages, the bot leaves messages alone and says so in its logs.
-- **What's never redacted:** code and code blocks, links, mentions, `@everyone`, timestamps and custom emoji. Messages that start with the bypass prefix (`>>`), or that have attachments, stickers or polls, are left alone.
+- **Nothing gets lost.** The bot posts the copy first and deletes the original only once that worked; if the delete fails, it takes the copy down again. A copy that would go over Discord's 2000-character limit means the message is left alone. Without the Manage Webhooks permission, the copy is posted by the bot itself, naming the author. Without Manage Messages, the bot leaves messages alone and says so in its logs.
+- **What's never redacted:** code and code blocks, links, mentions, `@everyone`, timestamps and custom emoji. Messages that start with the bypass prefix (`>>`), that have attachments, stickers or polls, system messages, forwards, and the opening message of a forum or media post are left alone.
 
 Words match whatever their case or surrounding punctuation (`BOMB!` matches `bomb`, `bombastic` doesn't), and phrases like `dirty bomb` work. A word added with `match:substring` matches inside other words too.
 
@@ -44,7 +44,7 @@ Everyone can use `/cia status`, `/cia help`, `/cia styles list`, `/tally list` a
 | `/cia set` | Any of: `enabled`, `bypass_prefix`, `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %) |
 | `/cia words add\|remove\|list` | Trigger words, separated by commas; `match:substring` to match inside words |
 | `/cia styles add\|remove\|list\|reset` | What redacted words are replaced with |
-| `/cia channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`). There's one list, so switching between allow and deny starts a new one. `clear` takes channels off, and an empty list means everywhere. Threads follow their channel. Tallies count everywhere |
+| `/cia channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`). There's one list, so to switch between allow and deny, clear it first. `clear` takes channels off, and an empty list means everywhere. Threads follow their channel. Tallies count everywhere |
 | `/tally create name words reaction` | Optional: `match:substring`, `header` |
 | `/tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown, each person counts at most once per that many seconds. |
 | `/tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
@@ -155,8 +155,8 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 
 ## Spec gaps
 
-Matching, URL detection, chances, draw order and the censored text (spec sections 3 and 4.2 to 4.4)
-follow the spec exactly and pass every shared case. Where this bot differs from
+Matching, URL detection, chances, draw order, the censored text and the replay text (spec sections 3
+and 4.2 to 4.5) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
 **On purpose.** These are features of this bot, and staying:
@@ -164,9 +164,8 @@ follow the spec exactly and pass every shared case. Where this bot differs from
 - **Random redaction.** 0.5% of messages without trigger words get words redacted anyway. With it
   on, a message without trigger words can take draws, which spec section 4.3 doesn't allow; with
   `/cia set random_chance:0` this bot follows the spec exactly.
-- **Replay before delete** (spec 4.5 deletes first). The bot posts the censored copy and deletes the
-  original only once that worked, so a failed post loses nothing. Without Manage Webhooks it posts
-  the copy itself rather than leaving the message alone, and it splits copies over 2000 characters.
+- **Posting as itself.** Without Manage Webhooks, the bot posts the censored copy itself, naming the
+  author and replying where the original replied, instead of leaving the message alone (spec 4.5).
 - **The 🇱🇮🇧 reaction** on one specific user's messages, 20% of the time.
 
 **Not done yet:**
@@ -175,9 +174,9 @@ follow the spec exactly and pass every shared case. Where this bot differs from
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `CIABOT_ADMIN_ID`, `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
 | 2.2: an empty bypass prefix turns it off; at most 200 trigger words; 1 to 50 styles, no backticks, no duplicates | Prefix must be 1 to 10 characters; up to 500 trigger words; up to 100 styles |
-| 4.1: skip list | Also skips stickers, polls and empty messages |
 | 5.1: 1 to 50 words per tally | The 50-word cap isn't enforced |
-| 6: mod commands use `default_member_permissions` | Checks Manage Messages in code, and the owner (`CIABOT_ADMIN_ID`) can use every command. Extra commands: `/cia help`, `/cia styles reset`, `/tally cooldown` |
+| 6: anyone's commands under `/cia`, mod commands under `/cia-admin` with `default_member_permissions` set to Manage Messages | Everything is under `/cia`, and mod commands check Manage Messages in code. The owner (`CIABOT_ADMIN_ID`) can use every command. Extra commands: `/cia help`, `/cia styles reset`, `/tally cooldown` |
+| 6.1: pause takes `s` to `w` units, up to 100 years; `bypass_prefix:off`; `channels` take one `channel:` option; long lists are sent as a text file | Pause takes `m` to `w`, up to 10 years; the prefix can't be turned off; `channels` take any number of IDs or mentions; long lists are cut off |
 
 ## ɴᴜʟʟposting
 

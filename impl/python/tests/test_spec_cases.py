@@ -10,6 +10,7 @@ import pytest
 
 from ciabot.matching import MODES, Term, find, has_link
 from ciabot.redaction import DEFAULT_STYLES, Chances, redact_triggers
+from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
 
 CASES = Path(__file__).resolve().parents[3] / "spec" / "cases"
 
@@ -25,6 +26,7 @@ def load(name):
 MATCH = load("match.json")
 REDACT = load("redact.json")
 URL = load("url.json")
+REPLAY = load("replay.json")
 
 
 def terms(raw):
@@ -95,3 +97,36 @@ def test_redact(case):
         want["redacted"],
     )
     assert rng.used == len(rng.draws), f"used {rng.used} of {len(rng.draws)} draws"
+
+
+def test_replay_limit_matches_the_spec():
+    assert REPLAY["max_length"] == MAX_MESSAGE_LENGTH
+
+
+@pytest.mark.parametrize("case", REPLAY["cases"], ids=lambda c: c["name"])
+def test_replay(case):
+    assert ("censored" in case) != ("censored_repeat" in case), "need exactly one of censored, censored_repeat"
+    if "censored" in case:
+        censored = case["censored"]
+    else:
+        censored = case["censored_repeat"]["unit"] * case["censored_repeat"]["count"]
+    reply = None
+    if "reply" in case:
+        r = case["reply"]
+        author = r.get("author_id")
+        reply = ReplyTo(int(r["guild_id"]), int(r["channel_id"]), int(r["message_id"]), int(author) if author else None)
+    wants = [k for k in ("want", "want_length", "too_long") if k in case]
+    assert len(wants) == 1, f"need exactly one of want, want_length, too_long; got {wants}"
+
+    got = replay_text(censored, reply)
+    if "want" in case:
+        assert got == case["want"]
+    elif "want_length" in case:
+        assert got is not None and len(got) == case["want_length"]
+    else:
+        assert case["too_long"] is True and got is None
+
+
+def test_every_case_file_is_run():
+    # A new file in spec/cases must get a runner here: the spec says to run every case.
+    assert {p.name for p in CASES.glob("*.json")} == {"match.json", "redact.json", "url.json", "replay.json"}

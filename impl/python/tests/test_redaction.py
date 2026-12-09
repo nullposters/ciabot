@@ -5,7 +5,7 @@ import random
 from collections import Counter
 
 from ciabot.matching import Term
-from ciabot.redaction import MAX_MESSAGE_LENGTH, Chances, redact, split_message
+from ciabot.redaction import Chances, redact
 
 STYLES = ["[X]"]
 NO_RANDOM = Chances(random=0)
@@ -71,13 +71,3 @@ def test_random_never_touches_protected_text():
 def test_whitespace_and_newlines_preserved():
     out = redact("line one\nthe secret\n\nend", [Term("secret")], NO_RANDOM, STYLES, Script(ints=[0, 0]))
     assert out == "line one\nthe `[X]`\n\nend"
-
-
-def test_split_message_respects_limit_and_prefers_newlines():
-    chunks = split_message(("a" * 1500 + "\n") * 3)
-    assert all(len(c) <= MAX_MESSAGE_LENGTH for c in chunks)
-    assert chunks[0] == "a" * 1500
-
-
-def test_split_message_without_breaks():
-    assert [len(c) for c in split_message("x" * 4500)] == [2000, 2000, 500]

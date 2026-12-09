@@ -96,21 +96,19 @@ def test_styles(tree, store):
 
 def test_channels(tree, store):
     A, B, C = 123456789012345678, 223456789012345678, 323456789012345678
-    msg = call(tree, "cia channels allow", f"<#{A}> {B}")
-    assert msg.startswith("Redacting only in") and "replaced" not in msg
+    assert call(tree, "cia channels allow", f"<#{A}> {B}").startswith("Redacting only in")
     s = store.guild(GUILD_ID)
     assert (s.channel_mode, s.channels) == ("allow", {A, B})
-    # Switching to deny starts a new list, and says so.
-    assert "replaced the old channel list" in call(tree, "cia channels deny", str(C))
-    s = store.guild(GUILD_ID)
-    assert (s.channel_mode, s.channels) == ("deny", {C})
-    call(tree, "cia channels deny", str(A))
-    assert store.guild(GUILD_ID).channels == {A, C}
-    call(tree, "cia channels clear", f"{A} {C}")
+    # The other mode is refused while the list has channels, and so is a listed channel.
+    assert "Clear it first" in call(tree, "cia channels deny", str(C))
+    assert "Already listed" in call(tree, "cia channels allow", str(A))
+    assert store.guild(GUILD_ID).channels == {A, B}
+    call(tree, "cia channels clear", f"{A} {B}")
     s = store.guild(GUILD_ID)
     # An emptied list means everywhere, never "nowhere".
     assert (s.channel_mode, s.channels) == ("all", set())
-    call(tree, "cia channels allow", str(A))
+    call(tree, "cia channels deny", str(C))
+    assert (store.guild(GUILD_ID).channel_mode, store.guild(GUILD_ID).channels) == ("deny", {C})
     call(tree, "cia channels clear")
     assert store.guild(GUILD_ID).channel_mode == "all"
     assert call(tree, "cia channels list", mod=False) == "Redacting everywhere."

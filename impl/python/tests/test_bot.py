@@ -1,11 +1,11 @@
 import re
+from unittest.mock import MagicMock
 
 import discord
 import pytest
 
 from ciabot.bot import LIB_REACTION_USER_ID, CiaBot, reaction_emoji, webhook_username
 from ciabot.matching import Term
-from ciabot.redaction import MAX_MESSAGE_LENGTH
 
 from .conftest import GUILD_ID, make_channel, make_config, make_message, make_thread, run
 
@@ -60,13 +60,58 @@ def test_failed_replay_keeps_original(bot, store):
     msg.delete.assert_not_awaited()
 
 
-def test_long_message_is_split(bot, store):
+def test_too_long_replay_leaves_the_message_alone(bot, store):
     always_redact(store)
     msg = make_message(" ".join(["word"] * 900))
     run(bot.on_message(msg))
-    sent = [c for c, _ in msg.channel.webhook.sent]
-    assert len(sent) > 1 and all(len(s) <= MAX_MESSAGE_LENGTH for s in sent)
-    msg.delete.assert_awaited_once()
+    assert msg.channel.webhook.sent == []
+    msg.delete.assert_not_awaited()
+
+
+def test_failed_delete_takes_the_replay_down(bot, store):
+    always_redact(store, "secret")
+    msg = make_message("secret")
+    msg.delete.side_effect = discord.HTTPException(
+        response=type("R", (), {"status": 500, "reason": "x"})(), message="boom"
+    )
+    replays = []
+    send = msg.channel.webhook.send
+
+    async def keep(content, **kwargs):
+        replays.append(await send(content, **kwargs))
+        return replays[-1]
+
+    msg.channel.webhook.send = keep
+    run(bot.on_message(msg))
+    replays[0].delete.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"type": discord.MessageType.pins_add},
+        {"message_snapshots": [object()]},
+        {"reference": discord.MessageReference(message_id=1, channel_id=2, type=discord.MessageReferenceType.forward)},
+        {"stickers": [object()]},
+    ],
+    ids=["system message", "forward snapshot", "forward reference", "sticker"],
+)
+def test_messages_never_redacted(bot, store, extra):
+    always_redact(store, "secret")
+    msg = make_message("secret", **extra)
+    run(bot.on_message(msg))
+    assert msg.channel.webhook.sent == []
+
+
+def test_forum_post_opener_is_left_alone(bot, store):
+    always_redact(store, "secret")
+    parent = make_channel(700)
+    thread = make_thread(parent, thread_id=800)
+    thread.parent = MagicMock(spec=discord.ForumChannel)
+    thread.parent.id = 700
+    opener = make_message("secret", channel=thread, id=800)
+    run(bot.on_message(opener))
+    assert parent.webhook.sent == []
 
 
 def test_without_manage_webhooks_posts_as_bot(bot, store):
@@ -103,7 +148,18 @@ def test_reply_gets_quote_line(bot, store):
     reference = discord.MessageReference(message_id=42, channel_id=500, guild_id=GUILD_ID)
     msg = make_message("secret", type=discord.MessageType.reply, reference=reference)
     run(bot.on_message(msg))
-    assert msg.channel.webhook.sent[0][0].startswith("> ↪ Replying to: https://discord.com/channels/")
+    # The replied-to message isn't known: link only.
+    link = f"https://discord.com/channels/{GUILD_ID}/500/42"
+    assert re.fullmatch(rf"> ↪ Replying to {re.escape(link)}\n`[^`]+`", msg.channel.webhook.sent[0][0])
+
+    replied = MagicMock(spec=discord.Message)
+    replied.author.id, replied.webhook_id = 7, None
+    reference.resolved = replied
+    msg = make_message("secret", type=discord.MessageType.reply, reference=reference, channel=make_channel(501))
+    run(bot.on_message(msg))
+    content, kwargs = msg.channel.webhook.sent[-1]
+    assert re.fullmatch(rf"> ↪ Replying to <@7>: {re.escape(link)}\n`[^`]+`", content)
+    assert kwargs["allowed_mentions"].users is False
 
 
 def test_deleted_webhook_is_recreated(bot, store, monkeypatch):

@@ -17,7 +17,8 @@ from discord import app_commands
 
 from .config import Config
 from .matching import Term
-from .redaction import DEFAULT_STYLES, MAX_MESSAGE_LENGTH
+from .redaction import DEFAULT_STYLES
+from .replay import MAX_MESSAGE_LENGTH
 from .store import (
     FOREVER,
     MAX_STYLE_LENGTH,
@@ -354,18 +355,19 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     def set_list(interaction: discord.Interaction, mode: str, channels: str) -> str:
         ids = parse_channel_ids(channels) or {interaction.channel_id}
-        switched = []
 
         def change(s):
-            if s.channel_mode != mode:
-                switched.append(s.channel_mode)
-                s.channel_mode, s.channels = mode, set()
+            if s.channels and s.channel_mode != mode:
+                other = "allowed" if s.channel_mode == "allow" else "denied"
+                raise UserError(f"The list holds {other} channels. Clear it first with `/cia channels clear`.")
+            listed = ids & s.channels
+            if listed:
+                raise UserError("Already listed: " + ", ".join(f"<#{i}>" for i in sorted(listed)))
+            s.channel_mode = mode
             s.channels |= ids
 
         update(interaction, change)
-        s = store.guild(interaction.guild_id)
-        note = " (this replaced the old channel list)" if switched and switched[0] != "all" else ""
-        return f"Redacting {describe_channels(s)}{note}. Tallies count everywhere."
+        return f"Redacting {describe_channels(store.guild(interaction.guild_id))}. Tallies count everywhere."
 
     @channels.command(name="allow", description="Redact only in the listed channels")
     @app_commands.describe(channels=channels_help)

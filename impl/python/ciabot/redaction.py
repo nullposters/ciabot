@@ -27,8 +27,6 @@ DEFAULT_STYLES = (
     "********",
 )
 
-# Discord rejects messages longer than this.
-MAX_MESSAGE_LENGTH = 2000
 ZERO_WIDTH_SPACE = "​"
 
 
@@ -138,22 +136,3 @@ def redact(
     for start, end in spans:
         out.replace(start, end, styles[rng.randrange(len(styles))])
     return out.result()
-
-
-def split_message(text: str, limit: int = MAX_MESSAGE_LENGTH) -> list[str]:
-    """Splits text into pieces Discord accepts, breaking at a newline or a space where possible."""
-    chunks = []
-    while len(text) > limit:
-        cut = text.rfind("\n", 0, limit + 1)
-        if cut <= 0:
-            cut = text.rfind(" ", 0, limit + 1)
-        if cut > 0:
-            # Drop the newline or space we broke at.
-            chunks.append(text[:cut])
-            text = text[cut + 1 :]
-        else:
-            chunks.append(text[:limit])
-            text = text[limit:]
-    if text:
-        chunks.append(text)
-    return chunks

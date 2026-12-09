@@ -35,6 +35,10 @@ def make_config(tmp_path: Path, **overrides) -> Config:
     return Config(**values)
 
 
+def sent_message(content):
+    return SimpleNamespace(id=next(_ids), content=content, delete=AsyncMock())
+
+
 class FakeWebhook:
     def __init__(self, webhook_id=77, token="secret"):
         self.id, self.token = webhook_id, token
@@ -43,7 +47,7 @@ class FakeWebhook:
 
     async def send(self, content, **kwargs):
         self.sent.append((content, kwargs))
-        return SimpleNamespace(id=next(_ids), content=content)
+        return sent_message(content)
 
 
 def make_channel(channel_id=500, *, perms=None, webhook=None):
@@ -53,7 +57,7 @@ def make_channel(channel_id=500, *, perms=None, webhook=None):
     channel.webhook = webhook or FakeWebhook()
     channel.create_webhook = AsyncMock(return_value=channel.webhook)
     channel.webhooks = AsyncMock(return_value=[])
-    channel.send = AsyncMock(side_effect=lambda content, **kw: SimpleNamespace(id=next(_ids), content=content))
+    channel.send = AsyncMock(side_effect=lambda content, **kw: sent_message(content))
     channel.partials = {}
 
     def get_partial_message(message_id):
@@ -70,7 +74,7 @@ def make_thread(parent, thread_id=600):
     thread.id, thread.parent_id, thread.parent = thread_id, parent.id, parent
     thread.guild = parent.guild
     thread.permissions_for = parent.permissions_for
-    thread.send = AsyncMock(side_effect=lambda content, **kw: SimpleNamespace(id=next(_ids), content=content))
+    thread.send = AsyncMock(side_effect=lambda content, **kw: sent_message(content))
     thread.get_partial_message = parent.get_partial_message
     return thread
 
@@ -96,6 +100,7 @@ def make_message(content="hello world", *, author_id=100, channel=None, **extra)
         poll=None,
         type=discord.MessageType.default,
         reference=None,
+        message_snapshots=[],
         delete=AsyncMock(),
         add_reaction=AsyncMock(),
     )
