@@ -1,0 +1,101 @@
+// Package config reads the bot's settings from the environment.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strings"
+
+	"github.com/disgoorg/snowflake/v2"
+)
+
+// Environment variable names.
+const (
+	EnvToken      = "DISCORD_TOKEN"
+	EnvDB         = "CIABOT_DB"
+	EnvDevGuildID = "CIABOT_DEV_GUILD_ID"
+	// EnvStateDirectory is set by systemd when the unit has StateDirectory=.
+	EnvStateDirectory = "STATE_DIRECTORY"
+)
+
+// DefaultDBName is the database file name used when CIABOT_DB is not set.
+const DefaultDBName = "ciabot.db"
+
+// Config is the process-wide configuration. Per-server settings live in the database, not here.
+type Config struct {
+	// Token is the Discord bot token. Never log it: Config implements slog.LogValuer
+	// and String without it.
+	Token string
+	// DBPath is the SQLite database file.
+	DBPath string
+	// DevGuildID, when non-zero, registers slash commands in that one server
+	// (instant) instead of globally.
+	DevGuildID snowflake.ID
+}
+
+// Load builds a Config from getenv (os.Getenv in production).
+func Load(getenv func(string) string) (Config, error) {
+	var cfg Config
+	var errs []error
+
+	cfg.Token = strings.TrimSpace(getenv(EnvToken))
+	if cfg.Token == "" {
+		errs = append(errs, fmt.Errorf("%s is required", EnvToken))
+	}
+
+	cfg.DBPath = dbPath(getenv)
+
+	if raw := strings.TrimSpace(getenv(EnvDevGuildID)); raw != "" {
+		id, err := snowflake.Parse(raw)
+		if err != nil || id == 0 {
+			errs = append(errs, fmt.Errorf("%s must be a Discord server ID, got %q", EnvDevGuildID, raw))
+		} else {
+			cfg.DevGuildID = id
+		}
+	}
+
+	if len(errs) > 0 {
+		return Config{}, errors.Join(errs...)
+	}
+	return cfg, nil
+}
+
+// dbPath resolves CIABOT_DB, then $STATE_DIRECTORY/ciabot.db, then ./ciabot.db.
+func dbPath(getenv func(string) string) string {
+	if p := strings.TrimSpace(getenv(EnvDB)); p != "" {
+		return p
+	}
+	if dir := strings.TrimSpace(getenv(EnvStateDirectory)); dir != "" {
+		// systemd may pass several directories (':'-separated on Linux); the first is ours.
+		if dirs := filepath.SplitList(dir); len(dirs) > 0 && dirs[0] != "" {
+			return filepath.Join(dirs[0], DefaultDBName)
+		}
+	}
+	return "./" + DefaultDBName
+}
+
+// LogValue implements slog.LogValuer. The token is reported only as set or not.
+func (c Config) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.Bool("token_set", c.Token != ""),
+		slog.String("db", c.DBPath),
+		slog.String("dev_guild_id", c.devGuildString()),
+	)
+}
+
+// String implements fmt.Stringer without the token, so %v and %s are safe too.
+func (c Config) String() string {
+	return fmt.Sprintf("Config{token_set:%t db:%q dev_guild_id:%q}", c.Token != "", c.DBPath, c.devGuildString())
+}
+
+// GoString implements fmt.GoStringer so %#v doesn't print the token either.
+func (c Config) GoString() string { return c.String() }
+
+func (c Config) devGuildString() string {
+	if c.DevGuildID == 0 {
+		return ""
+	}
+	return c.DevGuildID.String()
+}
