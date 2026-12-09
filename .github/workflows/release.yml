@@ -1,0 +1,98 @@
+# On every push to main: run the CI checks, then build the static linux/amd64 binary,
+# attest its provenance and publish it as an UNSIGNED pre-release.
+#
+# This workflow deploys nothing and holds no secrets. A release only becomes deployable
+# once the maintainer verifies it locally and attaches a minisign signature
+# (see "Contributing and deploys" in docs/REWRITE-PLAN.md).
+name: Release
+
+# Only changes to the Go implementation, the shared spec or this workflow produce a release;
+# other implementations and docs never do.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "impl/go/**"
+      - "spec/**"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/ci.yml"
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+# One release at a time; a running release is never cancelled half-published. If pushes
+# pile up, only the newest waiting run is kept, so an in-between commit may get no release.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only job with write access: create the release (contents), mint the OIDC
+    # token for the Sigstore certificate (id-token) and store the attestation.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      ASSET: ciabot-linux-amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: impl/go/go.mod
+          cache-dependency-path: impl/go/go.sum
+          # Build from a clean module cache: nothing another run saved feeds the release.
+          cache: false
+      - name: Version
+        id: version
+        run: |
+          echo "tag=r${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "version=r${GITHUB_RUN_NUMBER}-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+      - name: Build
+        working-directory: impl/go
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          make dist VERSION="$VERSION"
+          file "dist/$ASSET" | grep -q 'statically linked'
+          cat "dist/$ASSET.sha256"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: impl/go/dist/${{ env.ASSET }}
+      - name: Publish unsigned pre-release
+        working-directory: impl/go
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$TAG" \
+            "dist/$ASSET" "dist/$ASSET.sha256" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG (unsigned)" \
+            --prerelease \
+            --latest=false \
+            --notes-file - <<NOTES
+          **Unsigned.** Built from ${GITHUB_SHA} (\`${VERSION}\`). Not approved for deployment until
+          the maintainer attaches \`${ASSET}.minisig\`.
+
+          Verify the build provenance and checksum:
+
+          \`\`\`sh
+          gh attestation verify ${ASSET} --repo ${GITHUB_REPOSITORY}
+          sha256sum -c ${ASSET}.sha256
+          \`\`\`
+          NOTES

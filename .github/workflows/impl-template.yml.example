@@ -1,0 +1,46 @@
+# Template CI for a new implementation under impl/<name>/.
+#
+# Copy to .github/workflows/<name>.yml, replace every <name>, and fill in the TODO steps for
+# your language. Keep the rules in this header:
+#   - Runs only on GitHub-hosted runners, with a read-only token and no secrets. Never use
+#     pull_request_target, and never add secrets: tests must not need a Discord token.
+#   - Third-party actions are pinned to a full commit SHA, with the version in a comment
+#     (Dependabot keeps them current). Copy pins from ci.yml where you can.
+#   - Must run every case in spec/cases/ (see spec/cases/README.md). That is what "passes the
+#     spec" means for review.
+#   - Path-filtered to your folder and the shared spec, so other implementations' PRs don't
+#     run your checks and yours don't run theirs.
+#   - No deploy or release steps. Only impl/go ships to the production bot.
+name: CI <name>
+
+on:
+  pull_request:
+    paths:
+      - "impl/<name>/**"
+      - "spec/**"
+      - ".github/workflows/<name>.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: <name> checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: impl/<name>
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # TODO: set up your toolchain with a SHA-pinned action, e.g. actions/setup-python.
+      # TODO: install dependencies from a lock file.
+      - name: Lint
+        run: echo "TODO: run your linter/formatter check"
+      - name: Unit tests
+        run: echo "TODO: run your tests"
+      - name: Shared spec cases
+        # Your test runner reads ../../spec/cases/*.json and fails on any mismatch.
+        run: echo "TODO: run the spec/cases runner"

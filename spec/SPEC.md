@@ -1,0 +1,386 @@
+# CIABot behavior spec
+
+This is the language-neutral contract every CIABot implementation follows. It describes what the bot
+does, not how any one implementation is built. `impl/go/` is the mainline implementation and the
+only one that runs as the production bot; other implementations follow the same rules.
+
+Sections marked **planned (#NN)** describe agreed behavior that the mainline has not built yet. They
+are part of the contract, but details may still change when the issue lands; the PR that builds
+them updates this file.
+
+## 1. Purpose, scope and conformance
+
+CIABot is a joke Discord bot. It watches messages for trigger words, and every so often "the
+government" deletes a message and replays a censored copy under the author's name and avatar. It
+also keeps per-word reaction tallies with leaderboards. Everything is configurable per server.
+
+Out of scope for this spec: storage engine, logging format, process supervision, deployment.
+
+**Conformance.** An implementation is complete when it:
+
+1. passes every case in [`spec/cases/`](cases/) (format and the random draw protocol are described
+   in [`spec/cases/README.md`](cases/README.md)), and
+2. implements the behaviors in this document.
+
+MUST, MUST NOT and SHOULD carry their usual meaning (RFC 2119). Anything not stated is up to the
+implementation, as long as users can't tell the difference.
+
+Terms used below:
+
+| Term | Meaning |
+|---|---|
+| server | a Discord guild |
+| mod | a member allowed to use mod commands (see section 6) |
+| term | one trigger word, tally word or phrase, with a match mode |
+| rune | a Unicode code point |
+| `IntN(n)` | one draw from the random source: a uniform integer in `[0, n)` |
+
+## 2. Configuration
+
+### 2.1 Environment variables
+
+Process-wide configuration comes only from the environment.
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `DISCORD_TOKEN` | yes | Bot token. Surrounding whitespace is trimmed. Missing or blank: the bot MUST refuse to start. The token MUST NOT be logged or printed. |
+| `CIABOT_DB` | no | Where the implementation keeps its data (for a file-based store, the file path). Default: `$STATE_DIRECTORY/ciabot.db` when `STATE_DIRECTORY` is set (the first entry if it is a list), else `./ciabot.db`. Implementations with a non-file store SHOULD still honor this variable as their data location. |
+| `CIABOT_DEV_GUILD_ID` | no | A server ID. When set, slash commands are registered in that one server only (appears instantly) instead of globally. Not a valid non-zero ID: refuse to start. |
+
+Invalid configuration MUST stop the bot at startup with a clear message naming the bad variable.
+
+### 2.2 Per-server settings
+
+Each server has its own settings, stored by the implementation in any engine it likes. The first
+time the bot sees a server (on connect or on join) and has nothing stored for it, it MUST store the
+defaults below and the default tallies (section 5.2). If the server already has settings, nothing
+is re-seeded, so a deleted default tally stays deleted.
+
+| Setting | Type | Default | Rules |
+|---|---|---|---|
+| `enabled` | bool | `true` | Off: no redaction at all. |
+| `base_chance` | int % | `20` | 0–100. |
+| `escalation` | int % | `15` | 0–100. |
+| `max_chance` | int % | `90` | 0–100, and not below `base_chance`. |
+| `bypass_prefix` | string | `>>` | At most 10 runes, no leading or trailing whitespace. Empty turns the bypass off. |
+| `words` | list of terms | empty | Trigger words. At most 200, each at most 100 runes, not blank, no leading or trailing whitespace, mode `word` or `substring`, no duplicates compared case-insensitively. |
+| `styles` | list of strings | the 15 default styles (section 4.4) | 1–50 entries, each at most 100 runes, not blank, no backtick, no exact duplicates. |
+| `channel_mode` | `all` / `allow` / `deny` | `all` | `all` ignores the channel list. |
+| `channels` | list of channel IDs | empty | At most 500, no zero IDs, no duplicates. |
+| `paused_until` | timestamp | none | Redaction paused until then. |
+| `paused_forever` | bool | `false` | Redaction paused until resumed. |
+
+A change that breaks any rule MUST be rejected as a whole; nothing is saved. Two concurrent changes
+to one server's settings MUST NOT overwrite each other (each applies to the latest saved state).
+There are no default trigger words: mods add their own.
+
+Redaction is **paused** at time `now` when `paused_forever` is true or `now < paused_until`.
+
+## 3. Matching
+
+Trigger words and tally words use the same matcher. Given a list of terms and a message text, it
+returns the occurrences in order.
+
+### 3.1 Terms
+
+- Each term has text and a mode: `word` (the default when unset) or `substring`. Mode names are
+  parsed case-insensitively with surrounding whitespace ignored; anything else is an error.
+- Term text is trimmed, lower-cased (section 3.3) and every internal run of whitespace becomes one
+  space. A term that is empty after trimming never matches.
+- A space in a normalized term matches **one or more** whitespace runes in the text. So the term
+  `dirty bomb` matches `dirty bomb`, `dirty  bomb` and `dirty\n\tbomb`, but not `dirty old bomb` or
+  `dirtybomb`.
+- Whitespace is Unicode whitespace: tab, LF, VT, FF, CR, space, U+0085, U+00A0 and every rune in
+  categories Zs, Zl and Zp. U+200B (zero-width space) is **not** whitespace.
+
+### 3.2 Word mode and boundaries
+
+A **word rune** is `_`, any letter (category L), any decimal digit (Nd) or any non-spacing mark
+(Mn). Everything else (punctuation, symbols, whitespace, emoji, masked text) is a non-word rune.
+
+In `word` mode a term needs a boundary only at an edge that is itself a word rune:
+
+- if the term's first rune is a word rune, the rune before the match MUST NOT be a word rune (or
+  the match is at the start of the text);
+- if the term's last rune is a word rune, the rune after the match MUST NOT be a word rune (or the
+  match is at the end of the text).
+
+An edge that is punctuation needs no boundary.
+
+| Term | Text | Matches |
+|---|---|---|
+| `bomb` | `bomb! (bomb), "bomb"... bomb's` | four times |
+| `bomb` | `bombastic`, `atombomb`, `bomb_squad`, `bomb2`, `bombé` | no |
+| `.net` | `asp.net and .NET` | `.net`, `.NET` |
+| `.net` | `.network` | no (the `t` edge needs a boundary) |
+| `js` | `nodejs js` | only the second `js` |
+
+`substring` mode has no boundary checks: `js` matches `JS`, `nodejs` and `.jsx`.
+
+### 3.3 Case folding
+
+Matching is case-insensitive using Unicode **simple** lowercase mapping, one rune to one rune,
+applied to both term and text (`ÜBER` matches `über`). No full case folding (`ß` does not match
+`ss`) and no Unicode normalization (precomposed and decomposed forms are different text).
+
+### 3.4 Scanning: leftmost, longest, no overlaps
+
+Scan the text rune by rune from the start. At each position, try every term; if any matches, take
+the one whose match ends furthest (ties: the term listed first), record it and continue scanning
+right after it. If none matches, move one rune forward. Consequences:
+
+- the leftmost match wins, then the longest at that position: with terms `dirty` and `dirty bomb`,
+  `dirty bomb` yields one match `dirty bomb`;
+- matches never overlap: substring term `aa` in `aaaaa` matches twice.
+
+Each match reports the term and the exact span of the original text (original casing and original
+whitespace).
+
+### 3.5 Masked syntax
+
+Before scanning, these regions of the text are **masked**: they never match, a match can't start,
+end or run inside them, and each masked rune counts as a non-word, non-whitespace rune (so a masked
+region ends a word, and a phrase never spans one). Regions are found on the original text; their
+union is masked.
+
+| Region | Rule |
+|---|---|
+| Code block | A run of 3 or more backticks opens; the next ` ``` ` after the whole opening run closes. Delimiters included. |
+| Inline code | A run of 1 or 2 backticks opens; the next occurrence of that same string (`` ` `` or ` `` `) closes. Delimiters included. |
+| URL | `http://` or `https://` (case-insensitive), not preceded by an ASCII letter, digit or `_`, plus every following non-whitespace character (at least one). |
+| User and role mentions | `<@ID>`, `<@!ID>`, `<@&ID>` (ID = ASCII digits) |
+| Channel mentions | `<#ID>` |
+| Slash command mentions | `</NAME:ID>`, NAME = one or more characters other than `<`, `>` and newline |
+| Timestamps | `<t:N>` or `<t:N:S>`, N = optional `-` then digits, S = one ASCII letter |
+| Custom emoji | `<:NAME:ID>` or `<a:NAME:ID>`, NAME = word characters (`[A-Za-z0-9_]`) |
+| Mass mentions | `@everyone`, `@here`, followed by a non-word character or end of text |
+
+Code spans are found left to right: at a backtick run, if its closing delimiter exists, the whole
+span is code and scanning resumes after it; if not, the run is plain text (Discord shows it
+literally) and scanning resumes after the run. So `` `bomb `` and ` ```bomb ` both match `bomb`.
+
+A term that itself contains masked syntax (for example `` `bomb` `` or a URL) never matches.
+Unicode emoji are not masked.
+
+Examples: `` `x`bomb `` matches `bomb` (the code span ends the word); `dirty `x` bomb`,
+`dirty <@1> bomb` and `dirty https://x.test bomb` do not match `dirty bomb`.
+
+### 3.6 URL detection for tallies
+
+Separately from masking, "the message contains a URL" means the URL rule in 3.5 matches anywhere in
+the raw text, **inside code too**. Used by tallies with the skip-URLs flag (section 5).
+
+## 4. Redaction ("the cover-up")
+
+### 4.1 Which messages are considered
+
+A message is never redacted when any of these hold:
+
+1. the author is a bot or the message came from a webhook (this includes the bot's own replays);
+2. the bypass prefix is non-empty and the message content starts with it;
+3. the message has attachments (deleting it would lose the file);
+4. the server has `enabled` off, or redaction is paused (section 2.2);
+5. `channel_mode` is `allow` and the channel is not in `channels`, or `channel_mode` is `deny` and
+   the channel is in `channels`;
+6. the message is not in a server (DMs).
+
+Text inside masked syntax (section 3.5) is never matched, so it is never redacted.
+
+These skips apply to redaction only. Tallies have their own rules (section 5).
+
+**Status:** the engine in 4.2–4.4 is built in the mainline. The message pipeline (4.1, 4.5) is
+**planned (#59)**.
+
+### 4.2 Chances
+
+Find the trigger words' occurrences (section 3). Occurrence `n` (0-based, in message order) is
+redacted with chance, in percent:
+
+```
+chance(n) = clamp(min(base_chance + n × escalation, max_chance), 0, 100)
+```
+
+With defaults, a message with 3 occurrences rolls 20%, 35%, 50%; from the 6th occurrence on, 90%.
+Not every occurrence is redacted, and zero redactions is a normal outcome.
+
+### 4.3 Draw order
+
+For each occurrence in order:
+
+1. draw `roll = IntN(100)`; the occurrence is redacted when `roll < chance(n)`;
+2. only if redacted, draw `IntN(len(styles))` to pick its style.
+
+No other draws happen. With no occurrences, the random source is not used at all. Shared cases fix
+the draws; see [`spec/cases/README.md`](cases/README.md).
+
+### 4.4 Building the censored text
+
+Each redacted occurrence is replaced, in place, by its style wrapped in backticks; all other text is
+kept byte for byte.
+
+- **Style cleanup.** Backticks are removed from the style and the result trimmed; if nothing is
+  left, `[REDACTED]` is used. (Stored styles can't contain backticks, so this only matters for
+  callers that bypass validation.) An empty style list means the default list.
+- **Zero-width space.** To keep code spans from merging, a U+200B ZERO WIDTH SPACE is inserted:
+  - before the opening backtick, if the output so far ends with a backtick (text before the match,
+    or the previous replacement when two are adjacent);
+  - after the closing backtick, if the original text right after the match is a backtick.
+- If nothing was redacted, the text is unchanged and the message is left alone.
+
+Example: `bomb` and `bomb` both redacted with style `[CLASSIFIED]` in `a bomb bomb` gives
+``a `[CLASSIFIED]` `[CLASSIFIED]` ``.
+
+**Default styles**, in this order:
+
+```
+[REDACTED]
+[REDACTED BY CIA]
+[REDACTED BY FBI]
+[REDACTED BY NSA]
+[REDACTED BY MI6]
+[REDACTED BY KGB]
+[EXPUNGED]
+[CLASSIFIED]
+[DATA EXPUNGED]
+[MESSAGE SCRUBBED BY THE CCP]
+[BLOCKED BY CIA]
+[REMOVED FOR NATIONAL SECURITY]
+[THIS WORD DOES NOT EXIST]
+████████
+********
+```
+
+### 4.5 Delete and replay (planned (#59))
+
+When at least one occurrence was redacted:
+
+1. Delete the original message.
+2. Post the censored text in the same channel through a webhook, with the author's server nickname
+   (falling back to their display name) and their server avatar (falling back to their user
+   avatar).
+3. The replay MUST disable all mentions (no user, role, `@everyone`/`@here` pings), whatever the
+   text contains.
+4. Webhook messages can't be replies. If the original was a reply, the replay starts with a quote
+   line that links the replied-to message.
+
+Webhooks: one webhook per channel, named `CIABot`, created on first use and reused. The bot caches
+each channel's webhook (ID and token); if Discord reports the cached webhook gone, the bot forgets
+it and creates a new one. The webhook token is a secret and MUST NOT be logged.
+
+If a needed permission is missing, the bot leaves the message alone and logs which permission is
+missing. Errors never reach the channel.
+
+## 5. Tallies and leaderboards (planned (#61))
+
+Storage of tallies and counts is built in the mainline; reactions, counting from messages and the
+commands are planned (#61).
+
+### 5.1 Tallies
+
+A tally is a named counter in one server:
+
+| Field | Rules |
+|---|---|
+| name | 1–32 chars of `a-z`, `0-9`, `-`, `_`. Unique per server; can't be renamed. |
+| words | 1–50 terms, same rules and match modes as trigger words. |
+| reaction | Not blank, at most 100 runes. One unicode emoji, one custom server emoji, or a short word spelled in regional-indicator letters (e.g. 🇧🇦🇩, added as one reaction per letter, in order). |
+| header | At most 200 runes; shown above the leaderboard. |
+| cooldown | Whole seconds, 0 (off, the default) to 7 days. |
+| skip URLs | Messages containing a URL (section 3.6) don't count. |
+
+A server has at most 25 tallies. Deleting a tally deletes its counts. Resetting clears the counts
+and keeps the configuration.
+
+### 5.2 Default tally: `js`
+
+Every new server gets one tally, on purpose:
+
+| Field | Value |
+|---|---|
+| name | `js` |
+| words | `js` in **substring** mode |
+| reaction | 🇧🇦🇩 |
+| header | `Biggest JS enjoyers` |
+| skip URLs | yes |
+
+This is the community's "js bad" running joke: any mention of JS, even inside another word
+(`adjust`), gets BAD. Substring mode is deliberate; implementations MUST NOT "fix" it to word mode.
+Messages with a URL are skipped so links to `.js` files don't count.
+
+### 5.3 Counting
+
+For each message and each tally whose words match the message (section 3):
+
+1. If the tally skips URLs and the message contains one, do nothing for that tally.
+2. React on the message with the tally's reaction.
+3. Add 1 to the author's count for that tally: **once per message**, however many times its words
+   appear.
+4. With a cooldown, a message less than `cooldown` seconds after the author's last *counted*
+   message for that tally is not counted (the last-counted time doesn't move).
+
+Tallies are independent of redaction: the bypass prefix, pause, `enabled` and the channel lists
+stop redaction, not tallies. Messages from bots and webhooks (including the bot's own replays) are
+not counted.
+
+### 5.4 Leaderboard
+
+The leaderboard of a tally is its top 10 users by count (users with count 0 are not listed), under
+the tally's header. Ties go to the user whose last counted message is earlier, then to the lower
+user ID. Leaderboard text MUST NOT ping the listed users.
+
+## 6. Commands
+
+All commands are slash commands, usable in servers only (not in DMs). **Mods** are members with
+Discord's Manage Messages permission: mod commands set `default_member_permissions` to Manage
+Messages, so server admins can re-assign them per role in Server Settings → Integrations. Replies
+are ephemeral unless noted, never ping anyone, and on failure show a short friendly message
+(details go to the log, never to the user).
+
+| Command | Who | Status | Does |
+|---|---|---|---|
+| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`). |
+| `/cia pause duration:` | mods | planned (#60) | Pause redaction for a duration, or `forever`. |
+| `/cia resume` | mods | planned (#60) | End a pause. |
+| `/cia words add\|remove\|list` | mods | planned (#60) | Edit trigger words (optional match mode on add). |
+| `/cia styles add\|remove\|list` | mods | planned (#60) | Edit redaction styles. |
+| `/cia set` | mods | planned (#60) | Set chances, bypass prefix, enabled. |
+| `/cia channels allow\|deny\|clear\|list` | mods | planned (#60) | Edit the channel allow or deny list. |
+| `/tally create name: words: reaction: [match:]` | mods | planned (#61) | Create a tally; `words` comma-separated; `match:substring` opt-in. |
+| `/tally words-add\|words-remove` | mods | planned (#61) | Edit a tally's words. |
+| `/tally reaction` | mods | planned (#61) | Change the reaction. |
+| `/tally header text:` | mods | planned (#61) | Change the leaderboard header. |
+| `/tally delete` | mods | planned (#61) | Delete the tally and its counts. |
+| `/tally reset` | mods | planned (#61) | Clear counts, keep configuration. |
+| `/tally list` | mods | planned (#61) | List the server's tallies. |
+| `/leaderboard tally:` | anyone | planned (#61) | Show the leaderboard (section 5.4). |
+
+Tally name options autocomplete from the server's tallies. Settings changes follow the rules in
+section 2.2 and section 5.1; a rejected change says what was wrong in plain words.
+
+## 7. Discord permissions and intents
+
+Bot permissions needed:
+
+| Permission | Why |
+|---|---|
+| View Channels | see messages |
+| Send Messages | command replies |
+| Read Message History | act on messages and reply quotes |
+| Manage Messages | delete other users' messages |
+| Manage Webhooks | create the per-channel webhook for replays |
+| Add Reactions | tally reactions |
+| Use External Emojis | custom emoji reactions |
+
+Administrator also works but is not needed and not recommended: a leaked token for an Administrator
+bot hands over the whole server. Implementations MUST check for the specific permissions rather
+than for Administrator.
+
+Gateway intents: `Guilds`, `GuildMessages` and `MessageContent` (privileged; must also be switched
+on in the Developer Portal). `GuildMembers` is not needed: the author's nickname and avatar come
+with the message.
+
+## 8. Changing the spec
+
+A PR that changes behavior updates this file and adds or adjusts cases in `spec/cases/` in the same
+PR. A PR that builds a **planned** section removes its marker and adds cases for it. When an
+implementation and this spec disagree, the spec wins unless the PR changes the spec.

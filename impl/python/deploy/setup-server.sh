@@ -1,11 +1,11 @@
 #!/bin/sh
 # Sets up a Linux server (an Oracle Cloud VM, a Raspberry Pi, any VPS) to run CIABot:
-# Docker, the bot's container, network limits for it, and a cron job that keeps it updated.
+# Docker, the bot's container (built here), network limits for it, and a cron job that keeps it updated.
 # Safe to run again. Run it as your normal
 # user (it uses sudo where needed) from the cloned repository:
 #
 #   git clone https://github.com/nullposters/ciabot.git ~/ciabot
-#   ~/ciabot/deploy/setup-server.sh
+#   ~/ciabot/impl/python/deploy/setup-server.sh
 #
 # The first run creates .env and stops so you can fill it in; run the script again afterwards.
 set -eu
@@ -52,13 +52,9 @@ if ! grep -Eq '^CIABOT_TOKEN=.+' .env; then
     exit 1
 fi
 
-# 4. Start the bot: the published image if it can be pulled, otherwise built here.
-if $DOCKER compose pull --quiet; then
-    $DOCKER compose up --detach --remove-orphans
-else
-    say "Couldn't pull the published image (not published yet, or the package is private). Building it here."
-    $DOCKER compose up --detach --build --remove-orphans
-fi
+# 4. Build the image from this checkout and start the bot.
+say "Building and starting the bot"
+$DOCKER compose up --detach --build --remove-orphans
 
 # 5. Limit where the bot's container can connect (see deploy/egress-rules.sh).
 #    Set CIABOT_SKIP_EGRESS=1 to leave this out.
@@ -104,7 +100,7 @@ except OSError:
     fi
 fi
 
-# 6. Updates: check for a new image every 10 minutes.
+# 6. Updates: every 10 minutes, pull new commits and rebuild if impl/python changed.
 cron_line="*/10 * * * * $REPO_DIR/deploy/update.sh >> $HOME/ciabot-update.log 2>&1"
 (crontab -l 2> /dev/null | grep -vF "$REPO_DIR/deploy/update.sh" || true; echo "$cron_line") | crontab -
 

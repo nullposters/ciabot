@@ -1,8 +1,11 @@
-# On a server: deploy/setup-server.sh, or `docker compose pull && docker compose up -d`.
-# On your own machine: `docker compose up --build` builds the image from this folder instead.
+# On a server: deploy/setup-server.sh. By hand: `docker compose up --detach --build`.
+# The image is built from this folder; nothing is published anywhere.
+# Fixed project name, so the container and volume are named ciabot-* whatever the folder is called.
+# For a second (dev) copy on the same machine, set COMPOSE_PROJECT_NAME and CIABOT_BRIDGE in its .env.
+name: ciabot
 services:
   ciabot:
-    image: ghcr.io/nullposters/ciabot:${CIABOT_IMAGE_TAG:-latest}
+    image: ciabot-python:local
     build: .
     restart: unless-stopped
     env_file: .env

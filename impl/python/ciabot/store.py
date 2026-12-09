@@ -69,9 +69,10 @@ class ValidationError(ValueError):
 class GuildSettings:
     guild_id: int
     enabled: bool = True
-    base_chance: float = Chances.base
-    escalation: float = Chances.escalation
-    max_chance: float = Chances.max
+    # Stored as fractions; trigger chances are used as whole percentages (see Chances).
+    base_chance: float = Chances.base / 100
+    escalation: float = Chances.escalation / 100
+    max_chance: float = Chances.max / 100
     random_chance: float = Chances.random
     random_word_chance: float = Chances.random_word
     triggers: list[Term] = field(default_factory=list)
@@ -85,7 +86,13 @@ class GuildSettings:
 
     @property
     def chances(self) -> Chances:
-        return Chances(self.base_chance, self.escalation, self.max_chance, self.random_chance, self.random_word_chance)
+        return Chances(
+            round(self.base_chance * 100),
+            round(self.escalation * 100),
+            round(self.max_chance * 100),
+            self.random_chance,
+            self.random_word_chance,
+        )
 
     def is_paused(self, now: float | None = None) -> bool:
         return self.paused_until > (time.time() if now is None else now)

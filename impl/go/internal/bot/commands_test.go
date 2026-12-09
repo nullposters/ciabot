@@ -1,0 +1,126 @@
+package bot
+
+import (
+	"fmt"
+	"log/slog"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/gateway"
+
+	"github.com/nullposters/ciabot/impl/go/internal/store"
+)
+
+func TestIntents(t *testing.T) {
+	want := []gateway.Intents{gateway.IntentGuilds, gateway.IntentGuildMessages, gateway.IntentMessageContent}
+	if !slices.Equal(Intents, want) {
+		t.Fatalf("Intents = %v, want %v", Intents, want)
+	}
+}
+
+func TestCommands(t *testing.T) {
+	cmds := Commands()
+	if len(cmds) != 1 {
+		t.Fatalf("got %d commands, want 1", len(cmds))
+	}
+	cia, ok := cmds[0].(discord.SlashCommandCreate)
+	if !ok {
+		t.Fatalf("command is %T, want discord.SlashCommandCreate", cmds[0])
+	}
+	if cia.Name != "cia" {
+		t.Errorf("Name = %q, want %q", cia.Name, "cia")
+	}
+	if !slices.Equal(cia.Contexts, []discord.InteractionContextType{discord.InteractionContextTypeGuild}) {
+		t.Errorf("Contexts = %v, want guild only", cia.Contexts)
+	}
+
+	var subs []string
+	for _, opt := range cia.Options {
+		sub, ok := opt.(discord.ApplicationCommandOptionSubCommand)
+		if !ok {
+			t.Fatalf("option %v is %T, want a subcommand", opt, opt)
+		}
+		subs = append(subs, sub.Name)
+	}
+	if !slices.Equal(subs, []string{"status"}) {
+		t.Errorf("subcommands = %v, want [status]", subs)
+	}
+}
+
+func TestStatusMessage(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	withWords := store.DefaultSettings()
+	withWords.Words = []store.Word{{Text: "bomb"}, {Text: "js", Mode: store.MatchSubstring}}
+	withWords.BypassPrefix = ""
+
+	off := store.DefaultSettings()
+	off.Enabled = false
+	off.PausedForever = true // off wins over paused
+
+	pausedForever := store.DefaultSettings()
+	pausedForever.PausedForever = true
+
+	pausedUntil := store.DefaultSettings()
+	pausedUntil.PausedUntil = now.Add(2 * time.Hour)
+
+	pauseOver := store.DefaultSettings()
+	pauseOver.PausedUntil = now.Add(-time.Minute)
+
+	tests := []struct {
+		name    string
+		s       store.Settings
+		tallies int
+		want    string // full content, or a prefix when wantPrefix
+		prefix  bool
+	}{
+		{name: "defaults", s: store.DefaultSettings(), tallies: 1, want: "**Redaction:** watching\n" +
+			"**Chances:** 20% for the first trigger word, +15 per extra word, at most 90%\n" +
+			"**Trigger words:** 0 · **Styles:** 15 · **Tallies:** 1\n" +
+			`**Bypass:** messages starting with ">>"`},
+		{name: "words and no bypass", s: withWords, tallies: 3, want: "**Redaction:** watching\n" +
+			"**Chances:** 20% for the first trigger word, +15 per extra word, at most 90%\n" +
+			"**Trigger words:** 2 · **Styles:** 15 · **Tallies:** 3\n" +
+			"**Bypass:** off"},
+		{name: "disabled", s: off, want: "**Redaction:** off\n", prefix: true},
+		{name: "paused forever", s: pausedForever, want: "**Redaction:** paused until resumed\n", prefix: true},
+		{name: "paused until", s: pausedUntil, want: fmt.Sprintf("**Redaction:** paused until <t:%d:f>\n", now.Add(2*time.Hour).Unix()), prefix: true},
+		{name: "pause over", s: pauseOver, want: "**Redaction:** watching\n", prefix: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := statusMessage(tt.s, tt.tallies, now)
+			if tt.prefix && !strings.HasPrefix(got.Content, tt.want) || !tt.prefix && got.Content != tt.want {
+				t.Errorf("Content =\n%s\nwant (prefix=%v)\n%s", got.Content, tt.prefix, tt.want)
+			}
+			if got.Flags != discord.MessageFlagEphemeral {
+				t.Errorf("Flags = %v, want ephemeral", got.Flags)
+			}
+			if got.AllowedMentions == nil || !reflect.DeepEqual(*got.AllowedMentions, discord.AllowedMentions{}) {
+				t.Errorf("AllowedMentions = %+v, want none", got.AllowedMentions)
+			}
+		})
+	}
+}
+
+func TestErrorMessageIsEphemeral(t *testing.T) {
+	got := errorMessage()
+	if got.Content == "" || got.Flags != discord.MessageFlagEphemeral {
+		t.Errorf("errorMessage() = %+v, want ephemeral text", got)
+	}
+}
+
+func TestRouterHandlesStatus(t *testing.T) {
+	r := router(nil, slog.New(slog.DiscardHandler))
+	slash := int(discord.ApplicationCommandTypeSlash)
+	if !r.Match("/cia/status", discord.InteractionTypeApplicationCommand, slash) {
+		t.Error("router has no handler for /cia/status")
+	}
+	if r.Match("/cia/nope", discord.InteractionTypeApplicationCommand, slash) {
+		t.Error("router matched an unknown subcommand")
+	}
+}

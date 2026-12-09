@@ -1,79 +1,61 @@
+# Checks for pull requests that touch the Go implementation or the shared spec. Release calls
+# this too, so main is never released without passing the same checks.
+#
+# Path-filtered: PRs that only touch another implementation (impl/<name>/) or docs don't run it.
+# Other implementations get their own workflow from impl-template.yml.example.
+#
+# Runs on GitHub-hosted runners with a read-only token and no secrets: a PR from a fork
+# can't reach anything worth stealing. Never switch this to pull_request_target.
 name: CI
 
 on:
-  push:
-    branches: [main, dev]
   pull_request:
-  workflow_dispatch:
+    paths:
+      - "impl/go/**"
+      - "spec/**"
+      - ".github/workflows/ci.yml"
+  workflow_call:
 
-# Nothing by default; each job asks only for what it needs. No secrets are used anywhere.
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
-  test:
+  check:
+    name: build, vet, gofmt, test
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: impl/go
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          python-version: "3.13"
-          cache: pip
-          cache-dependency-path: requirements*.txt
-      - run: pip install -r requirements-dev.txt
-      - run: ruff check .
-      - run: ruff format --check .
-      - run: pytest -q
-      - name: Build the image (not pushed)
-        run: docker build -t ciabot:ci .
-
-  # Pushes to main publish ghcr.io/<repo>:latest and pushes to dev publish :dev, for x86 and
-  # 64-bit ARM, each with a signed build-provenance attestation. Servers pull the image
-  # themselves: nothing here can reach them.
-  publish:
-    needs: test
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-    concurrency:
-      group: publish-${{ github.ref }}
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
-            type=sha
-      - id: build
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ghcr.io/${{ github.repository }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          push-to-registry: true
+          go-version-file: impl/go/go.mod
+          cache-dependency-path: impl/go/go.sum
+      - name: go mod verify
+        run: go mod verify
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::gofmt needed on:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: go vet
+        run: go vet ./...
+      - name: go build
+        run: go build ./...
+      # Includes the shared cases in spec/cases (loaded by the match and redact tests).
+      - name: go test
+        run: go test ./...
+      # Same recipe the release uses, so a broken release build fails here first.
+      - name: Static linux/amd64 release build
+        run: |
+          make dist
+          file dist/ciabot-linux-amd64
+          file dist/ciabot-linux-amd64 | grep -q 'statically linked'
+          (cd dist && sha256sum -c ciabot-linux-amd64.sha256)

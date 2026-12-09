@@ -1,15 +1,21 @@
-# Keeps the pinned actions, Python packages and the base image up to date with weekly PRs.
+# Keeps the commit-SHA pins in .github/workflows current (Dependabot updates the SHA and
+# the version comment together), and the Go implementation's modules.
+# A new implementation adds its own ecosystem entry pointing at impl/<name>.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+  - package-ecosystem: gomod
+    directory: /impl/go
+    schedule:
+      interval: weekly
   - package-ecosystem: pip
-    directory: /
+    directory: /impl/python
     schedule:
       interval: weekly
   - package-ecosystem: docker
-    directory: /
+    directory: /impl/python
     schedule:
       interval: weekly

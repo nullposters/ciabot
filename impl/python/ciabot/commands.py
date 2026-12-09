@@ -30,6 +30,7 @@ UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60}
 MAX_PAUSE = 10 * 365 * 86400
 
 Percent = app_commands.Range[float, 0.0, 100.0]
+WholePercent = app_commands.Range[int, 0, 100]
 MatchMode = Literal["word", "substring"]
 
 
@@ -246,9 +247,9 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         interaction: discord.Interaction,
         enabled: bool | None = None,
         bypass_prefix: app_commands.Range[str, 1, 10] | None = None,
-        base_chance: Percent | None = None,
-        escalation: Percent | None = None,
-        max_chance: Percent | None = None,
+        base_chance: WholePercent | None = None,
+        escalation: WholePercent | None = None,
+        max_chance: WholePercent | None = None,
         random_chance: Percent | None = None,
         random_word_chance: Percent | None = None,
     ):
