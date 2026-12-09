@@ -177,19 +177,22 @@ the raw text, **inside code too**. Used by tallies with the skip-URLs flag (sect
 A message is never redacted when any of these hold:
 
 1. the author is a bot or the message came from a webhook (this includes the bot's own replays);
-2. the bypass prefix is non-empty and the message content starts with it;
-3. the message has attachments (deleting it would lose the file);
-4. the server has `enabled` off, or redaction is paused (section 2.2);
-5. `channel_mode` is `allow` and the channel is not in `channels`, or `channel_mode` is `deny` and
-   the channel is in `channels`;
-6. the message is not in a server (DMs).
+2. the message is not a regular message or a reply: system messages (joins, pins, boosts, ...)
+   and forwarded messages are left alone;
+3. the bypass prefix is non-empty and the message content starts with it;
+4. the message has attachments, stickers or a poll (deleting it would lose them);
+5. the server has `enabled` off, or redaction is paused (section 2.2);
+6. `channel_mode` is `allow` and the channel is not in `channels`, or `channel_mode` is `deny` and
+   the channel is in `channels`. A thread counts as listed when the thread itself or its parent
+   channel is listed;
+7. the message is the opening message of a post in a forum or media channel (deleting it would
+   leave the post without its opening message);
+8. the message is not in a server (DMs).
 
-Text inside masked syntax (section 3.5) is never matched, so it is never redacted.
+Text inside masked syntax (section 3.5) is never matched, so it is never redacted. Edited
+messages are not looked at again.
 
 These skips apply to redaction only. Tallies have their own rules (section 5).
-
-**Status:** the engine in 4.2–4.4 is built in the mainline. The message pipeline (4.1, 4.5) is
-**planned (#59)**.
 
 ### 4.2 Chances
 
@@ -250,25 +253,48 @@ Example: `bomb` and `bomb` both redacted with style `[CLASSIFIED]` in `a bomb bo
 ********
 ```
 
-### 4.5 Delete and replay (planned (#59))
+### 4.5 Replay and delete
 
-When at least one occurrence was redacted:
+When at least one occurrence was redacted, the bot replaces the message:
 
-1. Delete the original message.
-2. Post the censored text in the same channel through a webhook, with the author's server nickname
-   (falling back to their display name) and their server avatar (falling back to their user
-   avatar).
-3. The replay MUST disable all mentions (no user, role, `@everyone`/`@here` pings), whatever the
-   text contains.
-4. Webhook messages can't be replies. If the original was a reply, the replay starts with a quote
-   line that links the replied-to message.
+1. Post the replay in the same channel through the channel's webhook, under the author's server
+   nickname (falling back to their display name, then their username, cut to 80 characters) and
+   their server avatar (falling back to their user avatar, then Discord's default avatar). For a
+   message in a thread, the replay goes into the same thread through the parent channel's
+   webhook.
+2. Then delete the original message.
 
-Webhooks: one webhook per channel, named `CIABot`, created on first use and reused. The bot caches
-each channel's webhook (ID and token); if Discord reports the cached webhook gone, the bot forgets
-it and creates a new one. The webhook token is a secret and MUST NOT be logged.
+The replay goes out first so that a message is never deleted without its replacement. If the
+replay fails, the original is left alone. If deleting the original fails, the bot deletes the
+replay again, so the channel ends up as it was.
 
-If a needed permission is missing, the bot leaves the message alone and logs which permission is
-missing. Errors never reach the channel.
+**Replay text.** The censored text (section 4.4). If the original was a reply, the replay starts
+with a quote line linking the replied-to message, because webhook messages can't be replies:
+
+```
+> ↪ Replying to <@AUTHOR_ID>: https://discord.com/channels/GUILD_ID/CHANNEL_ID/MESSAGE_ID
+censored text
+```
+
+`AUTHOR_ID` is the replied-to message's author. When that author is unknown or the replied-to
+message came from a webhook (a webhook isn't a user), the line is
+`> ↪ Replying to https://discord.com/channels/GUILD_ID/CHANNEL_ID/MESSAGE_ID`. One line feed
+(U+000A) separates the quote line from the censored text. If the replay text is longer than 2000
+characters (Unicode code points), the message is left alone. Shared cases:
+[`spec/cases/replay.json`](cases/replay.json).
+
+The replay MUST disable all mentions (no user, role, `@everyone`/`@here` pings, including the
+author mention in the quote line), whatever the text contains.
+
+**Webhooks.** One webhook per channel (a thread uses its parent's), named `CIABot`, created on
+first use and reused. The bot caches each channel's webhook (ID and token). When nothing is
+cached, it reuses a webhook of its own named `CIABot` in that channel if there is one, else it
+creates one. If Discord reports the cached webhook gone, the bot forgets it, sets up another and
+retries the replay once. The webhook token is a secret and MUST NOT be logged.
+
+**Permissions.** If the bot lacks Manage Messages or Manage Webhooks in the channel (a thread's
+parent for threads), it leaves the message alone and logs which permission is missing. Errors
+never reach the channel.
 
 ## 5. Tallies and leaderboards (planned (#61))
 
