@@ -151,3 +151,17 @@ def test_refuses_database_from_newer_version(tmp_path):
     db.close()
     with pytest.raises(RuntimeError, match="newer version"):
         Store(path)
+
+
+def test_embed_fixes_setting(store):
+    # Settings stored before embed fixes existed start with the default.
+    assert GuildSettings.from_json(1, {"bypass_prefix": "!!"}).embed_fixes == {"instagram": "kkinstagram.com"}
+    assert GuildSettings.from_json(1, {"embed_fixes": {}}).embed_fixes == {}
+    for bad in ({"instagram": "instagram.com"}, {"instagram": "KK.com"}, {"myspace": "kk.com"}):
+
+        def change(s, bad=bad):
+            s.embed_fixes = bad
+
+        with pytest.raises(ValidationError):
+            store.update_guild(1, change)
+    assert store.guild(1).embed_fixes == {"instagram": "kkinstagram.com"}

@@ -24,6 +24,7 @@ import discord
 from discord import app_commands
 
 from .config import Config
+from .embeds import SITES, parse_host
 from .matching import Term
 from .redaction import DEFAULT_STYLES
 from .replay import MAX_MESSAGE_LENGTH
@@ -51,6 +52,7 @@ MAX_PAUSE = 100 * 365 * 86400
 Percent = app_commands.Range[float, 0.0, 100.0]
 WholePercent = app_commands.Range[int, 0, 100]
 MatchMode = Literal["word", "substring"]
+EmbedSite = Literal["instagram"]
 # The channels the allow and deny lists take: anything people post in, except threads.
 ListChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.ForumChannel
 
@@ -137,6 +139,10 @@ def describe_state(s: GuildSettings) -> str:
     if s.is_paused():
         return f"paused until <t:{int(s.paused_until)}:f>"
     return "watching"
+
+
+def describe_embed_fixes(s: GuildSettings) -> str:
+    return " · ".join(f"{site} → {s.embed_fixes.get(site, 'off')}" for site in SITES)
 
 
 def describe_channels(s: GuildSettings) -> str:
@@ -233,6 +239,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             f"then each word with {pct(s.random_word_chance)}.",
             f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · Tallies: {len(store.tallies(s.guild_id))}",
             f"Bypass prefix: {bypass_text(s.bypass_prefix)} · Redacting {describe_channels(s)}",
+            f"Embed fixes: {describe_embed_fixes(s)}",
         ]
         if not config.is_production:
             lines.append(f"Test instance: only acting in <#{config.debug_channel_id}>.")
@@ -348,6 +355,31 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             return "\n".join(lines)
 
         await reply(interaction, update(interaction, change))
+
+    @admin.command(name="embeds", description="Sets the embed fixer for a site's links, or turns it off")
+    @app_commands.describe(
+        site="Whose links to fix",
+        host="The fixer site, like kkinstagram.com; off turns fixes for this site off",
+    )
+    async def embeds(interaction: discord.Interaction, site: EmbedSite, host: app_commands.Range[str, 1, 300]):
+        if host.strip().lower() == "off":
+            new = None
+        else:
+            try:
+                new = parse_host(site, host)
+            except ValueError as e:
+                raise UserError(f"{str(e)[0].upper()}{str(e)[1:]}.") from e
+
+        def change(s):
+            old = s.embed_fixes.get(site, "off")
+            if new is None:
+                s.embed_fixes.pop(site, None)
+            else:
+                s.embed_fixes[site] = new
+            return old
+
+        old = update(interaction, change)
+        await reply(interaction, f"{site.capitalize()} embed fixes: {old} → {new or 'off'}")
 
     @words.command(name="add", description="Adds a trigger word or phrase")
     @app_commands.describe(

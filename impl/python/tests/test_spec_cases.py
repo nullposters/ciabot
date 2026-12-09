@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from ciabot.embeds import DEFAULT_FIXES, find_fixes, parse_host
 from ciabot.matching import MODES, Term, find, has_link
 from ciabot.redaction import DEFAULT_STYLES, Chances, redact_triggers
 from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
@@ -31,6 +32,7 @@ REDACT = load("redact.json")
 URL = load("url.json")
 REPLAY = load("replay.json")
 TALLY = load("tally.json", ("counting", "reactions"))
+EMBED = load("embed.json", ("cases", "hosts"))
 
 
 def terms(raw):
@@ -164,6 +166,28 @@ def test_tally_reaction(case):
             parse_reaction(case["reaction"])
 
 
+def test_default_embed_fixes():
+    assert EMBED["default_fixes"] == DEFAULT_FIXES
+
+
+@pytest.mark.parametrize("case", EMBED["cases"], ids=lambda c: c["name"])
+def test_embed_fixes(case):
+    got = find_fixes(case["text"], case.get("fixes", EMBED["default_fixes"]))
+    assert got.links == case["want"]
+    assert got.hide_previews is case["hide_previews"]
+
+
+@pytest.mark.parametrize("case", EMBED["hosts"], ids=lambda c: c["name"])
+def test_embed_fixer_host(case):
+    assert ("want" in case) != ("invalid" in case), "need exactly one of want, invalid"
+    if "want" in case:
+        assert parse_host(case["site"], case["value"]) == case["want"]
+    else:
+        assert case["invalid"] is True
+        with pytest.raises(ValueError):
+            parse_host(case["site"], case["value"])
+
+
 def test_every_case_file_is_run():
     # A new file in spec/cases must get a runner here: the spec says to run every case.
     assert {p.name for p in CASES.glob("*.json")} == {
@@ -172,4 +196,5 @@ def test_every_case_file_is_run():
         "url.json",
         "replay.json",
         "tally.json",
+        "embed.json",
     }
