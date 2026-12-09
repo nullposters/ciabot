@@ -1,0 +1,92 @@
+# Example systemd unit for CIABot. Generic: adjust the paths to your machine.
+#
+# Install (details in impl/go/README.md, "Run under systemd"):
+#   sudo install -m 0755 bin/ciabot /usr/local/bin/ciabot
+#   sudo install -d -m 0700 /etc/ciabot
+#   sudo install -m 0600 .env.example /etc/ciabot/ciabot.env   # then put the token in it
+#   sudo install -m 0644 deploy/ciabot.service.example /etc/systemd/system/ciabot.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ciabot
+#   journalctl -u ciabot -f
+#
+# The bot only makes outbound connections (Discord's gateway and REST API over HTTPS).
+# It listens on no port, so nothing here opens one and no firewall rule is needed.
+
+[Unit]
+Description=CIABot Discord bot
+Documentation=https://github.com/nullposters/ciabot/tree/main/impl/go
+Wants=network-online.target
+After=network-online.target
+# Give up after 5 failed starts in 10 minutes (see Restart= below).
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ciabot
+
+# DISCORD_TOKEN (and any optional settings) come from this file. systemd reads it as root
+# before dropping privileges, so keep it root-owned with mode 0600.
+EnvironmentFile=/etc/ciabot/ciabot.env
+
+# Runs as a throwaway user allocated at start. systemd creates /var/lib/ciabot for it
+# and sets STATE_DIRECTORY, so the database lands at /var/lib/ciabot/ciabot.db.
+# Leave CIABOT_DB unset: with ProtectSystem=strict the state directory is the only
+# writable place.
+DynamicUser=yes
+StateDirectory=ciabot
+StateDirectoryMode=0700
+UMask=0077
+
+# The bot reconnects to Discord on its own; it only exits when it can't go on.
+# Exit code 2 means invalid configuration (e.g. no token): restarting won't fix it.
+# Exit code 1 can also be permanent (a wrong token, or the Message Content intent
+# switched off), and every start logs in to Discord again, which Discord rate-limits.
+# So restarts are spaced out and capped by the start limit above; after that the unit
+# stays failed until you fix it and run `systemctl reset-failed ciabot`.
+Restart=on-failure
+RestartSec=30s
+RestartPreventExitStatus=2
+# Shutdown waits up to 10s for the gateway to close.
+TimeoutStopSec=20s
+
+# Filesystem
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+
+# Privileges
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# Fine for a Go binary: neither the runtime nor the pure-Go SQLite driver needs
+# writable+executable memory.
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+
+# Kernel
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# Network: outbound IPv4/IPv6 sockets plus Unix sockets (journald). Don't set
+# PrivateNetwork=yes: the bot needs to reach Discord.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# System calls
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
