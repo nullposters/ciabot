@@ -37,3 +37,18 @@ def test_guild_id_must_be_a_server_id(monkeypatch):
     monkeypatch.setenv("CIABOT_GUILD_ID", "abc")
     with pytest.raises(ConfigError, match="CIABOT_GUILD_ID"):
         Config.from_env()
+
+
+def test_command_name(monkeypatch):
+    monkeypatch.setenv("CIABOT_TOKEN", "t")
+    monkeypatch.delenv("CIABOT_COMMAND_NAME", raising=False)
+    assert Config.from_env().command_name == "cia"
+    monkeypatch.setenv("CIABOT_COMMAND_NAME", "  NSA ")
+    assert Config.from_env().command_name == "nsa"
+    monkeypatch.setenv("CIABOT_COMMAND_NAME", "a" * 26)
+    assert Config.from_env().command_name == "a" * 26
+    # Discord's 32-character limit, leaving room for -admin; no clash with the bot's other commands.
+    for bad in ("a" * 27, "no spaces", "nsa!", "tally", "Leaderboard"):
+        monkeypatch.setenv("CIABOT_COMMAND_NAME", bad)
+        with pytest.raises(ConfigError, match="CIABOT_COMMAND_NAME"):
+            Config.from_env()

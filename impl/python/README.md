@@ -50,7 +50,7 @@ A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fix
 
 ## Commands
 
-`/cia` and `/leaderboard` are for everyone. `/cia-admin` and `/tally` are for mods: members with the **Manage Messages** permission. Server admins can hand them to other roles or people in **Server Settings → Integrations**. Replies only you can see, except the leaderboard, and they never ping anyone.
+`/cia` and `/leaderboard` are for everyone (`/cia` and `/cia-admin` can go by another name: see `CIABOT_COMMAND_NAME`). `/cia-admin` and `/tally` are for mods: members with the **Manage Messages** permission. Server admins can hand them to other roles or people in **Server Settings → Integrations**. Replies only you can see, except the leaderboard, and they never ping anyone.
 
 | Command | What it does |
 | --- | --- |
@@ -160,6 +160,7 @@ You can also run `docker compose up --build`, which builds the image from your c
 | --- | --- | --- |
 | `CIABOT_TOKEN` | yes | The bot account's token (`DISCORD_TOKEN` also works) |
 | `CIABOT_GUILD_ID` | no | One server's ID, so slash commands appear there at once instead of within an hour (`CIABOT_DEV_GUILD_ID` also works). The bot must be in that server, invited with the `applications.commands` scope; if it isn't, the bot logs an error and runs without slash commands. Without this variable, the bot removes server-only commands left over from using it, so none show twice |
+| `CIABOT_COMMAND_NAME` | no | The name of the bot's commands: `nsa` gives `/nsa` and `/nsa-admin` instead of `/cia` and `/cia-admin`. Up to 26 of `a-z`, `0-9`, `-`, `_`. The old commands are replaced on the next start (globally that can take up to an hour). Custom permissions set on the old `/cia-admin` in Server Settings → Integrations don't carry over |
 | `IS_PRODUCTION` | no | `true` (default) or `false` |
 | `DEBUG_CHANNEL_ID` | when `IS_PRODUCTION=false` | The only channel a test bot acts in |
 | `LOG_DESTINATION`, `LOG_PORT` | no | A syslog server (for example Papertrail) to send logs to, as well as stdout |

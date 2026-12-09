@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -31,6 +32,20 @@ def _guild_id() -> int | None:
     return None
 
 
+COMMAND_NAME = re.compile(r"[a-z0-9_-]{1,26}")
+TAKEN_NAMES = {"tally", "leaderboard"}
+
+
+def _command_name() -> str:
+    """The name of the bot's own commands: /<name> and /<name>-admin (spec 2.1)."""
+    name = os.getenv("CIABOT_COMMAND_NAME", "").strip().lower() or "cia"
+    if not COMMAND_NAME.fullmatch(name):
+        raise ConfigError(f"CIABOT_COMMAND_NAME must be 1 to 26 of a-z, 0-9, - and _ (room for -admin), got {name!r}")
+    if name in TAKEN_NAMES:
+        raise ConfigError(f"CIABOT_COMMAND_NAME can't be {name!r}: the bot already has a /{name} command")
+    return name
+
+
 def _bool(name: str, default: bool) -> bool:
     raw = os.getenv(name, "").strip().lower()
     if not raw:
@@ -48,6 +63,8 @@ class Config:
     db_path: Path
     log_destination: str | None
     log_port: int
+    # /<command_name> for anyone, /<command_name>-admin for mods.
+    command_name: str = "cia"
 
     @classmethod
     def from_env(cls) -> Config:
@@ -72,4 +89,5 @@ class Config:
             db_path=Path(os.getenv("CIABOT_DB") or "data/ciabot.db"),
             log_destination=os.getenv("LOG_DESTINATION") or None,
             log_port=_optional_int("LOG_PORT") or 514,
+            command_name=_command_name(),
         )

@@ -47,6 +47,8 @@ Process-wide configuration comes only from the environment.
 | `CIABOT_DB` | no | Where the implementation keeps its data (for a file-based store, the file path). Default: `$STATE_DIRECTORY/ciabot.db` when `STATE_DIRECTORY` is set (the first entry if it is a list), else `./ciabot.db`. Implementations with a non-file store SHOULD still honor this variable as their data location. |
 | `CIABOT_DEV_GUILD_ID` | no | A server ID. When set, slash commands are registered in that one server only (appears instantly) instead of globally. When unset, once per run for each server the bot is in or joins, remove any server-only slash commands the bot still has there (left over from running with this set), so commands don't show twice; servers with none are not written to. Not a valid non-zero ID: refuse to start. |
 
+| `CIABOT_COMMAND_NAME` | no | **planned (#94)**. The name of the bot's own commands (section 6): `/<name>` for anyone and `/<name>-admin` for mods. Default: `cia`. Surrounding whitespace is trimmed and the value is lowercased; it MUST then be 1 to 26 of `a-z`, `0-9`, `-`, `_` (Discord's 32-character limit, leaving room for `-admin`), and MUST NOT be `tally` or `leaderboard`. One name for every server the bot is in. |
+
 Invalid configuration MUST stop the bot at startup with a clear message naming the bad variable.
 
 ### 2.2 Per-server settings
@@ -386,9 +388,13 @@ All commands are slash commands, usable in servers only (not in DMs). **Mods** a
 Discord's Manage Messages permission: mod commands set `default_member_permissions` to Manage
 Messages, so server admins can re-assign them per role in Server Settings → Integrations. Discord
 applies permissions per top-level command, so commands for anyone and mod commands are separate
-top-level commands: `/cia` and `/leaderboard` for anyone, `/cia-admin` and `/tally` for mods. Replies are ephemeral unless noted,
-never ping anyone, and on failure show a short friendly message (details go to the log, never to
-the user).
+top-level commands: `/cia` and `/leaderboard` for anyone, `/cia-admin` and `/tally` for mods. `/cia`
+and `/cia-admin` are the default names: with `CIABOT_COMMAND_NAME` (section 2.1, planned #94) they
+are `/<name>` and `/<name>-admin`, everywhere this document says `/cia` and `/cia-admin`, including
+where a reply or help text names a command. Registering the commands replaces the ones registered
+before, so a renamed command doesn't linger under its old name. Replies are ephemeral unless noted,
+never ping anyone, and on failure show a short friendly message (details go to the log, never to the
+user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|

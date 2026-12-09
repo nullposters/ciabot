@@ -78,7 +78,7 @@ def parse_terms(text: str, mode: str = "word") -> list[Term]:
     return list(unique.values())
 
 
-def parse_pause(text: str) -> float | None:
+def parse_pause(text: str, resume: str = "/cia-admin resume") -> float | None:
     """Seconds from "30m", "1h30m", "2d 12h" and the like (units s, m, h, d, w), or None for
     "forever". Case and spaces are ignored. Spec 6.1."""
     text = text.strip().lower()
@@ -94,7 +94,7 @@ def parse_pause(text: str) -> float | None:
     if seconds > MAX_PAUSE:
         raise UserError("That's longer than 100 years. Use `forever` instead.")
     if seconds <= 0:
-        raise UserError("A pause has to be longer than zero. To end a pause, use `/cia-admin resume`.")
+        raise UserError(f"A pause has to be longer than zero. To end a pause, use `{resume}`.")
     return float(seconds)
 
 
@@ -162,6 +162,10 @@ async def reply(interaction: discord.Interaction, text: str, *, public: bool = F
 
 
 def register_commands(tree: app_commands.CommandTree, store: Store, config: Config) -> None:
+    # The bot's own commands are /<name> and /<name>-admin (spec 2.1, CIABOT_COMMAND_NAME).
+    user_name = config.command_name
+    admin_name = f"{user_name}-admin"
+
     def update(interaction: discord.Interaction, change: Callable[[GuildSettings], str | None]) -> str | None:
         """Applies change to the latest saved settings. Nothing is saved if it raises or if the
         result breaks a rule. Returns what change returned."""
@@ -221,7 +225,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     # /cia: for anyone
 
-    cia = app_commands.Group(name="cia", description="Agency business", guild_only=True)
+    cia = app_commands.Group(name=user_name, description="Agency business", guild_only=True)
 
     @cia.command(name="status", description="Shows what the agency is up to in this server")
     async def status(interaction: discord.Interaction):
@@ -251,8 +255,8 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 "",
             ]
         lines.append(
-            "Everyone can use `/cia` and `/leaderboard`. `/cia-admin` and `/tally` need the Manage Messages "
-            "permission; server admins can change who gets them in Server Settings → Integrations."
+            f"Everyone can use `/{user_name}` and `/leaderboard`. `/{admin_name}` and `/tally` need the Manage "
+            "Messages permission; server admins can change who gets them in Server Settings → Integrations."
         )
         for command in sorted(tree.walk_commands(), key=lambda c: c.qualified_name):
             if isinstance(command, app_commands.Command):
@@ -264,7 +268,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     # /cia-admin: settings, for mods (spec 6.1)
 
     admin = app_commands.Group(
-        name="cia-admin",
+        name=admin_name,
         description="Agency settings for this server (mods)",
         guild_only=True,
         default_permissions=MODS,
@@ -279,14 +283,14 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     @admin.command(name="pause", description="Pauses redaction in this server (tallies keep counting)")
     @app_commands.describe(duration="Like 30m, 2h, 1d12h or 2w (units s, m, h, d, w), or forever")
     async def pause(interaction: discord.Interaction, duration: str):
-        seconds = parse_pause(duration)
+        seconds = parse_pause(duration, f"/{admin_name} resume")
         until = FOREVER if seconds is None else time.time() + seconds
 
         def change(s):
             s.paused_until = until
 
         update(interaction, change)
-        when = "until `/cia-admin resume`" if seconds is None else f"until <t:{int(until)}:f> (<t:{int(until)}:R>)"
+        when = f"until `/{admin_name} resume`" if seconds is None else f"until <t:{int(until)}:f> (<t:{int(until)}:R>)"
         await reply(interaction, f"Redaction is paused {when}. Tallies keep counting.")
 
     @admin.command(name="resume", description="Ends a pause")
@@ -401,7 +405,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         def change(s):
             kept = [r for r in s.embed_fixes if r.site != site]
             if len(kept) == len(s.embed_fixes):
-                raise UserError(f"{site} has no embed fix. `/cia-admin embeds list` shows them.")
+                raise UserError(f"{site} has no embed fix. `/{admin_name} embeds list` shows them.")
             s.embed_fixes = kept
 
         update(interaction, change)
@@ -411,7 +415,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     async def embeds_list(interaction: discord.Interaction):
         rules = store.guild(interaction.guild_id).embed_fixes
         if not rules:
-            await reply(interaction, "No embed fixes. Add one with `/cia-admin embeds add`.")
+            await reply(interaction, f"No embed fixes. Add one with `/{admin_name} embeds add`.")
             return
         lines = [f"{len(rules)} embed fixes:"] + [f"- {r}" for r in rules]
         await reply(interaction, "\n".join(lines), filename="embed-fixes.txt")
@@ -450,7 +454,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             if len(kept) == len(s.triggers):
                 raise UserError(
                     f"**{discord.utils.escape_markdown(text.strip())}** isn't a trigger word. "
-                    "`/cia-admin words list` shows them."
+                    f"`/{admin_name} words list` shows them."
                 )
             s.triggers = kept
             return len(kept)
@@ -462,7 +466,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     async def words_list(interaction: discord.Interaction):
         terms = store.guild(interaction.guild_id).triggers
         if not terms:
-            await reply(interaction, "No trigger words yet. Add one with `/cia-admin words add`.")
+            await reply(interaction, f"No trigger words yet. Add one with `/{admin_name} words add`.")
             return
         lines = [f"{len(terms)} trigger words:"] + [f"- {t}" for t in terms]
         await reply(interaction, "\n".join(lines), filename="trigger-words.txt")
@@ -487,7 +491,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
         def change(s):
             if style not in s.styles:
-                raise UserError(f"`{style}` isn't a style. `/cia-admin styles list` shows them.")
+                raise UserError(f"`{style}` isn't a style. `/{admin_name} styles list` shows them.")
             if len(s.styles) == 1:
                 raise UserError("That's the last style, and at least one is needed. Add another first.")
             s.styles.remove(style)
@@ -515,7 +519,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             if s.channels and s.channel_mode != mode:
                 raise UserError(
                     f"The channel list is an {s.channel_mode} list right now. "
-                    "Empty it with `/cia-admin channels clear` first."
+                    f"Empty it with `/{admin_name} channels clear` first."
                 )
             if channel.id in s.channels:
                 raise UserError(f"<#{channel.id}> is already on the list.")

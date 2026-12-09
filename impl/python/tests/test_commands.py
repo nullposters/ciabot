@@ -242,3 +242,17 @@ def test_embeds(tree, store):
         "bsky.app",
         "youtube.com",
     ]
+
+
+def test_custom_command_name(tmp_path, store):
+    tree = CiaBot(make_config(tmp_path, command_name="nsa"), store).tree
+    names = {c.qualified_name for c in tree.walk_commands() if isinstance(c, app_commands.Command)}
+    assert {"nsa status", "nsa help", "nsa-admin pause", "nsa-admin words list", "tally create"} <= names
+    assert not [n for n in names if n.startswith("cia")]
+    assert tree.get_command("nsa-admin").default_permissions == discord.Permissions(manage_messages=True)
+    # Replies and help name the commands as they're called here.
+    assert "`/nsa-admin resume`" in call(tree, "nsa-admin pause", "forever")
+    assert "`/nsa-admin words add`" in call(tree, "nsa-admin words list")
+    text, kwargs = call_full(tree, "nsa help")
+    full = kwargs["file"].fp.read().decode() if "file" in kwargs else text
+    assert "`/nsa-admin` and `/tally`" in full and "`/nsa-admin embeds add`" in full and "/cia" not in full
