@@ -10,6 +10,8 @@ import pytest
 
 from ciabot.embeds import DEFAULT_RULES, Rule, find_fixes, parse_host, parse_site
 from ciabot.matching import MODES, Term, find, has_link
+from ciabot.reactions import ReactionRule, drawn
+from ciabot.reactions import rule_problems as reaction_problems
 from ciabot.redaction import DEFAULT_STYLES, Chances, redact_triggers
 from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
 from ciabot.store import Tally, default_tallies
@@ -33,6 +35,7 @@ URL = load("url.json")
 REPLAY = load("replay.json")
 TALLY = load("tally.json", ("counting", "reactions"))
 EMBED = load("embed.json", ("cases", "sites", "hosts"))
+REACTIONS = load("reactions.json", ("cases", "invalid"))
 
 
 def terms(raw):
@@ -201,6 +204,28 @@ def test_embed_host(case):
     read(lambda: parse_host(case["value"], case["site"]), case)
 
 
+def reaction_rules(raw):
+    return [ReactionRule.from_json(r) for r in raw]
+
+
+@pytest.mark.parametrize("case", REACTIONS["cases"], ids=lambda c: c["name"])
+def test_reactions(case):
+    draws = list(case["draws"])
+
+    def draw(n):
+        assert n == 100, "reaction draws are IntN(100)"
+        assert draws, "more draws than the case gives"
+        return draws.pop(0)
+
+    assert drawn(reaction_rules(case["rules"]), int(case["author"]), draw) == case["want"]
+    assert draws == [], "fewer draws than the case gives"
+
+
+@pytest.mark.parametrize("case", REACTIONS["invalid"], ids=lambda c: c["name"])
+def test_invalid_reaction_rules(case):
+    assert reaction_problems(reaction_rules(case["rules"]))
+
+
 def test_every_case_file_is_run():
     # A new file in spec/cases must get a runner here: the spec says to run every case.
     assert {p.name for p in CASES.glob("*.json")} == {
@@ -210,4 +235,5 @@ def test_every_case_file_is_run():
         "replay.json",
         "tally.json",
         "embed.json",
+        "reactions.json",
     }

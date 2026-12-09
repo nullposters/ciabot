@@ -6,8 +6,9 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
-from ciabot.bot import LIB_REACTION_USER_ID, CiaBot, reaction_emoji, webhook_username
+from ciabot.bot import CiaBot, reaction_emoji, webhook_username
 from ciabot.matching import Term
+from ciabot.reactions import ReactionRule
 
 from .conftest import GUILD_ID, make_channel, make_config, make_message, make_thread, run
 
@@ -288,12 +289,47 @@ def test_tally_reaction_goes_on_the_replacement(bot, store):
     assert replacement.add_reaction.await_count == 3
 
 
-def test_lib_reaction(bot, store):
+def give_reactions(store, *rules):
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "reactions", list(rules)))
+
+
+def test_reactions_to_people(bot, store):
     never_redact(store)
-    bot.rng.random = lambda: 0.0
-    msg = make_message("anything", author_id=LIB_REACTION_USER_ID)
+    give_reactions(store, ReactionRule(7, "🇱🇮🇧", 20), ReactionRule(8, "👀", 100))
+    draws = iter([19, 20])
+    bot.rng.randrange = lambda n: next(draws)
+    hit, miss = make_message("anything", author_id=7), make_message("anything", author_id=7)
+    run(bot.on_message(hit))
+    run(bot.on_message(miss))
+    assert [c.args[0] for c in hit.add_reaction.call_args_list] == ["🇱", "🇮", "🇧"]
+    miss.add_reaction.assert_not_awaited()
+
+
+def test_reactions_follow_tallies_and_ignore_redaction_settings(bot, store):
+    never_redact(store)
+    give_reactions(store, ReactionRule(100, "👀", 100))
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "enabled", False))
+    msg = make_message(">> nodejs")
     run(bot.on_message(msg))
-    assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇱", "🇮", "🇧"]
+    assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "🇩", "👀"]
+
+
+def test_reactions_go_on_the_replacement(bot, store):
+    always_redact(store, "secret")
+    give_reactions(store, ReactionRule(100, "👀", 100))
+    msg = make_message("secret")
+    run(bot.on_message(msg))
+    (replacement,) = msg.channel.partials.values()
+    assert [c.args[0] for c in replacement.add_reaction.call_args_list] == ["👀"]
+
+
+def test_reactions_switch(bot, store):
+    never_redact(store)
+    give_reactions(store, ReactionRule(100, "👀", 100))
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "reactions_enabled", False))
+    msg = make_message("anything")
+    run(bot.on_message(msg))
+    msg.add_reaction.assert_not_awaited()
 
 
 def test_reaction_emoji():

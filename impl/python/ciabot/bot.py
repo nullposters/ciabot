@@ -15,16 +15,14 @@ from discord.http import handle_message_parameters
 from .commands import register_commands
 from .config import Config
 from .embeds import find_fixes
+from .reactions import drawn
 from .redaction import redact
 from .replay import ReplyTo, replay_text
 from .store import CachedWebhook, GuildSettings, Store
-from .tallies import counted, parse_reaction, spell
+from .tallies import counted, parse_reaction
 
 logger = logging.getLogger(__name__)
 
-# One member of the server gets a "LIB" reaction now and then. Long-standing server joke.
-LIB_REACTION_USER_ID = 284876500480557056
-LIB_REACTION_CHANCE = 0.2
 
 WEBHOOK_NAME = "CIABot"
 # How often to repeat a warning about a missing permission in the same channel.
@@ -217,8 +215,13 @@ class CiaBot(discord.Client):
                     reactions.append(reaction_emoji(tally.reaction))
                 except ValueError as e:
                     logger.error("Tally %s in server %s has a bad reaction: %s", tally.name, tally.guild_id, e)
-        if message.author.id == LIB_REACTION_USER_ID and self.rng.random() < LIB_REACTION_CHANCE:
-            reactions.append(list(spell("lib")))
+        # Reactions to people (spec 9): after the tallies' reactions, with their own draws.
+        if settings.reactions_enabled:
+            for reaction in drawn(settings.reactions, message.author.id, self.rng.randrange):
+                try:
+                    reactions.append(reaction_emoji(reaction))
+                except ValueError as e:
+                    logger.error("A reaction in server %s is unreadable: %s", message.guild.id, e)
 
         replay = await self.run_redaction(message, settings)
         # If the message was replaced, the reactions go on the replacement.
