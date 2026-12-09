@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# sign-release: approve a CI release for deployment by signing it with the maintainer's
+# minisign key. Run it on the maintainer's own machine (Linux, macOS, WSL or Git Bash on
+# Windows; sign-release.ps1 is the PowerShell version).
+#
+#   impl/go/scripts/sign-release r123
+#
+# It downloads ciabot-linux-amd64 and its .sha256 from release r123, checks the checksum,
+# verifies the GitHub build provenance attestation (built by this repo's release workflow),
+# shows what it is about to sign and asks, signs with minisign, checks the signature
+# against the committed public key (impl/go/deploy/minisign.pub) and uploads the .minisig.
+#
+# Needs: gh (signed in, with write access to the repo), minisign, sha256sum or shasum.
+# The secret key path comes from MINISIGN_SECRET_KEY (default: minisign's own default,
+# ~/.minisign/minisign.key). Never commit the secret key or put it anywhere else.
+set -euo pipefail
+
+REPO="${CIABOT_REPO:-nullposters/ciabot}"
+ASSET="ciabot-linux-amd64"
+WORKFLOW="$REPO/.github/workflows/release.yml"
+
+die() { echo "sign-release: $*" >&2; exit 1; }
+
+tag="${1:-}"
+[[ "$tag" =~ ^r[1-9][0-9]*$ ]] || die "usage: sign-release r<run number>   (e.g. r123)"
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+pubkey="$script_dir/../deploy/minisign.pub"
+seckey="${MINISIGN_SECRET_KEY:-$HOME/.minisign/minisign.key}"
+
+for cmd in gh minisign; do
+  command -v "$cmd" >/dev/null || die "$cmd is not installed"
+done
+[[ -f "$pubkey" ]] || die "missing $pubkey"
+if grep -q PLACEHOLDER "$pubkey"; then
+  die "impl/go/deploy/minisign.pub is still the placeholder; commit your public key first (see impl/go/deploy/PULL-DEPLOY.md)"
+fi
+[[ -f "$seckey" ]] || die "no secret key at $seckey (set MINISIGN_SECRET_KEY)"
+
+sha256() {
+  if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1
+  else shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+existing="$(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name')"
+if grep -qx "$ASSET.minisig" <<<"$existing"; then
+  die "$tag already has $ASSET.minisig"
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+
+echo "Downloading $ASSET from $REPO release $tag"
+gh release download "$tag" --repo "$REPO" --pattern "$ASSET" --pattern "$ASSET.sha256"
+
+read -r want name < "$ASSET.sha256"
+name="${name#\*}"
+got="$(sha256 "$ASSET")"
+[[ "$name" == "$ASSET" ]] || die "$ASSET.sha256 is for '$name'"
+[[ "$want" == "$got" ]] || die "checksum mismatch: $ASSET.sha256 says $want, file is $got"
+echo "Checksum OK: $got"
+
+echo "Verifying the build provenance attestation"
+gh attestation verify "$ASSET" --repo "$REPO" --signer-workflow "$WORKFLOW"
+
+# ciabot-updater only accepts a signature whose trusted comment is exactly this.
+comment="ciabot-release tag=$tag file=$ASSET sha256=$got"
+
+echo
+echo "About to sign:"
+echo "  release  $tag"
+echo "  file     $ASSET"
+echo "  sha256   $got"
+echo "Once uploaded, every host running ciabot-updater deploys it."
+read -r -p "Sign and upload? [y/N] " answer
+[[ "$answer" == [yY] ]] || die "not signed"
+
+minisign -S -s "$seckey" -m "$ASSET" -x "$ASSET.minisig" -t "$comment"
+minisign -V -p "$pubkey" -m "$ASSET" -x "$ASSET.minisig" >/dev/null \
+  || die "the signature doesn't verify with impl/go/deploy/minisign.pub: wrong secret key?"
+
+gh release upload "$tag" "$ASSET.minisig" --repo "$REPO"
+echo "Signed $tag. Hosts pick it up on their next updater run."

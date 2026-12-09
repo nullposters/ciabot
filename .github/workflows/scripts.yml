@@ -1,0 +1,41 @@
+# Checks for the deploy scripts in impl/go/scripts: shellcheck, the sign-release tests
+# (stub gh and minisign, no network) and a PowerShell parse check of sign-release.ps1.
+# Same rules as ci.yml: GitHub-hosted runner, read-only token, no secrets.
+name: Scripts
+
+on:
+  pull_request:
+    paths:
+      - "impl/go/scripts/**"
+      - "impl/go/deploy/minisign.pub"
+      - ".github/workflows/scripts.yml"
+  push:
+    branches: [main]
+    paths:
+      - "impl/go/scripts/**"
+      - "impl/go/deploy/minisign.pub"
+      - ".github/workflows/scripts.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    name: shellcheck, sign-release tests, PowerShell parse
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # shellcheck and pwsh come preinstalled on GitHub's Ubuntu runners.
+      - name: shellcheck
+        run: shellcheck --version && shellcheck impl/go/scripts/sign-release impl/go/scripts/sign-release_test.sh
+      - name: sign-release tests
+        run: bash impl/go/scripts/sign-release_test.sh
+      - name: sign-release.ps1 parses
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/impl/go/scripts/sign-release.ps1", [ref]$null, [ref]$errors)
+          if ($errors) { $errors | ForEach-Object { Write-Error $_.ToString() -ErrorAction Continue }; exit 1 }

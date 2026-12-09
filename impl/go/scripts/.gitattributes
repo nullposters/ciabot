@@ -1,0 +1,3 @@
+# Run by bash (also Git Bash on Windows): keep LF line endings even in a Windows checkout.
+sign-release text eol=lf
+*.sh text eol=lf
