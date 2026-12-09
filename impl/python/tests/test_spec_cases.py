@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ciabot.embeds import DEFAULT_FIXES, find_fixes, parse_host
+from ciabot.embeds import DEFAULT_RULES, Rule, find_fixes, parse_host, parse_site
 from ciabot.matching import MODES, Term, find, has_link
 from ciabot.redaction import DEFAULT_STYLES, Chances, redact_triggers
 from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
@@ -32,7 +32,7 @@ REDACT = load("redact.json")
 URL = load("url.json")
 REPLAY = load("replay.json")
 TALLY = load("tally.json", ("counting", "reactions"))
-EMBED = load("embed.json", ("cases", "hosts"))
+EMBED = load("embed.json", ("cases", "sites", "hosts"))
 
 
 def terms(raw):
@@ -166,26 +166,39 @@ def test_tally_reaction(case):
             parse_reaction(case["reaction"])
 
 
-def test_default_embed_fixes():
-    assert EMBED["default_fixes"] == DEFAULT_FIXES
+def rules(raw):
+    return [Rule(r["site"], r["host"], r.get("keep_query", False)) for r in raw]
+
+
+def test_default_embed_rules():
+    assert rules(EMBED["default_rules"]) == list(DEFAULT_RULES)
 
 
 @pytest.mark.parametrize("case", EMBED["cases"], ids=lambda c: c["name"])
 def test_embed_fixes(case):
-    got = find_fixes(case["text"], case.get("fixes", EMBED["default_fixes"]))
+    got = find_fixes(case["text"], rules(case.get("rules", EMBED["default_rules"])))
     assert got.links == case["want"]
     assert got.hide_previews is case["hide_previews"]
 
 
-@pytest.mark.parametrize("case", EMBED["hosts"], ids=lambda c: c["name"])
-def test_embed_fixer_host(case):
+def read(parse, case):
     assert ("want" in case) != ("invalid" in case), "need exactly one of want, invalid"
     if "want" in case:
-        assert parse_host(case["site"], case["value"]) == case["want"]
+        assert parse() == case["want"]
     else:
         assert case["invalid"] is True
         with pytest.raises(ValueError):
-            parse_host(case["site"], case["value"])
+            parse()
+
+
+@pytest.mark.parametrize("case", EMBED["sites"], ids=lambda c: c["name"])
+def test_embed_site(case):
+    read(lambda: parse_site(case["value"]), case)
+
+
+@pytest.mark.parametrize("case", EMBED["hosts"], ids=lambda c: c["name"])
+def test_embed_host(case):
+    read(lambda: parse_host(case["value"], case["site"]), case)
 
 
 def test_every_case_file_is_run():

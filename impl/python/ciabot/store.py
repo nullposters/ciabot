@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
-from .embeds import DEFAULT_FIXES, SITES, parse_host
+from .embeds import DEFAULT_RULES, Rule, rule_problems
 from .matching import Term
 from .redaction import DEFAULT_STYLES, Chances
 from .tallies import parse_reaction, spell
@@ -93,8 +93,8 @@ class GuildSettings:
     channels: set[int] = field(default_factory=set)
     # Unix time until which the bot is paused in this server; FOREVER until resumed.
     paused_until: float = 0
-    # Site -> embed-fixer host (spec 8). A site that isn't here is off.
-    embed_fixes: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_FIXES))
+    # Embed-fix rules (spec 8), in order.
+    embed_fixes: list[Rule] = field(default_factory=lambda: list(DEFAULT_RULES))
 
     @property
     def chances(self) -> Chances:
@@ -149,15 +149,7 @@ class GuildSettings:
             problems.append(f"there can be at most {MAX_CHANNELS} channels in the list")
         if 0 in self.channels:
             problems.append("0 isn't a channel ID")
-        for site, host in self.embed_fixes.items():
-            if site not in SITES:
-                problems.append(f"{site} isn't a site with embed fixes")
-                continue
-            try:
-                if parse_host(site, host) != host:
-                    problems.append(f"the {site} fixer host must be written like kkinstagram.com")
-            except ValueError as e:
-                problems.append(str(e))
+        problems += rule_problems(self.embed_fixes)
         if problems:
             raise ValidationError("; ".join(problems))
 
@@ -165,6 +157,7 @@ class GuildSettings:
         data = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "guild_id"}
         data["triggers"] = [t.to_json() for t in self.triggers]
         data["channels"] = sorted(self.channels)
+        data["embed_fixes"] = [r.to_json() for r in self.embed_fixes]
         return data
 
     @classmethod
@@ -191,7 +184,7 @@ class GuildSettings:
                 elif f.name == "bypass_prefix":
                     value = str(value)
                 elif f.name == "embed_fixes":
-                    value = {str(k): str(v) for k, v in dict(value).items()}
+                    value = _read_embed_fixes(value, guild_id)
                 else:
                     value = float(value)
             except (TypeError, ValueError, KeyError):
@@ -199,6 +192,25 @@ class GuildSettings:
                 continue
             setattr(settings, f.name, value)
         return settings
+
+
+def _read_embed_fixes(raw: Any, guild_id: int) -> list[Rule]:
+    if isinstance(raw, dict):
+        # The first version stored {"instagram": host}, with a missing key meaning off. Those
+        # servers get the current defaults, keeping their Instagram choice.
+        host = raw.get("instagram")
+        return [
+            Rule(r.site, str(host)) if r.site == "instagram.com" else r
+            for r in DEFAULT_RULES
+            if r.site != "instagram.com" or host
+        ]
+    rules = []
+    for item in raw:
+        try:
+            rules.append(Rule.from_json(item))
+        except (TypeError, ValueError, KeyError):
+            logger.warning("Ignoring an invalid embed fix in server %s: %r", guild_id, item)
+    return rules
 
 
 def _upgrade_channel_lists(raw: dict[str, Any]) -> dict[str, Any]:

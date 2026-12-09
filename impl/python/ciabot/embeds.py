@@ -7,40 +7,58 @@ Pure functions, so the shared cases in spec/cases/embed.json run against them di
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from .matching import URL, code_spans
 
 MAX_LINKS = 5
-MAX_HOST_LENGTH = 253
+MAX_RULES = 20
+MAX_DOMAIN_LENGTH = 253
+TRAILING = set(".,:;!?'\"*_~>")
+BRACKETS = {")": "(", "]": "["}
+
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_DOMAIN = re.compile(rf"{_LABEL}(?:\.{_LABEL})+")
+_SCHEME = re.compile(r"https?://", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
-class Site:
-    # The site's own hosts: a fixer host can't be one of them.
-    hosts: frozenset[str]
-    # Matched at the start of a link. Groups: kind, ID.
-    link: re.Pattern[str]
-    # How a kind is written in the fixed link.
-    kinds: Mapping[str, str]
+class Rule:
+    """Links to site (or any of its subdomains) are fixed by moving them to host."""
+
+    site: str
+    host: str
+    # Keep the query string (?...); by default it's dropped, since it's usually tracking.
+    keep_query: bool = False
+
+    def to_json(self) -> dict[str, Any]:
+        return {"site": self.site, "host": self.host, "keep_query": self.keep_query}
+
+    @classmethod
+    def from_json(cls, raw: dict[str, Any]) -> Rule:
+        site = parse_site(str(raw["site"]))
+        return cls(site, parse_host(str(raw["host"]), site), bool(raw.get("keep_query", False)))
+
+    @property
+    def fixer(self) -> str:
+        """The host and what happens to the query, like "kkinstagram.com (drops the query)"."""
+        return f"{self.host} ({'keeps' if self.keep_query else 'drops'} the query)"
+
+    def __str__(self) -> str:
+        return f"{self.site} → {self.fixer}"
 
 
-SITES: dict[str, Site] = {
-    "instagram": Site(
-        hosts=frozenset({"instagram.com", "www.instagram.com", "m.instagram.com"}),
-        link=re.compile(
-            r"(?i:https?://(?:www\.|m\.)?instagram\.com)/"
-            r"(?:[A-Za-z0-9._]{1,30}/)?"  # a profile, in links like instagram.com/natgeo/reel/ID
-            r"(p|reels?|tv)/([A-Za-z0-9_-]+)"
-        ),
-        kinds={"p": "p", "reel": "reel", "reels": "reel", "tv": "tv"},
-    ),
-}
-DEFAULT_FIXES: dict[str, str] = {"instagram": "kkinstagram.com"}
-
-_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-_HOST = re.compile(rf"{_LABEL}(?:\.{_LABEL})+")
+# Instagram, Twitter (its links are on twitter.com and x.com), TikTok, Reddit and Bluesky.
+DEFAULT_RULES: tuple[Rule, ...] = (
+    Rule("instagram.com", "kkinstagram.com"),
+    Rule("twitter.com", "fxtwitter.com"),
+    Rule("x.com", "fxtwitter.com"),
+    Rule("tiktok.com", "tnktok.com"),
+    Rule("reddit.com", "rxddit.com"),
+    Rule("bsky.app", "bskx.app"),
+)
 
 
 @dataclass(frozen=True)
@@ -70,20 +88,41 @@ def spoiler_spans(text: str, code: list[tuple[int, int]]) -> list[tuple[int, int
     return [(marks[k], marks[k + 1] + 2) for k in range(0, len(marks) - 1, 2)]
 
 
-def fix_link(link: str, fixes: Mapping[str, str]) -> str | None:
-    """The fixed link for a link to a site that has a fixer host, else None."""
-    for name, host in fixes.items():
-        site = SITES.get(name)
-        m = site and site.link.match(link)
-        if m:
-            kind, post_id = m.groups()
-            return f"https://{host}/{site.kinds[kind]}/{post_id}/"
-    return None
+def trim(link: str) -> str:
+    """Drops trailing punctuation that ends the sentence rather than the link, like Discord does:
+    "(see https://x.test/a)." links to https://x.test/a."""
+    while link:
+        last = link[-1]
+        opening = BRACKETS.get(last)
+        if last in TRAILING or (opening and link.count(last) > link.count(opening)):
+            link = link[:-1]
+        else:
+            break
+    return link
 
 
-def find_fixes(text: str, fixes: Mapping[str, str]) -> Fixes:
+def fix_link(link: str, rules: Iterable[Rule]) -> str | None:
+    """The fixed link for a link that a rule matches (spec 8.2), else None."""
+    link = trim(link)
+    scheme = _SCHEME.match(link)
+    if not scheme:
+        return None
+    rest = link[scheme.end() :]
+    authority, path, query = re.match(r"([^/?#]*)([^?#]*)(\?[^#]*)?", rest).groups()
+    host = authority.lower()
+    if "@" in host or ":" in host or path in ("", "/"):
+        return None
+    matching = [r for r in rules if host == r.site or host.endswith("." + r.site)]
+    if not matching:
+        return None
+    rule = max(matching, key=lambda r: len(r.site))
+    kept = (query or "") if rule.keep_query else ""
+    return f"https://{rule.host}{path}{kept}"
+
+
+def find_fixes(text: str, rules: Sequence[Rule]) -> Fixes:
     """The fixed links for a message (at most 5, repeats dropped, in order), and whether its
-    previews can be hidden (spec 8.1 and 8.2)."""
+    previews can be hidden (spec 8.2 and 8.3)."""
     code = code_spans(text)
     spoilers = spoiler_spans(text, code)
     links: list[str] = []
@@ -92,7 +131,7 @@ def find_fixes(text: str, fixes: Mapping[str, str]) -> Fixes:
         start = m.start()
         if _inside(start, code) or (start > 0 and text[start - 1] == "<"):
             continue  # shows no preview
-        fixed = None if _inside(start, spoilers) else fix_link(m.group(), fixes)
+        fixed = None if _inside(start, spoilers) else fix_link(m.group(), rules)
         if fixed is None:
             all_fixed = False
         elif fixed not in links:
@@ -103,18 +142,47 @@ def find_fixes(text: str, fixes: Mapping[str, str]) -> Fixes:
     return Fixes(links, bool(links) and all_fixed)
 
 
-def parse_host(site: str, value: str) -> str:
-    """A fixer host as stored (spec 8.3). Raises ValueError with a reason when it isn't one."""
-    host = value.strip().lower()
-    for scheme in ("https://", "http://"):
-        if host.startswith(scheme):
-            host = host[len(scheme) :]
-            break
-    host = host.removesuffix("/")
-    if not host:
-        raise ValueError("the host can't be empty")
-    if len(host) > MAX_HOST_LENGTH or not _HOST.fullmatch(host):
-        raise ValueError(f"{value.strip()!r} isn't a host name like kkinstagram.com")
-    if host in SITES[site].hosts:
-        raise ValueError(f"{host} is {site} itself, not a fixer")
+def _domain(value: str) -> str:
+    """A domain from what a mod typed: a bare domain or a URL (spec 8.4)."""
+    domain = value.strip().lower()
+    if scheme := _SCHEME.match(domain):
+        domain = domain[scheme.end() :]
+    domain = domain.split("/", 1)[0]
+    if not domain:
+        raise ValueError("the site or host can't be empty")
+    if len(domain) > MAX_DOMAIN_LENGTH or not _DOMAIN.fullmatch(domain):
+        raise ValueError(f"{value.strip()!r} isn't a domain like instagram.com")
+    return domain
+
+
+def parse_site(value: str) -> str:
+    """A rule's site as stored: its domain, without a leading www."""
+    site = _domain(value).removeprefix("www.")
+    if not _DOMAIN.fullmatch(site):
+        raise ValueError(f"{value.strip()!r} isn't a domain like instagram.com")
+    return site
+
+
+def parse_host(value: str, site: str) -> str:
+    """A rule's fixer host as stored. It can't be the site or under it."""
+    host = _domain(value)
+    if host == site or host.endswith("." + site):
+        raise ValueError(f"{host} is part of {site} itself, not a fixer")
     return host
+
+
+def rule_problems(rules: Sequence[Rule]) -> list[str]:
+    """What's wrong with a server's list of rules (spec 2.2 and 8.4)."""
+    problems = []
+    if len(rules) > MAX_RULES:
+        problems.append(f"there can be at most {MAX_RULES} embed-fix sites")
+    sites = [r.site for r in rules]
+    if len(set(sites)) != len(sites):
+        problems.append("an embed-fix site is listed twice")
+    for r in rules:
+        try:
+            if parse_site(r.site) != r.site or parse_host(r.host, r.site) != r.host:
+                problems.append(f"the embed fix for {r.site} must be written like instagram.com → kkinstagram.com")
+        except ValueError as e:
+            problems.append(str(e))
+    return problems

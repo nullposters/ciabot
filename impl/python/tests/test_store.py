@@ -2,6 +2,7 @@ import sqlite3
 
 import pytest
 
+from ciabot.embeds import DEFAULT_RULES, Rule
 from ciabot.matching import Term
 from ciabot.store import MAX_TALLIES, GuildSettings, Store, Tally, ValidationError
 
@@ -154,14 +155,29 @@ def test_refuses_database_from_newer_version(tmp_path):
 
 
 def test_embed_fixes_setting(store):
-    # Settings stored before embed fixes existed start with the default.
-    assert GuildSettings.from_json(1, {"bypass_prefix": "!!"}).embed_fixes == {"instagram": "kkinstagram.com"}
-    assert GuildSettings.from_json(1, {"embed_fixes": {}}).embed_fixes == {}
-    for bad in ({"instagram": "instagram.com"}, {"instagram": "KK.com"}, {"myspace": "kk.com"}):
+    # Settings stored before embed fixes existed start with the defaults.
+    assert GuildSettings.from_json(1, {"bypass_prefix": "!!"}).embed_fixes == list(DEFAULT_RULES)
+    assert GuildSettings.from_json(1, {"embed_fixes": []}).embed_fixes == []
+    # The first version stored {"instagram": host}; a missing key meant off.
+    old = GuildSettings.from_json(1, {"embed_fixes": {"instagram": "instagramfix.com"}}).embed_fixes
+    assert old[0] == Rule("instagram.com", "instagramfix.com") and old[1:] == list(DEFAULT_RULES[1:])
+    assert GuildSettings.from_json(1, {"embed_fixes": {}}).embed_fixes == list(DEFAULT_RULES[1:])
+    # Settings round-trip, and bad stored rules are dropped.
+    s = GuildSettings(1)
+    assert GuildSettings.from_json(1, s.to_json()).embed_fixes == s.embed_fixes
+    raw = [{"site": "x.com", "host": "x.com"}, {"site": "bsky.app", "host": "bskx.app", "keep_query": True}]
+    assert GuildSettings.from_json(1, {"embed_fixes": raw}).embed_fixes == [Rule("bsky.app", "bskx.app", True)]
+    bad_lists = (
+        [Rule("instagram.com", "instagram.com")],
+        [Rule("instagram.com", "KK.com")],
+        [Rule("a.com", "b.com")] * 2,
+        [Rule(f"s{i}.com", "f.com") for i in range(21)],
+    )
+    for bad in bad_lists:
 
         def change(s, bad=bad):
-            s.embed_fixes = bad
+            s.embed_fixes = list(bad)
 
         with pytest.raises(ValidationError):
             store.update_guild(1, change)
-    assert store.guild(1).embed_fixes == {"instagram": "kkinstagram.com"}
+    assert store.guild(1).embed_fixes == list(DEFAULT_RULES)

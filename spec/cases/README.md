@@ -226,7 +226,7 @@ Each case builds the text of one replay (SPEC.md section 4.5) from an already ce
 ```json
 {
   "version": 1,
-  "default_fixes": { "instagram": "kkinstagram.com" },
+  "default_rules": [{ "site": "instagram.com", "host": "kkinstagram.com", "keep_query": false }],
   "cases": [
     {
       "name": "a reel, as shared from the app",
@@ -235,27 +235,33 @@ Each case builds the text of one replay (SPEC.md section 4.5) from an already ce
       "hide_previews": true
     },
     {
-      "name": "site off",
-      "fixes": {},
+      "name": "no rules",
+      "rules": [],
       "text": "https://instagram.com/p/AbC",
       "want": [],
       "hide_previews": false
     }
   ],
+  "sites": [
+    { "name": "a pasted URL", "value": "https://www.instagram.com/reel/x/", "want": "instagram.com" },
+    { "name": "one label", "value": "localhost", "invalid": true }
+  ],
   "hosts": [
-    { "name": "https and a trailing slash are dropped", "site": "instagram", "value": "https://instagramfix.com/", "want": "instagramfix.com" },
-    { "name": "the site itself", "site": "instagram", "value": "instagram.com", "invalid": true }
+    { "name": "the site itself", "site": "instagram.com", "value": "instagram.com", "invalid": true }
   ]
 }
 ```
 
-- `default_fixes`: the `embed_fixes` setting every new server starts with (SPEC.md section 2.2).
-- `cases` tests SPEC.md sections 8.1 and 8.2, steps 1 and 4:
-  - `fixes`: the server's `embed_fixes`, site to fixer host. Left out means `default_fixes`.
+- `default_rules`: the `embed_fixes` rules every new server starts with (SPEC.md section 8.1), in
+  order. An implementation's own defaults must equal them.
+- `cases` tests SPEC.md sections 8.2 and 8.3, steps 1 and 4:
+  - `rules`: the server's rules, in order; `keep_query` left out means `false`. `rules` left out
+    means `default_rules`.
   - `text`: the message.
   - `want`: the fixed links the reply would hold, in order. `[]` means no reply.
   - `hide_previews`: whether the message's previews are hidden after the reply. Always `false`
     when `want` is empty.
-- `hosts` tests how a fixer host value is read (SPEC.md section 8.3), for `site`. Exactly one of:
-  - `want`: the host as stored.
+- `sites` and `hosts` test how what a mod types is read (SPEC.md section 8.4). A `hosts` case
+  names the rule's `site`. Exactly one of:
+  - `want`: the value as stored.
   - `invalid: true`: the value is refused.

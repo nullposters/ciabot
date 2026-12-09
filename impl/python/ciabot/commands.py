@@ -24,7 +24,7 @@ import discord
 from discord import app_commands
 
 from .config import Config
-from .embeds import SITES, parse_host
+from .embeds import Rule, parse_host, parse_site
 from .matching import Term
 from .redaction import DEFAULT_STYLES
 from .replay import MAX_MESSAGE_LENGTH
@@ -52,7 +52,6 @@ MAX_PAUSE = 100 * 365 * 86400
 Percent = app_commands.Range[float, 0.0, 100.0]
 WholePercent = app_commands.Range[int, 0, 100]
 MatchMode = Literal["word", "substring"]
-EmbedSite = Literal["instagram"]
 # The channels the allow and deny lists take: anything people post in, except threads.
 ListChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.ForumChannel
 
@@ -139,10 +138,6 @@ def describe_state(s: GuildSettings) -> str:
     if s.is_paused():
         return f"paused until <t:{int(s.paused_until)}:f>"
     return "watching"
-
-
-def describe_embed_fixes(s: GuildSettings) -> str:
-    return " · ".join(f"{site} → {s.embed_fixes.get(site, 'off')}" for site in SITES)
 
 
 def describe_channels(s: GuildSettings) -> str:
@@ -239,7 +234,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             f"then each word with {pct(s.random_word_chance)}.",
             f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · Tallies: {len(store.tallies(s.guild_id))}",
             f"Bypass prefix: {bypass_text(s.bypass_prefix)} · Redacting {describe_channels(s)}",
-            f"Embed fixes: {describe_embed_fixes(s)}",
+            f"Embed fixes: {len(s.embed_fixes)} sites",
         ]
         if not config.is_production:
             lines.append(f"Test instance: only acting in <#{config.debug_channel_id}>.")
@@ -277,6 +272,9 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     words = app_commands.Group(name="words", description="Trigger words: the bot redacts these", parent=admin)
     styles = app_commands.Group(name="styles", description="What redacted words are replaced with", parent=admin)
     channels = app_commands.Group(name="channels", description="Where the agency works", parent=admin)
+    embeds = app_commands.Group(
+        name="embeds", description="Embed fixes: replies with links that preview properly", parent=admin
+    )
 
     @admin.command(name="pause", description="Pauses redaction in this server (tallies keep counting)")
     @app_commands.describe(duration="Like 30m, 2h, 1d12h or 2w (units s, m, h, d, w), or forever")
@@ -356,30 +354,67 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
         await reply(interaction, update(interaction, change))
 
-    @admin.command(name="embeds", description="Sets the embed fixer for a site's links, or turns it off")
+    def read_domain(parse, *args) -> str:
+        try:
+            return parse(*args)
+        except ValueError as e:
+            raise UserError(f"{str(e)[0].upper()}{str(e)[1:]}.") from e
+
+    async def embed_sites(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        sites = [r.site for r in store.guild(interaction.guild_id).embed_fixes if current.lower() in r.site]
+        return [app_commands.Choice(name=site, value=site) for site in sites[:25]]
+
+    @embeds.command(name="add", description="Fixes a site's links with an embed fixer, or changes its fixer")
     @app_commands.describe(
-        site="Whose links to fix",
-        host="The fixer site, like kkinstagram.com; off turns fixes for this site off",
+        site="The site whose links to fix, like instagram.com (a pasted link works too)",
+        host="The embed fixer, like kkinstagram.com",
+        keep_query="Keep what comes after ? in links (default: no, it's usually tracking)",
     )
-    async def embeds(interaction: discord.Interaction, site: EmbedSite, host: app_commands.Range[str, 1, 300]):
-        if host.strip().lower() == "off":
-            new = None
-        else:
-            try:
-                new = parse_host(site, host)
-            except ValueError as e:
-                raise UserError(f"{str(e)[0].upper()}{str(e)[1:]}.") from e
+    async def embeds_add(
+        interaction: discord.Interaction,
+        site: app_commands.Range[str, 1, 300],
+        host: app_commands.Range[str, 1, 300],
+        keep_query: bool = False,
+    ):
+        site = read_domain(parse_site, site)
+        rule = Rule(site, read_domain(parse_host, host, site), keep_query)
 
         def change(s):
-            old = s.embed_fixes.get(site, "off")
-            if new is None:
-                s.embed_fixes.pop(site, None)
+            old = next((r for r in s.embed_fixes if r.site == site), None)
+            if old:
+                s.embed_fixes = [rule if r.site == site else r for r in s.embed_fixes]
             else:
-                s.embed_fixes[site] = new
+                s.embed_fixes.append(rule)
             return old
 
         old = update(interaction, change)
-        await reply(interaction, f"{site.capitalize()} embed fixes: {old} → {new or 'off'}")
+        if old:
+            await reply(interaction, f"Embed fix for {site}: {old.fixer} → {rule.fixer}")
+        else:
+            await reply(interaction, f"Added the embed fix {rule}.")
+
+    @embeds.command(name="remove", description="Stops fixing a site's links")
+    @app_commands.autocomplete(site=embed_sites)
+    async def embeds_remove(interaction: discord.Interaction, site: app_commands.Range[str, 1, 300]):
+        site = read_domain(parse_site, site)
+
+        def change(s):
+            kept = [r for r in s.embed_fixes if r.site != site]
+            if len(kept) == len(s.embed_fixes):
+                raise UserError(f"{site} has no embed fix. `/cia-admin embeds list` shows them.")
+            s.embed_fixes = kept
+
+        update(interaction, change)
+        await reply(interaction, f"Links to {site} aren't fixed anymore.")
+
+    @embeds.command(name="list", description="Lists the embed fixes")
+    async def embeds_list(interaction: discord.Interaction):
+        rules = store.guild(interaction.guild_id).embed_fixes
+        if not rules:
+            await reply(interaction, "No embed fixes. Add one with `/cia-admin embeds add`.")
+            return
+        lines = [f"{len(rules)} embed fixes:"] + [f"- {r}" for r in rules]
+        await reply(interaction, "\n".join(lines), filename="embed-fixes.txt")
 
     @words.command(name="add", description="Adds a trigger word or phrase")
     @app_commands.describe(
