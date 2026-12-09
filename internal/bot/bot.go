@@ -17,6 +17,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/nullposters/ciabot/internal/config"
+	"github.com/nullposters/ciabot/internal/store"
 )
 
 // Intents are the gateway intents the bot asks for. MessageContent is privileged:
@@ -34,7 +35,8 @@ const closeTimeout = 10 * time.Second
 // cancelled, then closes the gateway. Cancellation is a clean exit (nil error).
 // It returns an error if the gateway closes for good on its own, e.g. close code
 // 4014 when the Message Content intent isn't enabled in the Developer Portal.
-func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
+// The caller owns st and closes it after Run returns.
+func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logger) error {
 	fatal := make(chan error, 1)
 	client, err := disgo.New(cfg.Token,
 		disgobot.WithLogger(log),
@@ -57,7 +59,10 @@ func Run(ctx context.Context, cfg config.Config, log *slog.Logger) error {
 		disgobot.WithCacheConfigOpts(
 			cache.WithCaches(cache.FlagGuilds, cache.FlagChannels, cache.FlagRoles),
 		),
-		disgobot.WithEventListeners(router()),
+		disgobot.WithEventListeners(router(st, log)),
+		// Set up new servers (default settings and tallies) as the bot sees them.
+		disgobot.WithEventListenerFunc(func(e *events.GuildReady) { ensureGuild(ctx, st, e.GuildID, log) }),
+		disgobot.WithEventListenerFunc(func(e *events.GuildJoin) { ensureGuild(ctx, st, e.GuildID, log) }),
 		disgobot.WithEventListenerFunc(func(e *events.Ready) {
 			log.Info("connected to gateway",
 				slog.String("user", e.User.Username),
@@ -113,4 +118,16 @@ func syncCommands(ctx context.Context, client *disgobot.Client, devGuildID snowf
 	}
 	log.Info("slash commands registered", slog.String("scope", scope))
 	return nil
+}
+
+// ensureGuild stores a server's defaults the first time the bot sees it.
+func ensureGuild(ctx context.Context, st *store.Store, guildID snowflake.ID, log *slog.Logger) {
+	created, err := st.EnsureGuild(ctx, guildID)
+	if err != nil {
+		log.Error("set up guild", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+		return
+	}
+	if created {
+		log.Info("new guild set up with defaults", slog.String("guild_id", guildID.String()))
+	}
 }

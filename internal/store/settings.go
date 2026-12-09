@@ -1,0 +1,315 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/disgoorg/snowflake/v2"
+)
+
+// MatchMode says how a trigger or tally word matches message text.
+type MatchMode string
+
+// Match modes. The empty mode means MatchWord.
+const (
+	// MatchWord matches whole words only; surrounding punctuation doesn't stop
+	// a match. Multi-word phrases are allowed.
+	MatchWord MatchMode = "word"
+	// MatchSubstring matches anywhere, inside other words too.
+	MatchSubstring MatchMode = "substring"
+)
+
+// Valid reports whether m is a known mode (the empty mode counts as MatchWord).
+func (m MatchMode) Valid() bool { return m == "" || m == MatchWord || m == MatchSubstring }
+
+// Word is a trigger or tally word with its match mode.
+type Word struct {
+	Text string    `json:"text"`
+	Mode MatchMode `json:"mode,omitempty"`
+}
+
+// ChannelMode says how Settings.Channels is applied.
+type ChannelMode string
+
+// Channel modes.
+const (
+	// ChannelsAll ignores the channel list: the bot acts everywhere.
+	ChannelsAll ChannelMode = ""
+	// ChannelsAllow makes the bot act only in the listed channels.
+	ChannelsAllow ChannelMode = "allow"
+	// ChannelsDeny makes the bot act everywhere except the listed channels.
+	ChannelsDeny ChannelMode = "deny"
+)
+
+// Defaults for new servers.
+const (
+	DefaultBaseChance   = 20
+	DefaultEscalation   = 15
+	DefaultMaxChance    = 90
+	DefaultBypassPrefix = ">>"
+)
+
+// Limits enforced by Validate. They keep one server from storing unbounded data
+// and keep replays under Discord's message length.
+const (
+	MaxWords        = 200
+	MaxWordLen      = 100
+	MaxStyles       = 50
+	MaxStyleLen     = 100
+	MaxChannels     = 500
+	MaxBypassPrefix = 10
+)
+
+// DefaultStyles returns the redaction styles a new server starts with.
+func DefaultStyles() []string {
+	return []string{
+		"[REDACTED]",
+		"[REDACTED BY CIA]",
+		"[REDACTED BY FBI]",
+		"[REDACTED BY NSA]",
+		"[REDACTED BY MI6]",
+		"[REDACTED BY KGB]",
+		"[EXPUNGED]",
+		"[CLASSIFIED]",
+		"[DATA EXPUNGED]",
+		"[MESSAGE SCRUBBED BY THE CCP]",
+		"[BLOCKED BY CIA]",
+		"[REMOVED FOR NATIONAL SECURITY]",
+		"[THIS WORD DOES NOT EXIST]",
+		"████████",
+		"********",
+	}
+}
+
+// Settings are one server's redaction settings, stored as JSON in guild_settings.
+// Chances are whole percentages (0-100).
+type Settings struct {
+	// Enabled turns redaction on or off for the server.
+	Enabled bool `json:"enabled"`
+	// BaseChance is the chance the first trigger word in a message is redacted.
+	BaseChance int `json:"base_chance"`
+	// Escalation is added to the chance for each further trigger word in the
+	// same message.
+	Escalation int `json:"escalation"`
+	// MaxChance caps the chance of any one word.
+	MaxChance int `json:"max_chance"`
+	// BypassPrefix: messages starting with it are never redacted. Empty turns
+	// the bypass off.
+	BypassPrefix string `json:"bypass_prefix"`
+	// Words are the trigger words.
+	Words []Word `json:"words"`
+	// Styles are the replacement texts, one picked at random per redacted word.
+	Styles []string `json:"styles"`
+	// ChannelMode and Channels form the channel allow or deny list.
+	ChannelMode ChannelMode    `json:"channel_mode,omitempty"`
+	Channels    []snowflake.ID `json:"channels,omitempty"`
+	// PausedUntil pauses redaction until that time; zero means not paused.
+	// PausedForever pauses it until resumed.
+	PausedUntil   time.Time `json:"paused_until,omitzero"`
+	PausedForever bool      `json:"paused_forever,omitempty"`
+}
+
+// DefaultSettings returns the settings of a server that hasn't changed anything.
+// There are no default trigger words: mods add their own.
+func DefaultSettings() Settings {
+	return Settings{
+		Enabled:      true,
+		BaseChance:   DefaultBaseChance,
+		Escalation:   DefaultEscalation,
+		MaxChance:    DefaultMaxChance,
+		BypassPrefix: DefaultBypassPrefix,
+		Words:        []Word{},
+		Styles:       DefaultStyles(),
+	}
+}
+
+// Paused reports whether redaction is paused at now.
+func (s Settings) Paused(now time.Time) bool {
+	return s.PausedForever || now.Before(s.PausedUntil)
+}
+
+// Validate reports every problem with s, joined.
+func (s Settings) Validate() error {
+	var errs []error
+	percent := func(name string, v int) {
+		if v < 0 || v > 100 {
+			errs = append(errs, fmt.Errorf("%s must be between 0 and 100, got %d", name, v))
+		}
+	}
+	percent("base chance", s.BaseChance)
+	percent("escalation", s.Escalation)
+	percent("max chance", s.MaxChance)
+	if s.MaxChance < s.BaseChance {
+		errs = append(errs, fmt.Errorf("max chance (%d) is below base chance (%d)", s.MaxChance, s.BaseChance))
+	}
+	if strings.TrimSpace(s.BypassPrefix) != s.BypassPrefix {
+		errs = append(errs, errors.New("bypass prefix can't start or end with spaces"))
+	}
+	if len(s.BypassPrefix) > MaxBypassPrefix {
+		errs = append(errs, fmt.Errorf("bypass prefix is longer than %d characters", MaxBypassPrefix))
+	}
+	errs = append(errs, validateWords(s.Words, MaxWords)...)
+
+	if len(s.Styles) == 0 {
+		errs = append(errs, errors.New("at least one redaction style is needed"))
+	}
+	if len(s.Styles) > MaxStyles {
+		errs = append(errs, fmt.Errorf("at most %d redaction styles, got %d", MaxStyles, len(s.Styles)))
+	}
+	seenStyles := make(map[string]bool, len(s.Styles))
+	for _, st := range s.Styles {
+		switch {
+		case strings.TrimSpace(st) == "":
+			errs = append(errs, errors.New("redaction style is empty"))
+		case len(st) > MaxStyleLen:
+			errs = append(errs, fmt.Errorf("redaction style %q is longer than %d bytes", st, MaxStyleLen))
+		case strings.Contains(st, "`"):
+			// Styles are wrapped in backticks in the replay.
+			errs = append(errs, fmt.Errorf("redaction style %q can't contain a backtick", st))
+		case seenStyles[st]:
+			errs = append(errs, fmt.Errorf("redaction style %q is listed twice", st))
+		}
+		seenStyles[st] = true
+	}
+
+	switch s.ChannelMode {
+	case ChannelsAll, ChannelsAllow, ChannelsDeny:
+	default:
+		errs = append(errs, fmt.Errorf("unknown channel mode %q", s.ChannelMode))
+	}
+	if len(s.Channels) > MaxChannels {
+		errs = append(errs, fmt.Errorf("at most %d channels, got %d", MaxChannels, len(s.Channels)))
+	}
+	seenCh := make(map[snowflake.ID]bool, len(s.Channels))
+	for _, id := range s.Channels {
+		if id == 0 {
+			errs = append(errs, errors.New("channel ID is zero"))
+		} else if seenCh[id] {
+			errs = append(errs, fmt.Errorf("channel %s is listed twice", id))
+		}
+		seenCh[id] = true
+	}
+	return errors.Join(errs...)
+}
+
+// validateWords checks a trigger or tally word list. Duplicates are compared
+// case-insensitively, since matching is case-insensitive.
+func validateWords(words []Word, max int) []error {
+	var errs []error
+	if len(words) > max {
+		errs = append(errs, fmt.Errorf("at most %d words, got %d", max, len(words)))
+	}
+	seen := make(map[string]bool, len(words))
+	for _, w := range words {
+		key := strings.ToLower(w.Text)
+		switch {
+		case strings.TrimSpace(w.Text) == "":
+			errs = append(errs, errors.New("word is empty"))
+		case strings.TrimSpace(w.Text) != w.Text:
+			errs = append(errs, fmt.Errorf("word %q can't start or end with spaces", w.Text))
+		case len(w.Text) > MaxWordLen:
+			errs = append(errs, fmt.Errorf("word %q is longer than %d bytes", w.Text, MaxWordLen))
+		case !w.Mode.Valid():
+			errs = append(errs, fmt.Errorf("word %q has unknown match mode %q", w.Text, w.Mode))
+		case seen[key]:
+			errs = append(errs, fmt.Errorf("word %q is listed twice", w.Text))
+		}
+		seen[key] = true
+	}
+	return errs
+}
+
+// Settings returns the server's settings, or DefaultSettings if it has none
+// stored. It doesn't write anything.
+func (s *Store) Settings(ctx context.Context, guildID snowflake.ID) (Settings, error) {
+	var raw string
+	err := s.db.QueryRowContext(ctx, "SELECT settings FROM guild_settings WHERE guild_id = ?", int64(guildID)).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DefaultSettings(), nil
+	}
+	if err != nil {
+		return Settings{}, fmt.Errorf("load settings for guild %s: %w", guildID, err)
+	}
+	return decodeSettings(raw, guildID)
+}
+
+// decodeSettings unmarshals over the defaults, so fields added after a row was
+// written start at their default value.
+func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
+	st := DefaultSettings()
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return Settings{}, fmt.Errorf("decode settings for guild %s: %w", guildID, err)
+	}
+	if st.Words == nil {
+		st.Words = []Word{}
+	}
+	return st, nil
+}
+
+// SaveSettings validates st and stores it as the server's settings.
+func (s *Store) SaveSettings(ctx context.Context, guildID snowflake.ID, st Settings) error {
+	return saveSettings(ctx, s.db, guildID, st, time.Now())
+}
+
+// execer is satisfied by *sql.DB and *sql.Tx.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func saveSettings(ctx context.Context, db execer, guildID snowflake.ID, st Settings, now time.Time) error {
+	if err := st.Validate(); err != nil {
+		return fmt.Errorf("invalid settings: %w", err)
+	}
+	if st.Words == nil {
+		st.Words = []Word{}
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		return fmt.Errorf("encode settings: %w", err)
+	}
+	_, err = db.ExecContext(ctx, `
+		INSERT INTO guild_settings (guild_id, settings, updated_at) VALUES (?, ?, ?)
+		ON CONFLICT (guild_id) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at`,
+		int64(guildID), string(raw), now.Unix())
+	if err != nil {
+		return fmt.Errorf("save settings for guild %s: %w", guildID, err)
+	}
+	return nil
+}
+
+// EnsureGuild sets a server up the first time the bot sees it: it stores the
+// default settings and the default tallies (DefaultTallies). It does nothing if
+// the server already has settings, so a deleted default tally stays deleted.
+// It reports whether it created anything.
+func (s *Store) EnsureGuild(ctx context.Context, guildID snowflake.ID) (bool, error) {
+	created := false
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var one int
+		err := tx.QueryRowContext(ctx, "SELECT 1 FROM guild_settings WHERE guild_id = ?", int64(guildID)).Scan(&one)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err := saveSettings(ctx, tx, guildID, DefaultSettings(), time.Now()); err != nil {
+			return err
+		}
+		for _, t := range DefaultTallies() {
+			if err := insertTally(ctx, tx, guildID, t); err != nil && !errors.Is(err, ErrExists) {
+				return err
+			}
+		}
+		created = true
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("set up guild %s: %w", guildID, err)
+	}
+	return created, nil
+}
