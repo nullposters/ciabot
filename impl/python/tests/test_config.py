@@ -1,0 +1,29 @@
+import pytest
+
+from ciabot.config import Config, ConfigError
+
+
+def test_token_never_in_repr(monkeypatch):
+    monkeypatch.setenv("CIABOT_TOKEN", "super-secret-token")
+    config = Config.from_env()
+    assert "super-secret-token" not in repr(config) and "super-secret-token" not in str(config)
+
+
+def test_go_version_names_work(monkeypatch):
+    monkeypatch.delenv("CIABOT_TOKEN", raising=False)
+    monkeypatch.setenv("DISCORD_TOKEN", "t")
+    monkeypatch.setenv("CIABOT_DEV_GUILD_ID", "123")
+    config = Config.from_env()
+    assert config.token == "t" and config.guild_id == 123
+
+
+def test_errors(monkeypatch):
+    for name in ("CIABOT_TOKEN", "DISCORD_TOKEN", "CIABOT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ConfigError):
+        Config.from_env()
+    monkeypatch.setenv("CIABOT_TOKEN", "t")
+    monkeypatch.setenv("IS_PRODUCTION", "false")
+    monkeypatch.delenv("DEBUG_CHANNEL_ID", raising=False)
+    with pytest.raises(ConfigError, match="DEBUG_CHANNEL_ID"):
+        Config.from_env()

@@ -1,0 +1,145 @@
+import sqlite3
+
+import pytest
+
+from ciabot.matching import Term
+from ciabot.store import MAX_TALLIES, GuildSettings, Store, Tally, ValidationError
+
+
+def test_new_server_gets_defaults_and_js_tally(store):
+    s = store.ensure_guild(1)
+    assert (s.base_chance, s.escalation, s.max_chance) == (0.2, 0.15, 0.9)
+    assert len(s.styles) == 15
+    js = store.tally(1, "js")
+    assert js.terms == [Term("js", "substring")] and js.reaction == "bad" and js.skip_links
+
+
+def test_deleted_js_tally_does_not_come_back(tmp_path):
+    path = tmp_path / "db.sqlite"
+    store = Store(path)
+    store.ensure_guild(1)
+    store.delete_tally(1, "js")
+    store.close()
+    store = Store(path)
+    store.ensure_guild(1)
+    assert store.tally(1, "js") is None
+
+
+def test_settings_round_trip(tmp_path):
+    path = tmp_path / "db.sqlite"
+    store = Store(path)
+
+    def change(s):
+        s.triggers.append(Term("glow"))
+        s.channel_mode = "deny"
+        s.channels.add(123456789012345678)
+        s.base_chance = 0.5
+
+    store.update_guild(1, change)
+    store.close()
+    store = Store(path)
+    s = store.ensure_guild(1)
+    assert s.triggers == [Term("glow")]
+    assert (s.channel_mode, s.channels) == ("deny", {123456789012345678})
+    assert s.base_chance == 0.5
+
+
+def test_invalid_update_changes_nothing(store):
+    def change(s):
+        s.base_chance = 0.95  # above the 90% max
+        s.bypass_prefix = " x"
+
+    with pytest.raises(ValidationError) as e:
+        store.update_guild(1, change)
+    assert "max chance" in str(e.value) and "bypass prefix" in str(e.value)
+    assert store.ensure_guild(1).base_chance == 0.2
+
+
+def test_unknown_and_bad_stored_values_fall_back_to_defaults():
+    s = GuildSettings.from_json(1, {"base_chance": "lots", "future_field": 1, "bypass_prefix": "!!"})
+    assert s.base_chance == 0.2 and s.bypass_prefix == "!!"
+
+
+def test_channel_rules():
+    s = GuildSettings(1)
+    assert s.redacts_in({5})
+    s.channel_mode, s.channels = "allow", {5}
+    assert s.redacts_in({5, 9}) and not s.redacts_in({9})
+    s.channel_mode = "deny"
+    assert not s.redacts_in({5, 9}) and s.redacts_in({9})
+    s.channels = {0} | set(range(1, 501))
+    s.channel_mode = "sometimes"
+    with pytest.raises(ValidationError) as e:
+        s.validate()
+    assert "channel mode" in str(e.value) and "at most 500" in str(e.value) and "isn't a channel ID" in str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("old", "mode", "channels"),
+    [
+        ({"allowed_channels": [1, 2], "denied_channels": [2, 3]}, "allow", {1}),
+        ({"allowed_channels": [], "denied_channels": [3]}, "deny", {3}),
+        ({"allowed_channels": [], "denied_channels": []}, "all", set()),
+    ],
+)
+def test_old_channel_lists_are_upgraded(old, mode, channels):
+    s = GuildSettings.from_json(1, old)
+    assert (s.channel_mode, s.channels) == (mode, channels)
+
+
+def test_counts_and_leaderboard(store):
+    store.ensure_guild(1)
+    js = store.tally(1, "js")
+    for user, times in [(5, 3), (6, 1), (7, 3)]:
+        for _ in range(times):
+            store.count(js, user, now=user)
+    # 5 and 7 tie; 5 got there first.
+    assert store.leaderboard(1, "js") == [(5, 3), (7, 3), (6, 1)]
+    store.reset_tally(1, "js")
+    assert store.leaderboard(1, "js") == []
+    assert store.tally(1, "js") is not None
+
+
+def test_cooldown(store):
+    t = Tally(1, "dotnet", [Term(".net")], "🟣", cooldown_s=60)
+    store.save_tally(t, new=True)
+    assert store.count(t, 5, now=1000)
+    assert not store.count(t, 5, now=1030)
+    assert store.count(t, 5, now=1061)
+    assert store.leaderboard(1, "dotnet") == [(5, 2)]
+
+
+def test_deleting_a_tally_deletes_its_counts(store):
+    store.ensure_guild(1)
+    store.count(store.tally(1, "js"), 5)
+    store.delete_tally(1, "js")
+    assert store.db.execute("SELECT COUNT(*) FROM tally_counts").fetchone()[0] == 0
+
+
+def test_tally_limits(store):
+    store.ensure_guild(1)
+    with pytest.raises(ValidationError):
+        store.save_tally(Tally(1, "js", [Term("x")], "x"), new=True)
+    for i in range(MAX_TALLIES - 1):
+        store.save_tally(Tally(1, f"t{i}", [Term("x")], "x"), new=True)
+    with pytest.raises(ValidationError):
+        store.save_tally(Tally(1, "one-too-many", [Term("x")], "x"), new=True)
+
+
+def test_webhook_cache_hides_token(store):
+    from ciabot.store import CachedWebhook
+
+    store.save_webhook(10, CachedWebhook(1, "secret-token"))
+    cached = store.webhook(10)
+    assert cached.token == "secret-token" and "secret-token" not in repr(cached)
+    store.forget_webhook(10)
+    assert store.webhook(10) is None
+
+
+def test_refuses_database_from_newer_version(tmp_path):
+    path = tmp_path / "db.sqlite"
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA user_version = 99")
+    db.close()
+    with pytest.raises(RuntimeError, match="newer version"):
+        Store(path)

@@ -1,0 +1,307 @@
+import re
+from unittest.mock import MagicMock
+
+import discord
+import pytest
+
+from ciabot.bot import LIB_REACTION_USER_ID, CiaBot, reaction_emoji, webhook_username
+from ciabot.matching import Term
+
+from .conftest import GUILD_ID, make_channel, make_config, make_message, make_thread, run
+
+
+@pytest.fixture
+def bot(tmp_path, store):
+    b = CiaBot(make_config(tmp_path), store)
+    b._connection.user = discord.Object(id=999)  # what channel.webhooks() compares against
+    return b
+
+
+def always_redact(store, *words):
+    def change(s):
+        s.triggers = [Term(w) for w in words]
+        s.base_chance = s.max_chance = 1.0
+        s.random_chance = 1.0 if not words else 0
+        s.random_word_chance = 1.0
+
+    store.update_guild(GUILD_ID, change)
+
+
+def never_redact(store):
+    def change(s):
+        s.random_chance = 0
+
+    store.update_guild(GUILD_ID, change)
+
+
+def test_replays_through_webhook_then_deletes(bot, store):
+    always_redact(store, "secret")
+    msg = make_message("the secret is @everyone")
+    run(bot.on_message(msg))
+    hook = msg.channel.webhook
+    content, kwargs = hook.sent[0]
+    assert re.fullmatch(r"the `[^`]+` is @everyone", content)
+    assert kwargs["username"] == "Agent Smith"
+    assert kwargs["avatar_url"] == "https://cdn.example/avatar.png"
+    assert kwargs["allowed_mentions"].everyone is False
+    msg.delete.assert_awaited_once()
+    assert store.webhook(msg.channel.id).id == hook.id
+
+
+def test_failed_replay_keeps_original(bot, store):
+    always_redact(store, "secret")
+    msg = make_message("secret")
+
+    async def fail(*a, **k):
+        raise discord.HTTPException(response=type("R", (), {"status": 500, "reason": "x"})(), message="boom")
+
+    msg.channel.webhook.send = fail
+    run(bot.on_message(msg))
+    msg.delete.assert_not_awaited()
+
+
+def test_too_long_replay_leaves_the_message_alone(bot, store):
+    always_redact(store)
+    msg = make_message(" ".join(["word"] * 900))
+    run(bot.on_message(msg))
+    assert msg.channel.webhook.sent == []
+    msg.delete.assert_not_awaited()
+
+
+def test_failed_delete_takes_the_replay_down(bot, store):
+    always_redact(store, "secret")
+    msg = make_message("secret")
+    msg.delete.side_effect = discord.HTTPException(
+        response=type("R", (), {"status": 500, "reason": "x"})(), message="boom"
+    )
+    replays = []
+    send = msg.channel.webhook.send
+
+    async def keep(content, **kwargs):
+        replays.append(await send(content, **kwargs))
+        return replays[-1]
+
+    msg.channel.webhook.send = keep
+    run(bot.on_message(msg))
+    replays[0].delete.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"type": discord.MessageType.pins_add},
+        {"message_snapshots": [object()]},
+        {"reference": discord.MessageReference(message_id=1, channel_id=2, type=discord.MessageReferenceType.forward)},
+        {"stickers": [object()]},
+    ],
+    ids=["system message", "forward snapshot", "forward reference", "sticker"],
+)
+def test_messages_never_redacted(bot, store, extra):
+    always_redact(store, "secret")
+    msg = make_message("secret", **extra)
+    run(bot.on_message(msg))
+    assert msg.channel.webhook.sent == []
+
+
+def test_bypass_prefix(bot, store):
+    always_redact(store, "secret")
+    msg = make_message(">>secret")
+    run(bot.on_message(msg))
+    msg.delete.assert_not_awaited()
+
+    # An empty prefix turns the bypass off (spec 2.2), rather than matching every message.
+    def change(s):
+        s.bypass_prefix = ""
+
+    store.update_guild(GUILD_ID, change)
+    msg = make_message(">>secret")
+    run(bot.on_message(msg))
+    msg.delete.assert_awaited_once()
+
+
+def test_forum_post_opener_is_left_alone(bot, store):
+    always_redact(store, "secret")
+    parent = make_channel(700)
+    thread = make_thread(parent, thread_id=800)
+    thread.parent = MagicMock(spec=discord.ForumChannel)
+    thread.parent.id = 700
+    opener = make_message("secret", channel=thread, id=800)
+    run(bot.on_message(opener))
+    assert parent.webhook.sent == []
+
+
+def test_without_manage_webhooks_posts_as_bot(bot, store):
+    always_redact(store, "secret")
+    channel = make_channel(perms=discord.Permissions(manage_messages=True))
+    msg = make_message("secret", channel=channel)
+    run(bot.on_message(msg))
+    channel.send.assert_awaited_once()
+    assert channel.send.call_args.args[0].startswith("<@100>:\n")
+    msg.delete.assert_awaited_once()
+
+
+def test_without_manage_messages_leaves_message_alone(bot, store):
+    always_redact(store, "secret")
+    channel = make_channel(perms=discord.Permissions(manage_webhooks=True))
+    msg = make_message("secret", channel=channel)
+    run(bot.on_message(msg))
+    assert channel.webhook.sent == [] and channel.send.await_count == 0
+    msg.delete.assert_not_awaited()
+
+
+def test_thread_uses_parent_webhook(bot, store):
+    always_redact(store, "secret")
+    parent = make_channel(500)
+    thread = make_thread(parent)
+    msg = make_message("secret", channel=thread)
+    run(bot.on_message(msg))
+    assert parent.webhook.sent[0][1]["thread"] is thread
+    parent.create_webhook.assert_awaited_once()
+
+
+def test_reply_gets_quote_line(bot, store):
+    always_redact(store, "secret")
+    reference = discord.MessageReference(message_id=42, channel_id=500, guild_id=GUILD_ID)
+    msg = make_message("secret", type=discord.MessageType.reply, reference=reference)
+    run(bot.on_message(msg))
+    # The replied-to message isn't known: link only.
+    link = f"https://discord.com/channels/{GUILD_ID}/500/42"
+    assert re.fullmatch(rf"> ↪ Replying to {re.escape(link)}\n`[^`]+`", msg.channel.webhook.sent[0][0])
+
+    replied = MagicMock(spec=discord.Message)
+    replied.author.id, replied.webhook_id = 7, None
+    reference.resolved = replied
+    msg = make_message("secret", type=discord.MessageType.reply, reference=reference, channel=make_channel(501))
+    run(bot.on_message(msg))
+    content, kwargs = msg.channel.webhook.sent[-1]
+    assert re.fullmatch(rf"> ↪ Replying to <@7>: {re.escape(link)}\n`[^`]+`", content)
+    assert kwargs["allowed_mentions"].users is False
+
+
+def test_deleted_webhook_is_recreated(bot, store, monkeypatch):
+    from ciabot.store import CachedWebhook
+
+    always_redact(store, "secret")
+    channel = make_channel()
+    store.save_webhook(channel.id, CachedWebhook(1, "stale"))
+
+    class Gone:
+        async def send(self, *a, **k):
+            raise discord.NotFound(response=type("R", (), {"status": 404, "reason": "x"})(), message="gone")
+
+    monkeypatch.setattr(discord.Webhook, "partial", lambda *a, **k: Gone())
+    msg = make_message("secret", channel=channel)
+    run(bot.on_message(msg))
+    assert channel.webhook.sent and store.webhook(channel.id).id == channel.webhook.id
+    msg.delete.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"attachments": [object()]}, {"stickers": [object()]}, {"poll": object()}, {"content": ">>secret"}],
+)
+def test_skipped_messages(bot, store, extra):
+    always_redact(store, "secret")
+    msg = make_message(**({"content": "secret"} | extra))
+    run(bot.on_message(msg))
+    assert msg.channel.webhook.sent == []
+    msg.delete.assert_not_awaited()
+
+
+def test_ignores_bots_webhooks_and_dms(bot, store):
+    always_redact(store, "secret")
+    for msg in (make_message("secret"), make_message("secret", webhook_id=5), make_message("secret", guild=None)):
+        if msg.webhook_id is None and msg.guild is not None:
+            msg.author.bot = True
+        run(bot.on_message(msg))
+        assert msg.channel.webhook.sent == []
+
+
+def test_channel_lists_cover_threads(bot, store):
+    always_redact(store, "secret")
+    store.update_guild(GUILD_ID, lambda s: (setattr(s, "channel_mode", "deny"), s.channels.add(500)))
+    msg = make_message("secret js", channel=make_thread(make_channel(500)))
+    run(bot.on_message(msg))
+    assert msg.channel.parent.webhook.sent == []
+    # The channel list stops redaction only: the js tally still counts.
+    msg.add_reaction.assert_awaited()
+
+
+def test_allow_list(bot, store):
+    always_redact(store, "secret")
+    store.update_guild(GUILD_ID, lambda s: (setattr(s, "channel_mode", "allow"), s.channels.add(600)))
+    outside, inside = (
+        make_message("secret", channel=make_channel(500)),
+        make_message("secret", channel=make_channel(600)),
+    )
+    run(bot.on_message(outside))
+    run(bot.on_message(inside))
+    assert outside.channel.webhook.sent == [] and inside.channel.webhook.sent
+
+
+def test_pause_and_disable(bot, store):
+    always_redact(store, "secret")
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "paused_until", 2**40))
+    msg = make_message("secret js")
+    run(bot.on_message(msg))
+    assert msg.channel.webhook.sent == []
+    store.update_guild(GUILD_ID, lambda s: (setattr(s, "paused_until", 0), setattr(s, "enabled", False)))
+    run(bot.on_message(msg))
+    assert msg.channel.webhook.sent == []
+    # Pausing and turning redaction off don't stop tallies.
+    assert msg.add_reaction.await_count > 0
+    assert store.leaderboard(GUILD_ID, "js")[0][1] == 2
+
+
+def test_test_instance_only_acts_in_debug_channel(tmp_path, store):
+    always_redact(store, "secret")
+    bot = CiaBot(make_config(tmp_path, is_production=False, debug_channel_id=42), store)
+    elsewhere, debug = make_message("secret"), make_message("secret", channel=make_channel(42))
+    run(bot.on_message(elsewhere))
+    run(bot.on_message(debug))
+    assert elsewhere.channel.webhook.sent == [] and debug.channel.webhook.sent
+
+
+def test_js_tally_reacts_and_counts_even_with_bypass(bot, store):
+    never_redact(store)
+    msg = make_message(">> I love nodejs")
+    run(bot.on_message(msg))
+    assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "🇩"]
+    assert store.leaderboard(GUILD_ID, "js") == [(100, 1)]
+
+
+def test_js_tally_skips_messages_with_links(bot, store):
+    never_redact(store)
+    msg = make_message("js https://example.com/app.js")
+    run(bot.on_message(msg))
+    msg.add_reaction.assert_not_awaited()
+
+
+def test_tally_reaction_goes_on_the_replacement(bot, store):
+    always_redact(store, "secret")
+    msg = make_message("secret js")
+    run(bot.on_message(msg))
+    msg.add_reaction.assert_not_awaited()
+    (replacement,) = msg.channel.partials.values()
+    assert replacement.add_reaction.await_count == 3
+
+
+def test_lib_reaction(bot, store):
+    never_redact(store)
+    bot.rng.random = lambda: 0.0
+    msg = make_message("anything", author_id=LIB_REACTION_USER_ID)
+    run(bot.on_message(msg))
+    assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇱", "🇮", "🇧"]
+
+
+def test_reaction_emoji():
+    assert reaction_emoji("bad") == ["🇧", "🇦", "🇩"]
+    assert reaction_emoji("🟣") == ["🟣"]
+    (custom,) = reaction_emoji("<:dotnet:123456789012345678>")
+    assert custom.id == 123456789012345678 and custom.name == "dotnet"
+
+
+def test_webhook_username():
+    assert webhook_username("Discord Fan") == "Fan"
+    assert webhook_username("clyde") == "Citizen"
+    assert len(webhook_username("x" * 100)) == 80

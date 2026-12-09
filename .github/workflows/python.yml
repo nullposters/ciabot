@@ -1,0 +1,47 @@
+# Checks for the Python implementation (impl/python), from impl-template.yml.example.
+#   - GitHub-hosted runners, read-only token, no secrets: tests never need a Discord token.
+#   - Actions pinned to full commit SHAs (Dependabot keeps them current).
+#   - Runs every case in spec/cases/ (tests/test_spec_cases.py); a missing case file fails.
+#   - Path-filtered to impl/python and the shared spec.
+#   - No deploy, release or publish steps: only impl/go ships to the production bot.
+name: CI python
+
+on:
+  pull_request:
+    paths:
+      - "impl/python/**"
+      - "spec/**"
+      - ".github/workflows/python.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: python checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: impl/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: impl/python/requirements*.txt
+      - name: Install pinned dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Lint
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Unit tests and shared spec cases
+        run: pytest -q
+      # Builds the image people run on their own servers, so a broken Dockerfile fails here.
+      # Nothing is pushed anywhere.
+      - name: Build the container image
+        run: docker build -t ciabot-python:ci .

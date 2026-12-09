@@ -1,0 +1,132 @@
+"""Runs the shared cases in spec/cases (format: spec/cases/README.md) against this implementation.
+
+A missing or unreadable case file fails the run; it is never skipped.
+"""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from ciabot.matching import MODES, Term, find, has_link
+from ciabot.redaction import DEFAULT_STYLES, Chances, redact_triggers
+from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
+
+CASES = Path(__file__).resolve().parents[3] / "spec" / "cases"
+
+
+def load(name):
+    data = json.loads((CASES / name).read_text(encoding="utf-8"))
+    assert data["version"] == 1, f"{name}: unsupported version {data['version']}"
+    names = [c["name"] for c in data["cases"]]
+    assert len(names) == len(set(names)), f"{name}: duplicate case names"
+    return data
+
+
+MATCH = load("match.json")
+REDACT = load("redact.json")
+URL = load("url.json")
+REPLAY = load("replay.json")
+
+
+def terms(raw):
+    out = []
+    for t in raw:
+        mode = t.get("mode", "word").strip().lower() or "word"
+        assert mode in MODES, f"unknown mode {t.get('mode')!r}"
+        # Built directly, not with Term.parse: the matcher must normalize terms itself, and
+        # parse also strips backticks, which would hide the "term in masked syntax" cases.
+        out.append(Term(t["text"], mode))
+    return out
+
+
+def chances(raw):
+    raw = raw or REDACT["default_chances"]
+    assert set(raw) == {"base", "escalation", "max"}, f"chances need base, escalation and max: {raw}"
+    return Chances(base=raw["base"], escalation=raw["escalation"], max=raw["max"])
+
+
+class Draws:
+    """A random source that hands out the case's draws, checking each against what was asked."""
+
+    def __init__(self, draws):
+        self.draws, self.used = list(draws), 0
+
+    def randrange(self, stop):
+        assert self.used < len(self.draws), f"asked for draw {self.used + 1}, only {len(self.draws)} given"
+        value = self.draws[self.used]
+        assert 0 <= value < stop, f"draw {self.used + 1} is {value}, out of range for [0, {stop})"
+        self.used += 1
+        return value
+
+    def random(self):
+        raise AssertionError("the spec allows only integer draws")
+
+
+def test_defaults_match_the_spec():
+    assert chances(None) == Chances()
+    assert list(DEFAULT_STYLES) == REDACT["default_styles"]
+
+
+@pytest.mark.parametrize("case", MATCH["cases"], ids=lambda c: c["name"])
+def test_match(case):
+    text = case["text"]
+    assert [text[s:e] for s, e, _ in find(text, terms(case["terms"]))] == case["want"]
+
+
+@pytest.mark.parametrize("case", URL["cases"], ids=lambda c: c["name"])
+def test_url(case):
+    assert has_link(case["text"]) is case["want"]
+
+
+@pytest.mark.parametrize("case", REDACT["chances"], ids=lambda c: c["name"])
+def test_chance(case):
+    assert chances(case.get("chances")).for_trigger(case["n"]) == case["want"]
+
+
+@pytest.mark.parametrize("case", REDACT["cases"], ids=lambda c: c["name"])
+def test_redact(case):
+    rng = Draws(case["draws"])
+    styles = case.get("styles", REDACT["default_styles"])
+    got = redact_triggers(case["text"], terms(case["triggers"]), chances(case.get("chances")), styles, rng)
+    want = case["want"]
+    assert (got.text, got.changed, got.found, got.redacted) == (
+        want["text"],
+        want["changed"],
+        want["found"],
+        want["redacted"],
+    )
+    assert rng.used == len(rng.draws), f"used {rng.used} of {len(rng.draws)} draws"
+
+
+def test_replay_limit_matches_the_spec():
+    assert REPLAY["max_length"] == MAX_MESSAGE_LENGTH
+
+
+@pytest.mark.parametrize("case", REPLAY["cases"], ids=lambda c: c["name"])
+def test_replay(case):
+    assert ("censored" in case) != ("censored_repeat" in case), "need exactly one of censored, censored_repeat"
+    if "censored" in case:
+        censored = case["censored"]
+    else:
+        censored = case["censored_repeat"]["unit"] * case["censored_repeat"]["count"]
+    reply = None
+    if "reply" in case:
+        r = case["reply"]
+        author = r.get("author_id")
+        reply = ReplyTo(int(r["guild_id"]), int(r["channel_id"]), int(r["message_id"]), int(author) if author else None)
+    wants = [k for k in ("want", "want_length", "too_long") if k in case]
+    assert len(wants) == 1, f"need exactly one of want, want_length, too_long; got {wants}"
+
+    got = replay_text(censored, reply)
+    if "want" in case:
+        assert got == case["want"]
+    elif "want_length" in case:
+        assert got is not None and len(got) == case["want_length"]
+    else:
+        assert case["too_long"] is True and got is None
+
+
+def test_every_case_file_is_run():
+    # A new file in spec/cases must get a runner here: the spec says to run every case.
+    assert {p.name for p in CASES.glob("*.json")} == {"match.json", "redact.json", "url.json", "replay.json"}
