@@ -200,9 +200,11 @@ sudo systemctl restart ciabot
 ### Notes
 
 - **Data:** with `DynamicUser`, systemd keeps the state directory at `/var/lib/private/ciabot` and
-  links `/var/lib/ciabot` to it. To back up, stop the service and copy `ciabot.db`, or, if the
-  `sqlite3` command-line tool is installed (the bot itself doesn't need it), run
-  `sudo sqlite3 /var/lib/ciabot/ciabot.db ".backup ciabot-backup.db"` while it runs.
+  links `/var/lib/ciabot` to it. The database holds webhook tokens, so keep backups root-only. To
+  back up, stop the service and copy `ciabot.db` with `sudo install -m 0600 -o root -g root`, or,
+  if the `sqlite3` command-line tool is installed (the bot itself doesn't need it), run
+  `sudo sh -c 'umask 077; sqlite3 /var/lib/ciabot/ciabot.db ".backup /root/ciabot-backup.db"'`
+  while it runs.
 - **More than one bot:** each instance needs its own application and token. Copy the unit under a
   new name (e.g. `ciabot-test.service`) and give it its own `EnvironmentFile` and `StateDirectory`.
 - **Hardening score:** `systemd-analyze security ciabot` shows what the unit locks down. If you
