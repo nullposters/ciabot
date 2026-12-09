@@ -12,7 +12,6 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -83,7 +82,7 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	log.Info("checking for a signed release", slog.String("version", version), slog.String("repo", *repo),
-		slog.String("key_id", fmt.Sprintf("%X", u.PublicKey.KeyID)))
+		slog.String("key_id", updater.FormatKeyID(u.PublicKey.KeyID)))
 	if _, err := u.Update(ctx); err != nil {
 		log.Error("update failed", slog.Any("err", err))
 		return 1

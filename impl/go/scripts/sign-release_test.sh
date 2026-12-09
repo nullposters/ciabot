@@ -6,6 +6,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fails=0
 boxes=()
+commit="0123456789abcdef0123456789abcdef01234567" # a made-up source commit
 trap 'rm -rf "${boxes[@]}"' EXIT
 
 # setup builds a sandbox: a copy of the script, a deploy/minisign.pub, stub tools and a
@@ -30,7 +31,8 @@ echo "gh \$*" >> "$box/log"
 case "\$1 \$2" in
   "release view") echo ciabot-linux-amd64; echo ciabot-linux-amd64.sha256; [[ -f "$box/already" ]] && echo ciabot-linux-amd64.minisig; true ;;
   "release download") cp "$box/release/"* . ;;
-  "attestation verify") [[ ! -f "$box/bad-attestation" ]] ;;
+  "attestation verify") [[ ! -f "$box/bad-attestation" ]]; cat "$box/attested" ;;
+  "api repos/nullposters/ciabot/actions/runs/555") cat "$box/run-number" ;;
   "release upload") cp "\$4" "$box/uploaded.minisig" ;;
   *) exit 99 ;;
 esac
@@ -45,15 +47,21 @@ if [[ "\$1" == "-S" ]]; then
     shift
   done
   printf 'untrusted comment: x\nSIG\ntrusted comment: %s\nGLOBAL\n' "\$comment" > "\$out"
+elif [[ "\$1" == "-V" && -f "$box/bad-signature" ]]; then
+  exit 1
 fi
 EOF
+  # What the stub "gh attestation verify --jq" prints: the run behind the attestation and
+  # its source commit. The stub "gh api" says that run is run number 12.
+  printf 'https://github.com/nullposters/ciabot/actions/runs/555/attempts/1\t%s\n' "$commit" > "$box/attested"
+  echo 12 > "$box/run-number"
   chmod +x "$box/bin/gh" "$box/bin/minisign"
 }
 
 # run_sign <answer> <tag>: runs the script in the sandbox; sets status and out.
 run_sign() {
   set +e
-  out="$(cd "$box" && printf '%s\n' "$1" | HOME="$box/home" PATH="$box/bin:$PATH" MINISIGN_SECRET_KEY= bash scripts/sign-release "$2" 2>&1)"
+  out="$(cd "$box" && printf '%s\n' "$1" | HOME="$box/home" PATH="$box/bin:$PATH" MINISIGN_SECRET_KEY='' bash scripts/sign-release "$2" 2>&1)"
   status=$?
   set -e
 }
@@ -63,7 +71,7 @@ refused_before_any_call() { [[ $status -ne 0 && ! -f "$box/log" ]]; }
 
 check() { # check <name> <condition...>
   local name="$1"; shift
-  if "$@"; then echo "ok   $name"; else echo "FAIL $name"; echo "$out" | sed 's/^/     /'; fails=$((fails + 1)); fi
+  if "$@"; then echo "ok   $name"; else echo "FAIL $name"; printf '     %s\n' "${out//$'\n'/$'\n'     }"; fails=$((fails + 1)); fi
 }
 
 setup "binary"
@@ -74,7 +82,29 @@ check "signs and uploads with the release trusted comment" \
 check "verifies against the committed public key" grep -q "minisign -V -p .*deploy/minisign.pub" "$box/log"
 check "checks the attestation from the release workflow" \
   grep -q "attestation verify ciabot-linux-amd64 --repo nullposters/ciabot --signer-workflow nullposters/ciabot/.github/workflows/release.yml" "$box/log"
+check "pins the attestation to release.yml runs on main" \
+  grep -q "attestation verify .* --source-ref refs/heads/main " "$box/log"
+check "looks up the attested run" grep -qx "gh api repos/nullposters/ciabot/actions/runs/555 --jq .run_number" "$box/log"
+check "shows the source commit before asking" grep -q "commit   $commit" <<<"$out"
 check "exit 0" test "$status" -eq 0
+
+setup "binary"
+echo 11 > "$box/run-number"
+run_sign y r12
+check "tag not matching the attested run refused" refused
+check "tag mismatch: says why" grep -q "was not built by release.yml run r12 (attested runs: r11)" <<<"$out"
+check "tag mismatch: minisign not run" bash -c "! grep -q 'minisign -S' '$box/log'"
+
+setup "binary"
+printf 'https://github.com/someone/else/actions/runs/555/attempts/1\t%s\n' "$commit" > "$box/attested"
+run_sign y r12
+check "attestation from another repo's run refused" refused
+
+setup "binary"
+touch "$box/bad-signature"
+run_sign y r12
+check "signature that doesn't verify with the public key refused" refused
+check "bad signature: says why" grep -q "doesn't verify with impl/go/deploy/minisign.pub" <<<"$out"
 
 setup "binary"
 run_sign n r12

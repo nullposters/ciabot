@@ -3,9 +3,10 @@
 #   impl/go/scripts/sign-release.ps1 r123
 #
 # Downloads ciabot-linux-amd64 and its .sha256 from release r123, checks the checksum,
-# verifies the GitHub build provenance attestation (built by this repo's release workflow),
-# shows what it is about to sign and asks, signs with minisign, checks the signature against
-# the committed public key (impl/go/deploy/minisign.pub) and uploads the .minisig.
+# verifies the GitHub build provenance attestation (built by this repo's release workflow
+# on main, in the run whose number is the tag), shows what it is about to sign and asks,
+# signs with minisign, checks the signature against the committed public key
+# (impl/go/deploy/minisign.pub) and uploads the .minisig.
 #
 # Needs: gh (signed in, with write access to the repo) and minisign on PATH.
 # The secret key path comes from $env:MINISIGN_SECRET_KEY (default: minisign's own default,
@@ -67,7 +68,37 @@ try {
     Write-Host "Checksum OK: $got"
 
     Write-Host 'Verifying the build provenance attestation'
-    Invoke-Checked { gh attestation verify $Asset --repo $Repo --signer-workflow $Workflow }
+    # Only release.yml runs on main count: a run from another branch could build anything.
+    # For each matching attestation, print the workflow run that made it and its source commit.
+    $attested = gh attestation verify $Asset --repo $Repo --signer-workflow $Workflow `
+        --source-ref refs/heads/main --format json `
+        --jq '.[].verificationResult.signature.certificate | [.runInvocationURI, .sourceRepositoryDigest] | @tsv'
+    if ($LASTEXITCODE -ne 0) { Stop-Signing "the build provenance attestation doesn't verify" }
+
+    # Bind the tag to the attested build: release.yml tags its release r<run number>, so the
+    # run behind the attestation must have that run number. Otherwise an old attested binary
+    # could be uploaded under a new, higher tag.
+    $runsUrl = "https://github.com/$Repo/actions/runs/"
+    $commit = $null
+    $runs = @()
+    foreach ($line in @($attested)) {
+        $uri, $digest = "$line".Trim() -split '\s+', 2
+        if (-not $uri.StartsWith($runsUrl, [System.StringComparison]::Ordinal)) { continue }
+        $runId = $uri.Substring($runsUrl.Length).Split('/')[0]
+        if ($runId -notmatch '^[0-9]+$') { continue }
+        $runNumber = gh api "repos/$Repo/actions/runs/$runId" --jq '.run_number'
+        if ($LASTEXITCODE -ne 0) { Stop-Signing "cannot look up workflow run $runId" }
+        $runs += "r$runNumber"
+        if ("r$runNumber" -ceq $Tag -and "$digest" -cmatch '^[0-9a-f]{40}$') {
+            $commit = $digest
+            break
+        }
+    }
+    if (-not $commit) {
+        $seen = if ($runs) { $runs -join ' ' } else { 'none' }
+        Stop-Signing "$Asset in $Tag was not built by release.yml run $Tag (attested runs: $seen)"
+    }
+    Write-Host "Attested: built by release.yml run $Tag from commit $commit"
 
     # ciabot-updater only accepts a signature whose trusted comment is exactly this.
     $comment = "ciabot-release tag=$Tag file=$Asset sha256=$got"
@@ -77,6 +108,7 @@ try {
     Write-Host "  release  $Tag"
     Write-Host "  file     $Asset"
     Write-Host "  sha256   $got"
+    Write-Host "  commit   $commit (main)"
     Write-Host 'Once uploaded, every host running ciabot-updater deploys it.'
     $answer = Read-Host 'Sign and upload? [y/N]'
     if ($answer -notmatch '^[yY]$') { Stop-Signing 'not signed' }

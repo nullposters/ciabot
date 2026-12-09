@@ -195,3 +195,12 @@ func TestCommittedPlaceholderKeyIsRefused(t *testing.T) {
 		t.Fatalf("ParsePublicKey(placeholder) err = %v, want ErrPlaceholderKey", err)
 	}
 }
+
+// minisign displays key ids as a little-endian uint64, so the bytes print reversed.
+func TestFormatKeyIDUsesMinisignByteOrder(t *testing.T) {
+	id := [8]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0xAB}
+
+	if got, want := FormatKeyID(id), "AB07060504030201"; got != want {
+		t.Fatalf("FormatKeyID = %s, want %s", got, want)
+	}
+}

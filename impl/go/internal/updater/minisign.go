@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"strings"
@@ -36,6 +37,12 @@ var ErrPlaceholderKey = errors.New("the minisign public key is still the placeho
 type PublicKey struct {
 	KeyID [8]byte
 	Key   ed25519.PublicKey
+}
+
+// FormatKeyID formats a key id the way minisign displays it: the 8 bytes read as a
+// little-endian uint64, in upper-case hex.
+func FormatKeyID(id [8]byte) string {
+	return fmt.Sprintf("%016X", binary.LittleEndian.Uint64(id[:]))
 }
 
 // Signature is a parsed minisign signature file.
@@ -101,7 +108,7 @@ func ParseSignature(text string) (Signature, error) {
 // It returns the trusted comment, which is only trustworthy when err is nil.
 func Verify(pk PublicKey, msg []byte, sig Signature) (string, error) {
 	if sig.KeyID != pk.KeyID {
-		return "", fmt.Errorf("signed with key id %X, but the pinned key is %X", sig.KeyID, pk.KeyID)
+		return "", fmt.Errorf("signed with key id %s, but the pinned key is %s", FormatKeyID(sig.KeyID), FormatKeyID(pk.KeyID))
 	}
 	signed := msg
 	switch string(sig.Algorithm[:]) {

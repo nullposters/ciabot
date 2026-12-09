@@ -75,8 +75,10 @@ impl/go/scripts/sign-release.ps1 r123              # PowerShell
 ```
 
 It refuses if the checksum is wrong, the attestation doesn't verify as built by this repo's release
-workflow, the release is already signed, or the signature doesn't verify against the committed
-`minisign.pub`. It asks before signing. The signature's trusted comment is
+workflow from `main`, the workflow run behind the attestation isn't run number `<N>` of tag `r<N>`
+(so an old binary can't be re-released under a newer tag), the release is already signed, or the
+signature doesn't verify against the committed `minisign.pub`. It shows the source commit and asks
+before signing. The signature's trusted comment is
 `ciabot-release tag=<tag> file=ciabot-linux-amd64 sha256=<hex>`; the updater accepts nothing else,
 so a signed binary can't be replayed under another release.
 
