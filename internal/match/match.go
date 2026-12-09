@@ -87,9 +87,9 @@ func New(terms []Term) *Matcher {
 
 // Find returns every occurrence of the terms in text, in order and without overlaps. Where several
 // terms match at the same position the longest wins, so a "dirty bomb" trigger beats "dirty".
-// Masked text (see Mask) is skipped.
+// Masked text (see Mask) is skipped, and a phrase never spans it. A nil Matcher finds nothing.
 func (m *Matcher) Find(text string) []Match {
-	if len(m.terms) == 0 || text == "" {
+	if m == nil || len(m.terms) == 0 || text == "" {
 		return nil
 	}
 	rs, offs := lowerRunes(Mask(text))

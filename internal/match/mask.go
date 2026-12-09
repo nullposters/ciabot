@@ -25,10 +25,14 @@ func HasURL(text string) bool {
 	return urlRe.MatchString(text)
 }
 
-// Mask returns text with every byte that must not be matched replaced by a space: fenced code
+// maskByte replaces masked bytes. It is neither whitespace nor a word rune, so a masked region
+// ends a word but can't be part of a phrase's whitespace.
+const maskByte = 0
+
+// Mask returns text with every byte that must not be matched replaced by a NUL byte: fenced code
 // blocks, inline code, URLs, mentions, timestamps and custom emoji. The result has the same length
 // as text, so byte offsets into it are offsets into text. An unclosed code fence or backtick is
-// left alone, as Discord shows it literally.
+// left alone, as Discord shows it literally. A term containing any of that syntax never matches.
 func Mask(text string) string {
 	var b []byte
 	mask := func(start, end int) {
@@ -36,7 +40,7 @@ func Mask(text string) string {
 			b = []byte(text)
 		}
 		for i := start; i < end; i++ {
-			b[i] = ' '
+			b[i] = maskByte
 		}
 	}
 	for _, s := range codeSpans(text) {

@@ -224,6 +224,41 @@ func TestRedactEscalationFrequencies(t *testing.T) {
 	}
 }
 
+func TestRedactKeepsCodeSpansApart(t *testing.T) {
+	const zw = "​"
+	always := Chances{Base: 100, Max: 100}
+	js := []match.Term{{Text: "js", Mode: match.ModeSubstring}}
+	tests := []struct {
+		name     string
+		text     string
+		triggers []match.Term
+		want     string
+	}{
+		{"code span before", "`x`bomb", bomb, "`x`" + zw + "`[R]`"},
+		{"code span after", "bomb`x`", bomb, "`[R]`" + zw + "`x`"},
+		{"unclosed backtick before", "a`bomb", bomb, "a`" + zw + "`[R]`"},
+		{"unclosed fence before", "```bomb", bomb, "```" + zw + "`[R]`"},
+		{"adjacent replacements", "jsjs", js, "`[R]`" + zw + "`[R]`"},
+		{"no padding without a backtick", "bomb-bomb", bomb, "`[R]`-`[R]`"},
+		{"multi-byte text around", "ünï bomb 💣", bomb, "ünï `[R]` 💣"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := Redact(tt.text, tt.triggers, always, []string{"[R]"}, seeded(1)).Text
+			if got != tt.want {
+				t.Errorf("Redact(%q) = %q, want %q", tt.text, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRedactWithNilMatcherChangesNothing(t *testing.T) {
+	got := RedactWith("bomb", nil, DefaultChances, nil, seeded(1))
+	if want := (Result{Text: "bomb"}); got != want {
+		t.Errorf("RedactWith(nil) = %+v, want %+v", got, want)
+	}
+}
+
 func TestRedactWithReusesMatcher(t *testing.T) {
 	m := match.New(bomb)
 	for _, text := range []string{"bomb", "no trigger", "bomb bomb"} {

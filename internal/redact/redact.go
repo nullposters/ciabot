@@ -51,6 +51,9 @@ var DefaultStyles = []string{
 // fallbackStyle replaces a style that is empty once its backticks are removed.
 const fallbackStyle = "[REDACTED]"
 
+// zeroWidthSpace separates a replacement from an adjacent backtick.
+const zeroWidthSpace = "​"
+
 // Rand is the random source. *math/rand/v2.Rand satisfies it; tests inject a seeded one.
 type Rand interface {
 	// IntN returns a uniform int in [0, n). n > 0.
@@ -72,7 +75,9 @@ type Result struct {
 // Redact finds the triggers in text (see package match for the matching rules) and rolls for each
 // occurrence in order: occurrence n is redacted when rng.IntN(100) < c.For(n). A redacted
 // occurrence is replaced by a style picked with rng.IntN(len(styles)), wrapped in backticks;
-// backticks inside a style are removed so the wrapping holds. Empty styles means DefaultStyles.
+// backticks inside a style are removed so the wrapping holds, and a zero-width space is put between
+// a replacement and any backtick touching it (another replacement included) so code spans don't
+// merge. Empty styles means DefaultStyles.
 // Zero redactions is a normal outcome. With no trigger in the text, rng is not used.
 func Redact(text string, triggers []match.Term, c Chances, styles []string, rng Rand) Result {
 	return RedactWith(text, match.New(triggers), c, styles, rng)
@@ -89,24 +94,32 @@ func RedactWith(text string, m *match.Matcher, c Chances, styles []string, rng R
 		styles = DefaultStyles
 	}
 
-	var b strings.Builder
+	var b []byte
 	last := 0
 	for n, f := range found {
 		if rng.IntN(100) >= c.For(n) {
 			continue
 		}
-		b.WriteString(text[last:f.Start])
-		b.WriteString("`")
-		b.WriteString(clean(styles[rng.IntN(len(styles))]))
-		b.WriteString("`")
+		b = append(b, text[last:f.Start]...)
+		// A backtick right next to ours would merge the code spans; a zero-width space keeps
+		// them apart without showing.
+		if len(b) > 0 && b[len(b)-1] == '`' {
+			b = append(b, zeroWidthSpace...)
+		}
+		b = append(b, '`')
+		b = append(b, clean(styles[rng.IntN(len(styles))])...)
+		b = append(b, '`')
+		if f.End < len(text) && text[f.End] == '`' {
+			b = append(b, zeroWidthSpace...)
+		}
 		last = f.End
 		res.Redacted++
 	}
 	if res.Redacted == 0 {
 		return res
 	}
-	b.WriteString(text[last:])
-	res.Text = b.String()
+	b = append(b, text[last:]...)
+	res.Text = string(b)
 	res.Changed = true
 	return res
 }

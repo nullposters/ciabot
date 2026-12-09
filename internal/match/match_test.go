@@ -67,6 +67,12 @@ func TestFind(t *testing.T) {
 		{"ignores slash command mentions", []Term{bomb}, "</bomb:123>", nil},
 		{"ignores timestamps", []Term{{Text: "1700000000"}}, "<t:1700000000:R>", nil},
 		{"unicode emoji are not masked", []Term{bomb}, "💣 bomb", []string{"bomb"}},
+		{"word right after code", []Term{bomb}, "`x`bomb", []string{"bomb"}},
+		{"phrase never spans code", []Term{{Text: "dirty bomb"}}, "dirty `x` bomb", nil},
+		{"phrase never spans a mention", []Term{{Text: "dirty bomb"}}, "dirty <@1> bomb", nil},
+		{"phrase never spans a URL", []Term{{Text: "dirty bomb"}}, "dirty https://x.test bomb", nil},
+		{"phrase never spans emoji", []Term{{Text: "dirty bomb"}}, "dirty <:e:1> bomb", nil},
+		{"term in masked syntax never matches", []Term{{Text: "`bomb`"}}, "`bomb`", nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -87,6 +93,13 @@ func TestFindReportsTermIndexAndOffsets(t *testing.T) {
 	}
 	if got := m.Find(text); !reflect.DeepEqual(got, want) {
 		t.Errorf("Find = %+v, want %+v", got, want)
+	}
+}
+
+func TestNilMatcherFindsNothing(t *testing.T) {
+	var m *Matcher
+	if got := m.Find("bomb"); got != nil {
+		t.Errorf("nil Matcher Find = %v, want nil", got)
 	}
 }
 
@@ -114,15 +127,16 @@ func TestAnyAndTerms(t *testing.T) {
 }
 
 func TestMask(t *testing.T) {
+	sp := func(n int) string { return strings.Repeat("\x00", n) }
 	tests := []struct {
 		name, text, want string
 	}{
 		{"plain text untouched", "hello world", "hello world"},
-		{"inline code", "a `b` c", "a     c"},
-		{"code block", "a ```\nb\n``` c", "a " + strings.Repeat(" ", 9) + " c"},
-		{"url", "go https://x.test/a now", "go " + strings.Repeat(" ", 16) + " now"},
-		{"mention and emoji", "<@1> <:e:2>", "           "},
-		{"multi-byte runes keep byte length", "`ü` ü", "     ü"},
+		{"inline code", "a `b` c", "a " + sp(3) + " c"},
+		{"code block", "a ```\nb\n``` c", "a " + sp(9) + " c"},
+		{"url", "go https://x.test/a now", "go " + sp(16) + " now"},
+		{"mention and emoji", "<@1> <:e:2>", sp(4) + " " + sp(6)},
+		{"multi-byte runes keep byte length", "`ü` ü", sp(4) + " ü"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
