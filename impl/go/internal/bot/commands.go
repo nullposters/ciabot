@@ -28,6 +28,8 @@ func commandSet(st *store.Store, log *slog.Logger) []slashCommand {
 	return []slashCommand{
 		ciaCommand(st, log),
 		adminCommand(st, log),
+		tallyCommand(st, log),
+		leaderboardCommand(st, log),
 	}
 }
 
@@ -79,7 +81,7 @@ func reply(content string) discord.MessageCreate {
 	return discord.MessageCreate{
 		Content:         content,
 		Flags:           discord.MessageFlagEphemeral,
-		AllowedMentions: &discord.AllowedMentions{},
+		AllowedMentions: noMentions(),
 	}
 }
 

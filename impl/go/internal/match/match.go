@@ -21,7 +21,7 @@ type Mode string
 const (
 	// ModeWord matches whole words only: "bomb" matches "bomb!" but not "bombastic".
 	ModeWord Mode = "word"
-	// ModeSubstring matches anywhere: "js" matches "adjust".
+	// ModeSubstring matches anywhere: "js" matches "nodejs".
 	ModeSubstring Mode = "substring"
 )
 

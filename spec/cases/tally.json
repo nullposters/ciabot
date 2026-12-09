@@ -1,0 +1,438 @@
+{
+  "version": 1,
+  "default_tallies": [
+    {
+      "name": "js",
+      "words": [
+        {
+          "text": "js",
+          "mode": "substring"
+        }
+      ],
+      "reaction": "🇧🇦🇩",
+      "header": "Biggest JS enjoyers",
+      "cooldown_s": 0,
+      "skip_urls": true
+    }
+  ],
+  "counting": [
+    {
+      "name": "js counts inside another word",
+      "tallies": [
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ],
+          "skip_urls": true
+        }
+      ],
+      "text": "rewrite it in nodejs",
+      "want": [
+        "js"
+      ]
+    },
+    {
+      "name": "js ignores case",
+      "tallies": [
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ],
+          "skip_urls": true
+        }
+      ],
+      "text": "I love JS",
+      "want": [
+        "js"
+      ]
+    },
+    {
+      "name": "once per message however many times",
+      "tallies": [
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ],
+          "skip_urls": true
+        }
+      ],
+      "text": "js js nodejs",
+      "want": [
+        "js"
+      ]
+    },
+    {
+      "name": "js skips a message with a URL",
+      "tallies": [
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ],
+          "skip_urls": true
+        }
+      ],
+      "text": "see https://x.test/app.js",
+      "want": []
+    },
+    {
+      "name": "a URL anywhere skips, not only around the word",
+      "tallies": [
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ],
+          "skip_urls": true
+        }
+      ],
+      "text": "js rules <https://x.test>",
+      "want": []
+    },
+    {
+      "name": "a URL inside code still skips",
+      "tallies": [
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ],
+          "skip_urls": true
+        }
+      ],
+      "text": "js `https://x.test`",
+      "want": []
+    },
+    {
+      "name": "words inside code don't count",
+      "tallies": [
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ],
+          "skip_urls": true
+        }
+      ],
+      "text": "`js`",
+      "want": []
+    },
+    {
+      "name": "words inside a mention don't count",
+      "tallies": [
+        {
+          "name": "dotnet",
+          "words": [
+            {
+              "text": ".net"
+            },
+            {
+              "text": "dotnet"
+            }
+          ]
+        }
+      ],
+      "text": "<@123> <#456>",
+      "want": []
+    },
+    {
+      "name": "word mode needs a whole word",
+      "tallies": [
+        {
+          "name": "dotnet",
+          "words": [
+            {
+              "text": ".net"
+            },
+            {
+              "text": "dotnet"
+            }
+          ]
+        }
+      ],
+      "text": "asp.net rocks",
+      "want": [
+        "dotnet"
+      ]
+    },
+    {
+      "name": "word mode rejects a longer word",
+      "tallies": [
+        {
+          "name": "dotnet",
+          "words": [
+            {
+              "text": ".net"
+            },
+            {
+              "text": "dotnet"
+            }
+          ]
+        }
+      ],
+      "text": "dotnetcore and .network",
+      "want": []
+    },
+    {
+      "name": "without skip_urls a URL doesn't matter",
+      "tallies": [
+        {
+          "name": "dotnet",
+          "words": [
+            {
+              "text": ".net"
+            },
+            {
+              "text": "dotnet"
+            }
+          ]
+        }
+      ],
+      "text": "dotnet https://x.test",
+      "want": [
+        "dotnet"
+      ]
+    },
+    {
+      "name": "phrase matches across any whitespace",
+      "tallies": [
+        {
+          "name": "boom",
+          "words": [
+            {
+              "text": "dirty bomb"
+            }
+          ]
+        }
+      ],
+      "text": "a dirty\n  bomb",
+      "want": [
+        "boom"
+      ]
+    },
+    {
+      "name": "each tally is checked on its own",
+      "tallies": [
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ],
+          "skip_urls": true
+        },
+        {
+          "name": "dotnet",
+          "words": [
+            {
+              "text": ".net"
+            },
+            {
+              "text": "dotnet"
+            }
+          ]
+        }
+      ],
+      "text": "js or dotnet?",
+      "want": [
+        "js",
+        "dotnet"
+      ]
+    },
+    {
+      "name": "a URL skips only the tallies that skip URLs",
+      "tallies": [
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ],
+          "skip_urls": true
+        },
+        {
+          "name": "dotnet",
+          "words": [
+            {
+              "text": ".net"
+            },
+            {
+              "text": "dotnet"
+            }
+          ]
+        }
+      ],
+      "text": "js and dotnet: https://x.test",
+      "want": [
+        "dotnet"
+      ]
+    },
+    {
+      "name": "no match",
+      "tallies": [
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ],
+          "skip_urls": true
+        },
+        {
+          "name": "dotnet",
+          "words": [
+            {
+              "text": ".net"
+            },
+            {
+              "text": "dotnet"
+            }
+          ]
+        }
+      ],
+      "text": "hello there",
+      "want": []
+    }
+  ],
+  "reactions": [
+    {
+      "name": "word in letter emoji, one reaction per letter",
+      "reaction": "🇧🇦🇩",
+      "want": [
+        "🇧",
+        "🇦",
+        "🇩"
+      ]
+    },
+    {
+      "name": "one letter",
+      "reaction": "🇼",
+      "want": [
+        "🇼"
+      ]
+    },
+    {
+      "name": "custom emoji",
+      "reaction": "<:dotnet:123456789012345678>",
+      "want": [
+        "<:dotnet:123456789012345678>"
+      ]
+    },
+    {
+      "name": "animated custom emoji",
+      "reaction": "<a:party_parrot:42>",
+      "want": [
+        "<a:party_parrot:42>"
+      ]
+    },
+    {
+      "name": "unicode emoji",
+      "reaction": "😀",
+      "want": [
+        "😀"
+      ]
+    },
+    {
+      "name": "keycap emoji",
+      "reaction": "1️⃣",
+      "want": [
+        "1️⃣"
+      ]
+    },
+    {
+      "name": "emoji with skin tone",
+      "reaction": "👍🏽",
+      "want": [
+        "👍🏽"
+      ]
+    },
+    {
+      "name": "surrounding spaces are ignored",
+      "reaction": "  😀 ",
+      "want": [
+        "😀"
+      ]
+    },
+    {
+      "name": "empty",
+      "reaction": "  ",
+      "invalid": true
+    },
+    {
+      "name": "plain text",
+      "reaction": "bad",
+      "invalid": true
+    },
+    {
+      "name": "shortcode text",
+      "reaction": ":smile:",
+      "invalid": true
+    },
+    {
+      "name": "letters mixed with other text",
+      "reaction": "🇧🇦🇩!",
+      "invalid": true
+    },
+    {
+      "name": "a letter twice",
+      "reaction": "🇧🇴🇴",
+      "invalid": true
+    },
+    {
+      "name": "more than 10 letters",
+      "reaction": "🇦🇧🇨🇩🇪🇫🇬🇭🇮🇯🇰",
+      "invalid": true
+    },
+    {
+      "name": "ten letters is fine",
+      "reaction": "🇦🇧🇨🇩🇪🇫🇬🇭🇮🇯",
+      "want": [
+        "🇦",
+        "🇧",
+        "🇨",
+        "🇩",
+        "🇪",
+        "🇫",
+        "🇬",
+        "🇭",
+        "🇮",
+        "🇯"
+      ]
+    },
+    {
+      "name": "space between emoji",
+      "reaction": "😀 😀",
+      "invalid": true
+    }
+  ]
+}

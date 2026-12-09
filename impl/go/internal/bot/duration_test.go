@@ -47,3 +47,45 @@ func TestParsePauseRejects(t *testing.T) {
 		})
 	}
 }
+
+func TestParseCooldown(t *testing.T) {
+	tests := map[string]time.Duration{
+		"off":    0,
+		" OFF ":  0,
+		"0":      0,
+		"0s":     0,
+		"30s":    30 * time.Second,
+		"5m":     5 * time.Minute,
+		"1h 30m": 90 * time.Minute,
+		"1w":     7 * 24 * time.Hour,
+		"7d":     7 * 24 * time.Hour,
+	}
+	for in, want := range tests {
+		got, err := parseCooldown(in)
+		if err != nil || got != want {
+			t.Errorf("parseCooldown(%q) = %v, %v; want %v", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "soon", "5", "-5m", "7d1s", "2w", "99999999999999999999s", "forever"} {
+		_, err := parseCooldown(in)
+		var ue userError
+		if !errors.As(err, &ue) || ue.msg == "" {
+			t.Errorf("parseCooldown(%q) error = %v, want a userError", in, err)
+		}
+	}
+}
+
+func TestFormatDuration(t *testing.T) {
+	tests := map[time.Duration]string{
+		0:                              "0s",
+		90 * time.Second:               "1m 30s",
+		time.Hour:                      "1h",
+		36 * time.Hour:                 "1d 12h",
+		7*24*time.Hour + 5*time.Second: "1w 5s",
+	}
+	for in, want := range tests {
+		if got := formatDuration(in); got != want {
+			t.Errorf("formatDuration(%v) = %q, want %q", in, got, want)
+		}
+	}
+}

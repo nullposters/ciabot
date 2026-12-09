@@ -142,6 +142,10 @@ func insertTally(ctx context.Context, db execer, guildID snowflake.ID, t Tally) 
 // UpdateTally replaces everything but the name of an existing tally. Counts are
 // kept. It returns ErrNotFound if there is no such tally.
 func (s *Store) UpdateTally(ctx context.Context, guildID snowflake.ID, t Tally) error {
+	return updateTally(ctx, s.db, guildID, t)
+}
+
+func updateTally(ctx context.Context, db execer, guildID snowflake.ID, t Tally) error {
 	if err := t.Validate(); err != nil {
 		return fmt.Errorf("update tally %q: %w", t.Name, err)
 	}
@@ -149,7 +153,7 @@ func (s *Store) UpdateTally(ctx context.Context, guildID snowflake.ID, t Tally) 
 	if err != nil {
 		return err
 	}
-	res, err := s.db.ExecContext(ctx, `
+	res, err := db.ExecContext(ctx, `
 		UPDATE tallies SET words = ?, reaction = ?, header = ?, cooldown_s = ?, skip_urls = ?
 		WHERE guild_id = ? AND name = ?`,
 		string(words), t.Reaction, t.Header, int64(t.Cooldown/time.Second), t.SkipURLs, int64(guildID), t.Name)
@@ -157,6 +161,37 @@ func (s *Store) UpdateTally(ctx context.Context, guildID snowflake.ID, t Tally) 
 		return fmt.Errorf("update tally %q: %w", t.Name, err)
 	}
 	return requireRow(res, "update tally %q", t.Name)
+}
+
+// ModifyTally loads a tally, lets fn change it and saves the result, all in one
+// transaction, so two concurrent edits can't overwrite each other. The name
+// can't change: whatever fn does to it is ignored. If fn returns an error or
+// the result doesn't validate, nothing is saved and that error is returned. It
+// returns the saved tally, or ErrNotFound if there is no such tally.
+func (s *Store) ModifyTally(ctx context.Context, guildID snowflake.ID, name string, fn func(*Tally) error) (Tally, error) {
+	var t Tally
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		row := tx.QueryRowContext(ctx, `
+			SELECT name, words, reaction, header, cooldown_s, skip_urls
+			FROM tallies WHERE guild_id = ? AND name = ?`, int64(guildID), name)
+		var err error
+		t, err = scanTally(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("tally %q: %w", name, ErrNotFound)
+		}
+		if err != nil {
+			return fmt.Errorf("tally %q: %w", name, err)
+		}
+		if err := fn(&t); err != nil {
+			return err
+		}
+		t.Name = name
+		return updateTally(ctx, tx, guildID, t)
+	})
+	if err != nil {
+		return Tally{}, err
+	}
+	return t, nil
 }
 
 // Tally returns one tally, or ErrNotFound.
