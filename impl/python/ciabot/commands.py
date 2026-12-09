@@ -140,6 +140,13 @@ def describe_state(s: GuildSettings) -> str:
     return "watching"
 
 
+def describe_change(old: Rule, new: Rule) -> str:
+    """What changed in a site's embed fix, mentioning the query only if that changed."""
+    if old.keep_query == new.keep_query:
+        return "no change" if old.host == new.host else f"{old.host} → {new.host}"
+    return f"{old.fixer} → {new.fixer}"
+
+
 def describe_channels(s: GuildSettings) -> str:
     listed = ", ".join(f"<#{c}>" for c in sorted(s.channels))
     if s.channel_mode == "allow":
@@ -393,7 +400,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
         old = update(interaction, change)
         if old:
-            await reply(interaction, f"Embed fix for {site}: {old.fixer} → {rule.fixer}")
+            await reply(interaction, f"Embed fix for {site}: {describe_change(old, rule)}")
         else:
             await reply(interaction, f"Added the embed fix {rule}.")
 
