@@ -45,6 +45,13 @@ def spell(word: str) -> str:
     return "".join(chr(REGIONAL_INDICATOR_A + ord(c) - ord("a")) for c in word.lower())
 
 
+def show_reaction(value: str) -> str:
+    """A reaction as text in a reply. Two letters in a row read as a flag (🇱🇮 is Liechtenstein),
+    so a spelled word's letters are kept apart by a zero-width space, which Discord shows as
+    separate letters. Reactions themselves are added one letter at a time, so they never pair up."""
+    return "\u200b".join(value) if value and all(is_letter(c) for c in value) else value
+
+
 def parse_reaction(value: str) -> list[str]:
     """The emoji to react with, in order, for a reaction value (spec 5.5): one custom emoji
     (<:name:id>), up to 10 distinct regional-indicator letters (one reaction each), or one unicode
