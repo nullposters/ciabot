@@ -66,7 +66,8 @@ For `impl/go`, with the personal test bot from the steps above:
    **Settings** > **Advanced**, then right-click the server and **Copy Server ID**). The bot then
    registers its slash commands in that one server, where they show up right away. Without it they
    are registered globally, which can take a while to appear.
-4. Run it as shown in "Run locally" in [impl/go/README.md](impl/go/README.md).
+4. Run it as shown in "Run locally" in [impl/go/README.md](impl/go/README.md). The bot reads its
+   settings from the environment, not from `.env` itself; the README shows how to load the file.
 
 Switching back to global mode is safe: when the bot starts without `CIABOT_DEV_GUILD_ID`, it
 removes the server-only commands that dev mode left in each server it's in, so your commands don't

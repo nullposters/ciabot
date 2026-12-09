@@ -26,7 +26,7 @@ As of this writing (compare with "Check the result" at the end):
 | `main` ruleset: require approval of the most recent push | no | **yes** |
 | `main` ruleset: require CODEOWNERS review | no (only in classic branch protection) | **yes** |
 | `main` ruleset: block force-push and deletion | yes | yes |
-| `main` ruleset: bypass list | org admins and the repo admin role, always | **empty** |
+| `main` ruleset: bypass list | org admins and the repo admin role, always | **same actors, pull requests only** |
 | `main` ruleset: required status checks | none | none for now (see below) |
 | Classic branch protection on `main` | on, overlapping the ruleset | **delete**, after the ruleset update |
 | Actions: default `GITHUB_TOKEN` | read-only, can't approve PRs | same |
@@ -43,19 +43,30 @@ Target rules for `refs/heads/main`:
 - Require approval of the most recent push, so the last pusher can't approve their own commits.
 - Require review from code owners ([.github/CODEOWNERS](../.github/CODEOWNERS)).
 - Block force pushes (`non_fast_forward`) and deletion.
-- No bypass actors. Several people have admin on this repo and the org; with a bypass, any of them
-  could merge without a review. If a change really can't wait, an admin can edit the ruleset, and
-  that edit shows up in the audit log, which a silent bypass doesn't.
+- Bypass only through a pull request. Today org admins and the repo admin role can bypass the
+  ruleset "always", which includes pushing straight to `main`. Switch both to "pull requests only":
+  a bypass then means merging a PR past its missing approval, an explicit choice on the PR page that
+  stays on the record, and nobody can push to `main` directly.
+
+Why keep a bypass at all: the maintainer is the only code owner of `/impl/go/`, `/spec/`,
+`/.github/` and everything else not claimed by a community folder, and GitHub doesn't let anyone
+approve their own PR. With code-owner review required and no bypass, the maintainer could never
+merge their own PRs. If a second trusted person is added as a code owner of those paths, the bypass
+list can be emptied instead (`bypass_actors: []` below). Either way, admins can edit the ruleset
+itself, so this is about a clean default and a visible trail, not about stopping an admin; the
+deploy signature is what stops a bad release.
 
 A ruleset named `main` already exists with the PR, force-push and deletion rules. This updates it in
-place, changing only the fields above and keeping everything else as it is:
+place, changing only the fields above and keeping everything else as it is (try it on a quiet
+day; if the PUT is rejected with a 422 naming a field, drop that field from the body, e.g. add
+`| del(.rules[].parameters.<field>?)`, or make the change in the web UI instead):
 
 ```sh
 id=$(gh api $R/rulesets --jq '.[] | select(.name == "main") | .id')
 
 gh api $R/rulesets/$id --jq '{
   name, target, enforcement, conditions,
-  bypass_actors: [],
+  bypass_actors: [.bypass_actors[] | .bypass_mode = "pull_request"],
   rules: [.rules[] | if .type == "pull_request" then .parameters += {
     required_approving_review_count: 1,
     dismiss_stale_reviews_on_push: true,
@@ -65,13 +76,15 @@ gh api $R/rulesets/$id --jq '{
 }' | gh api -X PUT $R/rulesets/$id --input -
 ```
 
-Then check that `rules` has `deletion`, `non_fast_forward` and `pull_request` (they're there today):
+Then read it back: `rules` should have `deletion`, `non_fast_forward` and `pull_request` (they're
+there today) with the new parameters, and each bypass actor `"bypass_mode": "pull_request"`:
 
 ```sh
 gh api $R/rulesets/$id --jq '{bypass_actors, rules}'
 ```
 
-In the web UI it's **Settings > Rules > Rulesets > main**: under **Bypass list** remove every entry;
+In the web UI it's **Settings > Rules > Rulesets > main**: under **Bypass list** set each entry to
+"For pull requests only";
 under **Require a pull request before merging** tick **Dismiss stale pull request approvals when
 new commits are pushed**, **Require review from Code Owners** and **Require approval of the most
 recent reviewable push**.
@@ -91,7 +104,8 @@ gh api -X DELETE $R/branches/main/protection
 
 The obvious setting, "require the Go CI check to pass", would block PRs. The CI workflows are
 **path-filtered**: [ci.yml](../.github/workflows/ci.yml) only runs for PRs that touch `impl/go/`,
-`spec/` or the workflow itself, and the Python and scripts workflows have their own filters. When a
+`spec/` or the workflow itself, and every other implementation's workflow is filtered to its own
+folder the same way. When a
 workflow is skipped by its `paths` filter, GitHub never creates its check, and a required check that
 never reports stays "Expected — waiting for status" forever. So a docs-only PR, or one that only
 touches `impl/python/`, could never merge.
@@ -207,4 +221,7 @@ gh secret list -R nullposters/ciabot
 ```
 
 After changing the Actions settings, open a small PR (or re-run CI on an open one) to confirm the
-workflows still start.
+workflows still start, and watch the next run of the Release workflow: it only runs after a merge
+that touches `impl/go/` or `spec/`, so a PR doesn't exercise it. The SHA-pinning requirement also
+applies to actions that other actions use internally; if the release fails on a pinning error,
+turn `sha_pinning_required` back off and keep the GitHub-owned-only limit.
