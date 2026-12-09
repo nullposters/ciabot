@@ -4,72 +4,29 @@ The glowiest bot in all of Discord. It watches for trigger words, and every so o
 deletes your message and replays a censored copy under your own name and avatar. It also keeps
 per-word reaction tallies with leaderboards. ~~It also props up based puppet dictators in South American countries.~~
 
-This is the Go rewrite: one small static binary, SQLite for storage, one process serving any number of
-servers with per-server settings. The old .NET bot is preserved at the `dotnet-final` tag.
+## Layout
 
-> **Status:** scaffold. The bot connects and answers `/cia status`; redaction, tallies and the admin
-> commands land in the next milestones. The design is in [docs/REWRITE-PLAN.md](docs/REWRITE-PLAN.md).
+This repo holds more than one implementation of the same bot. They all live on `main`, each in its
+own folder, and they all follow one behavior contract.
 
-## Requirements
+| Path | What |
+|---|---|
+| [`impl/go/`](impl/go/) | The mainline Go implementation. The only one that runs as the production bot. |
+| [`impl/python/`](impl/python/) | A community Python rewrite. Looking for a maintainer. |
+| [`impl/microservice-hell/`](impl/microservice-hell/) | A "high-availability" microservice rewrite. A joke. Looking for a maintainer. |
+| [`spec/`](spec/) | The behavior contract ([SPEC.md](spec/SPEC.md)) and the shared test cases every implementation must pass ([cases/](spec/cases/)). |
+| [`docs/`](docs/) | Design notes, including the [Go rewrite plan](docs/REWRITE-PLAN.md). |
 
-- Go (the version in [go.mod](go.mod)) to build. Nothing is needed on the machine that runs it.
-- A Discord application with a bot user. In the [Developer Portal](https://discord.com/developers/applications),
-  on the **Bot** tab, switch on the **Message Content Intent** (privileged) and copy the token.
+Only `impl/go` runs as the production bot. The other implementations are for fun and never deploy
+from this repo.
 
-## Configuration
+## Where to start
 
-All settings come from environment variables. Copy [.env.example](.env.example) to `.env` for local
-runs (`.env` is gitignored).
+- Want to contribute, or start a rewrite in your favorite language? Read [CONTRIBUTING.md](CONTRIBUTING.md).
+- Want to know exactly what the bot does? Read [spec/SPEC.md](spec/SPEC.md).
+- Want to build or run the Go bot? Read [impl/go/README.md](impl/go/README.md).
 
-| Variable | Required | Meaning |
-|---|---|---|
-| `DISCORD_TOKEN` | yes | Bot token. Never logged. |
-| `CIABOT_DB` | no | SQLite database file. Default `$STATE_DIRECTORY/ciabot.db` when systemd sets `STATE_DIRECTORY`, else `./ciabot.db`. |
-| `CIABOT_DEV_GUILD_ID` | no | Register slash commands in this one server (instant) instead of globally (can take a while to appear). For development. |
-
-Per-server settings (trigger words, chances, tallies, pause) live in the database and are changed with
-slash commands, not env vars.
-
-## Build
-
-Pure Go, no cgo, so it cross-compiles from Windows, macOS or Linux to a static `linux/amd64` binary at `bin/ciabot`:
-
-```powershell
-./build.ps1          # add -Test to run go vet and go test first
-```
-
-```sh
-make build
-```
-
-Tests: `go test ./...`
-
-## Run locally
-
-```powershell
-Get-Content .env | ForEach-Object { if ($_ -match '^\s*([^#=]+)=(.*)$') { Set-Item "env:$($matches[1].Trim())" $matches[2] } }
-go run ./cmd/ciabot
-```
-
-```sh
-set -a; . ./.env; set +a
-go run ./cmd/ciabot
-```
-
-Logs go to stdout. `Ctrl+C` (SIGINT) or SIGTERM shuts it down cleanly.
-
-## Inviting the bot
-
-Gateway intents: Guilds, Guild Messages, Message Content. Permissions the bot will need once redaction
-and tallies are in: View Channels, Send Messages, Read Message History, Manage Messages, Manage Webhooks,
-Add Reactions, Use External Emojis. Administrator works too but isn't needed, and is a bigger blast radius
-if the token ever leaks.
-
-## Commands
-
-| Command | Who | What |
-|---|---|---|
-| `/cia status` | anyone | What the agency is up to in this server. (Stub for now.) |
+The old .NET bot is preserved at the `dotnet-final` tag.
 
 ## ɴᴜʟʟposting
 

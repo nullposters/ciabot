@@ -1,0 +1,129 @@
+# Shared test cases
+
+> Behavior these cases pin down is described in [SPEC.md](../SPEC.md).
+
+These files are test cases that every implementation of the bot must pass. They pin down the two
+parts of its behavior that have to agree exactly across languages: **matching** (which words in a
+message count as triggers) and **redaction** (which of them get censored, and what the censored
+message looks like).
+
+| File | What it tests |
+| --- | --- |
+| [`match.json`](match.json) | The matcher: given terms and a message, which parts of the message match. |
+| [`redact.json`](redact.json) | The redaction engine, driven by scripted random draws, plus the chance curve. |
+
+Every implementation's CI must load these files and run every case in them. A missing or unreadable
+file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go` and
+`impl/go/internal/redact/cases_test.go`; use them as a reference.
+
+**Add a case here when you change matching or redaction behavior.** Language-specific tests (seeded
+random generators, statistics, internal APIs) stay in the implementation's own test suite.
+
+All files are UTF-8 JSON, pretty-printed with a 2-space indent. Each has a `"version"` field, which
+is `1`. Case names are unique within a file; runners should report each case as its own test named
+after it.
+
+## match.json
+
+```json
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "substring inside a word",
+      "terms": [{ "text": "js", "mode": "substring" }],
+      "text": "nodejs",
+      "want": ["js"]
+    }
+  ]
+}
+```
+
+- `terms`: the words or phrases to look for, in order. `mode` is `"word"` or `"substring"`; when it
+  is left out the term is matched in word mode.
+- `text`: the message.
+- `want`: every match in order, each given as the exact substring of `text` that matched
+  (original case and whitespace kept). `[]` means nothing matches.
+
+Matches are compared as **strings, not offsets**. Languages count positions differently (bytes,
+UTF-16 code units, code points), so comparing the matched text lets every implementation agree
+without converting offsets.
+
+## redact.json
+
+```json
+{
+  "version": 1,
+  "default_chances": { "base": 20, "escalation": 15, "max": 90 },
+  "default_styles": ["[REDACTED]", "..."],
+  "chances": [
+    { "name": "second word escalates", "n": 1, "want": 35 }
+  ],
+  "cases": [
+    {
+      "name": "first word hits at base chance",
+      "triggers": [{ "text": "bomb" }],
+      "styles": ["[A]", "[B]", "[C]"],
+      "text": "a BOMB.",
+      "draws": [19, 0],
+      "want": { "text": "a `[A]`.", "changed": true, "found": 1, "redacted": 1 }
+    }
+  ]
+}
+```
+
+- `default_chances` and `default_styles` are the defaults a new server starts with. An
+  implementation's own defaults must equal them.
+- `chances` tests the chance curve: the chance, in percent, that trigger occurrence `n` (0-based) is
+  redacted, for the given `chances` settings (left out = `default_chances`).
+- `cases` tests redaction:
+  - `triggers`: like `terms` in `match.json`.
+  - `chances`: `base`, `escalation` and `max`, all three required when present. Left out =
+    `default_chances`.
+  - `styles`: the replacement styles. Left out = `default_styles`.
+  - `text`: the message.
+  - `draws`: the random numbers the engine receives, in order (see below).
+  - `want`: the result. `text` is the censored message (the input unchanged when nothing was
+    redacted), `changed` is whether at least one occurrence was redacted, `found` is how many
+    trigger occurrences the message has, and `redacted` is how many of them were redacted.
+
+Strings use the JSON escape `​` for the zero-width space so it is visible in the file.
+
+### Chance formula
+
+Trigger occurrence `n` (0-based, in message order, counting every occurrence of every trigger) is
+redacted with chance
+
+```
+min(base + n * escalation, max), then clamped to 0..100
+```
+
+in percent. With the defaults that is 20%, 35%, 50%, 65%, 80%, then 90% for every further
+occurrence.
+
+### Draw protocol
+
+Each draw is an integer. The engine asks its random source for numbers in exactly this order:
+
+1. Find the trigger occurrences in the message (the matching rules of `match.json`). If there are
+   none, take **no draws** and return the message unchanged.
+2. For each occurrence `n`, in message order, take the next draw `d`, an integer in `[0, 100)`.
+   The occurrence is redacted if and only if `d < chance(n)`.
+3. When an occurrence is redacted, take the next draw right away as the style index, an integer in
+   `[0, len(styles))`, before moving on to the next occurrence.
+
+A runner feeds the case's `draws` to the engine in place of its random source. The case fails if
+the engine asks for a draw after they have run out, if a draw is out of range for what the engine
+asked for (`[0, 100)` for a roll, `[0, len(styles))` for a style), or if any draws are left unused
+at the end.
+
+### Replacement rules
+
+These are what the expected `want.text` values encode:
+
+- A redacted occurrence is replaced by its style wrapped in backticks: `` `[A]` ``. Only the matched
+  part is replaced (for a substring trigger, the rest of the word stays).
+- Backticks inside a style are removed and the style is trimmed; a style that is empty after that
+  becomes `[REDACTED]`.
+- A zero-width space (`​`) is put between a replacement and any backtick directly before or
+  after it, including another replacement's, so code spans don't merge.

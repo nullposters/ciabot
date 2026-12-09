@@ -1,0 +1,15 @@
+# Code owners are requested for review automatically on PRs that touch their paths.
+# The last matching line wins, so the `*` fallback covers root files and any folder
+# without its own owner, and the lines below it override it for their folders.
+#
+# Maintaining an implementation under impl/? Open an issue to claim it and the
+# maintainer adds a line for your folder, like the example at the bottom.
+# Every PR still needs one human approval; see CONTRIBUTING.md.
+
+*           @gageway1
+
+/impl/go/   @gageway1
+/spec/      @gageway1
+/.github/   @gageway1
+
+# /impl/python/ @their-github-handle

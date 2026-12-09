@@ -3,6 +3,9 @@
 Status: approved direction (Go rewrite, same repo). Each milestone below becomes one GitHub issue
 on nullposters/ciabot and goes through code-factory (issue → PR).
 
+> The repo is now a multi-implementation monorepo (see [CONTRIBUTING.md](../CONTRIBUTING.md)).
+> This plan covers the mainline Go implementation in `impl/go/`; paths below are relative to the repo root.
+
 ## Goal
 
 Same joke, done properly. The bot watches for trigger words, and every so often "the government"
@@ -132,13 +135,13 @@ Gateway intents: `Guilds`, `GuildMessages`, `MessageContent` (privileged; toggle
 ## Design
 
 ```
-cmd/ciabot/main.go     env config, logger, open DB, start gateway, graceful shutdown
-internal/config/       env parsing + validation
-internal/store/        SQLite: guild settings, tallies, counts, webhook cache; embedded migrations
-internal/redact/       PURE engine: (text, settings, rng) -> (censored, changed). Table-driven tests.
-internal/match/        shared matcher (word / phrase / substring modes) with code/URL/mention masking (used by both features)
-internal/bot/          disgo wiring: message pipeline, webhook replay, reactions, slash commands
-deploy/                host-agnostic example systemd unit (hardened: DynamicUser, StateDirectory, no inbound ports)
+impl/go/cmd/ciabot/main.go     env config, logger, open DB, start gateway, graceful shutdown
+impl/go/internal/config/       env parsing + validation
+impl/go/internal/store/        SQLite: guild settings, tallies, counts, webhook cache; embedded migrations
+impl/go/internal/redact/       PURE engine: (text, settings, rng) -> (censored, changed). Table-driven tests.
+impl/go/internal/match/        shared matcher (word / phrase / substring modes) with code/URL/mention masking (used by both features)
+impl/go/internal/bot/          disgo wiring: message pipeline, webhook replay, reactions, slash commands
+impl/go/deploy/                host-agnostic example systemd unit (hardened: DynamicUser, StateDirectory, no inbound ports)
 ```
 
 **Env** (`.env` locally, gitignored; an `EnvironmentFile` under systemd): `DISCORD_TOKEN`,
@@ -160,13 +163,13 @@ of servers with per-server rows.
    gateway connect, `/cia status` stub, graceful shutdown, build script producing a static
    linux/amd64 binary, readme rewrite.
 2. **Store** — SQLite schema above, defaults (incl. default style list), migrations, tests.
-3. **Matcher + redaction engine** — `internal/match`, `internal/redact` with escalating chances; tests
+3. **Matcher + redaction engine** — `impl/go/internal/match`, `impl/go/internal/redact` with escalating chances; tests
    with a seeded RNG.
 4. **Cover-up pipeline** — message handler: skips, pause, channel lists, delete + webhook replay,
    webhook cache, permission checks.
 5. **Admin commands** — `/cia` subcommands and mod gating.
 6. **Tallies** — reactions, counts, cooldown, `/tally` and `/leaderboard` with autocomplete.
-7. **Deploy docs** — host-agnostic `deploy/ciabot.service.example`, readme section on running it
+7. **Deploy docs** — host-agnostic `impl/go/deploy/ciabot.service.example`, readme section on running it
    under systemd and on Developer Portal setup. Host-specific deploy scripts stay out of this repo.
 
 8. **CI + releases** — PR checks and attested release builds (see Contributing and deploys).
@@ -194,7 +197,7 @@ maintainer's review and a deploy signature only the maintainer can produce. GitH
 3. **Release build** on push to `main`: static linux/amd64 binary, SHA-256, and a GitHub build
    provenance attestation (`actions/attest-build-provenance`), published as a GitHub release marked
    *unsigned*.
-4. **Deploy approval** = the maintainer runs `scripts/sign-release` locally: downloads the release,
+4. **Deploy approval** = the maintainer runs `impl/go/scripts/sign-release` locally: downloads the release,
    verifies the attestation (`gh attestation verify --repo nullposters/ciabot`) and checksum, signs
    the binary with a minisign key that never leaves their machine, uploads the `.minisig`.
 5. **The host pulls**: a sandboxed updater on a timer checks the latest release (outbound HTTPS only),
@@ -204,12 +207,13 @@ maintainer's review and a deploy signature only the maintainer can produce. GitH
 
 Why a signature rather than a GitHub setting: several people have admin on this repo and org and
 can change rulesets, environments or workflows. A key held only by the maintainer can't be
-overridden from GitHub. The public key is committed (`deploy/minisign.pub`); that's safe.
+overridden from GitHub. The public key is committed (`impl/go/deploy/minisign.pub`); that's safe.
 
 **Repo hardening (milestone 9)**
 - Ruleset on `main`: PR required, 1 approval, dismiss stale approvals, require approval of the most
   recent push, required status checks, no force-push or deletion.
-- `CODEOWNERS`: maintainer owns `.github/`, `deploy/`, `scripts/`, `go.mod`/`go.sum`.
+- `.github/CODEOWNERS`: maintainer owns everything by default (`*`), with explicit lines for
+  `/impl/go/`, `/spec/` and `/.github/`; community maintainers are added for their own `impl/` folders.
 - Actions: default `GITHUB_TOKEN` read-only; jobs request only the permissions they need
   (`contents: write`, `id-token: write`, `attestations: write` for the release job only);
   no `pull_request_target`; third-party actions pinned to commit SHAs; fork/first-time contributor
@@ -227,8 +231,8 @@ only the local DNS resolver allowed. Worst case, malicious code misuses the bot'
 rotate it and redeploy a signed good build.
 
 **Milestone 10 scope (all host-agnostic)**
-- `scripts/sign-release` (PowerShell and sh): verify, sign, upload.
-- `cmd/ciabot-updater` (or a `ciabot update` subcommand): poll, verify signature + checksum, switch
+- `impl/go/scripts/sign-release` (PowerShell and sh): verify, sign, upload.
+- `impl/go/cmd/ciabot-updater` (or a `ciabot update` subcommand): poll, verify signature + checksum, switch
   `current` atomically, keep the previous binary for rollback.
-- `deploy/` examples: `ciabot.service`, `ciabot-updater.service` + `.timer`, `ciabot-restart.path`,
+- `impl/go/deploy/` examples: `ciabot.service`, `ciabot-updater.service` + `.timer`, `ciabot-restart.path`,
   all with the network restrictions above. Host-specific config stays out of the repo.

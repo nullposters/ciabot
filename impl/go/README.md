@@ -1,0 +1,79 @@
+# CIABot: Go implementation
+
+The mainline implementation, and the only one that runs as the production bot. One small static
+binary, SQLite for storage, one process serving any number of servers with per-server settings.
+It implements the behavior contract in [spec/SPEC.md](../../spec/SPEC.md) and is tested against the
+shared cases in [spec/cases/](../../spec/cases/).
+
+> **Status:** the store, the matcher and redaction engine, and CI are merged. The bot connects and
+> answers `/cia status`; the cover-up pipeline (delete + webhook replay), the admin commands and the
+> tallies are next. The design is in [docs/REWRITE-PLAN.md](../../docs/REWRITE-PLAN.md).
+
+All commands below run from this folder (`impl/go`).
+
+## Requirements
+
+- Go (the version in [go.mod](go.mod)) to build. Nothing is needed on the machine that runs it.
+- A Discord application with a bot user. In the [Developer Portal](https://discord.com/developers/applications),
+  on the **Bot** tab, switch on the **Message Content Intent** (privileged) and copy the token.
+  Use your own application and a test server for development; see [CONTRIBUTING.md](../../CONTRIBUTING.md).
+
+## Configuration
+
+All settings come from environment variables. Copy [.env.example](.env.example) to `.env` for local
+runs (`.env` is gitignored).
+
+| Variable | Required | Meaning |
+|---|---|---|
+| `DISCORD_TOKEN` | yes | Bot token. Never logged. |
+| `CIABOT_DB` | no | SQLite database file. Default `$STATE_DIRECTORY/ciabot.db` when systemd sets `STATE_DIRECTORY`, else `./ciabot.db`. |
+| `CIABOT_DEV_GUILD_ID` | no | Register slash commands in this one server (instant) instead of globally (can take a while to appear). For development. |
+
+Per-server settings (trigger words, chances, tallies, pause) live in the database and are changed with
+slash commands, not env vars.
+
+## Build
+
+Pure Go, no cgo, so it cross-compiles from Windows, macOS or Linux to a static `linux/amd64` binary at `bin/ciabot`:
+
+```powershell
+./build.ps1          # add -Test to run go vet and go test first
+```
+
+```sh
+make build
+```
+
+## Tests
+
+```sh
+go vet ./...
+go test ./...
+```
+
+## Run locally
+
+```powershell
+Get-Content .env | ForEach-Object { if ($_ -match '^\s*([^#=]+)=(.*)$') { Set-Item "env:$($matches[1].Trim())" $matches[2] } }
+go run ./cmd/ciabot
+```
+
+```sh
+set -a; . ./.env; set +a
+go run ./cmd/ciabot
+```
+
+Logs go to stdout. `Ctrl+C` (SIGINT) or SIGTERM shuts it down cleanly.
+
+## Inviting the bot
+
+Gateway intents: Guilds, Guild Messages, Message Content. Permissions the bot will need once redaction
+and tallies are in: View Channels, Send Messages, Read Message History, Manage Messages, Manage Webhooks,
+Add Reactions, Use External Emojis. Administrator works too but isn't needed, and is a bigger blast radius
+if the token ever leaks.
+
+## Commands
+
+| Command | Who | What |
+|---|---|---|
+| `/cia status` | anyone | What the agency is up to in this server. (Stub for now.) |
