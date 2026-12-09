@@ -1,11 +1,12 @@
 """Slash commands (spec/SPEC.md section 6).
 
-- /cia: for anyone (status, help).
-- /cia-admin: settings, for mods (spec 6.1).
-- /tally: reaction counters, for mods.
-- /leaderboard: for anyone.
+- /cia: for anyone (status, help, leaderboard).
+- /cia-admin: settings and tallies, for mods (spec 6.1).
 
-Who counts as a mod is Discord's call: /cia-admin and /tally set default_member_permissions to
+The spec has tallies and the leaderboard as their own top-level commands, /tally and /leaderboard;
+here they sit under /cia-admin and /cia, so each audience has one command.
+
+Who counts as a mod is Discord's call: /cia-admin sets default_member_permissions to
 Manage Messages, so server admins can hand them to other roles or people in Server Settings →
 Integrations. Errors meant for the user are raised as UserError; anything else is logged, and the
 user gets a short apology. No reply ever pings anyone.
@@ -193,7 +194,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     def get_tally(interaction: discord.Interaction, name: str) -> Tally:
         tally = store.tally(interaction.guild_id, tally_name(name))
         if tally is None:
-            raise UserError(f"There's no tally called `{name}`. `/tally list` shows them all.")
+            raise UserError(f"There's no tally called `{name}`. `/{admin_name} tally list` shows them all.")
         return tally
 
     def save_tally(tally: Tally, *, new: bool = False) -> None:
@@ -262,13 +263,24 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 "",
             ]
         lines.append(
-            f"Everyone can use `/{user_name}` and `/leaderboard`. `/{admin_name}` and `/tally` need the Manage "
-            "Messages permission; server admins can change who gets them in Server Settings → Integrations."
+            f"Everyone can use `/{user_name}`. `/{admin_name}` needs the Manage Messages permission; "
+            "server admins can change who gets it in Server Settings → Integrations."
         )
         for command in sorted(tree.walk_commands(), key=lambda c: c.qualified_name):
             if isinstance(command, app_commands.Command):
                 lines.append(f"`/{command.qualified_name}`: {command.description}")
         await reply(interaction, "\n".join(lines), filename="help.txt")
+
+    @cia.command(name="leaderboard", description="Shows the top 10 for a tally")
+    @app_commands.autocomplete(tally=tally_names)
+    async def leaderboard(interaction: discord.Interaction, tally: str):
+        t = get_tally(interaction, tally)
+        rows = store.leaderboard(t.guild_id, t.name)
+        lines = [t.header or f"**{t.name}** leaderboard"]
+        lines += [f"{i}. <@{user_id}>: {count}" for i, (user_id, count) in enumerate(rows, start=1)]
+        if not rows:
+            lines.append("Nobody yet.")
+        await reply(interaction, "\n".join(lines), public=True)
 
     tree.add_command(cia)
 
@@ -572,16 +584,9 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         lines = [title] + [f"- <#{c}>" for c in sorted(s.channels)]
         await reply(interaction, "\n".join(lines), filename="channels.txt")
 
-    tree.add_command(admin)
+    # /cia-admin tally: reaction counters
 
-    # /tally: for mods
-
-    tally = app_commands.Group(
-        name="tally",
-        description="Counters that react to words and keep score (mods)",
-        guild_only=True,
-        default_permissions=MODS,
-    )
+    tally = app_commands.Group(name="tally", description="Counters that react to words and keep score", parent=admin)
 
     @tally.command(name="create", description="Creates a tally")
     @app_commands.describe(
@@ -622,7 +627,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     async def tally_list(interaction: discord.Interaction):
         tallies = store.tallies(interaction.guild_id)
         if not tallies:
-            await reply(interaction, "No tallies yet: `/tally create`.")
+            await reply(interaction, f"No tallies yet: `/{admin_name} tally create`.")
             return
         lines = [f"{len(tallies)} tallies:"]
         for t in tallies:
@@ -656,7 +661,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         gone = {term.key for term in parse_terms(words)}
         remaining = [term for term in t.terms if term.key not in gone]
         if not remaining:
-            raise UserError("A tally needs at least one word. `/tally delete` removes the whole tally.")
+            raise UserError(f"A tally needs at least one word. `/{admin_name} tally delete` removes the whole tally.")
         t.terms = remaining
         save_tally(t)
         await reply(interaction, f"`{t.name}` words: {', '.join(map(str, t.terms))}")
@@ -689,18 +694,4 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         save_tally(t)
         await reply(interaction, f"`{t.name}` cooldown: {seconds} seconds.")
 
-    tree.add_command(tally)
-
-    # /leaderboard: for anyone
-
-    @tree.command(name="leaderboard", description="Shows the top 10 for a tally")
-    @app_commands.guild_only()
-    @app_commands.autocomplete(tally=tally_names)
-    async def leaderboard(interaction: discord.Interaction, tally: str):
-        t = get_tally(interaction, tally)
-        rows = store.leaderboard(t.guild_id, t.name)
-        lines = [t.header or f"**{t.name}** leaderboard"]
-        lines += [f"{i}. <@{user_id}>: {count}" for i, (user_id, count) in enumerate(rows, start=1)]
-        if not rows:
-            lines.append("Nobody yet.")
-        await reply(interaction, "\n".join(lines), public=True)
+    tree.add_command(admin)

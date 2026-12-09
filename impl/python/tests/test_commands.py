@@ -49,23 +49,23 @@ def channel(channel_id):
 
 def test_command_names(tree):
     names = {c.qualified_name for c in tree.walk_commands() if isinstance(c, app_commands.Command)}
-    assert {"cia status", "cia help", "leaderboard"} <= names
+    assert {"cia status", "cia help", "cia leaderboard"} <= names
     assert {"cia-admin pause", "cia-admin resume", "cia-admin set"} <= names
     assert {"cia-admin embeds add", "cia-admin embeds remove", "cia-admin embeds list"} <= names
     for group in ("words", "styles", "channels"):
         assert {f"cia-admin {group} list"} <= names
     assert {"cia-admin channels allow", "cia-admin channels deny", "cia-admin channels clear"} <= names
-    assert {"tally create", "tally words-add", "tally cooldown"} <= names
+    assert {"cia-admin tally create", "cia-admin tally words-add", "cia-admin tally cooldown"} <= names
     # Spec 6: /cia has nothing that changes settings.
-    assert {n for n in names if n.startswith("cia ")} == {"cia status", "cia help"}
+    assert {n for n in names if n.startswith("cia ")} == {"cia status", "cia help", "cia leaderboard"}
+    # Everything sits under the two groups: one for anyone, one for mods.
+    assert {c.name for c in tree.get_commands()} == {"cia", "cia-admin"}
 
 
 def test_mod_commands_are_gated_by_discord(tree):
     # Spec 6: who may use them is Discord's call, through default_member_permissions.
-    for name in ("cia-admin", "tally"):
-        assert tree.get_command(name).default_permissions == discord.Permissions(manage_messages=True)
-    for name in ("cia", "leaderboard"):
-        assert tree.get_command(name).default_permissions is None
+    assert tree.get_command("cia-admin").default_permissions == discord.Permissions(manage_messages=True)
+    assert tree.get_command("cia").default_permissions is None
 
 
 def test_status_wording(tree, store):
@@ -171,28 +171,36 @@ def test_channel_options_leave_out_threads(tree):
 
 
 def test_tallies(tree, store):
-    call(tree, "tally create", "DotNet", ".net, dotnet", "<:dotnet:123456789012345678>", header="Kings of Microsoft")
+    call(
+        tree,
+        "cia-admin tally create",
+        "DotNet",
+        ".net, dotnet",
+        "<:dotnet:123456789012345678>",
+        header="Kings of Microsoft",
+    )
     t = store.tally(GUILD_ID, "dotnet")
     assert t.terms == [Term(".net"), Term("dotnet")] and t.header == "Kings of Microsoft"
-    assert call(tree, "tally create", "dotnet", "x", "bad").startswith("ERROR")
-    assert call(tree, "tally words-add", "dotnet", "DOTNET").startswith("ERROR: Already in")
-    call(tree, "tally words-add", "dotnet", "csharp")
-    call(tree, "tally cooldown", "dotnet", 60)
+    assert call(tree, "cia-admin tally create", "dotnet", "x", "bad").startswith("ERROR")
+    assert call(tree, "cia-admin tally words-add", "dotnet", "DOTNET").startswith("ERROR: Already in")
+    call(tree, "cia-admin tally words-add", "dotnet", "csharp")
+    call(tree, "cia-admin tally cooldown", "dotnet", 60)
     assert store.tally(GUILD_ID, "dotnet").cooldown_s == 60
     store.count(store.tally(GUILD_ID, "dotnet"), 5)
-    board, kwargs = call_full(tree, "leaderboard", "dotnet")
+    board, kwargs = call_full(tree, "cia leaderboard", "dotnet")
     assert board.startswith("Kings of Microsoft") and "<@5>: 1" in board
     assert kwargs["ephemeral"] is False and kwargs["allowed_mentions"].users is False
-    call(tree, "tally delete", "dotnet")
+    call(tree, "cia-admin tally delete", "dotnet")
     assert store.tally(GUILD_ID, "dotnet") is None
-    assert call(tree, "leaderboard", "dotnet").startswith("ERROR: There's no tally")
+    missing = call(tree, "cia leaderboard", "dotnet")
+    assert missing.startswith("ERROR: There's no tally") and "`/cia-admin tally list`" in missing
 
 
 def test_help_lists_commands(tree):
     text, kwargs = call_full(tree, "cia help")
     # Longer than one message, so the whole help comes as a file.
     full = kwargs["file"].fp.read().decode() if "file" in kwargs else text
-    assert "`/cia-admin pause`" in full and "`/tally create`" in full and "`/cia status`" in full
+    assert "`/cia-admin pause`" in full and "`/cia-admin tally create`" in full and "`/cia status`" in full
     assert "`/cia-admin embeds add`" in full
 
 
@@ -247,15 +255,23 @@ def test_embeds(tree, store):
 def test_custom_command_name(tmp_path, store):
     tree = CiaBot(make_config(tmp_path, command_name="nsa"), store).tree
     names = {c.qualified_name for c in tree.walk_commands() if isinstance(c, app_commands.Command)}
-    assert {"nsa status", "nsa help", "nsa-admin pause", "nsa-admin words list", "tally create"} <= names
+    assert {
+        "nsa status",
+        "nsa help",
+        "nsa-admin pause",
+        "nsa-admin words list",
+        "nsa-admin tally create",
+        "nsa leaderboard",
+    } <= names
     assert not [n for n in names if n.startswith("cia")]
     assert tree.get_command("nsa-admin").default_permissions == discord.Permissions(manage_messages=True)
     # Replies and help name the commands as they're called here.
     assert "`/nsa-admin resume`" in call(tree, "nsa-admin pause", "forever")
     assert "`/nsa-admin words add`" in call(tree, "nsa-admin words list")
+    assert "`/nsa-admin tally list`" in call(tree, "nsa leaderboard", "nope")
     text, kwargs = call_full(tree, "nsa help")
     full = kwargs["file"].fp.read().decode() if "file" in kwargs else text
-    assert "`/nsa-admin` and `/tally`" in full and "`/nsa-admin embeds add`" in full and "/cia" not in full
+    assert "`/nsa-admin` needs" in full and "`/nsa-admin embeds add`" in full and "/cia" not in full
 
 
 def test_embed_fix_changes_name_the_query_only_when_it_changes(tree):

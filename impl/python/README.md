@@ -50,12 +50,13 @@ A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fix
 
 ## Commands
 
-`/cia` and `/leaderboard` are for everyone (`/cia` and `/cia-admin` can go by another name: see `CIABOT_COMMAND_NAME`). `/cia-admin` and `/tally` are for mods: members with the **Manage Messages** permission. Server admins can hand them to other roles or people in **Server Settings → Integrations**. Replies only you can see, except the leaderboard, and they never ping anyone.
+`/cia` is for everyone and `/cia-admin` is for mods (both can go by another name: see `CIABOT_COMMAND_NAME`). Mods are members with the **Manage Messages** permission. Server admins can hand `/cia-admin` to other roles or people in **Server Settings → Integrations**. Replies only you can see, except the leaderboard, and they never ping anyone.
 
 | Command | What it does |
 | --- | --- |
 | `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words, styles and tallies there are, the bypass prefix, where it redacts, and how many sites get embed fixes |
 | `/cia help` | How to use the bot, and every command |
+| `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
 | `/cia-admin set` | Any of: `enabled`, `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %). The reply shows each old and new value |
@@ -63,10 +64,9 @@ A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fix
 | `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case |
 | `/cia-admin styles add\|remove\|list\|reset` | What redacted words are replaced with. The last style can't be removed |
 | `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel. Tallies count everywhere |
-| `/tally create name words reaction` | Words separated by commas. Optional: `match:substring`, `header` |
-| `/tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown, each person counts at most once per that many seconds |
-| `/tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
-| `/leaderboard tally` | The top 10, under the tally's header, for everyone to see |
+| `/cia-admin tally create name words reaction` | Words separated by commas. Optional: `match:substring`, `header` |
+| `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown, each person counts at most once per that many seconds |
+| `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
 
 Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies.
 
@@ -190,7 +190,7 @@ and reactions, and embed fixes (spec sections 3, 4.2 to 4.5, 5.3, 5.5 and 8) fol
 | Spec | This bot |
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
-| 6: the commands in the table | Extra commands: `/cia help`, `/cia-admin styles reset`, `/tally cooldown`; `/cia status` also shows the random chances and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
+| 6: the commands in the table | Tallies are `/cia-admin tally …` and the leaderboard is `/cia leaderboard`, instead of their own `/tally` and `/leaderboard` (`CIABOT_COMMAND_NAME` still can't be `tally` or `leaderboard`). Extra commands: `/cia help`, `/cia-admin styles reset`, `/cia-admin tally cooldown`; `/cia status` also shows the random chances and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
 
 ## ɴᴜʟʟposting
 
