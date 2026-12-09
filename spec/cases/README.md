@@ -15,6 +15,7 @@ get censored, and what the censored message looks like).
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 | [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
 | [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. **planned (#90)**: Go runs it once section 8 is built. |
+| [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. **planned (#99)**: Go runs it once section 9 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -265,3 +266,32 @@ Each case builds the text of one replay (SPEC.md section 4.5) from an already ce
   names the rule's `site`. Exactly one of:
   - `want`: the value as stored.
   - `invalid: true`: the value is refused.
+
+## reactions.json
+
+```json
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "a roll below the chance reacts",
+      "rules": [{ "user": "200", "reaction": "🇱🇮🇧", "chance": 20 }],
+      "author": "200",
+      "draws": [19],
+      "want": ["🇱🇮🇧"]
+    }
+  ],
+  "invalid": [
+    { "name": "zero chance", "rules": [{ "user": "200", "reaction": "👀", "chance": 0 }] }
+  ]
+}
+```
+
+- `cases` tests SPEC.md section 9.2:
+  - `rules`: the server's `reactions` rules, in order. User IDs are strings, since they don't fit
+    every language's JSON numbers.
+  - `author`: the message's author.
+  - `draws`: the results of the `IntN(100)` draws, in order. A runner must use exactly these: one
+    left over, or one too few, fails the case.
+  - `want`: the reactions added, in order, as stored. `[]` means none.
+- `invalid` tests SPEC.md section 9.1: each `rules` list, as a whole, must be refused.

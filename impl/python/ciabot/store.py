@@ -14,6 +14,8 @@ from typing import Any, Literal
 
 from .embeds import DEFAULT_RULES, Rule, rule_problems
 from .matching import Term
+from .reactions import ReactionRule
+from .reactions import rule_problems as reaction_problems
 from .redaction import DEFAULT_STYLES, Chances
 from .tallies import parse_reaction, spell
 
@@ -103,6 +105,10 @@ class GuildSettings:
     paused_until: float = 0
     # Embed-fix rules (spec 8), in order.
     embed_fixes: list[Rule] = field(default_factory=lambda: list(DEFAULT_RULES))
+    # Reactions to people (spec 9), in order. New servers start with none; see _read_reactions
+    # for servers stored before this existed.
+    reactions: list[ReactionRule] = field(default_factory=list)
+    reactions_enabled: bool = True
 
     @property
     def chances(self) -> Chances:
@@ -164,6 +170,7 @@ class GuildSettings:
         if 0 in self.channels:
             problems.append("0 isn't a channel ID")
         problems += rule_problems(self.embed_fixes)
+        problems += reaction_problems(self.reactions)
         if problems:
             raise ValidationError("; ".join(problems))
 
@@ -172,6 +179,7 @@ class GuildSettings:
         data["triggers"] = [t.to_json() for t in self.triggers]
         data["channels"] = sorted(self.channels)
         data["embed_fixes"] = [r.to_json() for r in self.embed_fixes]
+        data["reactions"] = [r.to_json() for r in self.reactions]
         return data
 
     @classmethod
@@ -179,6 +187,8 @@ class GuildSettings:
         """Decodes over the defaults, so fields added later start at their default."""
         settings = cls(guild_id)
         raw = _upgrade_channel_lists(raw)
+        if "reactions" not in raw:
+            settings.reactions = list(OLD_REACTIONS)
         for f in fields(cls):
             if f.name == "guild_id" or f.name not in raw:
                 continue
@@ -196,7 +206,9 @@ class GuildSettings:
                 elif f.name == "channels_cover":
                     if value not in CHANNELS_COVER:
                         raise ValueError(value)
-                elif f.name in ("enabled", "tallies_enabled", "embeds_enabled"):
+                elif f.name == "reactions":
+                    value = _read_reactions(value, guild_id)
+                elif f.name in ("enabled", "tallies_enabled", "embeds_enabled", "reactions_enabled"):
                     value = bool(value)
                 elif f.name == "bypass_prefix":
                     value = str(value)
@@ -209,6 +221,21 @@ class GuildSettings:
                 continue
             setattr(settings, f.name, value)
         return settings
+
+
+# Before reactions were settings, one member got a 🇱🇮🇧 reaction 20% of the time in every server, a
+# long-standing joke. Servers stored before then keep it, as an ordinary rule mods can change.
+OLD_REACTIONS = (ReactionRule(284876500480557056, "🇱🇮🇧", 20),)
+
+
+def _read_reactions(raw: Any, guild_id: int) -> list[ReactionRule]:
+    rules = []
+    for item in raw:
+        try:
+            rules.append(ReactionRule.from_json(item))
+        except (TypeError, ValueError, KeyError):
+            logger.warning("Ignoring an invalid reaction in server %s: %r", guild_id, item)
+    return rules
 
 
 def _read_embed_fixes(raw: Any, guild_id: int) -> list[Rule]:

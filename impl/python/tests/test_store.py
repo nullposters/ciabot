@@ -4,6 +4,7 @@ import pytest
 
 from ciabot.embeds import DEFAULT_RULES, Rule
 from ciabot.matching import Term
+from ciabot.reactions import ReactionRule
 from ciabot.store import MAX_TALLIES, GuildSettings, Store, Tally, ValidationError
 
 
@@ -191,3 +192,15 @@ def test_switches_and_channel_scope_round_trip():
     old = GuildSettings.from_json(1, {"bypass_prefix": "!!"})
     assert (old.tallies_enabled, old.embeds_enabled, old.channels_cover) == (True, True, "redaction")
     assert GuildSettings.from_json(1, {"channels_cover": "nowhere"}).channels_cover == "redaction"
+
+
+def test_servers_stored_before_reactions_keep_the_old_joke(store):
+    old = GuildSettings.from_json(1, {"bypass_prefix": "!!"})
+    assert old.reactions == [ReactionRule(284876500480557056, "🇱🇮🇧", 20)]
+    # Once stored, an emptied list stays empty, and a new server starts with none.
+    assert GuildSettings.from_json(1, {"reactions": []}).reactions == []
+    assert store.ensure_guild(123).reactions == []
+    rules = [ReactionRule(7, "👀", 50)]
+    s = GuildSettings(1, reactions=rules, reactions_enabled=False)
+    back = GuildSettings.from_json(1, s.to_json())
+    assert (back.reactions, back.reactions_enabled) == (rules, False)

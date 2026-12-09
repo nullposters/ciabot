@@ -48,6 +48,10 @@ Every server starts with these fixes, and mods can change, remove or add any sit
 
 A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fixed link keeps the path and drops what comes after `?`, which on these sites is tracking; add a site with `keep_query:true` if it needs it. Fixer sites come and go: if one stops working, `/cia-admin embeds add` the site again with another fixer.
 
+### Reactions to people
+
+Mods can have the bot react to someone's messages some of the time: `/cia-admin reactions add user:@someone reaction:lib chance:20` gives that person 🇱🇮🇧 on one message in five. Each person can have several reactions, and a reaction can be typed like a tally's. Like tallies, this ignores the redaction settings, and the reactions go on the censored copy when there is one. New servers start with none; servers the bot already knew keep the old 🇱🇮🇧 joke as an ordinary rule.
+
 ## Commands
 
 `/cia` is for everyone and `/cia-admin` is for mods (both can go by another name: see `CIABOT_COMMAND_NAME`). Mods are members with the **Manage Messages** permission. Server admins can hand `/cia-admin` to other roles or people in **Server Settings → Integrations**. Replies only you can see, except the leaderboard, and they never ping anyone.
@@ -59,7 +63,8 @@ A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fix
 | `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
-| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds` (switches; turning one off keeps its settings and counts), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %). The reply shows each old and new value |
+| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions` (switches; turning one off keeps its settings and counts), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %). The reply shows each old and new value |
+| `/cia-admin reactions add\|remove\|list` | Reactions to people. `add user reaction` with an optional `chance` (1 to 100%, default 100) adds one, or changes its chance; `remove user` takes off one reaction, or all of theirs when you leave the reaction out. Up to 25 |
 | `/cia-admin embeds add\|remove\|list` | Embed fixes. `add site:instagram.com host:kkinstagram.com` adds a site or changes its fixer (a pasted link works for `site`); optional `keep_query:true`. Up to 20 sites |
 | `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case |
 | `/cia-admin styles add\|remove\|list\|reset` | What redacted words are replaced with. The last style can't be removed |
@@ -69,7 +74,7 @@ A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fix
 | `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown, each person counts at most once per that many seconds |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
 
-Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies or embed fixes; they have their own switches (`tallies`, `embeds`).
+Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies, embed fixes or reactions; they have their own switches (`tallies`, `embeds`, `reactions`).
 
 ## Setting up the Discord bot account
 
@@ -159,7 +164,7 @@ You can also run `docker compose up --build`, which builds the image from your c
 
 Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_NAME` (say `/cia` and `/nsa`), and its own database: on the same machine, a different `COMPOSE_PROJECT_NAME` and `CIABOT_BRIDGE` in its `.env`. The bots ignore each other's messages, but each one acts on everyone else's, so split the work between them so nothing happens twice:
 
-- **By feature:** `/nsa-admin set enabled:False tallies:False` leaves `/nsa` only fixing embeds, and `/cia-admin set embeds:False` leaves those to it.
+- **By feature:** `/nsa-admin set enabled:False tallies:False` leaves `/nsa` only fixing embeds (add `reactions:False` too if both have reactions), and `/cia-admin set embeds:False` leaves those to it.
 - **By channel:** give each its own channels with `channels allow` or `channels deny`, and `channels scope covers:everything` so the list covers tallies and embed fixes too.
 - **A test bot:** `IS_PRODUCTION=false` and `DEBUG_CHANNEL_ID` keep it in one channel; set the same `DEBUG_CHANNEL_ID` on the real bot and it stays out of that channel.
 
@@ -182,7 +187,7 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 ## Spec gaps
 
 Matching, URL detection, chances, draw order, the censored text, the replay text, tally counting
-and reactions, and embed fixes (spec sections 3, 4.2 to 4.5, 5.3, 5.5 and 8) follow the spec exactly and pass every shared case. Where this bot differs from
+and reactions, embed fixes, and reactions to people (spec sections 3, 4.2 to 4.5, 5.3, 5.5, 8 and 9) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
 **On purpose.** These are features of this bot, and staying:
@@ -192,14 +197,14 @@ and reactions, and embed fixes (spec sections 3, 4.2 to 4.5, 5.3, 5.5 and 8) fol
   `/cia-admin set random_chance:0` this bot follows the spec exactly.
 - **Posting as itself.** Without Manage Webhooks, the bot posts the censored copy itself, naming the
   author and replying where the original replied, instead of leaving the message alone (spec 4.5).
-- **The 🇱🇮🇧 reaction** on one specific user's messages, 20% of the time.
 
 **Small differences:**
 
 | Spec | This bot |
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
-| 6: the commands in the table | Tallies are `/cia-admin tally …` and the leaderboard is `/cia leaderboard`, instead of their own `/tally` and `/leaderboard` (`CIABOT_COMMAND_NAME` still can't be `tally` or `leaderboard`). Extra commands: `/cia help`, `/cia-admin styles reset`, `/cia-admin tally cooldown`; `/cia-admin set tallies|embeds` switches and `/cia-admin channels scope` (the spec has neither); `/cia status` also shows the random chances and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
+| 6: the commands in the table | Tallies are `/cia-admin tally …` and the leaderboard is `/cia leaderboard`, instead of their own `/tally` and `/leaderboard` (`CIABOT_COMMAND_NAME` still can't be `tally` or `leaderboard`). Extra commands: `/cia help`, `/cia-admin styles reset`, `/cia-admin tally cooldown`; `/cia-admin set tallies|embeds|reactions` switches and `/cia-admin channels scope` (the spec has neither); `/cia status` also shows the random chances and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
+| 9.1: a server starts with no reaction rules | Servers this bot stored before reactions to people existed start with the 🇱🇮🇧 rule it used to have built in, so nothing changes for them |
 
 ## ɴᴜʟʟposting
 

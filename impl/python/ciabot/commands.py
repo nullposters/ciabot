@@ -27,6 +27,7 @@ from discord import app_commands
 from .config import Config
 from .embeds import Rule, parse_host, parse_site
 from .matching import Term
+from .reactions import ReactionRule
 from .redaction import DEFAULT_STYLES
 from .replay import MAX_MESSAGE_LENGTH
 from .store import (
@@ -262,7 +263,8 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · "
             f"Bypass prefix: {bypass_text(s.bypass_prefix)}",
             f"Tallies: {len(store.tallies(s.guild_id))}, {on_off(s.tallies_enabled)} · "
-            f"Embed fixes: {len(s.embed_fixes)} sites, {on_off(s.embeds_enabled)}",
+            f"Embed fixes: {len(s.embed_fixes)} sites, {on_off(s.embeds_enabled)} · "
+            f"Reactions: {len(s.reactions)}, {on_off(s.reactions_enabled)}",
             describe_scope(s),
         ]
         if not config.is_production:
@@ -317,6 +319,9 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     embeds = app_commands.Group(
         name="embeds", description="Embed fixes: replies with links that preview properly", parent=admin
     )
+    reactions_group = app_commands.Group(
+        name="reactions", description="Reactions to people: react to someone's messages now and then", parent=admin
+    )
 
     @admin.command(name="pause", description="Pauses redaction in this server (tallies keep counting)")
     @app_commands.describe(duration="Like 30m, 2h, 1d12h or 2w (units s, m, h, d, w), or forever")
@@ -346,6 +351,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         enabled="Switch redaction on or off",
         tallies="Switch tallies on or off (off: no counting or reactions; the counts are kept)",
         embeds="Switch embed fixes on or off (the sites are kept)",
+        reactions="Switch reactions to people on or off (the rules are kept)",
         bypass_prefix="Messages starting with this are never redacted; off turns it off",
         base_chance="% chance the first trigger word in a message is redacted",
         escalation="% added for each further trigger word in the same message",
@@ -358,6 +364,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         enabled: bool | None = None,
         tallies: bool | None = None,
         embeds: bool | None = None,
+        reactions: bool | None = None,
         bypass_prefix: app_commands.Range[str, 1, MAX_BYPASS_PREFIX] | None = None,
         base_chance: WholePercent | None = None,
         escalation: WholePercent | None = None,
@@ -373,6 +380,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             "enabled": enabled,
             "tallies_enabled": tallies,
             "embeds_enabled": embeds,
+            "reactions_enabled": reactions,
             "bypass_prefix": bypass_prefix,
             "base_chance": base_chance,
             "escalation": escalation,
@@ -384,7 +392,12 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         if not changes:
             raise UserError("Nothing to change: pick at least one option.")
 
-        labels = {"enabled": "Redaction", "tallies_enabled": "Tallies", "embeds_enabled": "Embed fixes"}
+        labels = {
+            "enabled": "Redaction",
+            "tallies_enabled": "Tallies",
+            "embeds_enabled": "Embed fixes",
+            "reactions_enabled": "Reactions",
+        }
 
         def show(key, value):
             if key == "bypass_prefix":
@@ -466,6 +479,56 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             return
         lines = [f"{len(rules)} embed fixes:"] + [f"- {r}" for r in rules]
         await reply(interaction, "\n".join(lines), filename="embed-fixes.txt")
+
+    def describe_rule(r: ReactionRule) -> str:
+        return f"<@{r.user_id}> gets {r.reaction} {r.chance}% of the time"
+
+    @reactions_group.command(name="add", description="Reacts to someone's messages, or changes how often")
+    @app_commands.describe(
+        user="Whose messages",
+        reaction="An emoji, a custom emoji, or a short word spelled in letters (lib)",
+        chance="% of their messages that get it (default 100)",
+    )
+    async def reactions_add(
+        interaction: discord.Interaction,
+        user: discord.User,
+        reaction: str,
+        chance: app_commands.Range[int, 1, 100] = 100,
+    ):
+        rule = ReactionRule(user.id, check_reaction(reaction), chance)
+
+        def change(s):
+            for i, old in enumerate(s.reactions):
+                if (old.user_id, old.reaction) == (rule.user_id, rule.reaction):
+                    s.reactions[i] = rule
+                    return f"<@{rule.user_id}> {rule.reaction}: {old.chance}% → {rule.chance}%"
+            s.reactions.append(rule)
+            return f"Added: {describe_rule(rule)}."
+
+        await reply(interaction, update(interaction, change))
+
+    @reactions_group.command(name="remove", description="Stops reacting to someone's messages")
+    @app_commands.describe(user="Whose messages", reaction="Leave out to remove all of their reactions")
+    async def reactions_remove(interaction: discord.Interaction, user: discord.User, reaction: str | None = None):
+        wanted = check_reaction(reaction) if reaction is not None else None
+
+        def change(s):
+            gone = [r for r in s.reactions if r.user_id == user.id and wanted in (None, r.reaction)]
+            if not gone:
+                raise UserError(f"<@{user.id}> doesn't get {wanted}." if wanted else f"<@{user.id}> gets no reactions.")
+            s.reactions = [r for r in s.reactions if r not in gone]
+            return ", ".join(r.reaction for r in gone)
+
+        await reply(interaction, f"<@{user.id}> no longer gets {update(interaction, change)}.")
+
+    @reactions_group.command(name="list", description="Lists the reactions to people")
+    async def reactions_list(interaction: discord.Interaction):
+        rules = store.guild(interaction.guild_id).reactions
+        if not rules:
+            await reply(interaction, f"No reactions to people yet: `/{admin_name} reactions add`.")
+            return
+        lines = [f"{len(rules)} reactions:"] + [f"- {describe_rule(r)}" for r in rules]
+        await reply(interaction, "\n".join(lines), filename="reactions.txt")
 
     @words.command(name="add", description="Adds a trigger word or phrase")
     @app_commands.describe(

@@ -72,6 +72,7 @@ is re-seeded, so a deleted default tally stays deleted.
 | `paused_until` | timestamp | none | Redaction paused until then. |
 | `paused_forever` | bool | `false` | Redaction paused until resumed. |
 | `embed_fixes` | list of rules | the default rules (section 8.1) | **planned (#90)**. The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
+| `reactions` | list of rules | empty | **planned (#99)**. The reaction rules of section 9.1: at most 25, no two with the same user and reaction. |
 
 A change that breaks any rule MUST be rejected as a whole; nothing is saved. Two concurrent changes
 to one server's settings MUST NOT overwrite each other (each applies to the latest saved state).
@@ -406,6 +407,7 @@ user).
 | `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled. |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
 | `/cia-admin embeds add\|remove\|list` | mods | planned (#90) | Edit the embed-fix rules (section 8). |
+| `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
 | `/tally create name: words: reaction: [match:]` | mods | built | Create a tally; `words` comma-separated; `match:substring` opt-in. |
 | `/tally words-add\|words-remove` | mods | built | Edit a tally's words. |
 | `/tally reaction` | mods | built | Change the reaction. |
@@ -451,6 +453,13 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   and the reply shows the old and new rule; otherwise it is added. **`embeds remove site:`** removes
   the site's rule (`site` read the same way); a site without one is refused. **`embeds list`** shows
   the rules in order.
+- **`reactions add user: reaction: [chance:]`** (planned, #99) reads the reaction as in section 5.5;
+  `chance` is a whole percentage from 1 to 100, default 100. If the user already has a rule with
+  that reaction, its chance is replaced and the reply shows the old and new chance; otherwise the
+  rule is added at the end. **`reactions remove user: [reaction:]`** removes the user's rule with
+  that reaction, or all of the user's rules when no reaction is given; a user without such a rule
+  is refused. **`reactions list`** shows the rules in order. Users are shown as mentions, never
+  pinged.
 - Lists too long for one message (2000 characters) are sent as an attached text file.
 
 ### 6.2 Tally commands
@@ -588,7 +597,44 @@ more labels joined by `.`, each 1 to 63 of `a-z`, `0-9`, `-`, not starting or en
 characters at most in all. A `host` MUST NOT be the rule's `site` or a subdomain of it. Anything
 else is refused.
 
-## 9. Changing the spec
+## 9. Reactions to people
+
+**planned (#99)**
+
+Mods can have the bot react to one person's messages with a reaction, some of the time: a
+running joke on a member, like the `js` tally (section 5.2) is a running joke on a word. Rules are
+listed in the server's `reactions` (section 2.2). Shared cases:
+[`cases/reactions.json`](cases/reactions.json).
+
+### 9.1 Rules
+
+| Field | Rules |
+|---|---|
+| user | A user ID, not zero. |
+| reaction | As in section 5.5. |
+| chance | Whole percent, 1 to 100: how often the user's messages get the reaction. |
+
+A new server starts with no rules. Two rules with the same user and the same reaction (compared as
+stored) are not allowed; one user can have several rules with different reactions.
+
+### 9.2 Reacting
+
+Messages the pipeline doesn't look at (section 4.1, items 1, 2 and 8) are left alone. Otherwise,
+like tallies, reactions are independent of redaction: the bypass prefix, pause, `enabled`, the
+channel lists and attachments don't affect them. For each rule whose user is the message's author,
+in rule order:
+
+1. draw `roll = IntN(100)`;
+2. when `roll < chance`, react with the rule's reaction.
+
+No other draws happen, and these are separate from the redaction draws of section 4.3 (an
+implementation may use one random source for both, as long as each part's draws are in the order
+given). A chance of 100 still draws. Reactions are added after the message's tally reactions, and
+follow the same rules as section 5.3, step 4: on the replay if the cover-up replaced the message,
+letters of a spelled word in order, the rest of a word skipped if one letter fails. A failure is
+logged and never shown in the channel.
+
+## 10. Changing the spec
 
 A PR that changes behavior updates this file and adds or adjusts cases in `spec/cases/` in the same
 PR. A PR that builds a **planned** section removes its marker and adds cases for it. When an

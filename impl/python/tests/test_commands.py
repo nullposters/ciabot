@@ -313,3 +313,51 @@ def test_embed_fix_changes_name_the_query_only_when_it_changes(tree):
     )
     unchanged = call(tree, "cia-admin embeds add", "x.com", "vxtwitter.com", keep_query=True)
     assert unchanged == "Embed fix for x.com: no change"
+
+
+def person(user_id):
+    return SimpleNamespace(id=user_id)
+
+
+def test_reactions(tree, store):
+    assert call(tree, "cia-admin reactions list") == "No reactions to people yet: `/cia-admin reactions add`."
+    assert call(tree, "cia-admin reactions add", person(7), "lib", 20) == "Added: <@7> gets 🇱🇮🇧 20% of the time."
+    call(tree, "cia-admin reactions add", person(7), "👀")
+    call(tree, "cia-admin reactions add", person(8), "<:dotnet:123456789012345678>", 5)
+    # The same user and reaction again changes the chance, in place.
+    assert call(tree, "cia-admin reactions add", person(7), "🇱🇮🇧", 50) == "<@7> 🇱🇮🇧: 20% → 50%"
+    assert [(r.user_id, r.reaction, r.chance) for r in store.guild(GUILD_ID).reactions] == [
+        (7, "🇱🇮🇧", 50),
+        (7, "👀", 100),
+        (8, "<:dotnet:123456789012345678>", 5),
+    ]
+    text, kwargs = call_full(tree, "cia-admin reactions list")
+    assert text.splitlines() == [
+        "3 reactions:",
+        "- <@7> gets 🇱🇮🇧 50% of the time",
+        "- <@7> gets 👀 100% of the time",
+        "- <@8> gets <:dotnet:123456789012345678> 5% of the time",
+    ]
+    assert kwargs["allowed_mentions"].users is False
+    assert call(tree, "cia-admin reactions add", person(7), "not an emoji").startswith("ERROR")
+    assert call(tree, "cia-admin reactions remove", person(7), "🐍") == "ERROR: <@7> doesn't get 🐍."
+    assert call(tree, "cia-admin reactions remove", person(9)) == "ERROR: <@9> gets no reactions."
+    assert call(tree, "cia-admin reactions remove", person(7), "lib") == "<@7> no longer gets 🇱🇮🇧."
+    call(tree, "cia-admin reactions add", person(7), "🐍")
+    assert call(tree, "cia-admin reactions remove", person(7)) == "<@7> no longer gets 👀, 🐍."
+    assert [r.user_id for r in store.guild(GUILD_ID).reactions] == [8]
+
+
+def test_too_many_reactions_are_refused(tree, store):
+    letters = [chr(0x1F1E6 + i) for i in range(26)]
+    for letter in letters[:25]:
+        call(tree, "cia-admin reactions add", person(7), letter)
+    assert call(tree, "cia-admin reactions add", person(7), letters[25]).startswith(
+        "ERROR: Not saved: there can be at most 25"
+    )
+
+
+def test_reactions_switch_and_status(tree, store):
+    assert call(tree, "cia-admin set", reactions=False) == "Reactions: on → off"
+    assert not store.guild(GUILD_ID).reactions_enabled
+    assert "Reactions: 0, off" in call(tree, "cia status")
