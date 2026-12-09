@@ -59,7 +59,10 @@ def test_matches_any_and_links():
 
 
 def test_parse_normalizes():
-    assert Term.parse("  Dirty   `Bomb` ") == Term("dirty bomb")
+    # Trimmed and whitespace collapsed; case and backticks are kept (spec 2.2), and duplicates are
+    # found through the key.
+    assert Term.parse("  Dirty \t  `Bomb` ") == Term("Dirty `Bomb`")
+    assert Term.parse("  Dirty   Bomb ").key == "dirty bomb"
     assert Term.parse("   ") is None
     with pytest.raises(ValueError):
         Term.parse("x", "regex")

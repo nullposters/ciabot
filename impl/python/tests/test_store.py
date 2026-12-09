@@ -47,7 +47,7 @@ def test_settings_round_trip(tmp_path):
 def test_invalid_update_changes_nothing(store):
     def change(s):
         s.base_chance = 0.95  # above the 90% max
-        s.bypass_prefix = ""
+        s.bypass_prefix = " x"
 
     with pytest.raises(ValidationError) as e:
         store.update_guild(1, change)

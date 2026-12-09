@@ -23,7 +23,6 @@ def run(coro):
 def make_config(tmp_path: Path, **overrides) -> Config:
     values = dict(
         token="token",
-        admin_id=1,
         guild_id=None,
         is_production=True,
         debug_channel_id=None,

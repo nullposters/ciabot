@@ -186,7 +186,7 @@ class CiaBot(discord.Client):
         if skip_reason(message):
             return None
         content = message.content
-        if not content or content.startswith(settings.bypass_prefix):
+        if not content or (settings.bypass_prefix and content.startswith(settings.bypass_prefix)):
             return None
 
         redacted = redact(content, settings.triggers, settings.chances, settings.styles, self.rng)

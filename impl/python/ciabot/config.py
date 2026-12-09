@@ -32,7 +32,6 @@ def _bool(name: str, default: bool) -> bool:
 class Config:
     # Kept out of repr() so the token never ends up in logs.
     token: str = field(repr=False)
-    admin_id: int | None
     guild_id: int | None
     is_production: bool
     debug_channel_id: int | None
@@ -57,7 +56,6 @@ class Config:
 
         return cls(
             token=token.strip(),
-            admin_id=_optional_int("CIABOT_ADMIN_ID"),
             guild_id=_optional_int("CIABOT_GUILD_ID") or _optional_int("CIABOT_DEV_GUILD_ID"),
             is_production=is_production,
             debug_channel_id=debug_channel_id,

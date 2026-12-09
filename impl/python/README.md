@@ -18,7 +18,7 @@ One running bot serves any number of servers, each with its own settings.
 
 ### The cover-up
 
-- **Trigger words.** Moderators choose them per server (`/cia words add`). The bot rolls for each trigger word in a message, in order, and each later one is more likely to be redacted: 20% for the first, +15 points for each next one, up to 90%. With three trigger words, that's 20%, 35% and 50%. Not redacting anything is a normal outcome.
+- **Trigger words.** Moderators choose them per server (`/cia-admin words add`). The bot rolls for each trigger word in a message, in order, and each later one is more likely to be redacted: 20% for the first, +15 points for each next one, up to 90%. With three trigger words, that's 20%, 35% and 50%. Not redacting anything is a normal outcome.
 - **Random messages.** A message with no trigger words is picked 0.5% of the time. In a picked message, each word is redacted with 8%, and at least one always is. Set the chance to 0 to turn this off.
 - **The replacement.** Each redacted word becomes a randomly picked style, like `` `[REDACTED BY CIA]` `` or `` `[MESSAGE SCRUBBED BY THE CCP]` ``; moderators can edit the list. The bot posts the censored copy through a channel webhook, under the author's server nickname and avatar. A reply starts with a quote line linking the message it replied to. The censored copy never pings anyone.
 - **Nothing gets lost.** The bot posts the copy first and deletes the original only once that worked; if the delete fails, it takes the copy down again. A copy that would go over Discord's 2000-character limit means the message is left alone. Without the Manage Webhooks permission, the copy is posted by the bot itself, naming the author. Without Manage Messages, the bot leaves messages alone and says so in its logs.
@@ -34,24 +34,24 @@ Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad
 
 ## Commands
 
-Everyone can use `/cia status`, `/cia help`, `/cia styles list`, `/tally list` and `/leaderboard`. Everything else needs the **Manage Messages** permission, or being the bot's owner (`CIABOT_ADMIN_ID`).
+`/cia` and `/leaderboard` are for everyone. `/cia-admin` and `/tally` are for mods: members with the **Manage Messages** permission. Server admins can hand them to other roles or people in **Server Settings → Integrations**. Replies only you can see, except the leaderboard, and they never ping anyone.
 
 | Command | What it does |
 | --- | --- |
-| `/cia status` | Whether the bot is on, its chances, and how many words, styles and tallies there are |
-| `/cia pause duration:2h` | Pauses redaction in this server: `30m`, `2h`, `1d 12h` or `forever`. Tallies keep counting |
-| `/cia resume` | Ends a pause |
-| `/cia set` | Any of: `enabled`, `bypass_prefix`, `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %) |
-| `/cia words add\|remove\|list` | Trigger words, separated by commas; `match:substring` to match inside words |
-| `/cia styles add\|remove\|list\|reset` | What redacted words are replaced with |
-| `/cia channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`). There's one list, so to switch between allow and deny, clear it first. `clear` takes channels off, and an empty list means everywhere. Threads follow their channel. Tallies count everywhere |
-| `/tally create name words reaction` | Optional: `match:substring`, `header` |
-| `/tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown, each person counts at most once per that many seconds. |
+| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words, styles and tallies there are, the bypass prefix, and where it redacts |
+| `/cia help` | How to use the bot, and every command |
+| `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
+| `/cia-admin resume` | Ends a pause |
+| `/cia-admin set` | Any of: `enabled`, `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %). The reply shows each old and new value |
+| `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case |
+| `/cia-admin styles add\|remove\|list\|reset` | What redacted words are replaced with. The last style can't be removed |
+| `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel. Tallies count everywhere |
+| `/tally create name words reaction` | Words separated by commas. Optional: `match:substring`, `header` |
+| `/tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown, each person counts at most once per that many seconds |
 | `/tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
-| `/leaderboard tally` | The top 10, under the tally's header |
-| `/cia help` | All of the above |
+| `/leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 
-Pausing or turning the bot off (`/cia set enabled:False`) stops both redaction and tallies in that server.
+Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies.
 
 ## Setting up the Discord bot account
 
@@ -142,7 +142,6 @@ You can also run `docker compose up --build`, which builds the image from your c
 | Variable | Required | Meaning |
 | --- | --- | --- |
 | `CIABOT_TOKEN` | yes | The bot account's token (`DISCORD_TOKEN` also works) |
-| `CIABOT_ADMIN_ID` | no | Your Discord user ID; you can use every command in every server |
 | `CIABOT_GUILD_ID` | no | One server's ID, so slash commands appear there at once instead of within an hour (`CIABOT_DEV_GUILD_ID` also works) |
 | `IS_PRODUCTION` | no | `true` (default) or `false` |
 | `DEBUG_CHANNEL_ID` | when `IS_PRODUCTION=false` | The only channel a test bot acts in |
@@ -163,20 +162,17 @@ and 4.2 to 4.5) follow the spec exactly and pass every shared case. Where this b
 
 - **Random redaction.** 0.5% of messages without trigger words get words redacted anyway. With it
   on, a message without trigger words can take draws, which spec section 4.3 doesn't allow; with
-  `/cia set random_chance:0` this bot follows the spec exactly.
+  `/cia-admin set random_chance:0` this bot follows the spec exactly.
 - **Posting as itself.** Without Manage Webhooks, the bot posts the censored copy itself, naming the
   author and replying where the original replied, instead of leaving the message alone (spec 4.5).
 - **The 🇱🇮🇧 reaction** on one specific user's messages, 20% of the time.
 
-**Not done yet:**
+**Small differences:**
 
 | Spec | This bot |
 | --- | --- |
-| 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `CIABOT_ADMIN_ID`, `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
-| 2.2: an empty bypass prefix turns it off; at most 200 trigger words; 1 to 50 styles, no backticks, no duplicates | Prefix must be 1 to 10 characters; up to 500 trigger words; up to 100 styles |
-| 5.1: 1 to 50 words per tally | The 50-word cap isn't enforced |
-| 6: anyone's commands under `/cia`, mod commands under `/cia-admin` with `default_member_permissions` set to Manage Messages | Everything is under `/cia`, and mod commands check Manage Messages in code. The owner (`CIABOT_ADMIN_ID`) can use every command. Extra commands: `/cia help`, `/cia styles reset`, `/tally cooldown` |
-| 6.1: pause takes `s` to `w` units, up to 100 years; `bypass_prefix:off`; `channels` take one `channel:` option; long lists are sent as a text file | Pause takes `m` to `w`, up to 10 years; the prefix can't be turned off; `channels` take any number of IDs or mentions; long lists are cut off |
+| 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
+| 6: the commands in the table | Extra commands: `/cia help`, `/cia-admin styles reset`, `/tally cooldown`; `/cia status` also shows the random chances and the channel list |
 
 ## ɴᴜʟʟposting
 

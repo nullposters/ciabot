@@ -70,11 +70,18 @@ class Term:
 
     @classmethod
     def parse(cls, text: str, mode: str = "word") -> Term | None:
-        """Normalizes user input: lowercase, single spaces, no backticks. None when nothing is left."""
+        """Trims user input and collapses its whitespace, keeping its case. None when nothing is left.
+        The mode is read case-insensitively."""
+        mode = mode.strip().lower() or "word"
         if mode not in MODES:
             raise ValueError(f"match mode must be one of {', '.join(MODES)}")
-        cleaned = normalize(text.replace("`", ""))
+        cleaned = _SPACE_RUN.sub(" ", text).strip(" ")
         return cls(cleaned, mode) if cleaned else None  # type: ignore[arg-type]
+
+    @property
+    def key(self) -> str:
+        """What duplicates are compared by: the text, case-insensitively."""
+        return normalize(self.text)
 
     def to_json(self) -> dict[str, str]:
         return {"text": self.text, "mode": self.mode}

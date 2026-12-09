@@ -103,6 +103,22 @@ def test_messages_never_redacted(bot, store, extra):
     assert msg.channel.webhook.sent == []
 
 
+def test_bypass_prefix(bot, store):
+    always_redact(store, "secret")
+    msg = make_message(">>secret")
+    run(bot.on_message(msg))
+    msg.delete.assert_not_awaited()
+
+    # An empty prefix turns the bypass off (spec 2.2), rather than matching every message.
+    def change(s):
+        s.bypass_prefix = ""
+
+    store.update_guild(GUILD_ID, change)
+    msg = make_message(">>secret")
+    run(bot.on_message(msg))
+    msg.delete.assert_awaited_once()
+
+
 def test_forum_post_opener_is_left_alone(bot, store):
     always_redact(store, "secret")
     parent = make_channel(700)

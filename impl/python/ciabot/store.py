@@ -23,11 +23,16 @@ MAX_TALLIES = 25
 MAX_CHANNELS = 500
 ChannelMode = Literal["all", "allow", "deny"]
 CHANNEL_MODES: tuple[ChannelMode, ...] = ("all", "allow", "deny")
-MAX_TERMS = 500
-MAX_STYLES = 100
+MAX_TERMS = 200
+MAX_STYLES = 50
 MAX_TERM_LENGTH = 100
 MAX_STYLE_LENGTH = 100
+MAX_BYPASS_PREFIX = 10
 TALLY_NAME_LENGTH = 32
+MAX_TALLY_WORDS = 50
+MAX_HEADER_LENGTH = 200
+MAX_REACTION_LENGTH = 100
+MAX_COOLDOWN = 7 * 86400
 
 MIGRATIONS = [
     """
@@ -116,18 +121,25 @@ class GuildSettings:
                 problems.append(f"{name.replace('_', ' ')} must be between 0% and 100%")
         if self.max_chance < self.base_chance:
             problems.append("the max chance can't be lower than the base chance")
-        if not 1 <= len(self.bypass_prefix) <= 10:
-            problems.append("the bypass prefix must be 1 to 10 characters")
+        if len(self.bypass_prefix) > MAX_BYPASS_PREFIX:
+            problems.append(f"the bypass prefix can be at most {MAX_BYPASS_PREFIX} characters")
+        if self.bypass_prefix != self.bypass_prefix.strip():
+            problems.append("the bypass prefix can't start or end with a space")
         if not self.styles:
             problems.append("there must be at least one style")
         if len(self.styles) > MAX_STYLES:
             problems.append(f"there can be at most {MAX_STYLES} styles")
         if any(len(s) > MAX_STYLE_LENGTH for s in self.styles):
             problems.append(f"styles can be at most {MAX_STYLE_LENGTH} characters")
+        if any(not s.strip() for s in self.styles):
+            problems.append("a style can't be blank")
+        if any("`" in s for s in self.styles):
+            problems.append("styles can't contain backticks")
+        if len(set(self.styles)) != len(self.styles):
+            problems.append("a style is listed twice")
         if len(self.triggers) > MAX_TERMS:
             problems.append(f"there can be at most {MAX_TERMS} trigger words")
-        if any(len(t.text) > MAX_TERM_LENGTH for t in self.triggers):
-            problems.append(f"trigger words can be at most {MAX_TERM_LENGTH} characters")
+        problems += term_problems(self.triggers, "trigger words")
         if self.channel_mode not in CHANNEL_MODES:
             problems.append(f"the channel mode must be one of {', '.join(CHANNEL_MODES)}")
         if len(self.channels) > MAX_CHANNELS:
@@ -205,6 +217,32 @@ class Tally:
     # Ignore messages that contain a link (so links to .js files don't count as "js").
     skip_links: bool = False
 
+    def validate(self) -> None:
+        problems = []
+        if not 1 <= len(self.terms) <= MAX_TALLY_WORDS:
+            problems.append(f"a tally needs 1 to {MAX_TALLY_WORDS} words")
+        problems += term_problems(self.terms, "tally words")
+        if not self.reaction.strip() or len(self.reaction) > MAX_REACTION_LENGTH:
+            problems.append(f"the reaction must be 1 to {MAX_REACTION_LENGTH} characters")
+        if len(self.header) > MAX_HEADER_LENGTH:
+            problems.append(f"the header can be at most {MAX_HEADER_LENGTH} characters")
+        if not 0 <= self.cooldown_s <= MAX_COOLDOWN:
+            problems.append("the cooldown must be between 0 seconds and 7 days")
+        if problems:
+            raise ValidationError("; ".join(problems))
+
+
+def term_problems(terms: list[Term], what: str) -> list[str]:
+    """The word rules shared by trigger words and tally words (spec 2.2 and 5.1)."""
+    problems = []
+    if any(len(t.text) > MAX_TERM_LENGTH for t in terms):
+        problems.append(f"{what} can be at most {MAX_TERM_LENGTH} characters")
+    if any(not t.text.strip() or t.text != t.text.strip() for t in terms):
+        problems.append(f"{what} can't be blank or start or end with a space")
+    if len({t.key for t in terms}) != len(terms):
+        problems.append(f"{what} can't be listed twice (ignoring case)")
+    return problems
+
 
 @dataclass(frozen=True)
 class CachedWebhook:
@@ -214,7 +252,7 @@ class CachedWebhook:
 
 def default_tallies(guild_id: int) -> list[Tally]:
     """The Programmer ɴᴜʟʟposting "js bad" running joke: any mention of JS gets 🇧🇦🇩."""
-    return [Tally(guild_id, "js", [Term("js", "substring")], "bad", skip_links=True)]
+    return [Tally(guild_id, "js", [Term("js", "substring")], "bad", header="Biggest JS enjoyers", skip_links=True)]
 
 
 class Store:
@@ -298,6 +336,7 @@ class Store:
         return next((t for t in self.tallies(guild_id) if t.name == name), None)
 
     def save_tally(self, tally: Tally, *, new: bool = False) -> None:
+        tally.validate()
         if new and self.tally(tally.guild_id, tally.name):
             raise ValidationError(f"there is already a tally called {tally.name}")
         if new and len(self.tallies(tally.guild_id)) >= MAX_TALLIES:

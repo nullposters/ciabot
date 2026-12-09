@@ -1,15 +1,23 @@
-"""Slash commands: /cia (settings), /tally (reaction counters) and /leaderboard.
+"""Slash commands (spec/SPEC.md section 6).
 
-Changing anything needs the Manage Messages permission (or being CIABOT_ADMIN_ID).
-Errors meant for the user are raised as UserError; anything else is logged, and the user
-gets a short apology.
+- /cia: for anyone (status, help).
+- /cia-admin: settings, for mods (spec 6.1).
+- /tally: reaction counters, for mods.
+- /leaderboard: for anyone.
+
+Who counts as a mod is Discord's call: /cia-admin and /tally set default_member_permissions to
+Manage Messages, so server admins can hand them to other roles or people in Server Settings →
+Integrations. Errors meant for the user are raised as UserError; anything else is logged, and the
+user gets a short apology. No reply ever pings anyone.
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import re
 import time
+from collections.abc import Callable
 from typing import Literal
 
 import discord
@@ -21,6 +29,9 @@ from .redaction import DEFAULT_STYLES
 from .replay import MAX_MESSAGE_LENGTH
 from .store import (
     FOREVER,
+    MAX_BYPASS_PREFIX,
+    MAX_COOLDOWN,
+    MAX_HEADER_LENGTH,
     MAX_STYLE_LENGTH,
     MAX_TERM_LENGTH,
     TALLY_NAME_LENGTH,
@@ -32,16 +43,18 @@ from .store import (
 
 logger = logging.getLogger(__name__)
 
-CHANNEL_ID = re.compile(r"\d{15,21}")
 CUSTOM_EMOJI = re.compile(r"<a?:\w+:\d+>")
 TALLY_NAME = re.compile(rf"[a-z0-9_-]{{1,{TALLY_NAME_LENGTH}}}")
-DURATION_PART = re.compile(r"(\d+)\s*(w|weeks?|d|days?|h|hrs?|hours?|m|mins?|minutes?)?", re.IGNORECASE)
-UNIT_SECONDS = {"w": 604800, "d": 86400, "h": 3600, "m": 60}
-MAX_PAUSE = 10 * 365 * 86400
+PAUSE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
+MAX_PAUSE = 100 * 365 * 86400
 
 Percent = app_commands.Range[float, 0.0, 100.0]
 WholePercent = app_commands.Range[int, 0, 100]
 MatchMode = Literal["word", "substring"]
+# The channels the allow and deny lists take: anything people post in, except threads.
+ListChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.ForumChannel
+
+MODS = discord.Permissions(manage_messages=True)
 
 
 class UserError(Exception):
@@ -51,32 +64,37 @@ class UserError(Exception):
 # Parsing helpers
 
 
-def parse_channel_ids(text: str) -> set[int]:
-    """Reads channel IDs or #channel mentions, separated by anything."""
-    return {int(m) for m in CHANNEL_ID.findall(text)}
-
-
 def parse_terms(text: str, mode: str = "word") -> list[Term]:
-    """Comma-separated words or phrases: "glow, dirty bomb"."""
+    """Comma-separated words or phrases, for tallies: "glow, dirty bomb"."""
     terms = [t for t in (Term.parse(part, mode) for part in re.split(r"[,\n]", text)) if t]
     if not terms:
         raise UserError("I couldn't find any words in that. Separate words or phrases with commas.")
     if any(len(t.text) > MAX_TERM_LENGTH for t in terms):
         raise UserError(f"Words can be at most {MAX_TERM_LENGTH} characters.")
-    return list(dict.fromkeys(terms))
+    unique: dict[str, Term] = {}
+    for t in terms:
+        unique.setdefault(t.key, t)
+    return list(unique.values())
 
 
-def parse_duration(text: str) -> float | None:
-    """Seconds from text like "2h", "90m", "1d 12h" or "30" (minutes). None means forever."""
+def parse_pause(text: str) -> float | None:
+    """Seconds from "30m", "1h30m", "2d 12h" and the like (units s, m, h, d, w), or None for
+    "forever". Case and spaces are ignored. Spec 6.1."""
     text = text.strip().lower()
-    if text in {"forever", "indefinitely", "until resumed", "∞"}:
+    if text == "forever":
         return None
-    if not text or not re.fullmatch(rf"(?:\s*{DURATION_PART.pattern}\s*,?)+", text, re.IGNORECASE):
-        raise UserError('I didn\'t understand that duration. Try "30m", "2h", "1d 12h" or "forever".')
-    seconds = sum(int(n) * UNIT_SECONDS[(unit or "m")[0]] for n, unit in DURATION_PART.findall(text))
+    parts = re.findall(r"(\d+)([smhdw])", text)
+    if not parts or re.sub(r"\d+[smhdw]| ", "", text):
+        raise UserError(
+            f"I couldn't read “{discord.utils.escape_markdown(text)}” as a duration. "
+            "Use something like `30m`, `2h`, `1d12h`, `2w`, or `forever`."
+        )
+    seconds = sum(int(n) * PAUSE_UNITS[unit] for n, unit in parts)
+    if seconds > MAX_PAUSE:
+        raise UserError("That's longer than 100 years. Use `forever` instead.")
     if seconds <= 0:
-        raise UserError("The duration must be longer than zero.")
-    return float(min(seconds, MAX_PAUSE))
+        raise UserError("A pause has to be longer than zero. To end a pause, use `/cia-admin resume`.")
+    return float(seconds)
 
 
 def check_reaction(reaction: str) -> str:
@@ -100,8 +118,26 @@ def tally_name(name: str) -> str:
     return name
 
 
+# Display helpers
+
+
 def pct(fraction: float) -> str:
     return f"{fraction * 100:g}%"
+
+
+def bypass_text(prefix: str) -> str:
+    return f"`{prefix}`" if prefix else "off"
+
+
+def describe_state(s: GuildSettings) -> str:
+    """off, paused until resumed, paused until <time>, or watching. Off wins over paused."""
+    if not s.enabled:
+        return "off"
+    if s.paused_until >= FOREVER:
+        return "paused until resumed"
+    if s.is_paused():
+        return f"paused until <t:{int(s.paused_until)}:f>"
+    return "watching"
 
 
 def describe_channels(s: GuildSettings) -> str:
@@ -113,36 +149,35 @@ def describe_channels(s: GuildSettings) -> str:
     return "everywhere"
 
 
-def clip(text: str) -> str:
-    return text if len(text) <= MAX_MESSAGE_LENGTH else text[: MAX_MESSAGE_LENGTH - 1] + "…"
-
-
-def is_mod(interaction: discord.Interaction, config: Config) -> bool:
-    if config.admin_id is not None and interaction.user.id == config.admin_id:
-        return True
-    return interaction.permissions.manage_messages
-
-
-async def reply(interaction: discord.Interaction, text: str, *, public: bool = False) -> None:
-    await interaction.response.send_message(
-        clip(text), ephemeral=not public, allowed_mentions=discord.AllowedMentions.none()
-    )
+async def reply(interaction: discord.Interaction, text: str, *, public: bool = False, filename: str = "") -> None:
+    """Sends text, or, when it doesn't fit in one message, its first line with the rest attached
+    as a text file (spec 6.1)."""
+    kwargs = dict(ephemeral=not public, allowed_mentions=discord.AllowedMentions.none())
+    if len(text) > MAX_MESSAGE_LENGTH:
+        first = text.split("\n", 1)[0][: MAX_MESSAGE_LENGTH - 40]
+        file = discord.File(io.BytesIO(text.encode()), filename=filename or "list.txt")
+        await interaction.response.send_message(f"{first}\n(The full list is attached.)", file=file, **kwargs)
+    else:
+        await interaction.response.send_message(text, **kwargs)
 
 
 def register_commands(tree: app_commands.CommandTree, store: Store, config: Config) -> None:
-    def require_mod(interaction: discord.Interaction) -> None:
-        if not is_mod(interaction, config):
-            raise UserError("You need the Manage Messages permission to do that.")
+    def update(interaction: discord.Interaction, change: Callable[[GuildSettings], str | None]) -> str | None:
+        """Applies change to the latest saved settings. Nothing is saved if it raises or if the
+        result breaks a rule. Returns what change returned."""
+        result = []
 
-    def update(interaction: discord.Interaction, change) -> None:
-        require_mod(interaction)
+        def apply(s: GuildSettings) -> None:
+            result.append(change(s))
+
         try:
-            store.update_guild(interaction.guild_id, change)
+            store.update_guild(interaction.guild_id, apply)
         except ValidationError as e:
-            raise UserError(f"Nothing was changed: {e}.") from e
+            raise UserError(f"Not saved: {e}.") from e
         logger.info(
             "%s (%s) changed the settings of server %s", interaction.user, interaction.user.id, interaction.guild_id
         )
+        return result[0]
 
     def get_tally(interaction: discord.Interaction, name: str) -> Tally:
         tally = store.tally(interaction.guild_id, tally_name(name))
@@ -150,11 +185,11 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             raise UserError(f"There's no tally called `{name}`. `/tally list` shows them all.")
         return tally
 
-    def save_tally(interaction: discord.Interaction, tally: Tally, *, new: bool = False) -> None:
+    def save_tally(tally: Tally, *, new: bool = False) -> None:
         try:
             store.save_tally(tally, new=new)
         except ValidationError as e:
-            raise UserError(f"Nothing was changed: {e}.") from e
+            raise UserError(f"Not saved: {e}.") from e
 
     async def tally_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
         names = [t.name for t in store.tallies(interaction.guild_id) if current.lower() in t.name]
@@ -163,6 +198,10 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     async def style_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
         styles = [s for s in store.guild(interaction.guild_id).styles if current.lower() in s.lower()]
         return [app_commands.Choice(name=s[:100], value=s[:100]) for s in styles[:25]]
+
+    async def word_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        words = [t.text for t in store.guild(interaction.guild_id).triggers if current.lower() in t.text.lower()]
+        return [app_commands.Choice(name=w[:100], value=w[:100]) for w in words[:25]]
 
     @tree.error
     async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
@@ -174,38 +213,27 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 "Command %s failed", interaction.command and interaction.command.qualified_name, exc_info=original
             )
             text = "Something went wrong; nothing was changed. The details are in the bot's logs."
+        kwargs = dict(ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
         if interaction.response.is_done():
-            await interaction.followup.send(text, ephemeral=True)
+            await interaction.followup.send(text, **kwargs)
         else:
-            await interaction.response.send_message(text, ephemeral=True)
+            await interaction.response.send_message(text, **kwargs)
 
-    # /cia
+    # /cia: for anyone
 
     cia = app_commands.Group(name="cia", description="Agency business", guild_only=True)
-    words = app_commands.Group(name="words", description="Trigger words: the bot redacts these", parent=cia)
-    styles = app_commands.Group(name="styles", description="What redacted words are replaced with", parent=cia)
-    channels = app_commands.Group(name="channels", description="Where the bot acts", parent=cia)
 
     @cia.command(name="status", description="Shows what the agency is up to in this server")
     async def status(interaction: discord.Interaction):
         s = store.guild(interaction.guild_id)
-        if not s.enabled:
-            state = "**off** (`/cia set enabled:True` turns it back on)"
-        elif s.paused_until >= FOREVER:
-            state = "**paused** until `/cia resume`"
-        elif s.is_paused():
-            state = f"**paused** until <t:{int(s.paused_until)}:f>"
-        else:
-            state = "**on**"
-        where = describe_channels(s)
         lines = [
-            f"The agency is {state}.",
-            f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · Tallies: {len(store.tallies(s.guild_id))}",
+            f"The agency is **{describe_state(s)}**.",
             f"Trigger words are redacted with {pct(s.base_chance)} for the first, "
             f"+{pct(s.escalation)} for each next one, up to {pct(s.max_chance)}.",
             f"Other messages are picked {pct(s.random_chance)} of the time; "
             f"then each word with {pct(s.random_word_chance)}.",
-            f"Bypass prefix: `{s.bypass_prefix}` · Redacting {where}",
+            f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · Tallies: {len(store.tallies(s.guild_id))}",
+            f"Bypass prefix: {bypass_text(s.bypass_prefix)} · Redacting {describe_channels(s)}",
         ]
         if not config.is_production:
             lines.append(f"Test instance: only acting in <#{config.debug_channel_id}>.")
@@ -214,43 +242,63 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     @cia.command(name="help", description="Shows how to use the bot")
     async def help_command(interaction: discord.Interaction):
         prefix = store.guild(interaction.guild_id).bypass_prefix
-        lines = [
-            f"Start a message with `{prefix}` and the bot won't redact it.",
-            f"Example: `{prefix}help I'm being chased by a paramilitary group`",
-            "",
-            "Everyone can use `/cia status`, `/cia help` and `/leaderboard`. "
-            "Everything else needs the Manage Messages permission.",
-        ]
+        lines = []
+        if prefix:
+            lines += [
+                f"Start a message with `{prefix}` and the bot won't redact it.",
+                f"Example: `{prefix}help I'm being chased by a paramilitary group`",
+                "",
+            ]
+        lines.append(
+            "Everyone can use `/cia` and `/leaderboard`. `/cia-admin` and `/tally` need the Manage Messages "
+            "permission; server admins can change who gets them in Server Settings → Integrations."
+        )
         for command in sorted(tree.walk_commands(), key=lambda c: c.qualified_name):
             if isinstance(command, app_commands.Command):
                 lines.append(f"`/{command.qualified_name}`: {command.description}")
-        await reply(interaction, "\n".join(lines))
+        await reply(interaction, "\n".join(lines), filename="help.txt")
 
-    @cia.command(name="pause", description="Pauses redaction in this server (tallies keep counting)")
-    @app_commands.describe(duration='For example "30m", "2h", "1d" or "forever"')
+    tree.add_command(cia)
+
+    # /cia-admin: settings, for mods (spec 6.1)
+
+    admin = app_commands.Group(
+        name="cia-admin",
+        description="Agency settings for this server (mods)",
+        guild_only=True,
+        default_permissions=MODS,
+    )
+    words = app_commands.Group(name="words", description="Trigger words: the bot redacts these", parent=admin)
+    styles = app_commands.Group(name="styles", description="What redacted words are replaced with", parent=admin)
+    channels = app_commands.Group(name="channels", description="Where the agency works", parent=admin)
+
+    @admin.command(name="pause", description="Pauses redaction in this server (tallies keep counting)")
+    @app_commands.describe(duration="Like 30m, 2h, 1d12h or 2w (units s, m, h, d, w), or forever")
     async def pause(interaction: discord.Interaction, duration: str):
-        seconds = parse_duration(duration)
+        seconds = parse_pause(duration)
         until = FOREVER if seconds is None else time.time() + seconds
 
         def change(s):
             s.paused_until = until
 
         update(interaction, change)
-        when = "until `/cia resume`" if seconds is None else f"until <t:{int(until)}:f>"
-        await reply(interaction, f"The agency is paused {when}.")
+        when = "until `/cia-admin resume`" if seconds is None else f"until <t:{int(until)}:f> (<t:{int(until)}:R>)"
+        await reply(interaction, f"Redaction is paused {when}. Tallies keep counting.")
 
-    @cia.command(name="resume", description="Ends a pause")
+    @admin.command(name="resume", description="Ends a pause")
     async def resume(interaction: discord.Interaction):
         def change(s):
+            was = s.is_paused()
             s.paused_until = 0
+            return was
 
-        update(interaction, change)
-        await reply(interaction, "The agency is back at work.")
+        was_paused = update(interaction, change)
+        await reply(interaction, "The agency is back at work." if was_paused else "Redaction wasn't paused.")
 
-    @cia.command(name="set", description="Changes the bot's settings in this server")
+    @admin.command(name="set", description="Changes chances, the bypass prefix, or switches redaction on or off")
     @app_commands.describe(
-        enabled="Turn the bot on or off in this server",
-        bypass_prefix="Messages starting with this aren't redacted",
+        enabled="Switch redaction on or off",
+        bypass_prefix="Messages starting with this are never redacted; off turns it off",
         base_chance="% chance the first trigger word in a message is redacted",
         escalation="% added for each further trigger word in the same message",
         max_chance="The most any trigger word's chance can reach, in %",
@@ -260,13 +308,17 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     async def set_command(
         interaction: discord.Interaction,
         enabled: bool | None = None,
-        bypass_prefix: app_commands.Range[str, 1, 10] | None = None,
+        bypass_prefix: app_commands.Range[str, 1, MAX_BYPASS_PREFIX] | None = None,
         base_chance: WholePercent | None = None,
         escalation: WholePercent | None = None,
         max_chance: WholePercent | None = None,
         random_chance: Percent | None = None,
         random_word_chance: Percent | None = None,
     ):
+        if bypass_prefix is not None:
+            bypass_prefix = bypass_prefix.strip()
+            if bypass_prefix.lower() == "off":
+                bypass_prefix = ""
         changes = {
             "enabled": enabled,
             "bypass_prefix": bypass_prefix,
@@ -278,70 +330,111 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         }
         changes = {k: v for k, v in changes.items() if v is not None}
         if not changes:
-            raise UserError("Pick at least one setting to change.")
+            raise UserError("Nothing to change: pick at least one option.")
+
+        def show(key, value):
+            if key == "bypass_prefix":
+                return bypass_text(value)
+            if key == "enabled":
+                return "on" if value else "off"
+            return pct(value)
 
         def change(s):
+            lines = []
             for key, value in changes.items():
-                setattr(s, key, value / 100 if key.endswith("chance") or key == "escalation" else value)
+                old = getattr(s, key)
+                new = value / 100 if key.endswith("chance") or key == "escalation" else value
+                setattr(s, key, new)
+                lines.append(f"{key.replace('_', ' ').capitalize()}: {show(key, old)} → {show(key, new)}")
+            return "\n".join(lines)
 
-        update(interaction, change)
-        await reply(interaction, "Updated: " + ", ".join(f"{k.replace('_', ' ')} → {v}" for k, v in changes.items()))
+        await reply(interaction, update(interaction, change))
 
-    @words.command(name="add", description="Adds trigger words or phrases")
-    @app_commands.describe(words="Separated by commas, e.g. glow, dirty bomb", match="word (default) or substring")
-    async def words_add(interaction: discord.Interaction, words: str, match: MatchMode = "word"):
-        new = parse_terms(words, match)
+    @words.command(name="add", description="Adds a trigger word or phrase")
+    @app_commands.describe(
+        text="The word or phrase", match="Whole words only (default) or anywhere, inside other words"
+    )
+    async def words_add(
+        interaction: discord.Interaction,
+        text: app_commands.Range[str, 1, MAX_TERM_LENGTH],
+        match: MatchMode = "word",
+    ):
+        term = Term.parse(text, match)
+        if term is None:
+            raise UserError("The word can't be empty.")
 
         def change(s):
-            s.triggers += [t for t in new if t not in s.triggers]
+            listed = next((t for t in s.triggers if t.key == term.key), None)
+            if listed:
+                raise UserError(f"**{discord.utils.escape_markdown(listed.text)}** is already a trigger word.")
+            s.triggers.append(term)
+            return len(s.triggers)
 
-        update(interaction, change)
-        await reply(interaction, "Added: " + ", ".join(map(str, new)))
+        count = update(interaction, change)
+        await reply(interaction, f"Added **{discord.utils.escape_markdown(str(term))}**. Trigger words: {count}.")
 
-    @words.command(name="remove", description="Removes trigger words")
-    @app_commands.describe(words="Separated by commas")
-    async def words_remove(interaction: discord.Interaction, words: str):
-        gone = {t.text for t in parse_terms(words)}
+    @words.command(name="remove", description="Removes a trigger word or phrase")
+    @app_commands.autocomplete(text=word_names)
+    async def words_remove(interaction: discord.Interaction, text: str):
+        term = Term.parse(text)
+        key = term.key if term else ""
 
         def change(s):
-            s.triggers = [t for t in s.triggers if t.text not in gone]
+            kept = [t for t in s.triggers if t.key != key]
+            if len(kept) == len(s.triggers):
+                raise UserError(
+                    f"**{discord.utils.escape_markdown(text.strip())}** isn't a trigger word. "
+                    "`/cia-admin words list` shows them."
+                )
+            s.triggers = kept
+            return len(kept)
 
-        update(interaction, change)
-        await reply(interaction, "Removed: " + ", ".join(sorted(gone)))
+        count = update(interaction, change)
+        await reply(interaction, f"Removed it. Trigger words: {count}.")
 
     @words.command(name="list", description="Lists the trigger words")
     async def words_list(interaction: discord.Interaction):
-        require_mod(interaction)
         terms = store.guild(interaction.guild_id).triggers
-        await reply(interaction, ", ".join(map(str, terms)) if terms else "No trigger words yet: `/cia words add`.")
+        if not terms:
+            await reply(interaction, "No trigger words yet. Add one with `/cia-admin words add`.")
+            return
+        lines = [f"{len(terms)} trigger words:"] + [f"- {t}" for t in terms]
+        await reply(interaction, "\n".join(lines), filename="trigger-words.txt")
 
     @styles.command(name="add", description="Adds a replacement style, e.g. [REDACTED BY THE ILLUMINATI]")
-    async def styles_add(interaction: discord.Interaction, style: app_commands.Range[str, 1, MAX_STYLE_LENGTH]):
-        style = style.replace("`", "").strip()
-        if not style:
-            raise UserError("The style can't be empty.")
+    async def styles_add(interaction: discord.Interaction, text: app_commands.Range[str, 1, MAX_STYLE_LENGTH]):
+        style = text.strip()
 
         def change(s):
-            if style not in s.styles:
-                s.styles.append(style)
+            if style in s.styles:
+                raise UserError(f"`{style}` is already a style.")
+            s.styles.append(style)
+            return len(s.styles)
 
-        update(interaction, change)
-        await reply(interaction, f"Added `{style}`.")
+        count = update(interaction, change)
+        await reply(interaction, f"Added `{style}`. Styles: {count}.")
 
     @styles.command(name="remove", description="Removes a replacement style")
-    @app_commands.autocomplete(style=style_names)
-    async def styles_remove(interaction: discord.Interaction, style: str):
+    @app_commands.autocomplete(text=style_names)
+    async def styles_remove(interaction: discord.Interaction, text: str):
+        style = text.strip()
+
         def change(s):
             if style not in s.styles:
-                raise UserError(f"There's no style `{style}`.")
+                raise UserError(f"`{style}` isn't a style. `/cia-admin styles list` shows them.")
+            if len(s.styles) == 1:
+                raise UserError("That's the last style, and at least one is needed. Add another first.")
             s.styles.remove(style)
+            return len(s.styles)
 
-        update(interaction, change)
-        await reply(interaction, f"Removed `{style}`.")
+        count = update(interaction, change)
+        await reply(interaction, f"Removed `{style}`. Styles: {count}.")
 
     @styles.command(name="list", description="Lists the replacement styles")
     async def styles_list(interaction: discord.Interaction):
-        await reply(interaction, "\n".join(f"`{s}`" for s in store.guild(interaction.guild_id).styles))
+        current = store.guild(interaction.guild_id).styles
+        lines = [f"{len(current)} styles:"] + [f"- `{s}`" for s in current]
+        await reply(interaction, "\n".join(lines), filename="styles.txt")
 
     @styles.command(name="reset", description="Goes back to the default styles")
     async def styles_reset(interaction: discord.Interaction):
@@ -351,56 +444,67 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         update(interaction, change)
         await reply(interaction, "Back to the default styles.")
 
-    channels_help = "Channel IDs or #channel mentions; their threads are included"
-
-    def set_list(interaction: discord.Interaction, mode: str, channels: str) -> str:
-        ids = parse_channel_ids(channels) or {interaction.channel_id}
-
+    def add_channel(interaction: discord.Interaction, mode: str, channel: discord.abc.GuildChannel) -> str:
         def change(s):
             if s.channels and s.channel_mode != mode:
-                other = "allowed" if s.channel_mode == "allow" else "denied"
-                raise UserError(f"The list holds {other} channels. Clear it first with `/cia channels clear`.")
-            listed = ids & s.channels
-            if listed:
-                raise UserError("Already listed: " + ", ".join(f"<#{i}>" for i in sorted(listed)))
+                raise UserError(
+                    f"The channel list is an {s.channel_mode} list right now. "
+                    "Empty it with `/cia-admin channels clear` first."
+                )
+            if channel.id in s.channels:
+                raise UserError(f"<#{channel.id}> is already on the list.")
             s.channel_mode = mode
-            s.channels |= ids
+            s.channels.add(channel.id)
+            return describe_channels(s)
 
-        update(interaction, change)
-        return f"Redacting {describe_channels(store.guild(interaction.guild_id))}. Tallies count everywhere."
+        return f"Redacting {update(interaction, change)}. Tallies count everywhere."
 
-    @channels.command(name="allow", description="Redact only in the listed channels")
-    @app_commands.describe(channels=channels_help)
-    async def channels_allow(interaction: discord.Interaction, channels: str):
-        await reply(interaction, set_list(interaction, "allow", channels))
+    @channels.command(name="allow", description="Redact only in the listed channels (and their threads)")
+    @app_commands.describe(channel="A channel or forum; its threads follow it")
+    async def channels_allow(interaction: discord.Interaction, channel: ListChannel):
+        await reply(interaction, add_channel(interaction, "allow", channel))
 
-    @channels.command(name="deny", description="Redact everywhere except the listed channels")
-    @app_commands.describe(channels=channels_help)
-    async def channels_deny(interaction: discord.Interaction, channels: str):
-        await reply(interaction, set_list(interaction, "deny", channels))
+    @channels.command(name="deny", description="Redact everywhere except the listed channels (and their threads)")
+    @app_commands.describe(channel="A channel or forum; its threads follow it")
+    async def channels_deny(interaction: discord.Interaction, channel: ListChannel):
+        await reply(interaction, add_channel(interaction, "deny", channel))
 
-    @channels.command(name="clear", description="Takes channels off the list, or clears it")
-    @app_commands.describe(channels="Leave empty to clear the list and redact everywhere")
-    async def channels_clear(interaction: discord.Interaction, channels: str | None = None):
-        ids = parse_channel_ids(channels or "")
-
+    @channels.command(name="clear", description="Takes a channel off the list, or empties it")
+    @app_commands.describe(channel="The channel to take off; leave out to empty the list and redact everywhere")
+    async def channels_clear(interaction: discord.Interaction, channel: ListChannel | None = None):
         def change(s):
-            s.channels = s.channels - ids if ids else set()
+            if channel is None:
+                s.channels = set()
+            elif channel.id not in s.channels:
+                raise UserError(f"<#{channel.id}> isn't on the list.")
+            else:
+                s.channels.discard(channel.id)
             if not s.channels:
                 s.channel_mode = "all"
+            return describe_channels(s)
 
-        update(interaction, change)
-        await reply(interaction, f"Redacting {describe_channels(store.guild(interaction.guild_id))}.")
+        await reply(interaction, f"Redacting {update(interaction, change)}.")
 
-    @channels.command(name="list", description="Shows where the bot redacts")
+    @channels.command(name="list", description="Shows where the agency works")
     async def channels_list(interaction: discord.Interaction):
-        await reply(interaction, f"Redacting {describe_channels(store.guild(interaction.guild_id))}.")
+        s = store.guild(interaction.guild_id)
+        if s.channel_mode == "all":
+            await reply(interaction, "Redacting everywhere: the channel list is empty.")
+            return
+        title = "Redacting only in:" if s.channel_mode == "allow" else "Redacting everywhere except:"
+        lines = [title] + [f"- <#{c}>" for c in sorted(s.channels)]
+        await reply(interaction, "\n".join(lines), filename="channels.txt")
 
-    tree.add_command(cia)
+    tree.add_command(admin)
 
-    # /tally
+    # /tally: for mods
 
-    tally = app_commands.Group(name="tally", description="Counters that react to words and keep score", guild_only=True)
+    tally = app_commands.Group(
+        name="tally",
+        description="Counters that react to words and keep score (mods)",
+        guild_only=True,
+        default_permissions=MODS,
+    )
 
     @tally.command(name="create", description="Creates a tally")
     @app_commands.describe(
@@ -416,18 +520,16 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         words: str,
         reaction: str,
         match: MatchMode = "word",
-        header: app_commands.Range[str, 1, 200] | None = None,
+        header: app_commands.Range[str, 1, MAX_HEADER_LENGTH] | None = None,
     ):
-        require_mod(interaction)
         new = Tally(interaction.guild_id, tally_name(name), parse_terms(words, match), check_reaction(reaction))
         new.header = header or ""
-        save_tally(interaction, new, new=True)
+        save_tally(new, new=True)
         await reply(interaction, f"Created the `{new.name}` tally.")
 
     @tally.command(name="delete", description="Deletes a tally and its counts")
     @app_commands.autocomplete(name=tally_names)
     async def tally_delete(interaction: discord.Interaction, name: str):
-        require_mod(interaction)
         t = get_tally(interaction, name)
         store.delete_tally(t.guild_id, t.name)
         await reply(interaction, f"Deleted the `{t.name}` tally.")
@@ -435,7 +537,6 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     @tally.command(name="reset", description="Clears a tally's counts and keeps its settings")
     @app_commands.autocomplete(name=tally_names)
     async def tally_reset(interaction: discord.Interaction, name: str):
-        require_mod(interaction)
         t = get_tally(interaction, name)
         store.reset_tally(t.guild_id, t.name)
         await reply(interaction, f"The `{t.name}` counts are back to zero.")
@@ -446,7 +547,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         if not tallies:
             await reply(interaction, "No tallies yet: `/tally create`.")
             return
-        lines = []
+        lines = [f"{len(tallies)} tallies:"]
         for t in tallies:
             extras = []
             if t.cooldown_s:
@@ -455,59 +556,65 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 extras.append("ignores messages with links")
             suffix = f" ({', '.join(extras)})" if extras else ""
             lines.append(f"**{t.name}** {t.reaction}: {', '.join(map(str, t.terms))}{suffix}")
-        await reply(interaction, "\n".join(lines))
+        await reply(interaction, "\n".join(lines), filename="tallies.txt")
 
     @tally.command(name="words-add", description="Adds words to a tally")
     @app_commands.autocomplete(name=tally_names)
     @app_commands.describe(words="Separated by commas", match="word (default) or substring")
     async def tally_words_add(interaction: discord.Interaction, name: str, words: str, match: MatchMode = "word"):
-        require_mod(interaction)
         t = get_tally(interaction, name)
-        t.terms = list(dict.fromkeys(t.terms + parse_terms(words, match)))
-        save_tally(interaction, t)
+        new = parse_terms(words, match)
+        listed = {term.key for term in t.terms}
+        dupes = [term.text for term in new if term.key in listed]
+        if dupes:
+            raise UserError(f"Already in `{t.name}`: {', '.join(dupes)}")
+        t.terms += new
+        save_tally(t)
         await reply(interaction, f"`{t.name}` words: {', '.join(map(str, t.terms))}")
 
     @tally.command(name="words-remove", description="Removes words from a tally")
     @app_commands.autocomplete(name=tally_names)
     async def tally_words_remove(interaction: discord.Interaction, name: str, words: str):
-        require_mod(interaction)
         t = get_tally(interaction, name)
-        gone = {term.text for term in parse_terms(words)}
-        remaining = [term for term in t.terms if term.text not in gone]
+        gone = {term.key for term in parse_terms(words)}
+        remaining = [term for term in t.terms if term.key not in gone]
         if not remaining:
             raise UserError("A tally needs at least one word. `/tally delete` removes the whole tally.")
         t.terms = remaining
-        save_tally(interaction, t)
+        save_tally(t)
         await reply(interaction, f"`{t.name}` words: {', '.join(map(str, t.terms))}")
 
     @tally.command(name="reaction", description="Changes a tally's reaction")
     @app_commands.autocomplete(name=tally_names)
     async def tally_reaction(interaction: discord.Interaction, name: str, reaction: str):
-        require_mod(interaction)
         t = get_tally(interaction, name)
         t.reaction = check_reaction(reaction)
-        save_tally(interaction, t)
+        save_tally(t)
         await reply(interaction, f"`{t.name}` now reacts with {t.reaction}.")
 
     @tally.command(name="header", description="Changes the text above a tally's leaderboard")
     @app_commands.autocomplete(name=tally_names)
-    async def tally_header(interaction: discord.Interaction, name: str, text: app_commands.Range[str, 1, 200]):
-        require_mod(interaction)
+    async def tally_header(
+        interaction: discord.Interaction, name: str, text: app_commands.Range[str, 1, MAX_HEADER_LENGTH]
+    ):
         t = get_tally(interaction, name)
         t.header = text
-        save_tally(interaction, t)
+        save_tally(t)
         await reply(interaction, f"`{t.name}` header: {text}")
 
     @tally.command(name="cooldown", description="Counts each person at most once per this many seconds (0: off)")
     @app_commands.autocomplete(name=tally_names)
-    async def tally_cooldown(interaction: discord.Interaction, name: str, seconds: app_commands.Range[int, 0, 604800]):
-        require_mod(interaction)
+    async def tally_cooldown(
+        interaction: discord.Interaction, name: str, seconds: app_commands.Range[int, 0, MAX_COOLDOWN]
+    ):
         t = get_tally(interaction, name)
         t.cooldown_s = seconds
-        save_tally(interaction, t)
+        save_tally(t)
         await reply(interaction, f"`{t.name}` cooldown: {seconds} seconds.")
 
     tree.add_command(tally)
+
+    # /leaderboard: for anyone
 
     @tree.command(name="leaderboard", description="Shows the top 10 for a tally")
     @app_commands.guild_only()
