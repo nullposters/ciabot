@@ -49,7 +49,7 @@ def channel(channel_id):
 def test_command_names(tree):
     names = {c.qualified_name for c in tree.walk_commands() if isinstance(c, app_commands.Command)}
     assert {"cia status", "cia help", "leaderboard"} <= names
-    assert {"cia-admin pause", "cia-admin resume", "cia-admin set"} <= names
+    assert {"cia-admin pause", "cia-admin resume", "cia-admin set", "cia-admin embeds"} <= names
     for group in ("words", "styles", "channels"):
         assert {f"cia-admin {group} list"} <= names
     assert {"cia-admin channels allow", "cia-admin channels deny", "cia-admin channels clear"} <= names
@@ -211,3 +211,17 @@ def test_parsers():
     for bad in ("hello world", "aa", "x" * 11, "", ":smile:"):
         with pytest.raises(UserError):
             check_reaction(bad)
+
+
+def test_embeds(tree, store):
+    assert "instagram → kkinstagram.com" in call(tree, "cia status")
+    assert call(tree, "cia-admin embeds", "instagram", " https://InstagramFix.com/ ") == (
+        "Instagram embed fixes: kkinstagram.com → instagramfix.com"
+    )
+    assert store.guild(GUILD_ID).embed_fixes == {"instagram": "instagramfix.com"}
+    assert "isn't a host name" in call(tree, "cia-admin embeds", "instagram", "not a host")
+    assert "instagram itself" in call(tree, "cia-admin embeds", "instagram", "instagram.com")
+    assert store.guild(GUILD_ID).embed_fixes == {"instagram": "instagramfix.com"}
+    assert call(tree, "cia-admin embeds", "instagram", "OFF").endswith("instagramfix.com → off")
+    assert store.guild(GUILD_ID).embed_fixes == {}
+    assert "instagram → off" in call(tree, "cia status")

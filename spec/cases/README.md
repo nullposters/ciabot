@@ -14,6 +14,7 @@ get censored, and what the censored message looks like).
 | [`redact.json`](redact.json) | The redaction engine, driven by scripted random draws, plus the chance curve. |
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 | [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
+| [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. **planned (#90)**: Go runs it once section 8 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -218,4 +219,43 @@ Each case builds the text of one replay (SPEC.md section 4.5) from an already ce
 - `reactions` tests how a reaction value is read (SPEC.md section 5.5). Exactly one of:
   - `want`: the reactions added, in order. A custom emoji is given as written (`<:name:id>`);
     how it is sent to Discord is up to the implementation.
+  - `invalid: true`: the value is refused.
+
+## embed.json
+
+```json
+{
+  "version": 1,
+  "default_fixes": { "instagram": "kkinstagram.com" },
+  "cases": [
+    {
+      "name": "a reel, as shared from the app",
+      "text": "https://www.instagram.com/reel/DgtXpWsukeY/?avpt=dTh0bmJrdGt2dmFk",
+      "want": ["https://kkinstagram.com/reel/DgtXpWsukeY/"],
+      "hide_previews": true
+    },
+    {
+      "name": "site off",
+      "fixes": {},
+      "text": "https://instagram.com/p/AbC",
+      "want": [],
+      "hide_previews": false
+    }
+  ],
+  "hosts": [
+    { "name": "https and a trailing slash are dropped", "site": "instagram", "value": "https://instagramfix.com/", "want": "instagramfix.com" },
+    { "name": "the site itself", "site": "instagram", "value": "instagram.com", "invalid": true }
+  ]
+}
+```
+
+- `default_fixes`: the `embed_fixes` setting every new server starts with (SPEC.md section 2.2).
+- `cases` tests SPEC.md sections 8.1 and 8.2, steps 1 and 4:
+  - `fixes`: the server's `embed_fixes`, site to fixer host. Left out means `default_fixes`.
+  - `text`: the message.
+  - `want`: the fixed links the reply would hold, in order. `[]` means no reply.
+  - `hide_previews`: whether the message's previews are hidden after the reply. Always `false`
+    when `want` is empty.
+- `hosts` tests how a fixer host value is read (SPEC.md section 8.3), for `site`. Exactly one of:
+  - `want`: the host as stored.
   - `invalid: true`: the value is refused.

@@ -69,6 +69,7 @@ is re-seeded, so a deleted default tally stays deleted.
 | `channels` | list of channel IDs | empty | At most 500, no zero IDs, no duplicates. |
 | `paused_until` | timestamp | none | Redaction paused until then. |
 | `paused_forever` | bool | `false` | Redaction paused until resumed. |
+| `embed_fixes` | map of site → host | `instagram` → `kkinstagram.com` | **planned (#90)**. Keys are the sites of section 8.1; each value is a fixer host (section 8.3). A site that isn't in the map is off. A server whose settings were stored before this setting existed gets the default. |
 
 A change that breaks any rule MUST be rejected as a whole; nothing is saved. Two concurrent changes
 to one server's settings MUST NOT overwrite each other (each applies to the latest saved state).
@@ -391,13 +392,14 @@ the user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|
-| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`). |
+| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`). Once section 8 is built, also each site's embed fix (`instagram → kkinstagram.com`, or `off`). |
 | `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
 | `/cia-admin resume` | mods | built | End a pause. |
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
 | `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled. |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
+| `/cia-admin embeds site: host:` | mods | planned (#90) | Set a site's embed fixer host, or turn the site off (section 8). |
 | `/tally create name: words: reaction: [match:]` | mods | built | Create a tally; `words` comma-separated; `match:substring` opt-in. |
 | `/tally words-add\|words-remove` | mods | built | Edit a tally's words. |
 | `/tally reaction` | mods | built | Change the reaction. |
@@ -438,6 +440,9 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   **`channels clear [channel:]`** removes that channel, or empties the list when no channel is
   given; an empty list sets `channel_mode` back to `all`. **`channels list`** shows the mode and the
   channels.
+- **`embeds site: host:`** (planned, #90) sets the site's fixer host (section 8.3). `site` is a
+  choice of the sites in section 8.1. `host:off` (any case) removes the site from `embed_fixes`,
+  turning it off. The reply shows the old and new value.
 - Lists too long for one message (2000 characters) are sent as an attached text file.
 
 ### 6.2 Tally commands
@@ -477,6 +482,7 @@ Bot permissions needed:
 | Manage Webhooks | create the per-channel webhook for replays |
 | Add Reactions | tally reactions |
 | Use External Emojis | custom emoji reactions |
+| Embed Links | embed-fix replies show a preview (section 8) |
 
 Administrator also works but is not needed and not recommended: a leaked token for an Administrator
 bot hands over the whole server. Implementations MUST check for the specific permissions rather
@@ -486,7 +492,62 @@ Gateway intents: `Guilds`, `GuildMessages` and `MessageContent` (privileged; mus
 on in the Developer Portal). `GuildMembers` is not needed: the author's nickname and avatar come
 with the message.
 
-## 8. Changing the spec
+## 8. Embed fixes
+
+**planned (#90)**
+
+Some sites' links show little or no preview in Discord. Embed-fixer services serve the same post at
+another host with a preview Discord can show. For each site that has a fixer host in the server's
+`embed_fixes` (section 2.2), the bot replies to messages that link to that site with the fixed
+links, and hides the original message's preview. Shared cases: [`cases/embed.json`](cases/embed.json).
+
+### 8.1 Sites and links
+
+A **link** is a match of the URL rule of section 3.5 in the message text. A link is skipped when:
+
+- it starts inside a code span (section 3.5);
+- it is directly preceded by `<` (Discord's syntax for "no preview");
+- it starts inside a spoiler. Spoilers are found left to right on the text outside code spans: a
+  `||` opens one and the next `||` closes it (delimiters included); an unclosed `||` is plain text.
+
+Each remaining link is checked against the sites, case-insensitively for the scheme and host:
+
+| Site | A link to it | Fixed link |
+|---|---|---|
+| `instagram` | `http(s)://` + host `instagram.com`, `www.instagram.com` or `m.instagram.com` + `/`, optionally a profile segment (1 to 30 of `A-Z`, `a-z`, `0-9`, `.`, `_`) and `/`, then a kind `p`, `reel`, `reels` or `tv` (lowercase), `/`, and an ID: the longest run of `A-Z`, `a-z`, `0-9`, `_`, `-` (at least one) | `https://` + fixer host + `/` + kind + `/` + ID + `/`, where kind `reels` is written `reel` |
+
+Everything after the ID (more path, a query string such as tracking parameters, a fragment, trailing
+punctuation) is dropped. A link that matches no site, or a site the server has no fixer host for,
+is left alone. Profiles, stories and other pages are not posts and are left alone.
+
+### 8.2 Which messages, and what the bot does
+
+Messages the pipeline doesn't look at (section 4.1, items 1, 2 and 8: bots, webhooks including the
+bot's own replays, system messages, forwards, DMs) are left alone. Otherwise embed fixes are
+independent of redaction: `enabled`, the pause, the bypass prefix and the channel lists don't
+affect them. Edited messages are not looked at again.
+
+1. Collect the fixed links in message order, dropping exact repeats, and keep the first 5. With
+   none, stop.
+2. Without Embed Links or Send Messages (Send Messages in Threads in a thread) in the channel, stop;
+   the problem is logged, never shown in the channel.
+3. Reply to the message with the fixed links, one per line and nothing else, without pinging
+   anyone (the author included). If the cover-up replaced the message (section 4.5), reply to the
+   replay instead, since the original is gone.
+4. If every link that can show a preview was fixed, hide the previews of the message replied to
+   (suppress its embeds; needs Manage Messages). Links that can show a preview are all links
+   except those in code spans or preceded by `<`; spoilered links count. A link left out by the
+   limit of 5 counts as not fixed. Suppressing removes all of a message's previews, so a message
+   that also links elsewhere keeps them. If hiding fails, log it and keep the reply.
+
+### 8.3 Fixer hosts
+
+A fixer host value is read with surrounding whitespace trimmed and lowercased; a leading `https://`
+or `http://` and one trailing `/` are dropped. The result MUST be a DNS name: two or more labels
+joined by `.`, each 1 to 63 of `a-z`, `0-9`, `-`, not starting or ending with `-`, 253 characters
+at most in all. It MUST NOT be one of the site's own hosts. Anything else is refused.
+
+## 9. Changing the spec
 
 A PR that changes behavior updates this file and adds or adjusts cases in `spec/cases/` in the same
 PR. A PR that builds a **planned** section removes its marker and adds cases for it. When an

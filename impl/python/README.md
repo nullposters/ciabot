@@ -32,17 +32,22 @@ A tally is a named counter with its own words, reaction and leaderboard. When a 
 
 Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad" running joke: anything containing "js" (nodejs, .jsx) gets 🇧🇦🇩, except messages with a link. Moderators can change or delete it, and once deleted it doesn't come back.
 
+### Embed fixes
+
+Instagram links barely preview in Discord. When a message links to an Instagram post or reel, the bot replies with the same link on an embed-fixer site (`kkinstagram.com` by default), which Discord previews with the picture or video, and hides the original's broken preview. It leaves alone links in code, links in `<…>` (Discord's "no preview" syntax) and spoilered links. If the message also links somewhere else, its other previews stay. Like tallies, this ignores the redaction settings. Fixer sites come and go: if one stops working, switch with `/cia-admin embeds`.
+
 ## Commands
 
 `/cia` and `/leaderboard` are for everyone. `/cia-admin` and `/tally` are for mods: members with the **Manage Messages** permission. Server admins can hand them to other roles or people in **Server Settings → Integrations**. Replies only you can see, except the leaderboard, and they never ping anyone.
 
 | Command | What it does |
 | --- | --- |
-| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words, styles and tallies there are, the bypass prefix, and where it redacts |
+| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words, styles and tallies there are, the bypass prefix, where it redacts, and the embed fixes |
 | `/cia help` | How to use the bot, and every command |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
 | `/cia-admin set` | Any of: `enabled`, `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %). The reply shows each old and new value |
+| `/cia-admin embeds site:instagram host:kkinstagram.com` | Which embed-fixer site to use for a site's links; `host:off` turns them off |
 | `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case |
 | `/cia-admin styles add\|remove\|list\|reset` | What redacted words are replaced with. The last style can't be removed |
 | `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel. Tallies count everywhere |
@@ -57,9 +62,9 @@ Lists too long for one message come as an attached text file. Pausing or turning
 
 1. Create an application and a bot in the [Discord Developer Portal](https://discord.com/developers/applications). Under **Bot**, copy the token (**Reset Token**) and turn on **Message Content Intent**.
 2. Invite it to your server with this link, after putting your application ID in it:
-   `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=275415116864`
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=275415133248`
 
-   That asks for: View Channels, Send Messages, Send Messages in Threads, Read Message History, Manage Messages (to delete originals), Manage Webhooks (to post as the author), Add Reactions and Use External Emojis. It doesn't need Administrator. If the token ever leaked, an Administrator bot would hand over the whole server.
+   That asks for: View Channels, Send Messages, Send Messages in Threads, Read Message History, Manage Messages (to delete originals and hide broken link previews), Manage Webhooks (to post as the author), Add Reactions, Use External Emojis and Embed Links (so embed fixes show a preview). A bot invited before embed fixes needs Embed Links added: open the link again, or give its role the permission. It doesn't need Administrator. If the token ever leaked, an Administrator bot would hand over the whole server.
 
 ## Running it
 
@@ -155,7 +160,7 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 ## Spec gaps
 
 Matching, URL detection, chances, draw order, the censored text, the replay text, tally counting
-and reactions (spec sections 3, 4.2 to 4.5, 5.3 and 5.5) follow the spec exactly and pass every shared case. Where this bot differs from
+and reactions, and embed fixes (spec sections 3, 4.2 to 4.5, 5.3, 5.5 and 8) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
 **On purpose.** These are features of this bot, and staying:

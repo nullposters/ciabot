@@ -10,9 +10,11 @@ import time
 
 import discord
 from discord import app_commands
+from discord.http import handle_message_parameters
 
 from .commands import register_commands
 from .config import Config
+from .embeds import find_fixes
 from .redaction import redact
 from .replay import ReplyTo, replay_text
 from .store import CachedWebhook, GuildSettings, Store
@@ -56,13 +58,25 @@ discord.VoiceClient.warn_nacl = False
 discord.VoiceClient.warn_dave = False
 
 
-def skip_reason(message: discord.Message) -> str | None:
-    """Why the message must never be redacted (spec 4.1), or None. Settings are checked elsewhere."""
+def not_looked_at(message: discord.Message) -> str | None:
+    """Why the bot ignores the message altogether (spec 4.1 items 1, 2 and 8), or None. Tallies and
+    embed fixes skip these too."""
+    if message.author.bot or message.webhook_id:
+        return "from a bot or webhook"
+    if message.guild is None:
+        return "not in a server"
     if message.type not in (discord.MessageType.default, discord.MessageType.reply):
         return "system message"
     reference = message.reference
     if message.message_snapshots or (reference and reference.type == discord.MessageReferenceType.forward):
         return "forwarded message"
+    return None
+
+
+def skip_reason(message: discord.Message) -> str | None:
+    """Why the message must never be redacted (spec 4.1), or None. Settings are checked elsewhere."""
+    if reason := not_looked_at(message):
+        return reason
     # Deleting would lose the attachment, sticker or poll.
     if message.attachments or message.stickers or getattr(message, "poll", None):
         return "has attachments, stickers or a poll"
@@ -181,7 +195,7 @@ class CiaBot(discord.Client):
         return settings.redacts_in(channel_ids(channel))
 
     async def on_message(self, message: discord.Message) -> None:
-        if message.author.bot or message.webhook_id or message.guild is None:
+        if not_looked_at(message):
             return
         if not self.in_test_scope(message.channel):
             return
@@ -204,6 +218,44 @@ class CiaBot(discord.Client):
         # If the message was replaced, the reactions go on the replacement.
         target = message.channel.get_partial_message(replay.id) if replay else message
         await self.react(target, reactions)
+        await self.fix_embeds(message, target, settings)
+
+    async def fix_embeds(self, message: discord.Message, target, settings: GuildSettings) -> None:
+        """Replies to target (the message, or its replay) with fixed links, and hides its previews
+        when every link that could show one was fixed (spec 8)."""
+        fixes = find_fixes(message.content, settings.embed_fixes)
+        if not fixes.links:
+            return
+        channel = message.channel
+        perms = channel.permissions_for(message.guild.me)
+        can_send = perms.send_messages_in_threads if isinstance(channel, discord.Thread) else perms.send_messages
+        if not (can_send and perms.embed_links):
+            self.warn_once(channel.id, "missing the Send Messages or Embed Links permission for embed fixes")
+            return
+        reference = discord.MessageReference(message_id=target.id, channel_id=channel.id, guild_id=message.guild.id)
+        try:
+            await channel.send(
+                "\n".join(fixes.links), reference=reference, allowed_mentions=discord.AllowedMentions.none()
+            )
+        except discord.HTTPException:
+            logger.exception("Could not post embed fixes for message %s", target.id)
+            return
+        if not fixes.hide_previews:
+            return
+        if not perms.manage_messages:
+            self.warn_once(channel.id, "missing the Manage Messages permission to hide link previews")
+            return
+        try:
+            await self.suppress_embeds(channel.id, target.id)
+        except discord.HTTPException:
+            logger.exception("Could not hide the previews of message %s", target.id)
+
+    async def suppress_embeds(self, channel_id: int, message_id: int) -> None:
+        # Message.edit can't do this for a webhook's message (a replay); this endpoint can, with
+        # Manage Messages.
+        flags = discord.MessageFlags(suppress_embeds=True)
+        with handle_message_parameters(flags=flags) as params:
+            await self.http.edit_message(channel_id, message_id, params=params)
 
     async def react(self, message: discord.Message | discord.PartialMessage, reactions: list[list]) -> None:
         """Adds each reaction's emoji in order. If one letter of a spelled word fails, the rest of that

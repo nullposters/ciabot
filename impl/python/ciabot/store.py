@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
+from .embeds import DEFAULT_FIXES, SITES, parse_host
 from .matching import Term
 from .redaction import DEFAULT_STYLES, Chances
 from .tallies import parse_reaction, spell
@@ -92,6 +93,8 @@ class GuildSettings:
     channels: set[int] = field(default_factory=set)
     # Unix time until which the bot is paused in this server; FOREVER until resumed.
     paused_until: float = 0
+    # Site -> embed-fixer host (spec 8). A site that isn't here is off.
+    embed_fixes: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_FIXES))
 
     @property
     def chances(self) -> Chances:
@@ -146,6 +149,15 @@ class GuildSettings:
             problems.append(f"there can be at most {MAX_CHANNELS} channels in the list")
         if 0 in self.channels:
             problems.append("0 isn't a channel ID")
+        for site, host in self.embed_fixes.items():
+            if site not in SITES:
+                problems.append(f"{site} isn't a site with embed fixes")
+                continue
+            try:
+                if parse_host(site, host) != host:
+                    problems.append(f"the {site} fixer host must be written like kkinstagram.com")
+            except ValueError as e:
+                problems.append(str(e))
         if problems:
             raise ValidationError("; ".join(problems))
 
@@ -178,6 +190,8 @@ class GuildSettings:
                     value = bool(value)
                 elif f.name == "bypass_prefix":
                     value = str(value)
+                elif f.name == "embed_fixes":
+                    value = {str(k): str(v) for k, v in dict(value).items()}
                 else:
                     value = float(value)
             except (TypeError, ValueError, KeyError):

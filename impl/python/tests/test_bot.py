@@ -393,3 +393,97 @@ def test_failed_letter_skips_the_rest_of_its_word(bot, store):
     msg.add_reaction = AsyncMock(side_effect=[None, http_error, None])
     run(bot.react(msg, [["🇧", "🇦", "🇩"], ["😀"]]))
     assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "😀"]
+
+
+REEL = "https://www.instagram.com/reel/DgtXpWsukeY/?avpt=dTh0bmJrdGt2dmFk"
+FIXED = "https://kkinstagram.com/reel/DgtXpWsukeY/"
+CAN_FIX = discord.Permissions(send_messages=True, embed_links=True, manage_messages=True, manage_webhooks=True)
+
+
+@pytest.fixture
+def fixer(bot):
+    bot.suppress_embeds = AsyncMock()
+    return bot
+
+
+def test_embed_fix_replies_and_hides_the_preview(fixer, store):
+    never_redact(store)
+    msg = make_message(f"can this power be learned? {REEL}", channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    (call,) = msg.channel.send.call_args_list
+    assert call.args == (FIXED,)
+    assert call.kwargs["reference"].message_id == msg.id
+    mentions = call.kwargs["allowed_mentions"]
+    assert mentions.replied_user is False and mentions.everyone is False
+    fixer.suppress_embeds.assert_awaited_once_with(msg.channel.id, msg.id)
+
+
+def test_embed_fix_keeps_other_previews(fixer, store):
+    never_redact(store)
+    msg = make_message(f"{REEL} https://youtu.be/xyz", channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    assert msg.channel.send.call_args.args == (FIXED,)
+    fixer.suppress_embeds.assert_not_awaited()
+
+
+def test_embed_fix_needs_embed_links(fixer, store, caplog):
+    never_redact(store)
+    perms = discord.Permissions(send_messages=True, manage_messages=True)
+    msg = make_message(REEL, channel=make_channel(perms=perms))
+    run(fixer.on_message(msg))
+    msg.channel.send.assert_not_awaited()
+    assert "Embed Links" in caplog.text
+
+
+def test_embed_fix_without_manage_messages_still_replies(fixer, store):
+    never_redact(store)
+    msg = make_message(REEL, channel=make_channel(perms=discord.Permissions(send_messages=True, embed_links=True)))
+    run(fixer.on_message(msg))
+    assert msg.channel.send.call_args.args == (FIXED,)
+    fixer.suppress_embeds.assert_not_awaited()
+
+
+def test_embed_fix_can_be_turned_off(fixer, store):
+    never_redact(store)
+
+    def off(s):
+        s.embed_fixes = {}
+
+    store.update_guild(GUILD_ID, off)
+    msg = make_message(REEL, channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    msg.channel.send.assert_not_awaited()
+
+
+def test_embed_fix_ignores_redaction_settings(fixer, store):
+    never_redact(store)
+
+    def pause(s):
+        s.enabled = False
+
+    store.update_guild(GUILD_ID, pause)
+    msg = make_message(f">>{REEL}", channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    assert msg.channel.send.call_args.args == (FIXED,)
+
+
+def test_embed_fix_goes_on_the_replay(fixer, store):
+    always_redact(store, "learned")
+    msg = make_message(f"can this power be learned? {REEL}", channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    msg.delete.assert_awaited_once()
+    (replay_id,) = msg.channel.partials  # the replay, looked up to react and reply to
+    assert msg.channel.send.call_args.kwargs["reference"].message_id == replay_id
+    fixer.suppress_embeds.assert_awaited_once_with(msg.channel.id, replay_id)
+
+
+def test_forwards_and_system_messages_are_not_looked_at(fixer, store):
+    # Spec 4.1 items 1, 2 and 8: no tallies, no embed fixes.
+    never_redact(store)
+    forward = make_message(f"nodejs {REEL}", channel=make_channel(perms=CAN_FIX), message_snapshots=[object()])
+    pin = make_message(f"nodejs {REEL}", channel=make_channel(perms=CAN_FIX), type=discord.MessageType.pins_add)
+    for msg in (forward, pin):
+        run(fixer.on_message(msg))
+        msg.channel.send.assert_not_awaited()
+        msg.add_reaction.assert_not_awaited()
+    assert store.leaderboard(GUILD_ID, "js") == []
