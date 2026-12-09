@@ -12,6 +12,7 @@ get censored, and what the censored message looks like).
 | [`match.json`](match.json) | The matcher: given terms and a message, which parts of the message match. |
 | [`url.json`](url.json) | URL detection for tallies: whether a message contains a URL. |
 | [`redact.json`](redact.json) | The redaction engine, driven by scripted random draws, plus the chance curve. |
+| [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -144,3 +145,32 @@ These are what the expected `want.text` values encode:
   becomes `[REDACTED]`.
 - A zero-width space (`\u200b`) is put between a replacement and any backtick directly before or
   after it, including another replacement's, so code spans don't merge.
+
+## replay.json
+
+```json
+{
+  "version": 1,
+  "max_length": 2000,
+  "cases": [
+    {
+      "name": "reply to a webhook or unknown author: link only",
+      "censored": "a `[CLASSIFIED]` b",
+      "reply": { "guild_id": "1", "channel_id": "2", "message_id": "3" },
+      "want": "> ↪ Replying to https://discord.com/channels/1/2/3\na `[CLASSIFIED]` b"
+    }
+  ]
+}
+```
+
+Each case builds the text of one replay (SPEC.md section 4.5) from an already censored message.
+
+- `censored`: the censored text. Instead of it, `censored_repeat` gives `unit` repeated `count`
+  times, to build long texts without long lines.
+- `reply`: the replied-to message, when the original was a reply. IDs are strings (they don't fit
+  in a JSON number everywhere). `author_id` is left out when the author is unknown or a webhook.
+- Exactly one of:
+  - `want`: the replay text;
+  - `want_length`: the replay text's length in code points (for long texts);
+  - `too_long: true`: the replay is longer than `max_length` code points, so the message is left
+    alone.

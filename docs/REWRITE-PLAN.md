@@ -106,12 +106,14 @@ subcommands with options (Discord autocompletes the tally names):
 
 ## Admin and pause
 
-- **Pause**: `/cia pause duration:2h` (any length, or `forever`) and `/cia resume`. Mods only.
+- **Pause**: `/cia-admin pause duration:2h` (any length, or `forever`) and `/cia-admin resume`. Mods only.
 - **Mods** = members with Discord's Manage Messages permission (set via `default_member_permissions`;
   server admins can re-assign per role in Server Settings → Integrations).
 - `/cia status` (anyone): paused or not, chances, counts of words/styles.
-- `/cia words add|remove|list`, `/cia styles add|remove|list`, `/cia set` (chances, bypass prefix,
-  enabled), `/cia channels allow|deny|clear|list` — mods.
+- `/cia-admin words add|remove|list`, `/cia-admin styles add|remove|list`, `/cia-admin set` (chances,
+  bypass prefix, enabled), `/cia-admin channels allow|deny|clear|list` — mods. Mod commands live under
+  their own top-level command because Discord sets permissions per top-level command, not per
+  subcommand, and `/cia status` is for anyone.
 - Errors shown to users are short and friendly; details go to logs.
 
 ## Permissions

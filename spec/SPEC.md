@@ -178,19 +178,22 @@ the raw text, **inside code too**. Used by tallies with the skip-URLs flag (sect
 A message is never redacted when any of these hold:
 
 1. the author is a bot or the message came from a webhook (this includes the bot's own replays);
-2. the bypass prefix is non-empty and the message content starts with it;
-3. the message has attachments (deleting it would lose the file);
-4. the server has `enabled` off, or redaction is paused (section 2.2);
-5. `channel_mode` is `allow` and the channel is not in `channels`, or `channel_mode` is `deny` and
-   the channel is in `channels`;
-6. the message is not in a server (DMs).
+2. the message is not a regular message or a reply: system messages (joins, pins, boosts, ...)
+   and forwarded messages are left alone;
+3. the bypass prefix is non-empty and the message content starts with it;
+4. the message has attachments, stickers or a poll (deleting it would lose them);
+5. the server has `enabled` off, or redaction is paused (section 2.2);
+6. `channel_mode` is `allow` and the channel is not in `channels`, or `channel_mode` is `deny` and
+   the channel is in `channels`. A thread counts as listed when the thread itself or its parent
+   channel is listed;
+7. the message is the opening message of a post in a forum or media channel (deleting it would
+   leave the post without its opening message);
+8. the message is not in a server (DMs).
 
-Text inside masked syntax (section 3.5) is never matched, so it is never redacted.
+Text inside masked syntax (section 3.5) is never matched, so it is never redacted. Edited
+messages are not looked at again.
 
 These skips apply to redaction only. Tallies have their own rules (section 5).
-
-**Status:** the engine in 4.2–4.4 is built in the mainline. The message pipeline (4.1, 4.5) is
-**planned (#59)**.
 
 ### 4.2 Chances
 
@@ -251,25 +254,48 @@ Example: `bomb` and `bomb` both redacted with style `[CLASSIFIED]` in `a bomb bo
 ********
 ```
 
-### 4.5 Delete and replay (planned (#59))
+### 4.5 Replay and delete
 
-When at least one occurrence was redacted:
+When at least one occurrence was redacted, the bot replaces the message:
 
-1. Delete the original message.
-2. Post the censored text in the same channel through a webhook, with the author's server nickname
-   (falling back to their display name) and their server avatar (falling back to their user
-   avatar).
-3. The replay MUST disable all mentions (no user, role, `@everyone`/`@here` pings), whatever the
-   text contains.
-4. Webhook messages can't be replies. If the original was a reply, the replay starts with a quote
-   line that links the replied-to message.
+1. Post the replay in the same channel through the channel's webhook, under the author's server
+   nickname (falling back to their display name, then their username, cut to 80 characters) and
+   their server avatar (falling back to their user avatar, then Discord's default avatar). For a
+   message in a thread, the replay goes into the same thread through the parent channel's
+   webhook.
+2. Then delete the original message.
 
-Webhooks: one webhook per channel, named `CIABot`, created on first use and reused. The bot caches
-each channel's webhook (ID and token); if Discord reports the cached webhook gone, the bot forgets
-it and creates a new one. The webhook token is a secret and MUST NOT be logged.
+The replay goes out first so that a message is never deleted without its replacement. If the
+replay fails, the original is left alone. If deleting the original fails, the bot deletes the
+replay again, so the channel ends up as it was.
 
-If a needed permission is missing, the bot leaves the message alone and logs which permission is
-missing. Errors never reach the channel.
+**Replay text.** The censored text (section 4.4). If the original was a reply, the replay starts
+with a quote line linking the replied-to message, because webhook messages can't be replies:
+
+```
+> ↪ Replying to <@AUTHOR_ID>: https://discord.com/channels/GUILD_ID/CHANNEL_ID/MESSAGE_ID
+censored text
+```
+
+`AUTHOR_ID` is the replied-to message's author. When that author is unknown or the replied-to
+message came from a webhook (a webhook isn't a user), the line is
+`> ↪ Replying to https://discord.com/channels/GUILD_ID/CHANNEL_ID/MESSAGE_ID`. One line feed
+(U+000A) separates the quote line from the censored text. If the replay text is longer than 2000
+characters (Unicode code points), the message is left alone. Shared cases:
+[`spec/cases/replay.json`](cases/replay.json).
+
+The replay MUST disable all mentions (no user, role, `@everyone`/`@here` pings, including the
+author mention in the quote line), whatever the text contains.
+
+**Webhooks.** One webhook per channel (a thread uses its parent's), named `CIABot`, created on
+first use and reused. The bot caches each channel's webhook (ID and token). When nothing is
+cached, it reuses a webhook of its own named `CIABot` in that channel if there is one, else it
+creates one. If Discord reports the cached webhook gone, the bot forgets it, sets up another and
+retries the replay once. The webhook token is a secret and MUST NOT be logged.
+
+**Permissions.** If the bot lacks Manage Messages or Manage Webhooks in the channel (a thread's
+parent for threads), it leaves the message alone and logs which permission is missing. Errors
+never reach the channel.
 
 ## 5. Tallies and leaderboards (planned (#61))
 
@@ -333,19 +359,21 @@ user ID. Leaderboard text MUST NOT ping the listed users.
 
 All commands are slash commands, usable in servers only (not in DMs). **Mods** are members with
 Discord's Manage Messages permission: mod commands set `default_member_permissions` to Manage
-Messages, so server admins can re-assign them per role in Server Settings → Integrations. Replies
-are ephemeral unless noted, never ping anyone, and on failure show a short friendly message
-(details go to the log, never to the user).
+Messages, so server admins can re-assign them per role in Server Settings → Integrations. Discord
+applies permissions per top-level command, so commands for anyone and mod commands are separate
+top-level commands: `/cia` for anyone, `/cia-admin` for mods. Replies are ephemeral unless noted,
+never ping anyone, and on failure show a short friendly message (details go to the log, never to
+the user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|
 | `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`). |
-| `/cia pause duration:` | mods | planned (#60) | Pause redaction for a duration, or `forever`. |
-| `/cia resume` | mods | planned (#60) | End a pause. |
-| `/cia words add\|remove\|list` | mods | planned (#60) | Edit trigger words (optional match mode on add). |
-| `/cia styles add\|remove\|list` | mods | planned (#60) | Edit redaction styles. |
-| `/cia set` | mods | planned (#60) | Set chances, bypass prefix, enabled. |
-| `/cia channels allow\|deny\|clear\|list` | mods | planned (#60) | Edit the channel allow or deny list. |
+| `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
+| `/cia-admin resume` | mods | built | End a pause. |
+| `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
+| `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
+| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled. |
+| `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
 | `/tally create name: words: reaction: [match:]` | mods | planned (#61) | Create a tally; `words` comma-separated; `match:substring` opt-in. |
 | `/tally words-add\|words-remove` | mods | planned (#61) | Edit a tally's words. |
 | `/tally reaction` | mods | planned (#61) | Change the reaction. |
@@ -357,6 +385,34 @@ are ephemeral unless noted, never ping anyone, and on failure show a short frien
 
 Tally name options autocomplete from the server's tallies. Settings changes follow the rules in
 section 2.2 and section 5.1; a rejected change says what was wrong in plain words.
+
+### 6.1 Settings commands
+
+Every `/cia-admin` change applies to the server's latest saved settings and is checked against
+section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists each problem.
+
+- **`pause duration:`** `forever` (any case), or whole numbers with units `s`, `m`, `h`, `d` (24
+  hours) or `w` (7 days), optionally combined and spaced: `30m`, `1h30m`, `2d 12h`. Case and
+  surrounding spaces are ignored. The total MUST be more than zero and at most 100 years (longer:
+  use `forever`). A duration sets `paused_until` to now plus the duration and clears
+  `paused_forever`; `forever` sets `paused_forever` and clears `paused_until`. The reply shows when
+  the pause ends.
+- **`resume`** clears `paused_until` and `paused_forever`. Resuming when not paused is not an error.
+- **`words add text: [match:]`** trims the text and collapses inner whitespace to single spaces.
+  `match` is `word` (default) or `substring`. A word already listed (case-insensitive) is refused.
+  **`words remove text:`** removes the listed word equal to the text, compared the same way.
+- **`styles add text:` / `styles remove text:`** trim the text; styles compare exactly. Removing the
+  last style is refused.
+- **`set`** takes any of `base_chance`, `escalation`, `max_chance` (0–100), `bypass_prefix` and
+  `enabled`; at least one is required. `bypass_prefix:off` (any case) turns the bypass off. The
+  reply lists each old and new value.
+- **`channels allow channel:` / `channels deny channel:`** add the channel to the list and set
+  `channel_mode` to `allow` or `deny`. Adding to the other mode while the list is non-empty is
+  refused (clear the list first), as is adding a listed channel. Threads can't be picked.
+  **`channels clear [channel:]`** removes that channel, or empties the list when no channel is
+  given; an empty list sets `channel_mode` back to `all`. **`channels list`** shows the mode and the
+  channels.
+- Lists too long for one message (2000 characters) are sent as an attached text file.
 
 ## 7. Discord permissions and intents
 

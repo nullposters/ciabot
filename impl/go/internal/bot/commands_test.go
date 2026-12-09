@@ -24,8 +24,11 @@ func TestIntents(t *testing.T) {
 
 func TestCommands(t *testing.T) {
 	cmds := Commands()
-	if len(cmds) != 1 {
-		t.Fatalf("got %d commands, want 1", len(cmds))
+	if len(cmds) != 2 {
+		t.Fatalf("got %d commands, want 2", len(cmds))
+	}
+	if admin, ok := cmds[1].(discord.SlashCommandCreate); !ok || admin.Name != "cia-admin" {
+		t.Errorf("second command = %+v, want cia-admin", cmds[1])
 	}
 	cia, ok := cmds[0].(discord.SlashCommandCreate)
 	if !ok {
@@ -48,6 +51,10 @@ func TestCommands(t *testing.T) {
 	}
 	if !slices.Equal(subs, []string{"status"}) {
 		t.Errorf("subcommands = %v, want [status]", subs)
+	}
+	// /cia is for everyone: no default_member_permissions.
+	if !cia.DefaultMemberPermissions.IsZero() {
+		t.Errorf("DefaultMemberPermissions = %v, want unset", cia.DefaultMemberPermissions)
 	}
 }
 

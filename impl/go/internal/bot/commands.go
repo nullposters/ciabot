@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -12,14 +13,53 @@ import (
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
+// slashCommand is one top-level application command: its definition and the
+// routes that handle its subcommands. Discord sets permissions per top-level
+// command, so commands for anyone and mod-only commands are separate entries.
+type slashCommand struct {
+	create discord.SlashCommandCreate
+	// routes registers the handlers under "/<name>".
+	routes func(r handler.Router)
+}
+
+// commandSet is every command the bot serves. A new feature adds its commands
+// here. st and log may be nil when only the definitions are needed.
+func commandSet(st *store.Store, log *slog.Logger) []slashCommand {
+	return []slashCommand{
+		ciaCommand(st, log),
+		adminCommand(st, log),
+	}
+}
+
 // Commands is every application command the bot registers.
 func Commands() []discord.ApplicationCommandCreate {
-	return []discord.ApplicationCommandCreate{
-		discord.SlashCommandCreate{
+	set := commandSet(nil, nil)
+	cmds := make([]discord.ApplicationCommandCreate, len(set))
+	for i, c := range set {
+		cmds[i] = c.create
+	}
+	return cmds
+}
+
+// router maps slash command paths to their handlers.
+func router(st *store.Store, log *slog.Logger) *handler.Mux {
+	r := handler.New()
+	for _, c := range commandSet(st, log) {
+		r.Route("/"+c.create.Name, c.routes)
+	}
+	return r
+}
+
+// guildOnly limits a command to servers: settings are per server, there is
+// nothing to do in DMs.
+var guildOnly = []discord.InteractionContextType{discord.InteractionContextTypeGuild}
+
+func ciaCommand(st *store.Store, log *slog.Logger) slashCommand {
+	return slashCommand{
+		create: discord.SlashCommandCreate{
 			Name:        "cia",
 			Description: "Agency business",
-			// Server-only: settings are per server, there is nothing to do in DMs.
-			Contexts: []discord.InteractionContextType{discord.InteractionContextTypeGuild},
+			Contexts:    guildOnly,
 			Options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionSubCommand{
 					Name:        "status",
@@ -27,24 +67,50 @@ func Commands() []discord.ApplicationCommandCreate {
 				},
 			},
 		},
+		routes: func(r handler.Router) {
+			r.Command("/status", statusHandler(st, log))
+		},
 	}
 }
 
-// router maps slash command paths to their handlers.
-func router(st *store.Store, log *slog.Logger) *handler.Mux {
-	r := handler.New()
-	r.Route("/cia", func(r handler.Router) {
-		r.Command("/status", statusHandler(st, log))
-	})
-	return r
+// reply is an ephemeral message that never pings anyone. Command replies show
+// mod-controlled text (words, styles, prefixes), so mentions are always off.
+func reply(content string) discord.MessageCreate {
+	return discord.MessageCreate{
+		Content:         content,
+		Flags:           discord.MessageFlagEphemeral,
+		AllowedMentions: &discord.AllowedMentions{},
+	}
 }
 
 // errorMessage is the short reply users see when something fails; details go to the log.
 func errorMessage() discord.MessageCreate {
-	return discord.MessageCreate{
-		Content: "The agency had a problem with that. Try again later.",
-		Flags:   discord.MessageFlagEphemeral,
+	return reply("The agency had a problem with that. Try again later.")
+}
+
+// userError is a problem with what the user asked for. Its text is shown to
+// them as is; every other error is logged and replaced by errorMessage.
+type userError struct{ msg string }
+
+func (e userError) Error() string { return e.msg }
+
+// userErrorf builds a userError.
+func userErrorf(format string, args ...any) error {
+	return userError{msg: fmt.Sprintf(format, args...)}
+}
+
+// failureReply turns err into the reply for the user. A userError is shown as
+// is; anything else is logged (what names the command) and hidden behind
+// errorMessage.
+func failureReply(log *slog.Logger, what, guildID string, err error) discord.MessageCreate {
+	var ue userError
+	if errors.As(err, &ue) {
+		return reply(ue.msg)
 	}
+	if log != nil {
+		log.Error(what, slog.String("guild_id", guildID), slog.Any("err", err))
+	}
+	return errorMessage()
 }
 
 func statusHandler(st *store.Store, log *slog.Logger) handler.CommandHandler {
@@ -91,10 +157,5 @@ func statusMessage(s store.Settings, tallies int, now time.Time) discord.Message
 		s.BaseChance, s.Escalation, s.MaxChance)
 	fmt.Fprintf(&b, "**Trigger words:** %d · **Styles:** %d · **Tallies:** %d\n", len(s.Words), len(s.Styles), tallies)
 	fmt.Fprintf(&b, "**Bypass:** %s", bypass)
-	return discord.MessageCreate{
-		Content: b.String(),
-		Flags:   discord.MessageFlagEphemeral,
-		// Settings text is mod-controlled; never let it ping anyone.
-		AllowedMentions: &discord.AllowedMentions{},
-	}
+	return reply(b.String())
 }
