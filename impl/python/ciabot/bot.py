@@ -204,7 +204,7 @@ class CiaBot(discord.Client):
         if not settings.works_in(channel_ids(message.channel)):
             return
         # The bypass prefix makes the bot leave a message alone entirely: no redaction, tallies,
-        # embed fixes or reactions. (The spec has it stop only redaction.)
+        # embed fixes or reactions (spec 4.1, item 3).
         if settings.bypassed(message.content):
             return
 

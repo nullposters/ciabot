@@ -504,7 +504,7 @@ def test_embed_fix_ignores_redaction_settings(fixer, store):
 
 
 def test_bypass_prefix_makes_the_bot_ignore_the_message(fixer, store):
-    # Python only: the spec has the bypass prefix stop redaction alone.
+    # Spec 4.1, item 3: not just redaction, nothing at all.
     always_redact(store, "secret")
     give_reactions(store, ReactionRule(100, "👀", 100))
     channel = make_channel(perms=CAN_FIX)
