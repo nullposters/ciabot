@@ -35,7 +35,12 @@ Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad
 
 ### Embed fixes
 
-Links to Instagram, Twitter, TikTok, Reddit and Bluesky barely preview in Discord. When a message links to one of them, the bot replies with the same link on an embed-fixer site, which Discord previews with the picture or video, and hides the original's broken preview. It leaves alone links in code, links in `<…>` (Discord's "no preview" syntax) and spoilered links. If the message also links somewhere else, its other previews stay. Like tallies, this ignores the redaction settings, but not the bypass prefix.
+Links to Instagram, Twitter, TikTok, Reddit and Bluesky barely preview in Discord. When a message links to one of them, the bot swaps in the same link on an embed-fixer site, which Discord previews with the picture or video, without the tracking junk after `?`. How depends on `/cia-admin set embeds_mode`:
+
+- **`replace`** (new servers): the bot reposts the message under the author's name and avatar, like a redaction, with the links fixed, and deletes the original, tracking links and all. If the message also gets redacted, it's one repost with both. When it can't repost (no Manage Webhooks or Manage Messages, an attachment, a forum post's opening message, or a repost over 2000 characters), it replies instead.
+- **`reply`** (servers the bot knew before replace mode existed): the bot replies with the fixed links and hides the original's broken preview. If the message also links somewhere else, its other previews stay.
+
+Either way, it leaves alone links in code, links in `<…>` (Discord's "no preview" syntax) and spoilered links. Like tallies, this ignores the redaction settings, but not the bypass prefix.
 
 Every server starts with these fixes, and mods can change, remove or add any site with `/cia-admin embeds`:
 
@@ -59,12 +64,12 @@ Mods can have the bot react to someone's messages some of the time: `/cia-admin 
 
 | Command | What it does |
 | --- | --- |
-| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words and styles there are, the bypass prefix, how many tallies, embed-fix sites and reactions there are and whether each is on, and where the bot works |
+| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words and styles there are, the bypass prefix, how many tallies, embed-fix sites and reactions there are and whether each is on, the embeds mode, and where the bot works |
 | `/cia help` | How to use the bot, and every command |
 | `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
-| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions` (switches; turning one off keeps its settings and counts), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %). The reply shows each old and new value |
+| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %). The reply shows each old and new value |
 | `/cia-admin reactions add\|remove\|list` | Reactions to people. `add user reaction` with an optional `chance` (1 to 100%, default 100) adds one, or changes its chance; `remove user` takes off one reaction, or all of theirs when you leave the reaction out. Up to 25 |
 | `/cia-admin embeds add\|remove\|list` | Embed fixes. `add site:instagram.com host:kkinstagram.com` adds a site or changes its fixer (a pasted link works for `site`); optional `keep_query:true`. Up to 20 sites |
 | `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case |
@@ -83,7 +88,7 @@ Lists too long for one message come as an attached text file. Pausing or turning
 2. Invite it to your server with this link, after putting your application ID in it:
    `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=275415133248`
 
-   That asks for: View Channels, Send Messages, Send Messages in Threads, Read Message History, Manage Messages (to delete originals and hide broken link previews), Manage Webhooks (to post as the author), Add Reactions, Use External Emojis and Embed Links (so embed fixes show a preview). A bot invited before embed fixes needs Embed Links added: open the link again, or give its role the permission. It doesn't need Administrator. If the token ever leaked, an Administrator bot would hand over the whole server.
+   That asks for: View Channels, Send Messages, Send Messages in Threads, Read Message History, Manage Messages (to delete originals and hide broken link previews), Manage Webhooks (to repost as the author), Add Reactions, Use External Emojis and Embed Links (so embed fixes show a preview). A bot invited before embed fixes needs Embed Links added: open the link again, or give its role the permission. It doesn't need Administrator. If the token ever leaked, an Administrator bot would hand over the whole server.
 
 ## Running it
 
@@ -199,6 +204,8 @@ differs from [SPEC.md](../../spec/SPEC.md):
   `/cia-admin set random_chance:0` this bot follows the spec exactly.
 - **Posting as itself.** Without Manage Webhooks, the bot posts the censored copy itself, naming the
   author and replying where the original replied, instead of leaving the message alone (spec 4.5).
+  Embed fixes in replace mode don't do this: without a webhook, they reply instead, as the spec
+  says.
 
 **Small differences:**
 

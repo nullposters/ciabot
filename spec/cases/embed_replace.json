@@ -1,0 +1,73 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "a reel shared from the app loses its tracking",
+      "text": "look https://www.instagram.com/reel/DgtXpWsukeY/?igsh=abc lol",
+      "want": "look https://kkinstagram.com/reel/DgtXpWsukeY/ lol"
+    },
+    {
+      "name": "punctuation after the link stays",
+      "text": "(see https://x.com/user/status/1?s=20).",
+      "want": "(see https://fxtwitter.com/user/status/1)."
+    },
+    {
+      "name": "no fixable link means no replay",
+      "text": "https://youtube.com/watch?v=1",
+      "want": null
+    },
+    {
+      "name": "a message without links",
+      "text": "nothing to see here",
+      "want": null
+    },
+    {
+      "name": "links in code and after < stay as written",
+      "text": "`https://instagram.com/p/A?x=1` <https://instagram.com/p/B?x=1> https://instagram.com/p/C?x=1",
+      "want": "`https://instagram.com/p/A?x=1` <https://instagram.com/p/B?x=1> https://kkinstagram.com/p/C"
+    },
+    {
+      "name": "spoilered links stay as written",
+      "text": "||https://instagram.com/p/A?x=1|| https://instagram.com/p/B",
+      "want": "||https://instagram.com/p/A?x=1|| https://kkinstagram.com/p/B"
+    },
+    {
+      "name": "a site's front page stays",
+      "text": "https://instagram.com/ and https://instagram.com/p/A",
+      "want": "https://instagram.com/ and https://kkinstagram.com/p/A"
+    },
+    {
+      "name": "links no rule fixes keep their query",
+      "text": "https://example.com/a?utm=1 https://instagram.com/p/A?igsh=1",
+      "want": "https://example.com/a?utm=1 https://kkinstagram.com/p/A"
+    },
+    {
+      "name": "a rule that keeps the query still drops the fragment",
+      "rules": [
+        {
+          "site": "youtube.com",
+          "host": "koutube.com",
+          "keep_query": true
+        }
+      ],
+      "text": "https://www.youtube.com/watch?v=abc#t=1",
+      "want": "https://koutube.com/watch?v=abc"
+    },
+    {
+      "name": "every link is fixed, past 5 and repeats included",
+      "text": "https://x.com/u/status/1?s=1 https://x.com/u/status/2?s=1 https://x.com/u/status/3?s=1 https://x.com/u/status/4?s=1 https://x.com/u/status/5?s=1 https://x.com/u/status/6?s=1 https://x.com/u/status/1?s=1",
+      "want": "https://fxtwitter.com/u/status/1 https://fxtwitter.com/u/status/2 https://fxtwitter.com/u/status/3 https://fxtwitter.com/u/status/4 https://fxtwitter.com/u/status/5 https://fxtwitter.com/u/status/6 https://fxtwitter.com/u/status/1"
+    },
+    {
+      "name": "censored text keeps its redactions",
+      "text": "the `[REDACTED BY CIA]` is at https://bsky.app/profile/a/post/1?ref=x",
+      "want": "the `[REDACTED BY CIA]` is at https://bskx.app/profile/a/post/1"
+    },
+    {
+      "name": "no rules",
+      "rules": [],
+      "text": "https://instagram.com/p/A?igsh=1",
+      "want": null
+    }
+  ]
+}

@@ -39,6 +39,7 @@ from .store import (
     MAX_TERM_LENGTH,
     TALLY_NAME_LENGTH,
     ChannelsCover,
+    EmbedsMode,
     GuildSettings,
     Store,
     Tally,
@@ -263,7 +264,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · "
             f"Bypass prefix: {bypass_text(s.bypass_prefix)}",
             f"Tallies: {len(store.tallies(s.guild_id))}, {on_off(s.tallies_enabled)} · "
-            f"Embed fixes: {len(s.embed_fixes)} sites, {on_off(s.embeds_enabled)} · "
+            f"Embed fixes: {len(s.embed_fixes)} sites, {on_off(s.embeds_enabled)}, by {s.embeds_mode} · "
             f"Reactions: {len(s.reactions)}, {on_off(s.reactions_enabled)}",
             describe_scope(s),
         ]
@@ -352,6 +353,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         enabled="Switch redaction on or off",
         tallies="Switch tallies on or off (off: no counting or reactions; the counts are kept)",
         embeds="Switch embed fixes on or off (the sites are kept)",
+        embeds_mode="replace: repost the message with fixed links (drops tracking); reply: reply with them",
         reactions="Switch reactions to people on or off (the rules are kept)",
         bypass_prefix="The bot ignores messages starting with this; off turns it off",
         base_chance="% chance the first trigger word in a message is redacted",
@@ -365,6 +367,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         enabled: bool | None = None,
         tallies: bool | None = None,
         embeds: bool | None = None,
+        embeds_mode: EmbedsMode | None = None,
         reactions: bool | None = None,
         bypass_prefix: app_commands.Range[str, 1, MAX_BYPASS_PREFIX] | None = None,
         base_chance: WholePercent | None = None,
@@ -381,6 +384,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             "enabled": enabled,
             "tallies_enabled": tallies,
             "embeds_enabled": embeds,
+            "embeds_mode": embeds_mode,
             "reactions_enabled": reactions,
             "bypass_prefix": bypass_prefix,
             "base_chance": base_chance,
@@ -397,12 +401,15 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             "enabled": "Redaction",
             "tallies_enabled": "Tallies",
             "embeds_enabled": "Embed fixes",
+            "embeds_mode": "Embed fixes by",
             "reactions_enabled": "Reactions",
         }
 
         def show(key, value):
             if key == "bypass_prefix":
                 return bypass_text(value)
+            if key == "embeds_mode":
+                return value
             if key in labels:
                 return on_off(value)
             return pct(value)

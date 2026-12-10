@@ -15,6 +15,7 @@ get censored, and what the censored message looks like).
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 | [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
 | [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. |
+| [`embed_replace.json`](embed_replace.json) | Embed fixes that replace the message: the text with its links fixed. **planned (#110)**: Go runs it once section 8.5 is built. |
 | [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. **planned (#99)**: Go runs it once section 9 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
@@ -266,6 +267,29 @@ Each case builds the text of one replay (SPEC.md section 4.5) from an already ce
   names the rule's `site`. Exactly one of:
   - `want`: the value as stored.
   - `invalid: true`: the value is refused.
+
+## embed_replace.json
+
+```json
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "punctuation after the link stays",
+      "text": "(see https://x.com/user/status/1?s=20).",
+      "want": "(see https://fxtwitter.com/user/status/1)."
+    }
+  ]
+}
+```
+
+Tests SPEC.md section 8.5, step 1:
+
+- `rules`: the server's rules, as in `embed.json`. Left out, they are `embed.json`'s
+  `default_rules`.
+- `text`: the text the bot starts from: the message, or its censored text.
+- `want`: the fixed text, or `null` when no link was fixed (the message isn't replaced for embed
+  fixes).
 
 ## reactions.json
 

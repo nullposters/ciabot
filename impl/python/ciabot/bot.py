@@ -14,7 +14,7 @@ from discord.http import handle_message_parameters
 
 from .commands import register_commands
 from .config import Config
-from .embeds import find_fixes
+from .embeds import find_fixes, fix_text
 from .reactions import drawn
 from .redaction import redact
 from .replay import ReplyTo, replay_text
@@ -227,11 +227,21 @@ class CiaBot(discord.Client):
                 except ValueError as e:
                     logger.error("A reaction in server %s is unreadable: %s", message.guild.id, e)
 
-        replay = await self.run_redaction(message, settings)
+        # The cover-up (spec 4) and, in replace mode, embed fixes (spec 8.5) share one replay.
+        censored = self.censor(message, settings)
+        fixed = None
+        if settings.embeds_enabled and settings.embeds_mode == "replace":
+            fixed = fix_text(censored or message.content, settings.embed_fixes)
+        replay = None
+        if fixed is not None:
+            replay = await self.replace(message, fixed, as_bot=censored is not None)
+        if replay is None and censored is not None:
+            fixed = None  # the fixed text couldn't go out: fall back to replying
+            replay = await self.replace(message, censored, as_bot=True)
         # If the message was replaced, the reactions go on the replacement.
         target = message.channel.get_partial_message(replay.id) if replay else message
         await self.react(target, reactions)
-        if settings.embeds_enabled:
+        if settings.embeds_enabled and not (replay and fixed is not None):
             await self.fix_embeds(message, target, settings)
 
     async def fix_embeds(self, message: discord.Message, target, settings: GuildSettings) -> None:
@@ -289,8 +299,8 @@ class CiaBot(discord.Client):
                     logger.exception("Could not react with %s to message %s", e, message.id)
                     break
 
-    async def run_redaction(self, message: discord.Message, settings: GuildSettings) -> discord.Message | None:
-        """Redacts the message if it's picked. Returns the first message of the replacement, if any."""
+    def censor(self, message: discord.Message, settings: GuildSettings) -> str | None:
+        """The censored text, if the cover-up picks the message (spec 4); None otherwise."""
         if not self.redacts_in(message.channel, settings):
             return None
         if skip_reason(message):
@@ -298,22 +308,25 @@ class CiaBot(discord.Client):
         content = message.content
         if not content or settings.bypassed(content):
             return None
+        return redact(content, settings.triggers, settings.chances, settings.styles, self.rng)
 
-        redacted = redact(content, settings.triggers, settings.chances, settings.styles, self.rng)
-        if redacted is None:
+    async def replace(self, message: discord.Message, text: str, *, as_bot: bool) -> discord.Message | None:
+        """Replays text in place of the message, then deletes the original (spec 4.5). Returns the
+        replay, or None when the message was left alone. as_bot lets the bot post the copy itself
+        when there's no webhook, which only the cover-up does."""
+        if skip_reason(message):
             return None
-
         me = message.guild.me
         if not message.channel.permissions_for(me).manage_messages:
             # Without it the original can't be deleted, so leave the message alone.
-            self.warn_once(message.channel.id, "missing the Manage Messages permission; not redacting here")
+            self.warn_once(message.channel.id, "missing the Manage Messages permission; not replacing messages here")
             return None
 
-        logger.info("Redacting message %s from %s in %s", message.id, message.author.id, message.guild.id)
+        logger.info("Replacing message %s from %s in %s", message.id, message.author.id, message.guild.id)
         # Post the replacement first, and delete the original only once that worked,
         # so a failed post never loses the message.
         try:
-            first = await self.replay(message, redacted)
+            first = await self.replay(message, text, as_bot=as_bot)
         except discord.HTTPException:
             logger.exception("Could not post the replacement for message %s; leaving it alone", message.id)
             return None
@@ -334,10 +347,10 @@ class CiaBot(discord.Client):
             return None
         return first
 
-    async def replay(self, message: discord.Message, censored: str) -> discord.Message | None:
-        """Posts the censored text under the author's name and avatar through a channel webhook.
-        Falls back to a normal message naming the author when webhooks aren't available.
-        Returns None, posting nothing, when the replay would be too long for one message."""
+    async def replay(self, message: discord.Message, censored: str, *, as_bot: bool = True) -> discord.Message | None:
+        """Posts the text under the author's name and avatar through a channel webhook. Without
+        one, posts a normal message naming the author if as_bot, else nothing. Returns None,
+        posting nothing, when the replay would be too long for one message."""
         channel = message.channel
         thread = channel if isinstance(channel, discord.Thread) else None
         # Webhooks belong to channels; a thread's messages go through its parent's webhook.
@@ -345,7 +358,7 @@ class CiaBot(discord.Client):
 
         webhook = await self.webhook_for(parent) if parent is not None else None
         if webhook is None:
-            return await self.send_as_bot(message, censored)
+            return await self.send_as_bot(message, censored) if as_bot else None
 
         text = replay_text(censored, reply_to(message))
         if text is None:
@@ -367,7 +380,7 @@ class CiaBot(discord.Client):
             self.store.forget_webhook(parent.id)
             webhook = await self.webhook_for(parent)
             if webhook is None:
-                return await self.send_as_bot(message, censored)
+                return await self.send_as_bot(message, censored) if as_bot else None
             return await webhook.send(text, **kwargs)
 
     async def webhook_for(self, channel) -> discord.Webhook | None:
@@ -377,7 +390,7 @@ class CiaBot(discord.Client):
         if not hasattr(channel, "create_webhook"):
             return None
         if not channel.permissions_for(channel.guild.me).manage_webhooks:
-            self.warn_once(channel.id, "missing the Manage Webhooks permission; posting replacements as the bot")
+            self.warn_once(channel.id, "missing the Manage Webhooks permission to post replacements")
             return None
         try:
             # Reuse a webhook this bot made earlier, so they don't pile up if the database is reset.

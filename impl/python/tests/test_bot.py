@@ -437,7 +437,16 @@ CAN_FIX = discord.Permissions(send_messages=True, embed_links=True, manage_messa
 
 
 @pytest.fixture
-def fixer(bot):
+def fixer(bot, store):
+    # Reply mode (spec 8.3), as servers stored before replace mode existed have it.
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "embeds_mode", "reply"))
+    bot.suppress_embeds = AsyncMock()
+    return bot
+
+
+@pytest.fixture
+def replacer(bot):
+    # Replace mode (spec 8.5): what new servers start with.
     bot.suppress_embeds = AsyncMock()
     return bot
 
@@ -585,3 +594,77 @@ def test_production_leaves_the_debug_channel_to_the_test_instance(tmp_path, stor
     run(bot.on_message(debug))
     assert elsewhere.channel.webhook.sent and debug.channel.webhook.sent == []
     debug.add_reaction.assert_not_awaited()
+
+
+def test_replace_mode_replays_with_fixed_links(replacer, store):
+    never_redact(store)
+    msg = make_message(f"can this power be learned? {REEL}", channel=make_channel(perms=CAN_FIX))
+    run(replacer.on_message(msg))
+    ((content, kwargs),) = msg.channel.webhook.sent
+    assert content == f"can this power be learned? {FIXED}"
+    assert kwargs["username"] == "Agent Smith"
+    msg.delete.assert_awaited_once()
+    msg.channel.send.assert_not_awaited()  # no reply
+    replacer.suppress_embeds.assert_not_awaited()  # the original is gone
+
+
+def test_replace_mode_and_redaction_share_one_replay(replacer, store):
+    always_redact(store, "learned")
+    msg = make_message(f"can this power be learned? {REEL}", channel=make_channel(perms=CAN_FIX))
+    run(replacer.on_message(msg))
+    ((content, _),) = msg.channel.webhook.sent
+    assert re.fullmatch(rf"can this power be `[^`]+`\? {re.escape(FIXED)}", content)
+    msg.delete.assert_awaited_once()
+    msg.channel.send.assert_not_awaited()
+
+
+def test_replace_mode_ignores_redaction_settings(replacer, store):
+    never_redact(store)
+    store.update_guild(GUILD_ID, lambda s: (setattr(s, "enabled", False), setattr(s, "paused_until", 2**40)))
+    msg = make_message(REEL, channel=make_channel(perms=CAN_FIX))
+    run(replacer.on_message(msg))
+    assert msg.channel.webhook.sent[0][0] == FIXED
+
+
+def test_replace_mode_without_fixable_links_does_nothing(replacer, store):
+    never_redact(store)
+    msg = make_message("https://youtu.be/xyz?si=tracking", channel=make_channel(perms=CAN_FIX))
+    run(replacer.on_message(msg))
+    assert msg.channel.webhook.sent == []
+    msg.delete.assert_not_awaited()
+    msg.channel.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "perms, extra",
+    [
+        (discord.Permissions(send_messages=True, embed_links=True, manage_messages=True), {}),  # no webhooks
+        (CAN_FIX, {"attachments": [object()]}),
+    ],
+    ids=["without Manage Webhooks", "with an attachment"],
+)
+def test_replace_mode_falls_back_to_replying(replacer, store, perms, extra):
+    never_redact(store)
+    msg = make_message(REEL, channel=make_channel(perms=perms), **extra)
+    run(replacer.on_message(msg))
+    assert msg.channel.webhook.sent == []
+    msg.delete.assert_not_awaited()
+    assert msg.channel.send.call_args.args == (FIXED,)
+    assert msg.channel.send.call_args.kwargs["reference"].message_id == msg.id
+
+
+def test_replace_mode_too_long_keeps_the_redaction_and_replies(replacer, store):
+    always_redact(store, "secret")
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "styles", ["[X]"]))
+    # "`[X]` " plus the link fits in 2000 characters; with the 8 characters fixing adds, it doesn't.
+    long_link = "https://x.com/" + "a" * 1976
+    fixed_link = "https://fxtwitter.com/" + "a" * 1976
+    channel = make_channel(perms=CAN_FIX)
+    replacer.webhook_for = AsyncMock(return_value=channel.webhook)  # both attempts use the same webhook
+    msg = make_message(f"secret {long_link}", channel=channel)
+    run(replacer.on_message(msg))
+    ((content, _),) = msg.channel.webhook.sent
+    assert content.endswith(long_link)
+    (replay_id,) = msg.channel.partials
+    assert msg.channel.send.call_args.args == (fixed_link,)
+    assert msg.channel.send.call_args.kwargs["reference"].message_id == replay_id
