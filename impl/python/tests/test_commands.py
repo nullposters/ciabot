@@ -167,7 +167,7 @@ def test_channels(tree, store):
 
 def test_channel_scope(tree, store):
     reply = call(tree, "cia-admin channels allow", channel(A))
-    assert reply == f"Redacting only in <#{A}>. Tallies and embed fixes work everywhere."
+    assert reply == f"Redacting only in <#{A}>. Tallies, embed fixes and reactions work everywhere."
     assert "channels scope` changes that" in call(tree, "cia-admin channels list")
     reply = call(tree, "cia-admin channels scope", "everything")
     assert reply == f"Working only in <#{A}>: the channel list covers everything the bot does."

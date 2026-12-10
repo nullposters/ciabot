@@ -10,7 +10,7 @@ deploys anything: the server builds the bot from its own checkout.
 > exactly. A few features go beyond the spec on purpose, and some details still differ: see
 > [Spec gaps](#spec-gaps).
 
-The glowiest bot in all of Discord. Every so often "the government" deletes your message and replays a censored copy under your own name and avatar. It also keeps per-word reaction tallies with leaderboards, ~~and props up based puppet dictators in South American countries~~.
+The glowiest bot in all of Discord. Every so often "the government" deletes your message and replays a censored copy under your own name and avatar. It also keeps per-word reaction tallies with leaderboards, fixes link previews, reacts to chosen people now and then, ~~and props up based puppet dictators in South American countries~~.
 
 One running bot serves any number of servers, each with its own settings.
 
@@ -22,19 +22,20 @@ One running bot serves any number of servers, each with its own settings.
 - **Random messages.** A message with no trigger words is picked 0.5% of the time. In a picked message, each word is redacted with 8%, and at least one always is. Set the chance to 0 to turn this off.
 - **The replacement.** Each redacted word becomes a randomly picked style, like `` `[REDACTED BY CIA]` `` or `` `[MESSAGE SCRUBBED BY THE CCP]` ``; moderators can edit the list. The bot posts the censored copy through a channel webhook, under the author's server nickname and avatar. A reply starts with a quote line linking the message it replied to. The censored copy never pings anyone.
 - **Nothing gets lost.** The bot posts the copy first and deletes the original only once that worked; if the delete fails, it takes the copy down again. A copy that would go over Discord's 2000-character limit means the message is left alone. Without the Manage Webhooks permission, the copy is posted by the bot itself, naming the author. Without Manage Messages, the bot leaves messages alone and says so in its logs.
-- **What's never redacted:** code and code blocks, links, mentions, `@everyone`, timestamps and custom emoji. Messages that start with the bypass prefix (`>>`), that have attachments, stickers or polls, system messages, forwards, and the opening message of a forum or media post are left alone.
+- **What's never redacted:** code and code blocks, links, mentions, `@everyone`, timestamps and custom emoji. Messages that have attachments, stickers or polls, system messages, forwards, and the opening message of a forum or media post are left alone.
+- **The bypass prefix.** Start a message with `>>` and the bot ignores it completely: no redaction, no tally count or reaction, no embed fix and no reaction to you. Mods can change the prefix or turn it off with `/cia-admin set bypass_prefix`.
 
 Words match whatever their case or surrounding punctuation (`BOMB!` matches `bomb`, `bombastic` doesn't), and phrases like `dirty bomb` work. A word added with `match:substring` matches inside other words too.
 
 ### Tallies
 
-A tally is a named counter with its own words, reaction and leaderboard. When a message contains one of a tally's words, the bot reacts with the tally's emoji and adds one to the author's count. That happens once per message, however many times the word appears. Tallies count even when redaction is off, paused or not allowed in the channel, and they ignore the bypass prefix. A reaction can be an emoji, a custom server emoji, or a word of up to 10 different letters in letter emoji (🇧🇦🇩). When creating a tally you can type the word as plain letters (`bad`) instead.
+A tally is a named counter with its own words, reaction and leaderboard. When a message contains one of a tally's words, the bot reacts with the tally's emoji and adds one to the author's count. That happens once per message, however many times the word appears. Tallies count even when redaction is off, paused or not allowed in the channel, but not in messages that start with the bypass prefix. A reaction can be an emoji, a custom server emoji, or a word of up to 10 different letters in letter emoji (🇧🇦🇩). When creating a tally you can type the word as plain letters (`bad`) instead.
 
 Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad" running joke: anything containing "js" (nodejs, .jsx) gets 🇧🇦🇩, except messages with a link. Moderators can change or delete it, and once deleted it doesn't come back.
 
 ### Embed fixes
 
-Links to Instagram, Twitter, TikTok, Reddit and Bluesky barely preview in Discord. When a message links to one of them, the bot replies with the same link on an embed-fixer site, which Discord previews with the picture or video, and hides the original's broken preview. It leaves alone links in code, links in `<…>` (Discord's "no preview" syntax) and spoilered links. If the message also links somewhere else, its other previews stay. Like tallies, this ignores the redaction settings.
+Links to Instagram, Twitter, TikTok, Reddit and Bluesky barely preview in Discord. When a message links to one of them, the bot replies with the same link on an embed-fixer site, which Discord previews with the picture or video, and hides the original's broken preview. It leaves alone links in code, links in `<…>` (Discord's "no preview" syntax) and spoilered links. If the message also links somewhere else, its other previews stay. Like tallies, this ignores the redaction settings, but not the bypass prefix.
 
 Every server starts with these fixes, and mods can change, remove or add any site with `/cia-admin embeds`:
 
@@ -50,7 +51,7 @@ A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fix
 
 ### Reactions to people
 
-Mods can have the bot react to someone's messages some of the time: `/cia-admin reactions add user:@someone reaction:lib chance:20` gives that person 🇱🇮🇧 on one message in five. Each person can have several reactions, and a reaction can be typed like a tally's. Like tallies, this ignores the redaction settings, and the reactions go on the censored copy when there is one. New servers start with none; servers the bot already knew keep the old 🇱🇮🇧 joke as an ordinary rule.
+Mods can have the bot react to someone's messages some of the time: `/cia-admin reactions add user:@someone reaction:lib chance:20` gives that person 🇱🇮🇧 on one message in five. Each person can have several reactions, and a reaction can be typed like a tally's. Like tallies, this ignores the redaction settings but not the bypass prefix, and the reactions go on the censored copy when there is one. New servers start with none; servers the bot already knew keep the old 🇱🇮🇧 joke as an ordinary rule.
 
 ## Commands
 
@@ -58,7 +59,7 @@ Mods can have the bot react to someone's messages some of the time: `/cia-admin 
 
 | Command | What it does |
 | --- | --- |
-| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words, styles and tallies there are, the bypass prefix, where it redacts, and how many sites get embed fixes |
+| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words and styles there are, the bypass prefix, how many tallies, embed-fix sites and reactions there are and whether each is on, and where the bot works |
 | `/cia help` | How to use the bot, and every command |
 | `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
@@ -69,7 +70,7 @@ Mods can have the bot react to someone's messages some of the time: `/cia-admin 
 | `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case |
 | `/cia-admin styles add\|remove\|list\|reset` | What redacted words are replaced with. The last style can't be removed |
 | `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel |
-| `/cia-admin channels scope covers` | `redaction` (default): the list only limits redaction, and tallies and embed fixes work everywhere. `everything`: the bot does nothing at all outside the list |
+| `/cia-admin channels scope covers` | `redaction` (default): the list only limits redaction, and tallies, embed fixes and reactions work everywhere. `everything`: the bot does nothing at all outside the list |
 | `/cia-admin tally create name words reaction` | Words separated by commas. Optional: `match:substring`, `header` |
 | `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown, each person counts at most once per that many seconds |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
@@ -165,7 +166,7 @@ You can also run `docker compose up --build`, which builds the image from your c
 Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_NAME` (say `/cia` and `/nsa`), and its own database: on the same machine, a different `COMPOSE_PROJECT_NAME` and `CIABOT_BRIDGE` in its `.env`. The bots ignore each other's messages, but each one acts on everyone else's, so split the work between them so nothing happens twice:
 
 - **By feature:** `/nsa-admin set enabled:False tallies:False` leaves `/nsa` only fixing embeds (add `reactions:False` too if both have reactions), and `/cia-admin set embeds:False` leaves those to it.
-- **By channel:** give each its own channels with `channels allow` or `channels deny`, and `channels scope covers:everything` so the list covers tallies and embed fixes too.
+- **By channel:** give each its own channels with `channels allow` or `channels deny`, and `channels scope covers:everything` so the list covers tallies, embed fixes and reactions too.
 - **A test bot:** `IS_PRODUCTION=false` and `DEBUG_CHANNEL_ID` keep it in one channel; set the same `DEBUG_CHANNEL_ID` on the real bot and it stays out of that channel.
 
 ## Environment variables
@@ -186,9 +187,10 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 
 ## Spec gaps
 
-Matching, URL detection, chances, draw order, the censored text, the replay text, tally counting
-and reactions, embed fixes, and reactions to people (spec sections 3, 4.2 to 4.5, 5.3, 5.5, 8 and 9) follow the spec exactly and pass every shared case. Where this bot differs from
-[SPEC.md](../../spec/SPEC.md):
+Matching, URL detection, which messages are looked at, chances, draw order, the censored text, the
+replay text, tally counting and reactions, embed fixes, and reactions to people (spec sections 3,
+4.1 to 4.5, 5.3, 5.5, 8 and 9) follow the spec exactly and pass every shared case. Where this bot
+differs from [SPEC.md](../../spec/SPEC.md):
 
 **On purpose.** These are features of this bot, and staying:
 
@@ -203,7 +205,7 @@ and reactions, embed fixes, and reactions to people (spec sections 3, 4.2 to 4.5
 | Spec | This bot |
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
-| 6: the commands in the table | Tallies are `/cia-admin tally …` and the leaderboard is `/cia leaderboard`, instead of their own `/tally` and `/leaderboard` (`CIABOT_COMMAND_NAME` still can't be `tally` or `leaderboard`). Extra commands: `/cia help`, `/cia-admin styles reset`, `/cia-admin tally cooldown`; `/cia-admin set tallies|embeds|reactions` switches and `/cia-admin channels scope` (the spec has neither); `/cia status` also shows the random chances and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
+| 6: the commands in the table | Tallies are `/cia-admin tally …` and the leaderboard is `/cia leaderboard`, instead of their own `/tally` and `/leaderboard` (`CIABOT_COMMAND_NAME` still can't be `tally` or `leaderboard`). Extra commands: `/cia help`, `/cia-admin styles reset`, `/cia-admin tally cooldown`; `/cia-admin set tallies|reactions` switches and `/cia-admin channels scope` (not in the spec, which only has the `embeds` switch); `/cia status` also shows the random chances and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
 | 9.1: a server starts with no reaction rules | Servers this bot stored before reactions to people existed start with the 🇱🇮🇧 rule it used to have built in, so nothing changes for them |
 
 ## ɴᴜʟʟposting
