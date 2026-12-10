@@ -131,6 +131,10 @@ class GuildSettings:
             return not channel_ids & self.channels
         return True
 
+    def bypassed(self, content: str) -> bool:
+        """Whether a message starts with the bypass prefix, which makes the bot ignore it entirely."""
+        return bool(self.bypass_prefix) and content.startswith(self.bypass_prefix)
+
     def works_in(self, channel_ids: set[int]) -> bool:
         """Whether the bot does anything at all in a channel (given with its parent)."""
         return self.channels_cover == "redaction" or self.redacts_in(channel_ids)

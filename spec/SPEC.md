@@ -64,7 +64,7 @@ is re-seeded, so a deleted default tally stays deleted.
 | `base_chance` | int % | `20` | 0–100. |
 | `escalation` | int % | `15` | 0–100. |
 | `max_chance` | int % | `90` | 0–100, and not below `base_chance`. |
-| `bypass_prefix` | string | `>>` | At most 10 runes, no leading or trailing whitespace. Empty turns the bypass off. |
+| `bypass_prefix` | string | `>>` | At most 10 runes, no leading or trailing whitespace. A message starting with it is left alone entirely (section 4.1, item 3). Empty turns the bypass off. |
 | `words` | list of terms | empty | Trigger words. At most 200, each at most 100 runes, not blank, no leading or trailing whitespace, mode `word` or `substring`, no duplicates compared case-insensitively. |
 | `styles` | list of strings | the 15 default styles (section 4.4) | 1–50 entries, each at most 100 runes, not blank, no backtick, no exact duplicates. |
 | `channel_mode` | `all` / `allow` / `deny` | `all` | `all` ignores the channel list. |
@@ -185,7 +185,9 @@ A message is never redacted when any of these hold:
 1. the author is a bot or the message came from a webhook (this includes the bot's own replays);
 2. the message is not a regular message or a reply: system messages (joins, pins, boosts, ...)
    and forwarded messages are left alone;
-3. the bypass prefix is non-empty and the message content starts with it;
+3. the bypass prefix is non-empty and the message content starts with it. Such a message is left
+   alone entirely: it isn't counted for tallies, gets no tally reaction, no embed fix and no
+   reaction to its author either (**planned (#108)** for tallies and embed fixes);
 4. the message has attachments, stickers or a poll (deleting it would lose them);
 5. the server has `enabled` off, or redaction is paused (section 2.2);
 6. `channel_mode` is `allow` and the channel is not in `channels`, or `channel_mode` is `deny` and
@@ -351,11 +353,11 @@ For each message and each tally whose words match the message (section 3):
    in order; if one fails, the rest of that word is skipped.
 
 Words are matched against the message text as sent, with the matcher of section 3 (so text in code,
-mentions and URLs never matches). Tallies are independent of redaction: the bypass prefix, pause,
-`enabled`, the channel lists and attachments stop redaction, not tallies. Messages the pipeline
-doesn't look at (section 4.1, items 1, 2 and 8: bots, webhooks including the bot's own replays,
-system messages, forwards, DMs) are not counted. Edited messages are not looked at again. A failure
-to count or react is logged and never shown in the channel. Shared cases:
+mentions and URLs never matches). Tallies are independent of redaction: the pause, `enabled`, the
+channel lists and attachments stop redaction, not tallies. Messages the pipeline doesn't look at
+(section 4.1, items 1, 2, 3 and 8: bots, webhooks including the bot's own replays, system messages,
+forwards, the bypass prefix (planned, #108), DMs) are not counted. Edited messages are not looked at
+again. A failure to count or react is logged and never shown in the channel. Shared cases:
 [`cases/tally.json`](cases/tally.json).
 
 ### 5.4 Leaderboard
@@ -570,10 +572,11 @@ Each remaining link is fixed like this:
 
 ### 8.3 Which messages, and what the bot does
 
-Messages the pipeline doesn't look at (section 4.1, items 1, 2 and 8: bots, webhooks including the
-bot's own replays, system messages, forwards, DMs) are left alone, and so is every message while
-`embeds_enabled` is off. Otherwise embed fixes are independent of redaction: `enabled`, the pause,
-the bypass prefix and the channel lists don't affect them. Edited messages are not looked at again.
+Messages the pipeline doesn't look at (section 4.1, items 1, 2, 3 and 8: bots, webhooks including
+the bot's own replays, system messages, forwards, the bypass prefix (planned, #108), DMs) are left
+alone, and so is every message while `embeds_enabled` is off. Otherwise embed fixes are independent
+of redaction: `enabled`, the pause and the channel lists don't affect them. Edited messages are not
+looked at again.
 
 1. Collect the fixed links in message order, dropping exact repeats, and keep the first 5. With
    none, stop.
@@ -619,10 +622,10 @@ stored) are not allowed; one user can have several rules with different reaction
 
 ### 9.2 Reacting
 
-Messages the pipeline doesn't look at (section 4.1, items 1, 2 and 8) are left alone. Otherwise,
-like tallies, reactions are independent of redaction: the bypass prefix, pause, `enabled`, the
-channel lists and attachments don't affect them. For each rule whose user is the message's author,
-in rule order:
+Messages the pipeline doesn't look at (section 4.1, items 1, 2, 3 and 8: including those starting
+with the bypass prefix) are left alone. Otherwise, like tallies, reactions are independent of
+redaction: the pause, `enabled`, the channel lists and attachments don't affect them. For each rule
+whose user is the message's author, in rule order:
 
 1. draw `roll = IntN(100)`;
 2. when `roll < chance`, react with the rule's reaction.

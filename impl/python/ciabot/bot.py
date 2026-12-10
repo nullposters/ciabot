@@ -203,8 +203,12 @@ class CiaBot(discord.Client):
         settings = self.store.ensure_guild(message.guild.id)
         if not settings.works_in(channel_ids(message.channel)):
             return
+        # The bypass prefix makes the bot leave a message alone entirely: no redaction, tallies,
+        # embed fixes or reactions (spec 4.1, item 3).
+        if settings.bypassed(message.content):
+            return
 
-        # Tallies: independent of redaction (the bypass prefix, enabled and the pause). Counted
+        # Tallies: independent of redaction (enabled and the pause). Counted
         # once per message, at the message's own time (spec 5.3).
         reactions: list[list[str | discord.PartialEmoji]] = []
         if settings.tallies_enabled:
@@ -292,7 +296,7 @@ class CiaBot(discord.Client):
         if skip_reason(message):
             return None
         content = message.content
-        if not content or (settings.bypass_prefix and content.startswith(settings.bypass_prefix)):
+        if not content or settings.bypassed(content):
             return None
 
         redacted = redact(content, settings.triggers, settings.chances, settings.styles, self.rng)

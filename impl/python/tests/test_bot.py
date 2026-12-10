@@ -265,9 +265,9 @@ def test_test_instance_only_acts_in_debug_channel(tmp_path, store):
     assert elsewhere.channel.webhook.sent == [] and debug.channel.webhook.sent
 
 
-def test_js_tally_reacts_and_counts_even_with_bypass(bot, store):
+def test_js_tally_reacts_and_counts(bot, store):
     never_redact(store)
-    msg = make_message(">> I love nodejs")
+    msg = make_message("I love nodejs")
     run(bot.on_message(msg))
     assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "🇩"]
     assert store.leaderboard(GUILD_ID, "js") == [(100, 1)]
@@ -309,7 +309,7 @@ def test_reactions_follow_tallies_and_ignore_redaction_settings(bot, store):
     never_redact(store)
     give_reactions(store, ReactionRule(100, "👀", 100))
     store.update_guild(GUILD_ID, lambda s: setattr(s, "enabled", False))
-    msg = make_message(">> nodejs")
+    msg = make_message("nodejs")
     run(bot.on_message(msg))
     assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "🇩", "👀"]
 
@@ -498,9 +498,23 @@ def test_embed_fix_ignores_redaction_settings(fixer, store):
         s.enabled = False
 
     store.update_guild(GUILD_ID, pause)
-    msg = make_message(f">>{REEL}", channel=make_channel(perms=CAN_FIX))
+    msg = make_message(REEL, channel=make_channel(perms=CAN_FIX))
     run(fixer.on_message(msg))
     assert msg.channel.send.call_args.args == (FIXED,)
+
+
+def test_bypass_prefix_makes_the_bot_ignore_the_message(fixer, store):
+    # Spec 4.1, item 3: not just redaction, nothing at all.
+    always_redact(store, "secret")
+    give_reactions(store, ReactionRule(100, "👀", 100))
+    channel = make_channel(perms=CAN_FIX)
+    for text in (">>secret nodejs", f">>secret {REEL}"):
+        msg = make_message(text, channel=channel)
+        run(fixer.on_message(msg))
+        msg.add_reaction.assert_not_awaited()
+    assert channel.webhook.sent == []
+    channel.send.assert_not_awaited()
+    assert store.leaderboard(GUILD_ID, "js") == []
 
 
 def test_embed_fix_goes_on_the_replay(fixer, store):
