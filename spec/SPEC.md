@@ -64,18 +64,23 @@ is re-seeded, so a deleted default tally stays deleted.
 | `base_chance` | int % | `20` | 0–100. |
 | `escalation` | int % | `15` | 0–100. |
 | `max_chance` | int % | `90` | 0–100, and not below `base_chance`. |
+| `random_chance` | int, hundredths of a percent | `50` (0.5%) | **planned (#119)**. 0–10000. The chance that a message without trigger words gets words redacted anyway (section 4.6). 0 turns that off. |
+| `random_word_chance` | int, hundredths of a percent | `800` (8%) | **planned (#119)**. 0–10000. The chance that each word of such a message is redacted (section 4.6). |
 | `bypass_prefix` | string | `>>` | At most 10 runes, no leading or trailing whitespace. A message starting with it is left alone entirely (section 4.1, item 3). Empty turns the bypass off. |
 | `words` | list of terms | empty | Trigger words. At most 200, each at most 100 runes, not blank, no leading or trailing whitespace, mode `word` or `substring`, no duplicates compared case-insensitively. |
 | `styles` | list of strings | the 15 default styles (section 4.4) | 1–50 entries, each at most 100 runes, not blank, no backtick, no exact duplicates. |
 | `channel_mode` | `all` / `allow` / `deny` | `all` | `all` ignores the channel list. |
 | `channels` | list of channel IDs | empty | At most 500, no zero IDs, no duplicates. |
+| `channels_cover` | `redaction` / `everything` | `redaction` | **planned (#119)**. What the channel list covers: redaction only, or everything the bot does (section 4.1, item 6). |
 | `paused_until` | timestamp | none | Redaction paused until then. |
 | `paused_forever` | bool | `false` | Redaction paused until resumed. |
+| `tallies_enabled` | bool | `true` | **planned (#119)**. Off: tallies don't count and don't react (section 5.3); tallies and counts are kept. Independent of `enabled`. |
 | `embeds_enabled` | bool | `true` | Off: no embed fixes (section 8); the rules are kept. Independent of `enabled`. |
 | `embeds_mode` | `reply` / `replace` | `replace` | **planned (#110)**. How embed fixes are delivered: a reply with the fixed links (section 8.3), or a replay of the message with its links fixed (section 8.5). A server whose settings were stored before this setting existed gets `reply`. |
 | `tracking_sticker` | sticker ID | none | **planned (#114)**. One of the server's stickers, sent when a fixed link had tracking junk (section 8.6). None turns that off. |
 | `embed_fixes` | list of rules | the default rules (section 8.1) | The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
 | `reactions` | list of rules | empty | **planned (#99)**. The reaction rules of section 9.1: at most 25, no two with the same user and reaction. |
+| `reactions_enabled` | bool | `true` | **planned (#119)**. Off: no reactions to people (section 9); the rules are kept. Independent of `enabled`. |
 
 A change that breaks any rule MUST be rejected as a whole; nothing is saved. Two concurrent changes
 to one server's settings MUST NOT overwrite each other (each applies to the latest saved state).
@@ -194,7 +199,8 @@ A message is never redacted when any of these hold:
 5. the server has `enabled` off, or redaction is paused (section 2.2);
 6. `channel_mode` is `allow` and the channel is not in `channels`, or `channel_mode` is `deny` and
    the channel is in `channels`. A thread counts as listed when the thread itself or its parent
-   channel is listed;
+   channel is listed. With `channels_cover` `everything` (planned, #119), such a message is left
+   alone entirely, like item 3, whatever `enabled` and the pause say;
 7. the message is the opening message of a post in a forum or media channel (deleting it would
    leave the post without its opening message);
 8. the message is not in a server (DMs).
@@ -202,7 +208,8 @@ A message is never redacted when any of these hold:
 Text inside masked syntax (section 3.5) is never matched, so it is never redacted. Edited
 messages are not looked at again.
 
-These skips apply to redaction only. Tallies have their own rules (section 5).
+These skips apply to redaction only, except items 3 and, with `channels_cover` `everything`, 6.
+Tallies have their own rules (section 5).
 
 ### 4.2 Chances
 
@@ -214,7 +221,8 @@ chance(n) = clamp(min(base_chance + n × escalation, max_chance), 0, 100)
 ```
 
 With defaults, a message with 3 occurrences rolls 20%, 35%, 50%; from the 6th occurrence on, 90%.
-Not every occurrence is redacted, and zero redactions is a normal outcome.
+Not every occurrence is redacted, and zero redactions is a normal outcome. A message without any
+occurrence can still be redacted at random (section 4.6).
 
 ### 4.3 Draw order
 
@@ -223,8 +231,9 @@ For each occurrence in order:
 1. draw `roll = IntN(100)`; the occurrence is redacted when `roll < chance(n)`;
 2. only if redacted, draw `IntN(len(styles))` to pick its style.
 
-No other draws happen. With no occurrences, the random source is not used at all. Shared cases fix
-the draws; see [`spec/cases/README.md`](cases/README.md).
+No other draws happen. With no occurrences, these draws don't happen, and section 4.6 decides
+whether the message is redacted at random; with `random_chance` 0 it isn't, and the random source
+is not used at all. Shared cases fix the draws; see [`spec/cases/README.md`](cases/README.md).
 
 ### 4.4 Building the censored text
 
@@ -306,6 +315,28 @@ retries the replay once. The webhook token is a secret and MUST NOT be logged.
 parent for threads), it leaves the message alone and logs which permission is missing. Errors
 never reach the channel.
 
+### 4.6 Random redaction
+
+**planned (#119)**
+
+So that no message is ever quite safe, a considered message (section 4.1) with no trigger
+occurrence at all can be redacted anyway. A message with occurrences never is, even when none of
+them was redacted. Chances are in hundredths of a percent:
+
+1. If `random_chance` is 0, stop: the message is left alone, and nothing is drawn.
+2. Draw `roll = IntN(10000)`. Unless `roll < random_chance`, stop.
+3. Find the message's **words**: the maximal runs of runes that are neither whitespace (section
+   3.1) nor masked (section 3.5). So punctuation stays with its word (`bomb!` is one word), and
+   code, links, mentions, timestamps and custom emoji are never redacted. With no words, stop.
+4. For each word in order, draw `IntN(10000)`; the word is picked when the draw is below
+   `random_word_chance`.
+5. If no word was picked, draw `IntN(len(words))` and pick that word.
+6. For each picked word in order, draw `IntN(len(styles))` for its style.
+
+The picked words are replaced as in section 4.4, and the message is replayed as in section 4.5.
+With the defaults, 1 message in 200 without trigger words is picked, and then about 1 word in 12
+is redacted, at least one. Shared cases: [`cases/random_redact.json`](cases/random_redact.json).
+
 ## 5. Tallies and leaderboards
 
 ### 5.1 Tallies
@@ -358,7 +389,9 @@ Words are matched against the message text as sent, with the matcher of section 
 mentions and URLs never matches). Tallies are independent of redaction: the pause, `enabled`, the
 channel lists and attachments stop redaction, not tallies. Messages the pipeline doesn't look at
 (section 4.1, items 1, 2, 3 and 8: bots, webhooks including the bot's own replays, system messages,
-forwards, the bypass prefix (planned, #108), DMs) are not counted. Edited messages are not looked at
+forwards, the bypass prefix (planned, #108), DMs) are not counted, and neither is any message while
+`tallies_enabled` is off or, with `channels_cover` `everything`, outside the channel list (item 6;
+both planned, #119). Edited messages are not looked at
 again. A failure to count or react is logged and never shown in the channel. Shared cases:
 [`cases/tally.json`](cases/tally.json).
 
@@ -404,13 +437,14 @@ user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|
-| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on. |
+| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances (with the random chances, planned #119), number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on (and whether tallies and reactions are on, planned #119). |
 | `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
 | `/cia-admin resume` | mods | built | End a pause. |
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
-| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110). |
+| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110), the random chances, tallies and reactions (planned, #119). |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
+| `/cia-admin channels scope covers:` | mods | planned (#119) | Choose whether the channel list covers redaction only or everything. |
 | `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
 | `/cia-admin embeds sticker [sticker:]` | mods | planned (#114) | Pick the sticker for links with tracking junk (section 8.6), or turn it off. |
 | `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
@@ -447,14 +481,17 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   last style is refused.
 - **`set`** takes any of `base_chance`, `escalation`, `max_chance` (0–100), `bypass_prefix`,
   `enabled`, `embeds` (sets `embeds_enabled`) and `embeds_mode` (`reply` or `replace`; planned,
-  #110); at least one is required. `bypass_prefix:off`
-  (any case) turns the bypass off. The reply lists each old and new value.
+  #110), and (planned, #119) `random_chance` and `random_word_chance` (percentages from 0 to 100
+  with up to two decimals, like `0.5`, stored in hundredths of a percent), `tallies` (sets
+  `tallies_enabled`) and `reactions` (sets `reactions_enabled`); at least one is required.
+  `bypass_prefix:off` (any case) turns the bypass off. The reply lists each old and new value.
 - **`channels allow channel:` / `channels deny channel:`** add the channel to the list and set
   `channel_mode` to `allow` or `deny`. Adding to the other mode while the list is non-empty is
   refused (clear the list first), as is adding a listed channel. Threads can't be picked.
   **`channels clear [channel:]`** removes that channel, or empties the list when no channel is
   given; an empty list sets `channel_mode` back to `all`. **`channels list`** shows the mode and the
-  channels.
+  channels. **`channels scope covers:`** (planned, #119) sets `channels_cover` to `redaction` or
+  `everything`, and the reply says where the bot now works.
 - **`embeds add site: host: [keep_query:]`** reads `site` and `host` as in section
   8.4; `keep_query` defaults to `false`. If the site already has a rule, the new one replaces it
   and the reply shows the old and new rule; otherwise it is added. **`embeds remove site:`** removes
@@ -582,8 +619,9 @@ Each remaining link is fixed like this:
 
 Messages the pipeline doesn't look at (section 4.1, items 1, 2, 3 and 8: bots, webhooks including
 the bot's own replays, system messages, forwards, the bypass prefix (planned, #108), DMs) are left
-alone, and so is every message while `embeds_enabled` is off. Otherwise embed fixes are independent
-of redaction: `enabled`, the pause and the channel lists don't affect them. Edited messages are not
+alone, and so is every message while `embeds_enabled` is off or, with `channels_cover` `everything`,
+outside the channel list (item 6; planned, #119). Otherwise embed fixes are independent of
+redaction: `enabled`, the pause and the channel lists don't affect them. Edited messages are not
 looked at again.
 
 With `embeds_mode` `replace`, the bot replaces the message instead (section 8.5), and only falls
@@ -706,9 +744,11 @@ stored) are not allowed; one user can have several rules with different reaction
 ### 9.2 Reacting
 
 Messages the pipeline doesn't look at (section 4.1, items 1, 2, 3 and 8: including those starting
-with the bypass prefix) are left alone. Otherwise, like tallies, reactions are independent of
-redaction: the pause, `enabled`, the channel lists and attachments don't affect them. For each rule
-whose user is the message's author, in rule order:
+with the bypass prefix) are left alone, and so is every message while `reactions_enabled` is off or,
+with `channels_cover` `everything`, outside the channel list (item 6; both planned, #119).
+Otherwise, like tallies, reactions are independent of redaction: the pause, `enabled`, the channel
+lists and attachments don't affect them. For each rule whose user is the message's author, in rule
+order:
 
 1. draw `roll = IntN(100)`;
 2. when `roll < chance`, react with the rule's reaction.

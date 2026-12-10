@@ -418,3 +418,12 @@ def test_embeds_sticker_autocomplete(tree):
     interaction = sticker_interaction((11, "Tracking Junk"), (22, "other"))
     choices = run(command(tree, "cia-admin embeds sticker")._params["sticker"].autocomplete(interaction, "TRACK"))
     assert [(c.name, c.value) for c in choices] == [("Tracking Junk", "11")]
+
+
+def test_random_chances_keep_two_decimals(tree, store):
+    text = call(tree, "cia-admin set", random_chance=1.234, random_word_chance=12.5)
+    assert text == "Random chance: 0.5% → 1.23%\nRandom word chance: 8% → 12.5%"
+    assert store.guild(GUILD_ID).chances.random == 123
+    assert store.guild(GUILD_ID).chances.random_word == 1250
+    assert "Random chance: 1.23% → 0%" in call(tree, "cia-admin set", random_chance=0.004)
+    assert store.guild(GUILD_ID).chances.random == 0
