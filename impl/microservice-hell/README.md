@@ -8,14 +8,14 @@ over-engineered, and it still has to pass every case in [spec/cases/](../../spec
 implementing [spec/SPEC.md](../../spec/SPEC.md). That's the bit: it behaves exactly like the small
 Go binary, it just costs a lot more.
 
-It doesn't run as the production bot (that's [impl/go](../go/)) and never deploys from this repo.
+The target is an owner-operated Cloudflare Workers deployment using a separate Discord application.
+The design splits the bot into private Workers and runs selected Go components as WebAssembly.
+[impl/go](../go/) runs the production bot. Repository CI for a community implementation is limited
+to checks under the [contribution rules](../../CONTRIBUTING.md).
 
-> **Status:** looking for a maintainer. Nothing here yet.
+**Status.** Planning is underway in [issue #78](https://github.com/nullposters/ciabot/issues/78).
 
-## Claiming it
-
-1. Open an issue saying you'd like to maintain microservice hell.
-2. The maintainer adds you to [CODEOWNERS](../../.github/CODEOWNERS) for `/impl/microservice-hell/`,
-   so you review the PRs that touch this folder.
-3. Set up CI and start building. [CONTRIBUTING.md](../../CONTRIBUTING.md) has the steps, including
-   testing with your own Discord application.
+- [Staged Cloudflare implementation plan](.codex/cloudflare-implementation-plan.md)
+- [Go feature inventory](.codex/go-feature-inventory.md)
+- [Agent workflow](AGENTS.md)
+- [Reusable prompts](.codex/prompts/)
