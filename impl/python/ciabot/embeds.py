@@ -6,7 +6,9 @@ Pure functions, so the shared cases in spec/cases/embed.json run against them di
 
 from __future__ import annotations
 
+import random
 import re
+import string
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -30,7 +32,7 @@ class Rule:
 
     site: str
     host: str
-    # Keep the query string (?...); by default it's dropped, since it's usually tracking.
+    # Keep the query string (?...); by default it's swapped for a fake, since it's usually tracking.
     keep_query: bool = False
 
     def to_json(self) -> dict[str, Any]:
@@ -43,8 +45,8 @@ class Rule:
 
     @property
     def fixer(self) -> str:
-        """The host and what happens to the query, like "kkinstagram.com (drops the query)"."""
-        return f"{self.host} ({'keeps' if self.keep_query else 'drops'} the query)"
+        """The host and what happens to the query, like "kkinstagram.com (fakes the query)"."""
+        return f"{self.host} ({'keeps' if self.keep_query else 'fakes'} the query)"
 
     def __str__(self) -> str:
         return f"{self.site} → {self.fixer}"
@@ -101,9 +103,10 @@ def trim(link: str) -> str:
     return link
 
 
-def _fix(link: str, rules: Iterable[Rule]) -> tuple[str, bool] | None:
-    """The fixed link for a link that a rule matches (spec 8.2), and whether fixing dropped
-    tracking junk (a non-empty query, spec 8.6); None when no rule fixes it."""
+def _fix(link: str, rules: Iterable[Rule]) -> tuple[str, str | None] | None:
+    """The fixed link for a link that a rule matches (spec 8.2), and the tracking junk it dropped
+    (its query, when it has one and the rule doesn't keep it, spec 8.6), else None for that part.
+    None when no rule fixes the link."""
     link = trim(link)
     scheme = _SCHEME.match(link)
     if not scheme:
@@ -118,7 +121,37 @@ def _fix(link: str, rules: Iterable[Rule]) -> tuple[str, bool] | None:
         return None
     rule = max(matching, key=lambda r: len(r.site))
     kept = (query or "") if rule.keep_query else ""
-    return f"https://{rule.host}{path}{kept}", not rule.keep_query and len(query or "") > 1
+    junk = query if not rule.keep_query and len(query or "") > 1 else None
+    return f"https://{rule.host}{path}{kept}", junk
+
+
+_KINDS = (string.ascii_lowercase, string.ascii_uppercase, string.digits)
+
+
+def fake_query(query: str, rng: random.Random) -> str:
+    """The query with every ASCII letter and digit of every value swapped for a random one of the
+    same kind (spec 8.7). Keys, parameters without =, percent escapes and everything else stay."""
+    params = []
+    for param in query[1:].split("&"):
+        key, eq, value = param.partition("=")
+        out = []
+        i = 0
+        while i < len(value):
+            if value[i] == "%":
+                out.append(value[i : i + 3])
+                i += 3
+                continue
+            kind = next((k for k in _KINDS if value[i] in k), None)
+            out.append(rng.choice(kind) if kind else value[i])
+            i += 1
+        params.append(key + eq + "".join(out))
+    return query[0] + "&".join(params)
+
+
+def _posted(fixed: tuple[str, str | None], rng: random.Random | None) -> str:
+    """The fixed link as the bot posts it: with a fake query for its tracking junk, given rng."""
+    link, junk = fixed
+    return link + fake_query(junk, rng) if junk and rng else link
 
 
 def fix_link(link: str, rules: Iterable[Rule]) -> str | None:
@@ -138,44 +171,46 @@ def _fixable(text: str) -> Iterable[re.Match]:
 
 
 def has_tracking(text: str, rules: Sequence[Rule]) -> bool:
-    """Whether a link in text has tracking junk: it's fixed, and fixing drops its query (spec 8.6)."""
+    """Whether a link in text has tracking junk: it's fixed, and its query isn't kept (spec 8.6)."""
     return any((fixed := _fix(m.group(), rules)) and fixed[1] for m in _fixable(text))
 
 
-def find_fixes(text: str, rules: Sequence[Rule]) -> Fixes:
+def find_fixes(text: str, rules: Sequence[Rule], rng: random.Random | None = None) -> Fixes:
     """The fixed links for a message (at most 5, repeats dropped, in order), and whether its
-    previews can be hidden (spec 8.2 and 8.3)."""
+    previews can be hidden (spec 8.2 and 8.3). Given rng, tracking junk is faked (spec 8.7)
+    after repeats are dropped."""
     code = code_spans(text)
     spoilers = spoiler_spans(text, code)
-    links: list[str] = []
+    found: dict[str, tuple[str, str | None]] = {}
     all_fixed = True
     for m in URL.finditer(text):
         start = m.start()
         if _inside(start, code) or (start > 0 and text[start - 1] == "<"):
             continue  # shows no preview
-        fixed = None if _inside(start, spoilers) else fix_link(m.group(), rules)
+        fixed = None if _inside(start, spoilers) else _fix(m.group(), rules)
         if fixed is None:
             all_fixed = False
-        elif fixed not in links:
-            if len(links) < MAX_LINKS:
-                links.append(fixed)
+        elif fixed[0] not in found:
+            if len(found) < MAX_LINKS:
+                found[fixed[0]] = fixed
             else:
                 all_fixed = False
-    return Fixes(links, bool(links) and all_fixed)
+    return Fixes([_posted(f, rng) for f in found.values()], bool(found) and all_fixed)
 
 
-def fix_text(text: str, rules: Sequence[Rule]) -> str | None:
+def fix_text(text: str, rules: Sequence[Rule], rng: random.Random | None = None) -> str | None:
     """The text with every link that section 8.2 fixes replaced by its fixed link, for replacing
     the message (spec 8.5); None when no link was fixed. Only the trimmed link is replaced, so
-    punctuation after it stays; skipped and unfixable links stay as written. No limit of 5."""
+    punctuation after it stays; skipped and unfixable links stay as written. No limit of 5.
+    Given rng, tracking junk is faked, each link with its own draws (spec 8.7)."""
     parts: list[str] = []
     end = 0
     for m in _fixable(text):
         start = m.start()
-        fixed = fix_link(m.group(), rules)
+        fixed = _fix(m.group(), rules)
         if fixed is None:
             continue
-        parts += [text[end:start], fixed]
+        parts += [text[end:start], _posted(fixed, rng)]
         end = start + len(trim(m.group()))
     if not parts:
         return None

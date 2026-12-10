@@ -16,6 +16,7 @@ get censored, and what the censored message looks like).
 | [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
 | [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. |
 | [`embed_replace.json`](embed_replace.json) | Embed fixes that replace the message: the text with its links fixed, and which links have tracking junk. **planned (#110, #114)**: Go runs it once sections 8.5 and 8.6 are built. |
+| [`fake_query.json`](fake_query.json) | Fake tracking tokens: which characters of a query are swapped for random ones. **planned (#116)**: Go runs it once section 8.7 is built. |
 | [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. **planned (#99)**: Go runs it once section 9 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
@@ -293,6 +294,36 @@ Tests SPEC.md section 8.5, step 1:
 
 The `tracking` section tests SPEC.md section 8.6: `rules` and `text` as above, and `want` is whether
 a link in `text` has tracking junk (**planned (#114)**).
+
+In both sections, fixed links are written as section 8.2 makes them, before a query that the rule
+doesn't keep is swapped for a fake one (section 8.7), which is what `fake_query.json` tests.
+
+## fake_query.json
+
+```json
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "an instagram share token",
+      "query": "?igsh=MzRlODBiNWFlZA==",
+      "mask": "------AaAaAAAaAAAaAA--"
+    }
+  ]
+}
+```
+
+Tests SPEC.md section 8.7 (**planned (#116)**). The fake is random, so a case says what it must
+look like rather than what it is:
+
+- `query`: a link's query, with its `?`.
+- `mask`: one character per character (Unicode code point) of `query`. `-`: the fake has the same
+  character there. `a`, `A`, `0`: the fake has a lowercase letter `a`-`z`, an uppercase letter
+  `A`-`Z`, or a digit `0`-`9` there.
+
+A runner fakes `query` and checks the result against `mask`: the same length, and every position as
+the mask says. Checking that the draws are uniform and independent is up to each implementation's
+own tests.
 
 ## reactions.json
 

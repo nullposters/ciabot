@@ -535,10 +535,10 @@ A rule has:
 |---|---|
 | `site` | The domain whose links are fixed, like `instagram.com`. It also covers every subdomain (`www.instagram.com`, `m.instagram.com`). |
 | `host` | The fixer's domain, like `kkinstagram.com`. |
-| `keep_query` | Whether the fixed link keeps the link's query string (`?...`). Default `false`: on the sites fixers cover, the post is in the path and the query is tracking (`?igsh=...`, `?s=20`). Set it for sites that need the query. |
+| `keep_query` | Whether the fixed link keeps the link's query string (`?...`). Default `false`: on the sites fixers cover, the post is in the path and the query is tracking (`?igsh=...`, `?s=20`), which the bot swaps for a fake (section 8.7). Set it for sites that need the query. |
 
 Every site is handled the same way; none is built in. A new server starts with these rules, all
-dropping the query. They are ordinary rules that mods can change or remove:
+not keeping the query. They are ordinary rules that mods can change or remove:
 
 | Site | `site` | `host` |
 |---|---|---|
@@ -575,7 +575,8 @@ Each remaining link is fixed like this:
    match, the one with the longest `site` wins. No rule: the link is not fixed.
 5. **Path.** A path that is empty or just `/` (the site's front page) is not fixed.
 6. The fixed link is `https://` + the rule's `host` + the path, exactly as written, + the query if
-   the rule keeps it. The fragment is always dropped.
+   the rule keeps it. The fragment is always dropped. When the bot posts a fixed link, a query the
+   rule doesn't keep is swapped for a fake one (section 8.7, planned #116).
 
 ### 8.3 Which messages, and what the bot does
 
@@ -589,7 +590,8 @@ With `embeds_mode` `replace`, the bot replaces the message instead (section 8.5)
 back to the steps below when it can't. With `reply`:
 
 1. Collect the fixed links in message order, dropping exact repeats, and keep the first 5. With
-   none, stop.
+   none, stop. Repeats are found before faking queries (section 8.7), so a link posted twice is
+   still fixed once.
 2. Without Embed Links or Send Messages (Send Messages in Threads in a thread) in the channel, stop;
    the problem is logged, never shown in the channel.
 3. Reply to the message with the fixed links, one per line and nothing else, without pinging
@@ -637,8 +639,9 @@ Messages or Manage Webhooks; when the fixed replay text is over 2000 characters;
 replay fails. If the cover-up redacted the message, it is then replayed with the censored text
 alone (section 4.5).
 
-Fixing links uses no randomness, so the draws of section 4.3 are the same in both modes. Shared
-cases: [`cases/embed_replace.json`](cases/embed_replace.json).
+Fixing links uses no randomness, and faking queries (section 8.7) doesn't draw from the source of
+section 4.3, so the draws of section 4.3 are the same in both modes. Shared cases:
+[`cases/embed_replace.json`](cases/embed_replace.json).
 
 ### 8.6 A sticker for tracking junk
 
@@ -655,6 +658,30 @@ replay if there is one, else the original. It sends the sticker at most once per
 all when the fix didn't go out. If sending fails (say the sticker was deleted), the bot logs it and
 nothing is shown in the channel. Shared cases: the `tracking` section of
 [`cases/embed_replace.json`](cases/embed_replace.json).
+
+### 8.7 Fake tracking tokens
+
+**planned (#116)**
+
+A tracking token ties a shared link to whoever shared it. Instead of dropping it, the bot swaps in
+a fake one, so the service gets junk back. When a link has tracking junk (section 8.6), each fixed
+link the bot posts for it (the reply of section 8.3, the replay of section 8.5) ends with a **fake
+query** instead of none: the link's query (section 8.2, step 2), with each character of each value
+replaced by a random one of the same kind:
+
+- `a`-`z` by one of `a`-`z`, `A`-`Z` by one of `A`-`Z`, `0`-`9` by one of `0`-`9`, each drawn
+  uniformly and independently;
+- the query splits at `&` into parameters, and a parameter's key runs up to its first `=`. Keys,
+  parameters without `=`, the `?`, `&` and `=` characters, percent escapes (`%` and up to two
+  characters after it, whatever they are) and every other character, non-ASCII letters included,
+  stay as written.
+
+So `?igsh=MzRlODBi&utm_source=ig_web_copy_link` might become
+`?igsh=QwTkZ9Fs&utm_source=xq_oir_bmeu_kzpf`. Every link gets its own draws, also when the same
+link appears twice. The draws don't come from the source of section 4.3, so they don't change which
+words are redacted; they should come from the operating system's random source, so fakes can't be
+predicted. Links whose rule keeps the query are never faked. Shared cases:
+[`cases/fake_query.json`](cases/fake_query.json).
 
 ## 9. Reactions to people
 

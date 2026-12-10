@@ -35,7 +35,7 @@ Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad
 
 ### Embed fixes
 
-Links to Instagram, Twitter, TikTok, Reddit and Bluesky barely preview in Discord. When a message links to one of them, the bot swaps in the same link on an embed-fixer site, which Discord previews with the picture or video, without the tracking junk after `?`. How depends on `/cia-admin set embeds_mode`:
+Links to Instagram, Twitter, TikTok, Reddit and Bluesky barely preview in Discord. When a message links to one of them, the bot swaps in the same link on an embed-fixer site, which Discord previews with the picture or video, with a fake tracking token in place of the real one (see below). How depends on `/cia-admin set embeds_mode`:
 
 - **`replace`** (new servers): the bot reposts the message under the author's name and avatar, like a redaction, with the links fixed, and deletes the original, tracking links and all. If the message also gets redacted, it's one repost with both. When it can't repost (no Manage Webhooks or Manage Messages, an attachment, a forum post's opening message, or a repost over 2000 characters), it replies instead.
 - **`reply`** (servers the bot knew before replace mode existed): the bot replies with the fixed links and hides the original's broken preview. If the message also links somewhere else, its other previews stay.
@@ -52,9 +52,9 @@ Every server starts with these fixes, and mods can change, remove or add any sit
 | Reddit (`reddit.com`) | `rxddit.com` |
 | Bluesky (`bsky.app`) | `bskx.app` |
 
-A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fixed link keeps the path and drops what comes after `?`, which on these sites is tracking; add a site with `keep_query:true` if it needs it. Fixer sites come and go: if one stops working, `/cia-admin embeds add` the site again with another fixer.
+A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fixed link keeps the path. What comes after `?` is tracking on these sites (`?igsh=…` ties the link to whoever shared it), so instead of dropping it, the bot makes up a fake one: every letter and digit in each value is swapped for a random one of the same kind, keeping the names and the shape, so `?igsh=MzRlODBi&utm_source=ig_web_copy_link` becomes something like `?igsh=QwTkZ9Fs&utm_source=xq_oir_bmeu_kzpf`. Each link gets its own fake, and the real token never gets posted. Add a site with `keep_query:true` if it needs its query as it is. Fixer sites come and go: if one stops working, `/cia-admin embeds add` the site again with another fixer.
 
-For people who keep pasting links with the tracking junk still on, mods can pick one of the server's stickers with `/cia-admin embeds sticker`. When a fixed link had tracking junk (something after `?` that the fix dropped), the bot replies with that sticker once the fix is out: to the repost in replace mode, to the original in reply mode. Leave `sticker` out to turn it off.
+For people who keep pasting links with the tracking junk still on, mods can pick one of the server's stickers with `/cia-admin embeds sticker`. When a fixed link had tracking junk (something after `?` that the fix faked), the bot replies with that sticker once the fix is out: to the repost in replace mode, to the original in reply mode. Leave `sticker` out to turn it off.
 
 ### Reactions to people
 
