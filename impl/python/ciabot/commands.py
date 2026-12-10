@@ -279,7 +279,8 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         lines = []
         if prefix:
             lines += [
-                f"Start a message with `{prefix}` and the bot won't redact it.",
+                f"Start a message with `{prefix}` and the bot leaves it alone: no redaction, tallies, "
+                "embed fixes or reactions.",
                 f"Example: `{prefix}help I'm being chased by a paramilitary group`",
                 "",
             ]
@@ -352,7 +353,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         tallies="Switch tallies on or off (off: no counting or reactions; the counts are kept)",
         embeds="Switch embed fixes on or off (the sites are kept)",
         reactions="Switch reactions to people on or off (the rules are kept)",
-        bypass_prefix="Messages starting with this are never redacted; off turns it off",
+        bypass_prefix="The bot ignores messages starting with this; off turns it off",
         base_chance="% chance the first trigger word in a message is redacted",
         escalation="% added for each further trigger word in the same message",
         max_chance="The most any trigger word's chance can reach, in %",
