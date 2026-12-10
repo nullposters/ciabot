@@ -72,6 +72,7 @@ is re-seeded, so a deleted default tally stays deleted.
 | `paused_until` | timestamp | none | Redaction paused until then. |
 | `paused_forever` | bool | `false` | Redaction paused until resumed. |
 | `embeds_enabled` | bool | `true` | Off: no embed fixes (section 8); the rules are kept. Independent of `enabled`. |
+| `embeds_mode` | `reply` / `replace` | `replace` | **planned (#110)**. How embed fixes are delivered: a reply with the fixed links (section 8.3), or a replay of the message with its links fixed (section 8.5). A server whose settings were stored before this setting existed gets `reply`. |
 | `embed_fixes` | list of rules | the default rules (section 8.1) | The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
 | `reactions` | list of rules | empty | **planned (#99)**. The reaction rules of section 9.1: at most 25, no two with the same user and reaction. |
 
@@ -407,7 +408,7 @@ user).
 | `/cia-admin resume` | mods | built | End a pause. |
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
-| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds. |
+| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110). |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
 | `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
 | `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
@@ -443,7 +444,8 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
 - **`styles add text:` / `styles remove text:`** trim the text; styles compare exactly. Removing the
   last style is refused.
 - **`set`** takes any of `base_chance`, `escalation`, `max_chance` (0–100), `bypass_prefix`,
-  `enabled` and `embeds` (sets `embeds_enabled`); at least one is required. `bypass_prefix:off`
+  `enabled`, `embeds` (sets `embeds_enabled`) and `embeds_mode` (`reply` or `replace`; planned,
+  #110); at least one is required. `bypass_prefix:off`
   (any case) turns the bypass off. The reply lists each old and new value.
 - **`channels allow channel:` / `channels deny channel:`** add the channel to the list and set
   `channel_mode` to `allow` or `deny`. Adding to the other mode while the list is non-empty is
@@ -578,6 +580,9 @@ alone, and so is every message while `embeds_enabled` is off. Otherwise embed fi
 of redaction: `enabled`, the pause and the channel lists don't affect them. Edited messages are not
 looked at again.
 
+With `embeds_mode` `replace`, the bot replaces the message instead (section 8.5), and only falls
+back to the steps below when it can't. With `reply`:
+
 1. Collect the fixed links in message order, dropping exact repeats, and keep the first 5. With
    none, stop.
 2. Without Embed Links or Send Messages (Send Messages in Threads in a thread) in the channel, stop;
@@ -599,6 +604,36 @@ URL works). For a `site`, a leading `www.` is then dropped too. The result MUST 
 more labels joined by `.`, each 1 to 63 of `a-z`, `0-9`, `-`, not starting or ending with `-`, 253
 characters at most in all. A `host` MUST NOT be the rule's `site` or a subdomain of it. Anything
 else is refused.
+
+### 8.5 Replacing the message
+
+**planned (#110)**
+
+With `embeds_mode` `replace`, the original message, tracking query included, is replaced by a copy
+whose links are fixed:
+
+1. **Fixed text.** Start from the message text or, when the cover-up redacts the message, from the
+   censored text (section 4.4). Replace every link that section 8.2 fixes by its fixed link. Only
+   the link as trimmed by step 1 of section 8.2 is replaced, so the punctuation dropped there stays
+   after it. Links that section 8.2 skips (in code spans, after `<`, in spoilers) and links no rule
+   fixes stay as written. There is no limit of 5. If no link was fixed, nothing in this section
+   happens, and the cover-up runs as usual.
+2. **Replay.** The bot replays the fixed text as in section 4.5: the same webhook, name, avatar and
+   quote line, no pings, posted before the original is deleted, and taken down again if the delete
+   fails. Unlike the cover-up, this doesn't depend on `enabled`, the pause or the channel lists. A
+   message gets at most one replay: when the cover-up also redacts it, the one replay carries both.
+3. The bot doesn't hide any previews: the original is gone, and the fixed links in the replay
+   preview.
+
+When the message can't be replaced, the bot falls back to steps 2 to 4 of section 8.3, replying to
+the cover-up's replay if there is one. That happens when the message has attachments, stickers or a
+poll, or opens a forum or media post (section 4.1, items 4 and 7); when the bot lacks Manage
+Messages or Manage Webhooks; when the fixed replay text is over 2000 characters; or when posting the
+replay fails. If the cover-up redacted the message, it is then replayed with the censored text
+alone (section 4.5).
+
+Fixing links uses no randomness, so the draws of section 4.3 are the same in both modes. Shared
+cases: [`cases/embed_replace.json`](cases/embed_replace.json).
 
 ## 9. Reactions to people
 

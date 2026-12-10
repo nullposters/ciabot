@@ -27,6 +27,8 @@ MAX_TALLIES = 25
 MAX_CHANNELS = 500
 ChannelMode = Literal["all", "allow", "deny"]
 CHANNEL_MODES: tuple[ChannelMode, ...] = ("all", "allow", "deny")
+EmbedsMode = Literal["reply", "replace"]
+EMBEDS_MODES: tuple[EmbedsMode, ...] = ("reply", "replace")
 ChannelsCover = Literal["redaction", "everything"]
 CHANNELS_COVER: tuple[ChannelsCover, ...] = ("redaction", "everything")
 MAX_TERMS = 200
@@ -103,6 +105,9 @@ class GuildSettings:
     embeds_enabled: bool = True
     # Unix time until which the bot is paused in this server; FOREVER until resumed.
     paused_until: float = 0
+    # How embed fixes are delivered (spec 8.3 and 8.5): a reply with the fixed links, or a replay of
+    # the message with them. Servers stored before this existed keep replying (see from_json).
+    embeds_mode: EmbedsMode = "replace"
     # Embed-fix rules (spec 8), in order.
     embed_fixes: list[Rule] = field(default_factory=lambda: list(DEFAULT_RULES))
     # Reactions to people (spec 9), in order. New servers start with none; see _read_reactions
@@ -169,6 +174,8 @@ class GuildSettings:
             problems.append(f"the channel mode must be one of {', '.join(CHANNEL_MODES)}")
         if self.channels_cover not in CHANNELS_COVER:
             problems.append(f"the channel list must cover one of {', '.join(CHANNELS_COVER)}")
+        if self.embeds_mode not in EMBEDS_MODES:
+            problems.append(f"the embeds mode must be one of {', '.join(EMBEDS_MODES)}")
         if len(self.channels) > MAX_CHANNELS:
             problems.append(f"there can be at most {MAX_CHANNELS} channels in the list")
         if 0 in self.channels:
@@ -193,6 +200,8 @@ class GuildSettings:
         raw = _upgrade_channel_lists(raw)
         if "reactions" not in raw:
             settings.reactions = list(OLD_REACTIONS)
+        if "embeds_mode" not in raw:
+            settings.embeds_mode = "reply"
         for f in fields(cls):
             if f.name == "guild_id" or f.name not in raw:
                 continue
@@ -207,6 +216,9 @@ class GuildSettings:
                         raise ValueError(value)
                 elif f.name == "styles":
                     value = [str(s) for s in value]
+                elif f.name == "embeds_mode":
+                    if value not in EMBEDS_MODES:
+                        raise ValueError(value)
                 elif f.name == "channels_cover":
                     if value not in CHANNELS_COVER:
                         raise ValueError(value)

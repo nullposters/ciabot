@@ -374,3 +374,10 @@ def test_spelled_reactions_never_show_as_flags(tree, store):
         assert show_reaction(value) == value
     store.ensure_guild(GUILD_ID)  # seeds the js tally, which reacts with 🇧🇦🇩
     assert "🇧 🇦 🇩" in call(tree, "cia-admin tally list")
+
+
+def test_embeds_mode(tree, store):
+    assert store.guild(GUILD_ID).embeds_mode == "replace"  # new servers
+    assert call(tree, "cia-admin set", embeds_mode="reply") == "Embed fixes by: replace → reply"
+    assert store.guild(GUILD_ID).embeds_mode == "reply"
+    assert "Embed fixes: 6 sites, on, by reply" in call(tree, "cia status")

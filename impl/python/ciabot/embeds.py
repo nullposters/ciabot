@@ -142,6 +142,28 @@ def find_fixes(text: str, rules: Sequence[Rule]) -> Fixes:
     return Fixes(links, bool(links) and all_fixed)
 
 
+def fix_text(text: str, rules: Sequence[Rule]) -> str | None:
+    """The text with every link that section 8.2 fixes replaced by its fixed link, for replacing
+    the message (spec 8.5); None when no link was fixed. Only the trimmed link is replaced, so
+    punctuation after it stays; skipped and unfixable links stay as written. No limit of 5."""
+    code = code_spans(text)
+    spoilers = spoiler_spans(text, code)
+    parts: list[str] = []
+    end = 0
+    for m in URL.finditer(text):
+        start = m.start()
+        if _inside(start, code) or (start > 0 and text[start - 1] == "<") or _inside(start, spoilers):
+            continue
+        fixed = fix_link(m.group(), rules)
+        if fixed is None:
+            continue
+        parts += [text[end:start], fixed]
+        end = start + len(trim(m.group()))
+    if not parts:
+        return None
+    return "".join(parts) + text[end:]
+
+
 def _domain(value: str) -> str:
     """A domain from what a mod typed: a bare domain or a URL (spec 8.4)."""
     domain = value.strip().lower()

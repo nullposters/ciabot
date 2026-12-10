@@ -204,3 +204,10 @@ def test_servers_stored_before_reactions_keep_the_old_joke(store):
     s = GuildSettings(1, reactions=rules, reactions_enabled=False)
     back = GuildSettings.from_json(1, s.to_json())
     assert (back.reactions, back.reactions_enabled) == (rules, False)
+
+
+def test_servers_stored_before_embeds_mode_keep_replying(store):
+    assert GuildSettings.from_json(1, {"bypass_prefix": "!!"}).embeds_mode == "reply"
+    assert GuildSettings.from_json(1, {"embeds_mode": "replace"}).embeds_mode == "replace"
+    assert GuildSettings.from_json(1, {"embeds_mode": "shout"}).embeds_mode == "replace"  # invalid: default
+    assert store.ensure_guild(123).embeds_mode == "replace"
