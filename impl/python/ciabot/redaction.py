@@ -36,8 +36,6 @@ FALLBACK_STYLE = "[REDACTED]"
 class Rng(Protocol):
     def randrange(self, stop: int, /) -> int: ...  # uniform in [0, stop)
 
-    def random(self) -> float: ...  # uniform in [0, 1); only the random pick uses it
-
 
 @dataclass(frozen=True)
 class Chances:
@@ -46,11 +44,11 @@ class Chances:
     base: int = 20
     escalation: int = 15
     max: int = 90
-    # Not in the spec (Python only), as fractions from 0 to 1: a message without trigger words
+    # Random redaction (spec 4.6), in hundredths of a percent: a message without trigger words
     # is picked with `random`; each of its words is then redacted with `random_word`, and at
     # least one always is. 0 turns this off.
-    random: float = 0.005
-    random_word: float = 0.08
+    random: int = 50
+    random_word: int = 800
 
     def for_trigger(self, n: int) -> int:
         """The chance, in percent, that trigger word n (0-based) is redacted."""
@@ -118,19 +116,21 @@ def redact(
     """Returns the censored text, or None when the message is left alone.
 
     Messages with trigger words follow redact_triggers, and zero redactions is a normal
-    outcome. A message without any may be picked at random instead.
-    Code, links, mentions, timestamps and custom emoji are never redacted.
+    outcome. A message without any may be picked at random instead (spec 4.6), with the draws
+    in the order the spec gives. Code, links, mentions, timestamps and custom emoji are never
+    redacted.
     """
     rng = rng or random.Random()
     result = redact_triggers(text, triggers, chances, styles, rng)
     if result.found:
         return result.text if result.changed else None
-    if not (chances.random > 0 and rng.random() < chances.random):
+    if chances.random <= 0 or rng.randrange(10000) >= chances.random:
         return None
     words = word_spans(text)
     if not words:
         return None
-    spans = [w for w in words if rng.random() < chances.random_word] or [words[rng.randrange(len(words))]]
+    spans = [w for w in words if rng.randrange(10000) < chances.random_word]
+    spans = spans or [words[rng.randrange(len(words))]]
     styles = list(styles) or list(DEFAULT_STYLES)
     out = _Builder(text)
     for start, end in spans:

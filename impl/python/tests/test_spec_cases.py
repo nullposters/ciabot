@@ -13,7 +13,7 @@ from ciabot.embeds import DEFAULT_RULES, Rule, fake_query, find_fixes, fix_text,
 from ciabot.matching import MODES, Term, find, has_link
 from ciabot.reactions import ReactionRule, drawn
 from ciabot.reactions import rule_problems as reaction_problems
-from ciabot.redaction import DEFAULT_STYLES, Chances, redact_triggers
+from ciabot.redaction import DEFAULT_STYLES, Chances, redact, redact_triggers
 from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
 from ciabot.store import Tally, default_tallies
 from ciabot.tallies import counted, parse_reaction
@@ -39,6 +39,7 @@ EMBED = load("embed.json", ("cases", "sites", "hosts"))
 EMBED_REPLACE = load("embed_replace.json", ("cases", "tracking"))
 REACTIONS = load("reactions.json", ("cases", "invalid"))
 FAKE_QUERY = load("fake_query.json")
+RANDOM_REDACT = load("random_redact.json")
 
 
 def terms(raw):
@@ -107,6 +108,25 @@ def test_redact(case):
         want["found"],
         want["redacted"],
     )
+    assert rng.used == len(rng.draws), f"used {rng.used} of {len(rng.draws)} draws"
+
+
+def random_chances(raw):
+    raw = raw or RANDOM_REDACT["default_chances"]
+    assert set(raw) == {"random", "random_word"}, f"chances need random and random_word: {raw}"
+    return Chances(**{**vars(chances(None)), "random": raw["random"], "random_word": raw["random_word"]})
+
+
+def test_random_defaults_match_the_spec():
+    assert random_chances(None) == Chances()
+
+
+@pytest.mark.parametrize("case", RANDOM_REDACT["cases"], ids=lambda c: c["name"])
+def test_random_redact(case):
+    rng = Draws(case["draws"])
+    styles = case.get("styles", REDACT["default_styles"])
+    triggers = terms(case.get("triggers", []))
+    assert redact(case["text"], triggers, random_chances(case.get("chances")), styles, rng) == case["want"]
     assert rng.used == len(rng.draws), f"used {rng.used} of {len(rng.draws)} draws"
 
 
@@ -269,5 +289,6 @@ def test_every_case_file_is_run():
         "embed.json",
         "embed_replace.json",
         "fake_query.json",
+        "random_redact.json",
         "reactions.json",
     }

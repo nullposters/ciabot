@@ -360,8 +360,8 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         base_chance="% chance the first trigger word in a message is redacted",
         escalation="% added for each further trigger word in the same message",
         max_chance="The most any trigger word's chance can reach, in %",
-        random_chance="% chance a message without trigger words is picked (0 turns this off)",
-        random_word_chance="% chance each word of a picked message is redacted",
+        random_chance="% chance a message without trigger words is picked, like 0.5 (0 turns this off)",
+        random_word_chance="% chance each word of a picked message is redacted, like 8",
     )
     async def set_command(
         interaction: discord.Interaction,
@@ -419,7 +419,12 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             lines = []
             for key, value in changes.items():
                 old = getattr(s, key)
-                new = value / 100 if key.endswith("chance") or key == "escalation" else value
+                if key.startswith("random_"):
+                    new = round(value * 100) / 10000  # kept in hundredths of a percent (spec 4.6)
+                elif key.endswith("chance") or key == "escalation":
+                    new = value / 100
+                else:
+                    new = value
                 setattr(s, key, new)
                 label = labels.get(key) or key.replace("_", " ").capitalize()
                 lines.append(f"{label}: {show(key, old)} → {show(key, new)}")

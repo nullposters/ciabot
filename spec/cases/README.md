@@ -12,6 +12,7 @@ get censored, and what the censored message looks like).
 | [`match.json`](match.json) | The matcher: given terms and a message, which parts of the message match. |
 | [`url.json`](url.json) | URL detection for tallies: whether a message contains a URL. |
 | [`redact.json`](redact.json) | The redaction engine, driven by scripted random draws, plus the chance curve. |
+| [`random_redact.json`](random_redact.json) | Random redaction of messages without trigger words, driven by scripted random draws. **planned (#119)**: Go runs it once section 4.6 is built. |
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 | [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
 | [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. |
@@ -97,7 +98,9 @@ without converting offsets.
 ```
 
 - `default_chances` and `default_styles` are the defaults a new server starts with. An
-  implementation's own defaults must equal them.
+  implementation's own defaults must equal them. These cases test the trigger-word draws of
+  sections 4.2 and 4.3 only: run them with random redaction off (`random_chance` 0), which
+  [`random_redact.json`](#random_redactjson) tests.
 - `chances` tests the chance curve: the chance, in percent, that trigger occurrence `n` (0-based) is
   redacted, for the given `chances` settings (left out = `default_chances`).
 - `cases` tests redaction:
@@ -151,6 +154,41 @@ These are what the expected `want.text` values encode:
   becomes `[REDACTED]`.
 - A zero-width space (`\u200b`) is put between a replacement and any backtick directly before or
   after it, including another replacement's, so code spans don't merge.
+
+## random_redact.json
+
+```json
+{
+  "version": 1,
+  "default_chances": { "random": 50, "random_word": 800 },
+  "cases": [
+    {
+      "name": "picked: the words that win their roll are redacted",
+      "styles": ["[A]", "[B]"],
+      "text": "just a normal message",
+      "draws": [49, 799, 800, 0, 9999, 0, 1],
+      "want": "`[A]` a `[B]` message"
+    }
+  ]
+}
+```
+
+Tests SPEC.md section 4.6 (**planned (#119)**): the whole cover-up decision for one message, trigger
+words first and random redaction when there are none.
+
+- `default_chances`: `random_chance` and `random_word_chance` for a new server, in hundredths of a
+  percent. An implementation's own defaults must equal them.
+- `chances`: `random` and `random_word`, both required when present. Left out =
+  `default_chances`. The trigger-word chances are always `redact.json`'s `default_chances`.
+- `triggers`: like `terms` in `match.json`. Left out = none.
+- `styles`: the replacement styles. Left out = `redact.json`'s `default_styles`.
+- `text`: the message.
+- `draws`: the random numbers the engine receives, in order: the trigger-word draws of
+  `redact.json`, then, only when the message has no trigger occurrence and `random_chance` isn't 0,
+  the pick (`[0, 10000)`), one roll per word (`[0, 10000)`), the fallback word when no roll won
+  (`[0, number of words)`), and one style per picked word (`[0, len(styles))`). Runners check them
+  as for `redact.json`: none missing, none out of range, none left over.
+- `want`: the censored message, or `null` when the message is left alone.
 
 ## replay.json
 
