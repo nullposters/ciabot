@@ -189,7 +189,7 @@ class CiaBot(discord.Client):
         return not in_debug if self.config.is_production else in_debug
 
     def redacts_in(self, channel: discord.abc.Messageable, settings: GuildSettings) -> bool:
-        """enabled, the pause and the channel list stop redaction. Tallies and embed fixes have
+        """enabled, the pause and the channel list stop redaction. Tallies, embed fixes and reactions have
         their own switches, and follow the channel list only when it covers everything."""
         if not settings.enabled or settings.is_paused():
             return False

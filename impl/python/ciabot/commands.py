@@ -166,7 +166,7 @@ def describe_scope(s: GuildSettings) -> str:
         return f"Working {where}: the channel list covers everything the bot does."
     if s.channel_mode == "all":
         return "Working everywhere."
-    return f"Redacting {where}. Tallies and embed fixes work everywhere."
+    return f"Redacting {where}. Tallies, embed fixes and reactions work everywhere."
 
 
 def on_off(value: bool) -> str:
@@ -672,7 +672,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     @channels.command(name="scope", description="Whether the channel list covers only redaction, or everything")
     @app_commands.describe(
-        covers="redaction (default): tallies and embed fixes work everywhere; everything: they don't"
+        covers="redaction (default): the rest works everywhere; everything: nothing happens outside the list"
     )
     async def channels_scope(interaction: discord.Interaction, covers: ChannelsCover):
         def change(s):
@@ -691,7 +691,9 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         where = "only in" if s.channel_mode == "allow" else "everywhere except"
         lines = [f"{what} {where}:"] + [f"- <#{c}>" for c in sorted(s.channels)]
         if s.channels_cover == "redaction":
-            lines.append(f"Tallies and embed fixes work everywhere (`/{admin_name} channels scope` changes that).")
+            lines.append(
+                f"Tallies, embed fixes and reactions work everywhere (`/{admin_name} channels scope` changes that)."
+            )
         await reply(interaction, "\n".join(lines), filename="channels.txt")
 
     # /cia-admin tally: reaction counters

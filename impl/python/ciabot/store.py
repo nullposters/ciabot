@@ -93,8 +93,8 @@ class GuildSettings:
     bypass_prefix: str = ">>"
     # Where redaction happens: "all" ignores the list, "allow" only in the listed channels,
     # "deny" everywhere but them. A listed channel covers its threads. With channels_cover
-    # "everything", the list also decides where tallies count and embeds get fixed; with
-    # "redaction", those happen everywhere.
+    # "everything", the list also decides where tallies count, embeds get fixed and people get
+    # reactions; with "redaction", those happen everywhere.
     channel_mode: ChannelMode = "all"
     channels: set[int] = field(default_factory=set)
     channels_cover: ChannelsCover = "redaction"
