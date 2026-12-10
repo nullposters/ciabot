@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ciabot.embeds import DEFAULT_RULES, Rule, find_fixes, fix_text, parse_host, parse_site
+from ciabot.embeds import DEFAULT_RULES, Rule, find_fixes, fix_text, has_tracking, parse_host, parse_site
 from ciabot.matching import MODES, Term, find, has_link
 from ciabot.reactions import ReactionRule, drawn
 from ciabot.reactions import rule_problems as reaction_problems
@@ -35,7 +35,7 @@ URL = load("url.json")
 REPLAY = load("replay.json")
 TALLY = load("tally.json", ("counting", "reactions"))
 EMBED = load("embed.json", ("cases", "sites", "hosts"))
-EMBED_REPLACE = load("embed_replace.json")
+EMBED_REPLACE = load("embed_replace.json", ("cases", "tracking"))
 REACTIONS = load("reactions.json", ("cases", "invalid"))
 
 
@@ -209,6 +209,12 @@ def test_embed_host(case):
 def test_embed_replace(case):
     rules = [Rule.from_json(r) for r in case.get("rules", EMBED["default_rules"])]
     assert fix_text(case["text"], rules) == case["want"]
+
+
+@pytest.mark.parametrize("case", EMBED_REPLACE["tracking"], ids=lambda c: c["name"])
+def test_embed_tracking(case):
+    rules = [Rule.from_json(r) for r in case.get("rules", EMBED["default_rules"])]
+    assert has_tracking(case["text"], rules) is case["want"]
 
 
 def reaction_rules(raw):
