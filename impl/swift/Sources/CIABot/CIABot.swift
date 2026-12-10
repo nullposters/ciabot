@@ -5,20 +5,16 @@ import Foundation
 @main
 struct CIABot {
     static func main() async {
-        let token: String
+        let settings: StartupSettings
         do {
-            guard let configuredToken = try DiscordToken.load() else {
-                FileHandle.standardError.write(Data("Set DISCORD_TOKEN in the environment or .env.\n".utf8))
-                exit(EXIT_FAILURE)
-            }
-            token = configuredToken
+            settings = try StartupSettings(environment: ProcessInfo.processInfo.environment)
         } catch {
-            FileHandle.standardError.write(Data("Could not read .env in the working directory.\n".utf8))
+            FileHandle.standardError.write(Data("\(error.description)\n".utf8))
             exit(EXIT_FAILURE)
         }
 
         let bot = await BotGatewayManager(
-            token: token,
+            token: settings.token,
             intents: [.guilds, .guildMessages, .messageContent]
         )
         let events = await bot.events
