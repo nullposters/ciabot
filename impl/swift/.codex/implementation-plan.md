@@ -6,6 +6,8 @@ The Swift starter connects through DiscordBM with the three required intents and
 
 ## Execution order
 
+The [Swift rewrite assignments](prompts/README.md) provide a dispatch prompt for each substage, proposed file ownership and offline acceptance checks. Start with [1a](prompts/stage-1/1.1.md) and [2a](prompts/stage-2/2.1.md) on the local revision containing the scaffold and reviewed prompts.
+
 | Stage | Spec | Implemented prerequisites | Scheduling |
 | --- | --- | --- | --- |
 | 1. Process configuration | §2.1 | Existing executable | May run with 2 |
@@ -64,24 +66,24 @@ Within the active stage, letters in the **Needs** column identify substage depen
 | Substage | Needs | Outcome and acceptance |
 | --- | --- | --- |
 | 6a. Define stored records and defaults | Stage entry | Use the earlier stages' types to represent §2.2 settings, tally definitions and counts. Verify the complete defaults table, including empty triggers/reaction rules and the seeded `js` tally. Define how older stored settings acquire default embed rules and use reply mode. |
-| 6b. Persist guild changes | 6a | Open the store at the resolved location. First observation seeds each guild once. Validate the entire change against the latest state and save it atomically. Test reopen, a deleted default staying deleted, rejected writes, concurrent edits and guild isolation in a temporary store. |
-| 6c. Persist tally changes and counts | 6b | Atomically apply cooldown and increment, query ranked counts, and distinguish reset from deletion. Verify simultaneous counts, explicit timestamps, ties and persistence after restart. |
+| 6b. Persist guild changes | 6a | Open the store at the resolved location. First observation seeds each guild once. Validate the entire change against the latest state and save it atomically. Use SQLiteNIO in 6b. Test reopen of a pre-existing guild with zero tallies, rejected writes, concurrent edits and guild isolation in a temporary store. |
+| 6c. Persist tally changes and counts | 6b | Atomically apply cooldown and increment, query ranked counts, and distinguish reset from deletion. Delete the seeded tally through the store, reopen and observe the guild again, and verify it stays deleted. Test simultaneous counts, explicit timestamps and ranking ties. |
 
 ## 7. Slash commands and registration
 
 | Substage | Needs | Outcome and acceptance |
 | --- | --- | --- |
-| 7a. Declare the command tree | Stage entry | Define all §6 commands under `/<name>`, `/<name>-admin`, `/tally` and `/leaderboard`. Verify server-only scope, Manage Messages default permissions on moderator roots, public leaderboard, other replies ephemeral, and disabled mentions. |
+| 7a. Declare the command tree | Stage entry | Define all §6 commands under `/<name>`, `/<name>-admin`, `/tally` and `/leaderboard`. Verify server-only scope, Manage Messages default permissions on moderator roots, public leaderboard, other replies ephemeral, and disabled mentions. Deliver the shared duration parser to 7b and 7c. |
 | 7b. Handle guild administration | 7a | Implement status, pause/resume, words, styles, settings, channels, embed rules, stickers and user-reaction rules. Check duration limits, autocomplete where specified, old/new responses, list-file fallback and whole-change validation against the real store. |
 | 7c. Handle tallies and leaderboard | 7a | Implement every §6.2 tally operation, name autocomplete and leaderboard display. Exercise add/remove, invalid changes, reset, delete, empty and tied standings through simulated interactions. This can run alongside 7b. |
-| 7d. Register and serve interactions | 7b, 7c | Exercise dispatch with simulated Discord responses. Verify command renames replace old registrations, dev mode registers in one guild, and global mode checks for stale guild commands once per guild per run on connect/join. A guild with none receives no cleanup write. Check friendly errors and secret-free diagnostics. |
+| 7d. Register and serve interactions | 7b, 7c | Exercise the production DiscordBM command adapter using a recording DiscordClient in a SwiftPM test target that imports the executable. Verify command renames replace old registrations, dev mode registers in one guild, and global mode checks for stale guild commands once per guild per run on connect/join. A guild with none receives no cleanup write. Check friendly errors and secret-free diagnostics. |
 
 ## 8. Gateway delivery and conformance
 
 | Substage | Needs | Outcome and acceptance |
 | --- | --- | --- |
 | 8a. Route and filter gateway events | Stage entry | Wire ready/join, interactions and message creation through the real dispatcher. Check the §7 intents and permissions. Ignore edits, DMs, bots, webhooks, system messages, forwards and whole-message bypasses. Exercise separate redaction gates for pauses, thread/parent channel lists, attachments, stickers, polls and forum/media starters. |
-| 8b. Deliver and undo webhook replays | Stage entry | Use the channel's own named webhook, the parent for threads, and the specified author name/avatar fallbacks. Disable mentions. Exercise missing permissions, cache reuse, one retry for a stale webhook, post before delete, and removal of the replay on delete failure. Assert call order and surviving messages with simulated responses. |
+| 8b. Deliver and undo webhook replays | Stage entry | Use the channel's own named webhook, the parent for threads, and the specified author name/avatar fallbacks. Disable mentions. Exercise missing permissions, cache reuse, one retry for a stale webhook, post before delete, and removal of the replay on delete failure. Verify the actual requests and the terminal cleanup-failure outcome when both deletes fail. |
 | 8c. Compose all message effects | 8a, 8b | Count against the original text and author. Combine redaction and link replacement into at most one surviving replay. Test reply fallback, thread permissions, preview suppression, and one tracking sticker only after a fix is delivered. Target the surviving message for tally reactions then user reactions. Check partial reaction failures and independent random draws. |
 | 8d. Verify the complete Swift implementation | 8c | Compare test discovery with every JSON file and section in the catalog, including defaults and invalid inputs. Fail on missing or unhandled families. Run the full offline suite and check non-fixture requirements through startup, store, commands and simulated gateway events. Record revisions, outcomes and gaps for owner review. |
 
@@ -93,6 +95,6 @@ Run `swift test --force-resolved-versions` from `impl/swift/` at each stage exit
 swift test --force-resolved-versions -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
 ```
 
-No product decision blocks stages 1 or 2. Later stages are blocked by the prerequisites in the schedule. The spec leaves the storage engine to the implementer. Keep its observable behavior covered by the restart and concurrency checks in stage 6. If a spec clause and named fixture disagree, bring the precise conflict and its effect to the owner and hold the affected substage. Changes to shared behavior follow §10 in a separately scoped change.
+No product decision blocks stages 1 or 2. Later stages are blocked by the prerequisites in the schedule. Stage 6b introduces bundled SQLite via SQLiteNIO. Stage 6a tests the Codable settings representation in memory. Stages 6b and 6c exercise the real database on disk. If a spec clause and named fixture disagree, bring the precise conflict and its effect to the owner and hold the affected substage. Changes to shared behavior follow §10 in a separately scoped change.
 
 Use the existing package and test commands. Any proposed tool needs explicit owner approval **before generation**, belongs under `impl/swift/Tools/`, and stays outside test targets, discovery and execution. Keep all work local until the owner expressly approves a GitHub push. Closing or merging the tracking PR requires its own explicit owner approval. [Tracking PR #118](https://github.com/nullposters/ciabot/pull/118)
