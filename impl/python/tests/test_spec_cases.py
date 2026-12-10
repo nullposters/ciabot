@@ -4,11 +4,12 @@ A missing or unreadable case file fails the run; it is never skipped.
 """
 
 import json
+import random
 from pathlib import Path
 
 import pytest
 
-from ciabot.embeds import DEFAULT_RULES, Rule, find_fixes, fix_text, has_tracking, parse_host, parse_site
+from ciabot.embeds import DEFAULT_RULES, Rule, fake_query, find_fixes, fix_text, has_tracking, parse_host, parse_site
 from ciabot.matching import MODES, Term, find, has_link
 from ciabot.reactions import ReactionRule, drawn
 from ciabot.reactions import rule_problems as reaction_problems
@@ -37,6 +38,7 @@ TALLY = load("tally.json", ("counting", "reactions"))
 EMBED = load("embed.json", ("cases", "sites", "hosts"))
 EMBED_REPLACE = load("embed_replace.json", ("cases", "tracking"))
 REACTIONS = load("reactions.json", ("cases", "invalid"))
+FAKE_QUERY = load("fake_query.json")
 
 
 def terms(raw):
@@ -217,6 +219,23 @@ def test_embed_tracking(case):
     assert has_tracking(case["text"], rules) is case["want"]
 
 
+KINDS = {"a": str.islower, "A": str.isupper, "0": str.isdigit}
+
+
+@pytest.mark.parametrize("case", FAKE_QUERY["cases"], ids=lambda c: c["name"])
+def test_fake_query(case):
+    query, mask = case["query"], case["mask"]
+    assert len(mask) == len(query), "the mask must match the query"
+    for _ in range(20):  # different draws each time
+        fake = fake_query(query, random.Random())
+        assert len(fake) == len(query), fake
+        for got, was, kind in zip(fake, query, mask, strict=True):
+            if kind == "-":
+                assert got == was, fake
+            else:
+                assert got.isascii() and KINDS[kind](got), fake
+
+
 def reaction_rules(raw):
     return [ReactionRule.from_json(r) for r in raw]
 
@@ -249,5 +268,6 @@ def test_every_case_file_is_run():
         "tally.json",
         "embed.json",
         "embed_replace.json",
+        "fake_query.json",
         "reactions.json",
     }

@@ -260,7 +260,7 @@ def test_parsers():
 def test_embeds(tree, store):
     assert "Embed fixes: 6 sites" in call(tree, "cia status")
     listed = call(tree, "cia-admin embeds list")
-    assert "- instagram.com → kkinstagram.com (drops the query)" in listed and "x.com → fxtwitter.com" in listed
+    assert "- instagram.com → kkinstagram.com (fakes the query)" in listed and "x.com → fxtwitter.com" in listed
     # A pasted link works for the site; an existing site's rule is replaced.
     text = call(tree, "cia-admin embeds add", "https://www.instagram.com/reel/x/", " https://InstagramFix.com/ ")
     assert text == "Embed fix for instagram.com: kkinstagram.com → instagramfix.com"
@@ -310,7 +310,7 @@ def test_embed_fix_changes_name_the_query_only_when_it_changes(tree):
         "Embed fix for x.com: fxtwitter.com → vxtwitter.com"
     )
     assert call(tree, "cia-admin embeds add", "x.com", "vxtwitter.com", keep_query=True) == (
-        "Embed fix for x.com: vxtwitter.com (drops the query) → vxtwitter.com (keeps the query)"
+        "Embed fix for x.com: vxtwitter.com (fakes the query) → vxtwitter.com (keeps the query)"
     )
     unchanged = call(tree, "cia-admin embeds add", "x.com", "vxtwitter.com", keep_query=True)
     assert unchanged == "Embed fix for x.com: no change"

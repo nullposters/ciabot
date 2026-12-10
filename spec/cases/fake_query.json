@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "an instagram share token",
+      "query": "?igsh=MzRlODBiNWFlZA==",
+      "mask": "------AaAaAAAaAAAaAA--"
+    },
+    {
+      "name": "every value is faked, keys stay",
+      "query": "?igsh=MzRlODBi&utm_source=ig_web_copy_link",
+      "mask": "------AaAaAAAa------------aa-aaa-aaaa-aaaa"
+    },
+    {
+      "name": "twitter's share codes",
+      "query": "?s=46&t=AbC-dEf_123xyz",
+      "mask": "---00---AaA-aAa-000aaa"
+    },
+    {
+      "name": "tiktok's share parameters",
+      "query": "?_t=8qABcDeF1g2&_r=1",
+      "mask": "----0aAAaAaA0a0----0"
+    },
+    {
+      "name": "percent escapes stay as written",
+      "query": "?ref=a%2Fb%3d9",
+      "mask": "-----a---a---0"
+    },
+    {
+      "name": "a parameter without = stays",
+      "query": "?share&id=abc",
+      "mask": "----------aaa"
+    },
+    {
+      "name": "an empty value stays empty",
+      "query": "?id=&x=Q",
+      "mask": "-------A"
+    },
+    {
+      "name": "only the first = splits key from value",
+      "query": "?k=a=b",
+      "mask": "---a-a"
+    },
+    {
+      "name": "other characters stay",
+      "query": "?v=1.2~x+y!",
+      "mask": "---0-0-a-a-"
+    },
+    {
+      "name": "non-ASCII letters stay",
+      "query": "?q=café",
+      "mask": "---aaa-"
+    },
+    {
+      "name": "empty parameters stay",
+      "query": "?&&a=1&",
+      "mask": "-----0-"
+    },
+    {
+      "name": "a lone % is not an escape but stays",
+      "query": "?p=5%",
+      "mask": "---0-"
+    }
+  ]
+}

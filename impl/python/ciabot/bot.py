@@ -106,6 +106,8 @@ class CiaBot(discord.Client):
         self.config = config
         self.store = store
         self.rng = rng or random.Random()
+        # Fake tracking tokens (spec 8.7) come from the OS, apart from the redaction draws.
+        self.fake_rng: random.Random = random.SystemRandom()
         self.tree = app_commands.CommandTree(self)
         self._warned: dict[tuple[int, str], float] = {}
         self._commands_checked: set[int] = set()
@@ -231,7 +233,7 @@ class CiaBot(discord.Client):
         censored = self.censor(message, settings)
         fixed = None
         if settings.embeds_enabled and settings.embeds_mode == "replace":
-            fixed = fix_text(censored or message.content, settings.embed_fixes)
+            fixed = fix_text(censored or message.content, settings.embed_fixes, self.fake_rng)
         replay = None
         if fixed is not None:
             replay = await self.replace(message, fixed, as_bot=censored is not None)
@@ -253,7 +255,7 @@ class CiaBot(discord.Client):
     async def fix_embeds(self, message: discord.Message, target, settings: GuildSettings) -> bool:
         """Replies to target (the message, or its replay) with fixed links, and hides its previews
         when every link that could show one was fixed (spec 8). Returns whether the reply went out."""
-        fixes = find_fixes(message.content, settings.embed_fixes)
+        fixes = find_fixes(message.content, settings.embed_fixes, self.fake_rng)
         if not fixes.links:
             return False
         channel = message.channel

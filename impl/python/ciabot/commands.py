@@ -354,7 +354,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         enabled="Switch redaction on or off",
         tallies="Switch tallies on or off (off: no counting or reactions; the counts are kept)",
         embeds="Switch embed fixes on or off (the sites are kept)",
-        embeds_mode="replace: repost the message with fixed links (drops tracking); reply: reply with them",
+        embeds_mode="replace: repost the message with fixed links (fakes tracking); reply: reply with them",
         reactions="Switch reactions to people on or off (the rules are kept)",
         bypass_prefix="The bot ignores messages starting with this; off turns it off",
         base_chance="% chance the first trigger word in a message is redacted",
@@ -441,7 +441,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     @app_commands.describe(
         site="The site whose links to fix, like instagram.com (a pasted link works too)",
         host="The embed fixer, like kkinstagram.com",
-        keep_query="Keep what comes after ? in links (default: no, it's usually tracking)",
+        keep_query="Keep what comes after ? in links (default: no, it's usually tracking, so it's faked)",
     )
     async def embeds_add(
         interaction: discord.Interaction,

@@ -18,7 +18,12 @@ from .conftest import GUILD_ID, make_channel, make_config, make_message, make_th
 def bot(tmp_path, store):
     b = CiaBot(make_config(tmp_path), store)
     b._connection.user = discord.Object(id=999)  # what channel.webhooks() compares against
+    b.fake_rng = FIRST  # fake tracking tokens the tests can predict
     return b
+
+
+# Picks the first of whatever it's offered, like a random source that always draws 0.
+FIRST = SimpleNamespace(choice=lambda options: options[0])
 
 
 def always_redact(store, *words):
@@ -433,7 +438,8 @@ def test_failed_letter_skips_the_rest_of_its_word(bot, store):
 
 
 REEL = "https://www.instagram.com/reel/DgtXpWsukeY/?avpt=dTh0bmJrdGt2dmFk"
-FIXED = "https://kkinstagram.com/reel/DgtXpWsukeY/"
+# The fixed reel, its tracking token faked by FIRST: a for lowercase, A for uppercase, 0 for digits.
+FIXED = "https://kkinstagram.com/reel/DgtXpWsukeY/?avpt=aAa0aaAaaAa0aaAa"
 CAN_FIX = discord.Permissions(send_messages=True, embed_links=True, manage_messages=True, manage_webhooks=True)
 
 
