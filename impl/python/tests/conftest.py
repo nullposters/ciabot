@@ -57,7 +57,7 @@ def make_channel(channel_id=500, *, perms=None, webhook=None):
     channel.webhook = webhook or FakeWebhook()
     channel.create_webhook = AsyncMock(return_value=channel.webhook)
     channel.webhooks = AsyncMock(return_value=[])
-    channel.send = AsyncMock(side_effect=lambda content, **kw: sent_message(content))
+    channel.send = AsyncMock(side_effect=lambda content=None, **kw: sent_message(content))
     channel.partials = {}
 
     def get_partial_message(message_id):
@@ -74,7 +74,7 @@ def make_thread(parent, thread_id=600):
     thread.id, thread.parent_id, thread.parent = thread_id, parent.id, parent
     thread.guild = parent.guild
     thread.permissions_for = parent.permissions_for
-    thread.send = AsyncMock(side_effect=lambda content, **kw: sent_message(content))
+    thread.send = AsyncMock(side_effect=lambda content=None, **kw: sent_message(content))
     thread.get_partial_message = parent.get_partial_message
     return thread
 

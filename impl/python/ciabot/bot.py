@@ -14,7 +14,7 @@ from discord.http import handle_message_parameters
 
 from .commands import register_commands
 from .config import Config
-from .embeds import find_fixes, fix_text
+from .embeds import find_fixes, fix_text, has_tracking
 from .reactions import drawn
 from .redaction import redact
 from .replay import ReplyTo, replay_text
@@ -241,38 +241,61 @@ class CiaBot(discord.Client):
         # If the message was replaced, the reactions go on the replacement.
         target = message.channel.get_partial_message(replay.id) if replay else message
         await self.react(target, reactions)
-        if settings.embeds_enabled and not (replay and fixed is not None):
-            await self.fix_embeds(message, target, settings)
+        if not settings.embeds_enabled:
+            return
+        if replay and fixed is not None:
+            fixed_to = target  # the replay carries the fixed links
+        else:
+            fixed_to = target if await self.fix_embeds(message, target, settings) else None
+        if fixed_to and settings.tracking_sticker and has_tracking(message.content, settings.embed_fixes):
+            await self.send_tracking_sticker(message, fixed_to, settings.tracking_sticker)
 
-    async def fix_embeds(self, message: discord.Message, target, settings: GuildSettings) -> None:
+    async def fix_embeds(self, message: discord.Message, target, settings: GuildSettings) -> bool:
         """Replies to target (the message, or its replay) with fixed links, and hides its previews
-        when every link that could show one was fixed (spec 8)."""
+        when every link that could show one was fixed (spec 8). Returns whether the reply went out."""
         fixes = find_fixes(message.content, settings.embed_fixes)
         if not fixes.links:
-            return
+            return False
         channel = message.channel
         perms = channel.permissions_for(message.guild.me)
         can_send = perms.send_messages_in_threads if isinstance(channel, discord.Thread) else perms.send_messages
         if not (can_send and perms.embed_links):
             self.warn_once(channel.id, "missing the Send Messages or Embed Links permission for embed fixes")
-            return
-        reference = discord.MessageReference(message_id=target.id, channel_id=channel.id, guild_id=message.guild.id)
+            return False
         try:
             await channel.send(
-                "\n".join(fixes.links), reference=reference, allowed_mentions=discord.AllowedMentions.none()
+                "\n".join(fixes.links),
+                reference=self.reference_to(message, target),
+                allowed_mentions=discord.AllowedMentions.none(),
             )
         except discord.HTTPException:
             logger.exception("Could not post embed fixes for message %s", target.id)
-            return
+            return False
         if not fixes.hide_previews:
-            return
+            return True
         if not perms.manage_messages:
             self.warn_once(channel.id, "missing the Manage Messages permission to hide link previews")
-            return
+            return True
         try:
             await self.suppress_embeds(channel.id, target.id)
         except discord.HTTPException:
             logger.exception("Could not hide the previews of message %s", target.id)
+        return True
+
+    @staticmethod
+    def reference_to(message: discord.Message, target) -> discord.MessageReference:
+        return discord.MessageReference(message_id=target.id, channel_id=message.channel.id, guild_id=message.guild.id)
+
+    async def send_tracking_sticker(self, message: discord.Message, target, sticker_id: int) -> None:
+        """Replies to target with the server's tracking sticker (spec 8.6). Failures are only logged."""
+        try:
+            await message.channel.send(
+                stickers=[discord.Object(id=sticker_id)],
+                reference=self.reference_to(message, target),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            logger.exception("Could not send the tracking sticker %s for message %s", sticker_id, target.id)
 
     async def suppress_embeds(self, channel_id: int, message_id: int) -> None:
         # Message.edit can't do this for a webhook's message (a replay); this endpoint can, with

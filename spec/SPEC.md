@@ -73,6 +73,7 @@ is re-seeded, so a deleted default tally stays deleted.
 | `paused_forever` | bool | `false` | Redaction paused until resumed. |
 | `embeds_enabled` | bool | `true` | Off: no embed fixes (section 8); the rules are kept. Independent of `enabled`. |
 | `embeds_mode` | `reply` / `replace` | `replace` | **planned (#110)**. How embed fixes are delivered: a reply with the fixed links (section 8.3), or a replay of the message with its links fixed (section 8.5). A server whose settings were stored before this setting existed gets `reply`. |
+| `tracking_sticker` | sticker ID | none | **planned (#114)**. One of the server's stickers, sent when a fixed link had tracking junk (section 8.6). None turns that off. |
 | `embed_fixes` | list of rules | the default rules (section 8.1) | The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
 | `reactions` | list of rules | empty | **planned (#99)**. The reaction rules of section 9.1: at most 25, no two with the same user and reaction. |
 
@@ -411,6 +412,7 @@ user).
 | `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110). |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
 | `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
+| `/cia-admin embeds sticker [sticker:]` | mods | planned (#114) | Pick the sticker for links with tracking junk (section 8.6), or turn it off. |
 | `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
 | `/tally create name: words: reaction: [match:]` | mods | built | Create a tally; `words` comma-separated; `match:substring` opt-in. |
 | `/tally words-add\|words-remove` | mods | built | Edit a tally's words. |
@@ -465,6 +467,9 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   that reaction, or all of the user's rules when no reaction is given; a user without such a rule
   is refused. **`reactions list`** shows the rules in order. Users are shown as mentions, never
   pinged.
+- **`embeds sticker [sticker:]`** (planned, #114) sets `tracking_sticker` to one of the server's
+  stickers, given by ID or by name (case-insensitive), and offers them as autocomplete. A sticker
+  the server doesn't have is refused. Leaving `sticker` out turns it off.
 - Lists too long for one message (2000 characters) are sent as an attached text file.
 
 ### 6.2 Tally commands
@@ -634,6 +639,22 @@ alone (section 4.5).
 
 Fixing links uses no randomness, so the draws of section 4.3 are the same in both modes. Shared
 cases: [`cases/embed_replace.json`](cases/embed_replace.json).
+
+### 8.6 A sticker for tracking junk
+
+**planned (#114)**
+
+A link **has tracking junk** when section 8.2 fixes it, its query (step 2) has at least one
+character after the `?`, and the rule matching it doesn't keep the query. Links that section 8.2
+skips don't count.
+
+When `tracking_sticker` is set and a message has a link with tracking junk, then after its embed
+fix went out (the reply of section 8.3, or the replay of section 8.5), the bot replies with the
+sticker and nothing else, without pinging anyone. It replies to the message the fix went to: the
+replay if there is one, else the original. It sends the sticker at most once per message, and not at
+all when the fix didn't go out. If sending fails (say the sticker was deleted), the bot logs it and
+nothing is shown in the channel. Shared cases: the `tracking` section of
+[`cases/embed_replace.json`](cases/embed_replace.json).
 
 ## 9. Reactions to people
 

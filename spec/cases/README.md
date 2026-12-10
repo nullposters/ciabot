@@ -15,7 +15,7 @@ get censored, and what the censored message looks like).
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 | [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
 | [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. |
-| [`embed_replace.json`](embed_replace.json) | Embed fixes that replace the message: the text with its links fixed. **planned (#110)**: Go runs it once section 8.5 is built. |
+| [`embed_replace.json`](embed_replace.json) | Embed fixes that replace the message: the text with its links fixed, and which links have tracking junk. **planned (#110, #114)**: Go runs it once sections 8.5 and 8.6 are built. |
 | [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. **planned (#99)**: Go runs it once section 9 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
@@ -290,6 +290,9 @@ Tests SPEC.md section 8.5, step 1:
 - `text`: the text the bot starts from: the message, or its censored text.
 - `want`: the fixed text, or `null` when no link was fixed (the message isn't replaced for embed
   fixes).
+
+The `tracking` section tests SPEC.md section 8.6: `rules` and `text` as above, and `want` is whether
+a link in `text` has tracking junk (**planned (#114)**).
 
 ## reactions.json
 

@@ -108,6 +108,8 @@ class GuildSettings:
     # How embed fixes are delivered (spec 8.3 and 8.5): a reply with the fixed links, or a replay of
     # the message with them. Servers stored before this existed keep replying (see from_json).
     embeds_mode: EmbedsMode = "replace"
+    # The server sticker sent when a fixed link had tracking junk (spec 8.6); None: off.
+    tracking_sticker: int | None = None
     # Embed-fix rules (spec 8), in order.
     embed_fixes: list[Rule] = field(default_factory=lambda: list(DEFAULT_RULES))
     # Reactions to people (spec 9), in order. New servers start with none; see _read_reactions
@@ -174,6 +176,8 @@ class GuildSettings:
             problems.append(f"the channel mode must be one of {', '.join(CHANNEL_MODES)}")
         if self.channels_cover not in CHANNELS_COVER:
             problems.append(f"the channel list must cover one of {', '.join(CHANNELS_COVER)}")
+        if self.tracking_sticker is not None and self.tracking_sticker <= 0:
+            problems.append("0 isn't a sticker ID")
         if self.embeds_mode not in EMBEDS_MODES:
             problems.append(f"the embeds mode must be one of {', '.join(EMBEDS_MODES)}")
         if len(self.channels) > MAX_CHANNELS:
@@ -216,6 +220,8 @@ class GuildSettings:
                         raise ValueError(value)
                 elif f.name == "styles":
                     value = [str(s) for s in value]
+                elif f.name == "tracking_sticker":
+                    value = None if value is None else int(value)
                 elif f.name == "embeds_mode":
                     if value not in EMBEDS_MODES:
                         raise ValueError(value)

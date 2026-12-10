@@ -52,7 +52,7 @@ def test_command_names(tree):
     names = {c.qualified_name for c in tree.walk_commands() if isinstance(c, app_commands.Command)}
     assert {"cia status", "cia help", "cia leaderboard"} <= names
     assert {"cia-admin pause", "cia-admin resume", "cia-admin set"} <= names
-    assert {"cia-admin embeds add", "cia-admin embeds remove", "cia-admin embeds list"} <= names
+    assert {f"cia-admin embeds {c}" for c in ("add", "remove", "list", "sticker")} <= names
     for group in ("words", "styles", "channels"):
         assert {f"cia-admin {group} list"} <= names
     assert {"cia-admin channels allow", "cia-admin channels deny", "cia-admin channels clear"} <= names
@@ -381,3 +381,40 @@ def test_embeds_mode(tree, store):
     assert call(tree, "cia-admin set", embeds_mode="reply") == "Embed fixes by: replace → reply"
     assert store.guild(GUILD_ID).embeds_mode == "reply"
     assert "Embed fixes: 6 sites, on, by reply" in call(tree, "cia status")
+
+
+def sticker_interaction(*stickers):
+    interaction = make_interaction()
+    interaction.guild = SimpleNamespace(stickers=[SimpleNamespace(id=i, name=n) for i, n in stickers])
+    return interaction
+
+
+def call_sticker(tree, interaction, *args):
+    try:
+        run(command(tree, "cia-admin embeds sticker").callback(interaction, *args))
+    except UserError as e:
+        return f"ERROR: {e}"
+    return interaction.response.send_message.call_args.args[0]
+
+
+def test_embeds_sticker(tree, store):
+    stickers = [(11, "Tracking Junk"), (22, "other")]
+    assert "tracking sticker off" in call(tree, "cia status")
+    got = call_sticker(tree, sticker_interaction(*stickers), "tracking junk")
+    assert got == "Links with tracking junk now get the **Tracking Junk** sticker."
+    assert store.guild(GUILD_ID).tracking_sticker == 11
+    assert "tracking sticker on" in call(tree, "cia status")
+    call_sticker(tree, sticker_interaction(*stickers), "22")  # by ID, as autocomplete gives it
+    assert store.guild(GUILD_ID).tracking_sticker == 22
+    assert (
+        call_sticker(tree, sticker_interaction(*stickers), "nope") == "ERROR: This server has no sticker called nope."
+    )
+    assert store.guild(GUILD_ID).tracking_sticker == 22
+    assert call_sticker(tree, sticker_interaction(*stickers)) == "No more tracking sticker."
+    assert store.guild(GUILD_ID).tracking_sticker is None
+
+
+def test_embeds_sticker_autocomplete(tree):
+    interaction = sticker_interaction((11, "Tracking Junk"), (22, "other"))
+    choices = run(command(tree, "cia-admin embeds sticker")._params["sticker"].autocomplete(interaction, "TRACK"))
+    assert [(c.name, c.value) for c in choices] == [("Tracking Junk", "11")]

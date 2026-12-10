@@ -1,6 +1,7 @@
 import asyncio
 import re
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
@@ -668,3 +669,75 @@ def test_replace_mode_too_long_keeps_the_redaction_and_replies(replacer, store):
     (replay_id,) = msg.channel.partials
     assert msg.channel.send.call_args.args == (fixed_link,)
     assert msg.channel.send.call_args.kwargs["reference"].message_id == replay_id
+
+
+STICKER = 4242
+
+
+def set_sticker(store, sticker=STICKER):
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "tracking_sticker", sticker))
+
+
+def sticker_sends(channel):
+    return [c for c in channel.send.call_args_list if "stickers" in c.kwargs]
+
+
+def test_tracking_sticker_replies_to_the_replay(replacer, store):
+    never_redact(store)
+    set_sticker(store)
+    msg = make_message(REEL, channel=make_channel(perms=CAN_FIX))  # REEL has ?avpt=...
+    run(replacer.on_message(msg))
+    (replay_id,) = msg.channel.partials
+    (sent,) = sticker_sends(msg.channel)
+    assert [s.id for s in sent.kwargs["stickers"]] == [STICKER]
+    assert sent.args == () and sent.kwargs["reference"].message_id == replay_id
+    assert sent.kwargs["allowed_mentions"].replied_user is False
+
+
+def test_tracking_sticker_in_reply_mode(fixer, store):
+    never_redact(store)
+    set_sticker(store)
+    msg = make_message(REEL, channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    links, sticker = msg.channel.send.call_args_list
+    assert links.args == (FIXED,)
+    assert sticker.kwargs["reference"].message_id == msg.id
+
+
+def test_no_tracking_sticker_for_clean_links(replacer, store):
+    never_redact(store)
+    set_sticker(store)
+    msg = make_message("https://www.instagram.com/reel/DgtXpWsukeY/", channel=make_channel(perms=CAN_FIX))
+    run(replacer.on_message(msg))
+    assert msg.channel.partials  # the fix went out
+    assert sticker_sends(msg.channel) == []
+
+
+def test_no_tracking_sticker_when_unset(replacer, store):
+    never_redact(store)
+    msg = make_message(REEL, channel=make_channel(perms=CAN_FIX))
+    run(replacer.on_message(msg))
+    assert msg.channel.partials
+    assert sticker_sends(msg.channel) == []
+
+
+def test_no_tracking_sticker_when_the_fix_didnt_go_out(fixer, store):
+    never_redact(store)
+    set_sticker(store)
+    msg = make_message(REEL, channel=make_channel(perms=discord.Permissions(send_messages=True)))  # no Embed Links
+    run(fixer.on_message(msg))
+    msg.channel.send.assert_not_awaited()
+
+
+def test_failed_tracking_sticker_is_only_logged(replacer, store, caplog):
+    never_redact(store)
+    set_sticker(store)
+    channel = make_channel(perms=CAN_FIX)
+
+    async def send(content=None, **kwargs):
+        raise discord.HTTPException(SimpleNamespace(status=400, reason="Unknown Sticker"), "Unknown Sticker")
+
+    channel.send = AsyncMock(side_effect=send)
+    msg = make_message(REEL, channel=channel)
+    run(replacer.on_message(msg))
+    assert "Could not send the tracking sticker" in caplog.text

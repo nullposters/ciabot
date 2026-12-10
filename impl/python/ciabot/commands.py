@@ -264,7 +264,8 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · "
             f"Bypass prefix: {bypass_text(s.bypass_prefix)}",
             f"Tallies: {len(store.tallies(s.guild_id))}, {on_off(s.tallies_enabled)} · "
-            f"Embed fixes: {len(s.embed_fixes)} sites, {on_off(s.embeds_enabled)}, by {s.embeds_mode} · "
+            f"Embed fixes: {len(s.embed_fixes)} sites, {on_off(s.embeds_enabled)}, by {s.embeds_mode}, "
+            f"tracking sticker {on_off(s.tracking_sticker is not None)} · "
             f"Reactions: {len(s.reactions)}, {on_off(s.reactions_enabled)}",
             describe_scope(s),
         ]
@@ -487,6 +488,33 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             return
         lines = [f"{len(rules)} embed fixes:"] + [f"- {r}" for r in rules]
         await reply(interaction, "\n".join(lines), filename="embed-fixes.txt")
+
+    async def sticker_names(interaction: discord.Interaction, current: str):
+        stickers = interaction.guild.stickers if interaction.guild else ()
+        found = [t for t in stickers if current.lower() in t.name.lower()]
+        return [app_commands.Choice(name=t.name[:100], value=str(t.id)) for t in found[:25]]
+
+    def find_sticker(interaction: discord.Interaction, given: str):
+        """One of the server's stickers, by ID or by name (case-insensitive)."""
+        stickers = interaction.guild.stickers if interaction.guild else ()
+        given = given.strip()
+        for t in stickers:
+            if str(t.id) == given or t.name.lower() == given.lower():
+                return t
+        raise UserError(f"This server has no sticker called {discord.utils.escape_markdown(given)}.")
+
+    @embeds.command(name="sticker", description="Picks the sticker for links with tracking junk, or turns it off")
+    @app_commands.describe(sticker="One of the server's stickers; leave it out to turn the sticker off")
+    @app_commands.autocomplete(sticker=sticker_names)
+    async def embeds_sticker(interaction: discord.Interaction, sticker: app_commands.Range[str, 1, 100] | None = None):
+        if sticker is None:
+            update(interaction, lambda s: setattr(s, "tracking_sticker", None))
+            await reply(interaction, "No more tracking sticker.")
+            return
+        found = find_sticker(interaction, sticker)
+        update(interaction, lambda s: setattr(s, "tracking_sticker", found.id))
+        name = discord.utils.escape_markdown(found.name)
+        await reply(interaction, f"Links with tracking junk now get the **{name}** sticker.")
 
     def describe_rule(r: ReactionRule) -> str:
         return f"<@{r.user_id}> gets {show_reaction(r.reaction)} {r.chance}% of the time"

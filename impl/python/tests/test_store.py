@@ -211,3 +211,13 @@ def test_servers_stored_before_embeds_mode_keep_replying(store):
     assert GuildSettings.from_json(1, {"embeds_mode": "replace"}).embeds_mode == "replace"
     assert GuildSettings.from_json(1, {"embeds_mode": "shout"}).embeds_mode == "replace"  # invalid: default
     assert store.ensure_guild(123).embeds_mode == "replace"
+
+
+def test_tracking_sticker_setting(store):
+    assert store.ensure_guild(1).tracking_sticker is None
+    store.update_guild(1, lambda s: setattr(s, "tracking_sticker", 987654321098765432))
+    assert store.guild(1).tracking_sticker == 987654321098765432
+    assert GuildSettings.from_json(1, {"tracking_sticker": "5"}).tracking_sticker == 5
+    with pytest.raises(ValueError):
+        store.update_guild(1, lambda s: setattr(s, "tracking_sticker", 0))
+    assert store.guild(1).tracking_sticker == 987654321098765432

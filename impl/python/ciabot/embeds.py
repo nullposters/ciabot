@@ -101,8 +101,9 @@ def trim(link: str) -> str:
     return link
 
 
-def fix_link(link: str, rules: Iterable[Rule]) -> str | None:
-    """The fixed link for a link that a rule matches (spec 8.2), else None."""
+def _fix(link: str, rules: Iterable[Rule]) -> tuple[str, bool] | None:
+    """The fixed link for a link that a rule matches (spec 8.2), and whether fixing dropped
+    tracking junk (a non-empty query, spec 8.6); None when no rule fixes it."""
     link = trim(link)
     scheme = _SCHEME.match(link)
     if not scheme:
@@ -117,7 +118,28 @@ def fix_link(link: str, rules: Iterable[Rule]) -> str | None:
         return None
     rule = max(matching, key=lambda r: len(r.site))
     kept = (query or "") if rule.keep_query else ""
-    return f"https://{rule.host}{path}{kept}"
+    return f"https://{rule.host}{path}{kept}", not rule.keep_query and len(query or "") > 1
+
+
+def fix_link(link: str, rules: Iterable[Rule]) -> str | None:
+    """The fixed link for a link that a rule matches (spec 8.2), else None."""
+    fixed = _fix(link, rules)
+    return fixed[0] if fixed else None
+
+
+def _fixable(text: str) -> Iterable[re.Match]:
+    """The links in text that section 8.2 doesn't skip: not in code, after <, or in a spoiler."""
+    code = code_spans(text)
+    spoilers = spoiler_spans(text, code)
+    for m in URL.finditer(text):
+        start = m.start()
+        if not (_inside(start, code) or (start > 0 and text[start - 1] == "<") or _inside(start, spoilers)):
+            yield m
+
+
+def has_tracking(text: str, rules: Sequence[Rule]) -> bool:
+    """Whether a link in text has tracking junk: it's fixed, and fixing drops its query (spec 8.6)."""
+    return any((fixed := _fix(m.group(), rules)) and fixed[1] for m in _fixable(text))
 
 
 def find_fixes(text: str, rules: Sequence[Rule]) -> Fixes:
@@ -146,14 +168,10 @@ def fix_text(text: str, rules: Sequence[Rule]) -> str | None:
     """The text with every link that section 8.2 fixes replaced by its fixed link, for replacing
     the message (spec 8.5); None when no link was fixed. Only the trimmed link is replaced, so
     punctuation after it stays; skipped and unfixable links stay as written. No limit of 5."""
-    code = code_spans(text)
-    spoilers = spoiler_spans(text, code)
     parts: list[str] = []
     end = 0
-    for m in URL.finditer(text):
+    for m in _fixable(text):
         start = m.start()
-        if _inside(start, code) or (start > 0 and text[start - 1] == "<") or _inside(start, spoilers):
-            continue
         fixed = fix_link(m.group(), rules)
         if fixed is None:
             continue

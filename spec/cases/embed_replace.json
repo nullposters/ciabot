@@ -69,5 +69,59 @@
       "text": "https://instagram.com/p/A?igsh=1",
       "want": null
     }
+  ],
+  "tracking": [
+    {
+      "name": "a shared reel has tracking",
+      "text": "https://www.instagram.com/reel/DgtXpWsukeY/?igsh=abc",
+      "want": true
+    },
+    {
+      "name": "a clean link has none",
+      "text": "https://instagram.com/p/A",
+      "want": false
+    },
+    {
+      "name": "a bare question mark isn't tracking",
+      "text": "https://instagram.com/p/A?",
+      "want": false
+    },
+    {
+      "name": "a fragment isn't tracking",
+      "text": "https://instagram.com/p/A#frag",
+      "want": false
+    },
+    {
+      "name": "a rule that keeps the query drops nothing",
+      "rules": [
+        {
+          "site": "youtube.com",
+          "host": "koutube.com",
+          "keep_query": true
+        }
+      ],
+      "text": "https://youtube.com/watch?v=1",
+      "want": false
+    },
+    {
+      "name": "links no rule fixes don't count",
+      "text": "https://example.com/a?utm_source=x",
+      "want": false
+    },
+    {
+      "name": "a front page isn't fixed, so doesn't count",
+      "text": "https://instagram.com/?igsh=1",
+      "want": false
+    },
+    {
+      "name": "skipped links don't count",
+      "text": "`https://instagram.com/p/A?x=1` <https://instagram.com/p/B?x=1> ||https://x.com/a/status/1?s=20||",
+      "want": false
+    },
+    {
+      "name": "one tracked link among clean ones is enough",
+      "text": "https://instagram.com/p/A https://x.com/a/status/1?s=20",
+      "want": true
+    }
   ]
 }
