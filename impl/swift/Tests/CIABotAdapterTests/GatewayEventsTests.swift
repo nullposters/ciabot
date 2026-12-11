@@ -209,3 +209,100 @@ private func interactionsDuringDelivery() async throws {
     #expect(await client.calls.count == 1)
     try await store.close()
 }
+
+/// The second input is read only after the first create enters delivery. Finishing input releases that delivery.
+private actor PendingInputs {
+    private var events: ArraySlice<Gateway.Event>
+    private var first = true
+    private let entered: AsyncStream<Void>
+    private let release: AsyncStream<Void>.Continuation
+
+    init(_ events: [Gateway.Event.Payload], entered: AsyncStream<Void>, release: AsyncStream<Void>.Continuation) {
+        self.events = events.map { Gateway.Event(opcode: .dispatch, data: $0) }[...]
+        self.entered = entered
+        self.release = release
+    }
+
+    func next() async -> Gateway.Event? {
+        if first {
+            first = false
+            return events.popFirst()
+        }
+        for await _ in entered {}
+        let event = events.popFirst()
+        if event == nil { release.finish() }
+        return event
+    }
+}
+
+@Test("Queued source edits and deletes invalidate delivery, while embed unfurls and normal resumes preserve it",
+      arguments: [false, true])
+private func pendingCreates(newSession: Bool) async throws {
+    let settings = try StartupSettings(environment: [
+        "DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:", "CIABOT_DEV_GUILD_ID": "42",
+    ])
+    let store = try await GuildStore.open(settings: settings)
+    let client = RecordingDiscordClient()
+    let commands = DiscordCommands(client: client, settings: settings, store: store)
+    let received = ReceivedMessages()
+    let (entered, started) = AsyncStream<Void>.makeStream()
+    let (released, release) = AsyncStream<Void>.makeStream()
+    let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands,
+                               diagnostic: { Issue.record("\($0)") }) { event, settings, eligibility in
+        if event.messageID == 1 {
+            #expect(event.isCurrent())
+            started.finish()
+            for await _ in released {}
+            #expect(!event.isCurrent(), "An edit observed during delivery must be visible to that operation.")
+        }
+        await received.receive(event, settings, eligibility)
+    }
+    let channel: JSON = ["id": "50", "type": 0]
+    let details = try decode(Gateway.GuildCreate.self, guild(channels: [channel]))
+    try await gateway.handle(.guildCreate(details))
+    func update(_ id: Int, _ changes: JSON) throws -> Gateway.Event.Payload {
+        var object: JSON = ["id": String(id), "channel_id": "50", "guild_id": "42"]
+        object.merge(changes) { _, new in new }
+        return .messageUpdate(try decode(DiscordChannel.PartialMessage.self, object))
+    }
+    var events = try (1...8).map { id in
+        Gateway.Event.Payload.messageCreate(try decode(Gateway.MessageCreate.self, message(["id": String(id)])))
+    }
+    events += try [
+        update(1, ["content": "changed while delivering"]),
+        update(2, ["content": "changed while queued"]),
+        .messageDelete(decode(Gateway.MessageDelete.self, ["id": "3", "channel_id": "50", "guild_id": "42"])),
+        .messageDeleteBulk(decode(Gateway.MessageDeleteBulk.self, ["ids": ["4", "5"], "channel_id": "50", "guild_id": "42"])),
+        update(6, ["content": "js", "embeds": [["type": "link"]], "attachments": [], "flags": 0]),
+        update(7, ["edited_timestamp": "2026-01-02T04:05:06.000000+00:00"]),
+        update(8, ["attachments": [["id": "22", "filename": "f", "size": 1, "url": "url", "proxy_url": "url"]]]),
+    ]
+    if newSession {
+        events.append(.ready(try decode(Gateway.Ready.self, [
+            "v": 10, "user": bot, "guilds": [["id": "42"]], "session_id": "new", "application": ["id": "100"],
+        ])))
+        events.append(.guildCreate(details))
+    } else {
+        events.append(.resumed)
+    }
+    let inputs = PendingInputs(events, entered: entered, release: release)
+    let watchdog = Task {
+        do { try await Task.sleep(for: .seconds(5)) } catch { return }
+        Issue.record("Timed out waiting for gateway intake or message delivery")
+        started.finish()
+        release.finish()
+    }
+    defer { watchdog.cancel() }
+    do {
+        try await gateway.run(AsyncStream(unfolding: { await inputs.next() }))
+        #expect(await received.entries.map { $0.0.messageID } == (newSession ? [1] : [1, 6]))
+        // Once delivery finishes, the gateway retains no create or invalidation history.
+        try await gateway.handle(.messageCreate(decode(Gateway.MessageCreate.self, message(["id": "3"]))))
+        #expect(await received.entries.last?.0.messageID == 3)
+        #expect(await client.calls.isEmpty)
+    } catch {
+        try? await store.close()
+        throw error
+    }
+    try await store.close()
+}

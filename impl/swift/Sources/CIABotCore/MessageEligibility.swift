@@ -35,6 +35,8 @@ package struct GatewayMessage: Sendable {
     package let content: String
     package let timestamp: Date
     package let flags: UInt64
+    /// Whether the original create still describes its source. A confirmed replay has its own identity.
+    package let isCurrent: @Sendable () -> Bool
     /// Only threads have a parent here. Category IDs never affect channel-list or webhook selection.
     package let parentID: UInt64?
     package let permissions: MessagePermissions
@@ -53,7 +55,8 @@ package struct GatewayMessage: Sendable {
         timestamp: Date = Date(), flags: UInt64 = 0, parentID: UInt64? = nil,
         permissions: MessagePermissions = .init(), canReplace: Bool = true, reply: ReplayText.Reply? = nil,
         username: String = "", nickname: String? = nil, displayName: String? = nil,
-        serverAvatarURL: String? = nil, userAvatarURL: String? = nil, defaultAvatarURL: String = ""
+        serverAvatarURL: String? = nil, userAvatarURL: String? = nil, defaultAvatarURL: String = "",
+        isCurrent: @escaping @Sendable () -> Bool = { true }
     ) {
         self.guildID = guildID
         self.channelID = channelID
@@ -62,6 +65,7 @@ package struct GatewayMessage: Sendable {
         self.content = content
         self.timestamp = timestamp
         self.flags = flags
+        self.isCurrent = isCurrent
         self.parentID = parentID
         self.permissions = permissions
         self.canReplace = canReplace
