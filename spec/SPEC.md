@@ -67,7 +67,7 @@ is re-seeded, so a deleted default tally stays deleted.
 | `random_chance` | int, hundredths of a percent | `50` (0.5%) | **planned (#119)**. 0–10000. The chance that a message without trigger words gets words redacted anyway (section 4.6). 0 turns that off. |
 | `random_word_chance` | int, hundredths of a percent | `800` (8%) | **planned (#119)**. 0–10000. The chance that each word of such a message is redacted (section 4.6). |
 | `bypass_prefix` | string | `>>` | At most 10 runes, no leading or trailing whitespace. A message starting with it is left alone entirely (section 4.1, item 3). Empty turns the bypass off. |
-| `words` | list of terms | empty | Trigger words. At most 200, each at most 100 runes, not blank, no leading or trailing whitespace, mode `word` or `substring`, no duplicates compared case-insensitively. |
+| `words` | list of terms | empty | Trigger words. At most 1000 (**planned, #103**: it was 200), each at most 100 runes, not blank, no leading or trailing whitespace, mode `word` or `substring`, no duplicates compared case-insensitively. |
 | `styles` | list of strings | the 15 default styles (section 4.4) | 1–50 entries, each at most 100 runes, not blank, no backtick, no exact duplicates. |
 | `channel_mode` | `all` / `allow` / `deny` | `all` | `all` ignores the channel list. |
 | `channels` | list of channel IDs | empty | At most 500, no zero IDs, no duplicates. |
@@ -89,6 +89,56 @@ to one server's settings MUST NOT overwrite each other (each applies to the late
 There are no default trigger words: mods add their own.
 
 Redaction is **paused** at time `now` when `paused_forever` is true or `now < paused_until`.
+
+### 2.3 Settings files
+
+**Planned (#131).** `/cia-admin export` and `/cia-admin import` (section 6.1) move a server's
+settings and tallies through a file: a UTF-8 [TOML 1.0](https://toml.io/en/v1.0.0) document of at
+most 256 KiB. Its top-level keys:
+
+| Key | TOML type | Holds |
+|---|---|---|
+| `format` | integer | `1`. Required. |
+| each setting of section 2.2 except `words`, `paused_until` and `paused_forever` | as below | The setting, under its own name and in its own unit. |
+| `words` | table | The trigger words: `word` and `substring`, each an array of strings, the words in that match mode. |
+| `tallies` | array of tables | The tallies (section 5.1), one table each. |
+
+Settings are booleans, integers (whole percents, hundredths of a percent, whole seconds, as section
+2.2 gives each) or strings, as section 2.2 types them, with these exceptions: `channels` is an array
+of integer IDs; `tracking_sticker` is an integer ID, with `0` meaning none; `styles` is an array of
+strings. `embed_fixes` is an array of tables with `site` and `host` (strings, read as in section
+8.4), and `keep_query` and `upload` (booleans, default `false`). `reactions` is an array of tables
+with `user` (integer ID), `reaction` (string, read as in section 5.5) and `chance` (integer, default
+`100`). A tally's table has `name` (string, read as in section 6.2), `reaction` (string), `header`
+(string, default empty), `cooldown` (integer seconds, default `0`), `skip_urls` (boolean, default
+`false`) and `words` (a table as above, default empty).
+
+**Exporting** writes every key above with the server's current values, lists in their stored order
+(`channels` ascending), every table key included. It MAY start with comment lines. Tally counts,
+the pause and anything not in the table above are never written.
+
+**Importing** applies a file to the server's latest saved settings:
+
+1. A key left out keeps its value. A key that's there replaces that setting whole: `words` replaces
+   every trigger word (a mode left out of the table has none), `styles` every style, and so on.
+2. `tallies` makes the server's tallies exactly those listed, matched by name: a listed tally that
+   exists keeps its counts, even if its settings change; a tally not listed is deleted with its
+   counts. Without `tallies`, the tallies stay as they are.
+3. A table in `embed_fixes`, `reactions` or `tallies` is complete: its keys left out take the
+   defaults above. `site` and `host`, `user` and `reaction`, and a tally's `name` and `reaction`
+   are required.
+4. Keys the implementation doesn't know, at any level, are ignored and listed in the reply by their
+   path, like `tallies[2].colour`. So a file from a newer version, or with an implementation's own
+   extra keys, still loads. A `format` above the implementation's is refused.
+5. A value of the wrong type, `channels` with `channel_mode` `all`, and anything that breaks the
+   rules of sections 2.2 and 5.1 (25 tallies at most, unique names) refuse the whole file, and the
+   reply lists every problem. An empty `channels` sets `channel_mode` to `all`, as
+   `channels clear` does.
+6. Channels the server doesn't have are left out of `channels`, and a `tracking_sticker` that isn't
+   one of the server's stickers becomes none; the reply says so. If that empties the channel list,
+   `channel_mode` becomes `all`.
+
+The settings and the tallies are saved together, in one change.
 
 ## 3. Matching
 
@@ -443,7 +493,10 @@ short friendly message (details go to the log, never to the user).
 | `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances (with the random chances, planned #119), number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on (and whether tallies and reactions are on, planned #119). |
 | `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
 | `/cia-admin resume` | mods | built | End a pause. |
+| `/cia-admin export` | mods | planned (#131) | Send the server's settings and tallies as a settings file (section 2.3). |
+| `/cia-admin import file:` | mods | planned (#131) | Load a settings file, after showing what would change. |
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
+| `/cia-admin words add-bulk words: [match:]` | mods | planned (#103) | Add many trigger words at once, comma-separated. |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
 | `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110), the random chances, tallies and reactions (planned, #119). |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
@@ -480,6 +533,14 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
 - **`words add text: [match:]`** trims the text and collapses inner whitespace to single spaces.
   `match` is `word` (default) or `substring`. A word already listed (case-insensitive) is refused.
   **`words remove text:`** removes the listed word equal to the text, compared the same way.
+- **`words add-bulk words: [match:]`** (planned, #103) takes up to 6000 characters (Discord's limit
+  for a text option): words or phrases separated by commas, each read like `words add`'s text,
+  empty entries dropped, all with the `match` mode. In order, each word is skipped if it's over 100
+  runes, repeats an earlier entry of the list, or is already listed (compared as for `words add`);
+  otherwise it is added, unless the list is full (`words` at its limit), in which case it is cut
+  off. Whole words only: nothing is cut in the middle. All the additions are one change. The reply
+  says how many words were added (with the match mode) and how many the list now has, the last
+  word added, how many were cut off and why, and how many were skipped for each reason.
 - **`styles add text:` / `styles remove text:`** trim the text; styles compare exactly. Removing the
   last style is refused.
 - **`set`** takes any of `base_chance`, `escalation`, `max_chance` (0–100), `bypass_prefix`,
@@ -515,6 +576,15 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   cooldown (section 6.2). Options left out keep their values; with no options at all, the sticker
   is turned off (`tracking_sticker` none, the chance and cooldown kept). The reply shows the
   sticker, its chance and its cooldown.
+- **`export`** (planned, #131) replies with the server's settings file (section 2.3) attached. It
+  MAY be named `<command name>-settings.toml`, like `cia-settings.toml`.
+- **`import file:`** (planned, #131) reads the attached file as section 2.3 says. A file that can't
+  be read, or that breaks a rule, is refused with every problem listed; nothing is saved. Otherwise
+  the reply lists each change it would make (deleted tallies included), the keys it ignores and
+  what it leaves out, with a button to confirm and one to cancel, and nothing is saved yet. On
+  confirm, the file is applied again to the latest saved settings (which may have changed since)
+  and saved, and the reply lists the changes made. The buttons MAY expire. A file that changes
+  nothing says so, with no buttons.
 - Lists too long for one message (2000 characters) are sent as an attached text file.
 
 ### 6.2 Tally commands

@@ -257,13 +257,11 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 
 Matching, URL detection, which messages are looked at, chances, draw order, the censored text,
 random redaction, the replay text, tally counting and reactions, embed fixes, reactions to people,
-the feature switches, the channel scope and the command layout (spec sections 2, 3, 4, 5.3, 5.5, 6,
-8 and 9) follow the spec exactly and pass every shared case. Where this bot differs from
+the feature switches, the channel scope, the command layout, bulk trigger words and settings files
+(spec sections 2, 3, 4, 5.3, 5.5, 6, 8 and 9) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
-**Not in the spec yet.** [Topics](#topics-experimental) (keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are an experiment. They go into the spec once they've settled.
-
-**Coming to the spec.** `/cia-admin words add-bulk`, the 1000-word limit (#103) and [settings files](#settings-files) (`/cia-admin export` and `import`) are built here first; the spec follows in its own PR.
+**Not in the spec yet.** [Topics](#topics-experimental) (keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are an experiment. They go into the spec once they've settled. In [settings files](#settings-files), their keys (`random_mode`, and a tally's `topic` and `topic_threshold`) are written only when they're set, and other implementations ignore them.
 
 **On purpose.** This is a feature of this bot, and staying:
 
@@ -278,6 +276,7 @@ the feature switches, the channel scope and the command layout (spec sections 2,
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
 | 6: the commands in the table | Extra commands: `/cia help` and `/cia-admin styles reset`; `/cia status` also shows the embeds mode, whether the tracking sticker is on and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
+| 8.8: embed fixes can upload a post's video (`upload` on a rule) | Not built: this bot always posts the fixed link. Settings files leave `upload` out of `embed_fixes`, and an imported `upload` is ignored and listed |
 | 9.1: a server starts with no reaction rules | Servers this bot stored before reactions to people existed start with the 🇱🇮🇧 rule it used to have built in, so nothing changes for them |
 
 ## ɴᴜʟʟposting
