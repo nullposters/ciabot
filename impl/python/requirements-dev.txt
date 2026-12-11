@@ -1,2 +1,3 @@
 -r requirements-test.txt
 ruff==0.17.6
+ty==1.4.0
