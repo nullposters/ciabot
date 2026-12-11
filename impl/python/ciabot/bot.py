@@ -20,7 +20,6 @@ from .commands import register_commands
 from .config import Config
 from .dossiers import Activity, closest, interests
 from .embeds import Fixes, find_fixes, fix_text, has_tracking
-from .matching import has_link
 from .media import OFF, Fetcher, MediaError, find_tools
 from .reactions import drawn
 from .redaction import redact
@@ -184,7 +183,7 @@ class CiaBot(discord.Client):
         # When each (server, person) last got the tracking sticker (spec 8.6), by message time.
         # Memory only, as the spec allows: a restart forgets it.
         self._last_sticker: dict[tuple[int, int], float] = {}
-        # The topic model (experimental): None until it's loaded, and for good when it's off or failed.
+        # The topic model (spec 11.1): None until it's loaded, and for good when it's off or failed.
         self.topics: Topics | None = None
         self.topics_state = "loading" if config.topic_model else "off"
         # Fetches videos to upload (spec 8.8); None switches uploads off.
@@ -561,19 +560,12 @@ class CiaBot(discord.Client):
         self.store.record(guild_id, message.author.id, int(sent.timestamp() // 86400), activity)
 
     async def counted_tallies(self, message: discord.Message) -> list:
-        """The tallies a message counts for (spec 5.3): by their words, and, with the topic model
-        (experimental), by their topics. Scoring runs off the event loop."""
+        """The tallies a message counts for (spec 5.3): by their words, and, with the topic model,
+        by their topics (spec 11). Topic scoring runs off the event loop."""
         tallies = self.store.tallies(message_guild(message).id)
-        by_words = counted(message.content, tallies)
-        link = has_link(message.content)
-        topical = [t for t in tallies if t.topic and t not in by_words and not (t.skip_links and link)]
-        if not topical or self.topics is None:
-            return by_words
-        scores = await asyncio.to_thread(self.topics.scores, message.content, [t.topic for t in topical])
-        if scores is None:
-            return by_words
-        by_topic = {t.name for t, score in zip(topical, scores, strict=True) if score * 100 >= t.topic_threshold}
-        return [t for t in tallies if t in by_words or t.name in by_topic]
+        if self.topics is None or not any(t.topic for t in tallies):
+            return counted(message.content, tallies)
+        return await asyncio.to_thread(counted, message.content, tallies, self.topics.scores)
 
     def censor(self, message: discord.Message, settings: GuildSettings) -> str | None:
         """The censored text, if the cover-up picks the message (spec 4); None otherwise."""

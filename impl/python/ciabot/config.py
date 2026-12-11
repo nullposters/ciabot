@@ -77,7 +77,7 @@ class Config:
     log_port: int
     # /<command_name> for anyone, /<command_name>-admin for mods.
     command_name: str = "cia"
-    # The topic model for keyword redaction and topic tallies (experimental), or None for off, and
+    # The topic model for keyword redaction and topic tallies (spec 11), or None for off, and
     # where its files are kept. It's only used when requirements-topics.txt is installed.
     topic_model: str | None = None
     model_dir: Path = Path("data/models")

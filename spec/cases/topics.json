@@ -1,0 +1,955 @@
+{
+  "version": 1,
+  "stopwords": [
+    "a",
+    "about",
+    "above",
+    "after",
+    "again",
+    "against",
+    "all",
+    "also",
+    "am",
+    "an",
+    "and",
+    "any",
+    "are",
+    "aren't",
+    "as",
+    "at",
+    "be",
+    "because",
+    "been",
+    "before",
+    "being",
+    "below",
+    "between",
+    "both",
+    "but",
+    "by",
+    "can",
+    "can't",
+    "cannot",
+    "could",
+    "couldn't",
+    "did",
+    "didn't",
+    "do",
+    "does",
+    "doesn't",
+    "doing",
+    "don't",
+    "down",
+    "during",
+    "each",
+    "few",
+    "for",
+    "from",
+    "further",
+    "get",
+    "gets",
+    "getting",
+    "got",
+    "gonna",
+    "gotta",
+    "had",
+    "hadn't",
+    "has",
+    "hasn't",
+    "have",
+    "haven't",
+    "having",
+    "he",
+    "he'd",
+    "he'll",
+    "he's",
+    "her",
+    "here",
+    "here's",
+    "hers",
+    "herself",
+    "him",
+    "himself",
+    "his",
+    "how",
+    "how's",
+    "i",
+    "i'd",
+    "i'll",
+    "i'm",
+    "i've",
+    "if",
+    "in",
+    "into",
+    "is",
+    "isn't",
+    "it",
+    "it's",
+    "its",
+    "itself",
+    "just",
+    "let's",
+    "like",
+    "me",
+    "more",
+    "most",
+    "much",
+    "must",
+    "mustn't",
+    "my",
+    "myself",
+    "no",
+    "nor",
+    "not",
+    "now",
+    "of",
+    "off",
+    "on",
+    "once",
+    "only",
+    "or",
+    "other",
+    "ought",
+    "our",
+    "ours",
+    "ourselves",
+    "out",
+    "over",
+    "own",
+    "same",
+    "shan't",
+    "she",
+    "she'd",
+    "she'll",
+    "she's",
+    "should",
+    "shouldn't",
+    "so",
+    "some",
+    "such",
+    "than",
+    "that",
+    "that's",
+    "the",
+    "their",
+    "theirs",
+    "them",
+    "themselves",
+    "then",
+    "there",
+    "there's",
+    "these",
+    "they",
+    "they'd",
+    "they'll",
+    "they're",
+    "they've",
+    "this",
+    "those",
+    "through",
+    "to",
+    "too",
+    "under",
+    "until",
+    "up",
+    "us",
+    "very",
+    "was",
+    "wasn't",
+    "we",
+    "we'd",
+    "we'll",
+    "we're",
+    "we've",
+    "were",
+    "weren't",
+    "what",
+    "what's",
+    "when",
+    "when's",
+    "where",
+    "where's",
+    "which",
+    "while",
+    "who",
+    "who's",
+    "whom",
+    "why",
+    "why's",
+    "will",
+    "with",
+    "won't",
+    "would",
+    "wouldn't",
+    "you",
+    "you'd",
+    "you'll",
+    "you're",
+    "you've",
+    "your",
+    "yours",
+    "yourself",
+    "yourselves",
+    "yeah",
+    "yes",
+    "yep",
+    "nope",
+    "nah",
+    "okay",
+    "ok",
+    "lol",
+    "lmao",
+    "lmfao",
+    "rofl",
+    "omg",
+    "wtf",
+    "idk",
+    "imo",
+    "imho",
+    "tbh",
+    "ngl",
+    "fr",
+    "btw",
+    "rn",
+    "smh",
+    "haha",
+    "hahaha",
+    "hehe",
+    "uh",
+    "um",
+    "hmm",
+    "oh",
+    "ah",
+    "wow",
+    "really",
+    "actually",
+    "literally",
+    "thing",
+    "things",
+    "stuff",
+    "something",
+    "anything",
+    "everything",
+    "nothing",
+    "someone",
+    "anyone",
+    "everyone",
+    "guys",
+    "dude",
+    "bro",
+    "one",
+    "two",
+    "still",
+    "even",
+    "ever",
+    "never",
+    "always",
+    "maybe",
+    "probably",
+    "though",
+    "thanks",
+    "thank",
+    "please",
+    "sure",
+    "right",
+    "well",
+    "good",
+    "bad",
+    "new",
+    "old",
+    "know",
+    "think",
+    "want",
+    "wanna",
+    "need",
+    "make",
+    "made",
+    "say",
+    "said",
+    "see",
+    "saw",
+    "look",
+    "going",
+    "come",
+    "came",
+    "today",
+    "tomorrow",
+    "yesterday",
+    "tonight",
+    "time",
+    "day",
+    "week",
+    "year",
+    "im",
+    "ive",
+    "dont",
+    "cant",
+    "wont",
+    "didnt",
+    "doesnt",
+    "isnt",
+    "thats"
+  ],
+  "default_threshold": 35,
+  "plain_text": [
+    {
+      "name": "links, mentions and code are left out",
+      "text": "look <@123>  at\n`code` this https://x.test/a",
+      "want": "look at this",
+      "scored": true
+    },
+    {
+      "name": "punctuation stays with its word",
+      "text": "bomb! (really)",
+      "want": "bomb! (really)",
+      "scored": true
+    },
+    {
+      "name": "masked text ends a word",
+      "text": "cat`x`dog",
+      "want": "cat dog",
+      "scored": true
+    },
+    {
+      "name": "one word isn't scored",
+      "text": "lol",
+      "want": "lol",
+      "scored": false
+    },
+    {
+      "name": "one word left once a mention and a link are out",
+      "text": "<@1> cat https://x.test",
+      "want": "cat",
+      "scored": false
+    },
+    {
+      "name": "no words",
+      "text": "https://x.test `code`",
+      "want": "",
+      "scored": false
+    }
+  ],
+  "candidates": [
+    {
+      "name": "keys are lowercased, stopwords and short words dropped, every span kept",
+      "text": "The CAT, (cat) the cat’s dog! ok lol a <@1> https://x.test/cat `cat` ox",
+      "want": [
+        {
+          "key": "cat",
+          "spans": [
+            "CAT",
+            "cat"
+          ]
+        },
+        {
+          "key": "cat's",
+          "spans": [
+            "cat’s"
+          ]
+        },
+        {
+          "key": "dog",
+          "spans": [
+            "dog"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "only filler",
+      "text": "lol ok same",
+      "want": []
+    },
+    {
+      "name": "punctuation inside a word stays",
+      "text": "(pizza-time!!)",
+      "want": [
+        {
+          "key": "pizza-time",
+          "spans": [
+            "pizza-time"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "simple lowercase",
+      "text": "ÜBER über",
+      "want": [
+        {
+          "key": "über",
+          "spans": [
+            "ÜBER",
+            "über"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "at least three letters",
+      "text": "x2 ab 123 abc a1b2 c3d4e",
+      "want": [
+        {
+          "key": "abc",
+          "spans": [
+            "abc"
+          ]
+        },
+        {
+          "key": "c3d4e",
+          "spans": [
+            "c3d4e"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "stopwords with a curly apostrophe",
+      "text": "I’m gonna DONT",
+      "want": []
+    },
+    {
+      "name": "a word that is all punctuation",
+      "text": "... !!! ???",
+      "want": []
+    },
+    {
+      "name": "a spoilered word",
+      "text": "||classified||",
+      "want": [
+        {
+          "key": "classified",
+          "spans": [
+            "classified"
+          ]
+        }
+      ]
+    }
+  ],
+  "keyword_redact": [
+    {
+      "name": "the key word goes, and the others that win their roll",
+      "styles": [
+        "[A]",
+        "[B]"
+      ],
+      "text": "my cat knocked the coffee over",
+      "ranking": [
+        "cat",
+        "knocked",
+        "coffee"
+      ],
+      "draws": [
+        0,
+        800,
+        0,
+        0,
+        1
+      ],
+      "want": "my `[A]` knocked the `[B]` over"
+    },
+    {
+      "name": "every place the key word appears, punctuation kept",
+      "styles": [
+        "[A]",
+        "[B]"
+      ],
+      "text": "Bomb! the bomb, bomb",
+      "ranking": [
+        "bomb"
+      ],
+      "draws": [
+        0,
+        0,
+        1,
+        0
+      ],
+      "want": "`[A]`! the `[B]`, `[A]`"
+    },
+    {
+      "name": "styles go in message order, not rank order",
+      "styles": [
+        "[A]",
+        "[B]"
+      ],
+      "text": "pizza and ramen tonight",
+      "ranking": [
+        "ramen",
+        "pizza"
+      ],
+      "draws": [
+        0,
+        799,
+        0,
+        1
+      ],
+      "want": "`[A]` and `[B]` tonight"
+    },
+    {
+      "name": "not picked",
+      "text": "my cat knocked the coffee over",
+      "ranking": [
+        "cat",
+        "knocked",
+        "coffee"
+      ],
+      "draws": [
+        50
+      ],
+      "want": null
+    },
+    {
+      "name": "random chance 0 draws nothing",
+      "chances": {
+        "random": 0,
+        "random_word": 800
+      },
+      "text": "my cat",
+      "ranking": [
+        "cat"
+      ],
+      "draws": [],
+      "want": null
+    },
+    {
+      "name": "without candidate words, random words",
+      "styles": [
+        "[A]",
+        "[B]"
+      ],
+      "text": "lol ok",
+      "ranking": [],
+      "draws": [
+        0,
+        9999,
+        0,
+        1
+      ],
+      "want": "lol `[B]`"
+    },
+    {
+      "name": "while the model isn't ready, random words",
+      "styles": [
+        "[A]",
+        "[B]"
+      ],
+      "text": "my cat sat",
+      "ranking": null,
+      "draws": [
+        0,
+        9999,
+        9999,
+        9999,
+        1,
+        0
+      ],
+      "want": "my `[A]` sat"
+    },
+    {
+      "name": "trigger words come first",
+      "styles": [
+        "[A]",
+        "[B]"
+      ],
+      "triggers": [
+        {
+          "text": "cat"
+        }
+      ],
+      "text": "my cat",
+      "ranking": [
+        "cat"
+      ],
+      "draws": [
+        99
+      ],
+      "want": null
+    }
+  ],
+  "counting": [
+    {
+      "name": "a topic counts at its threshold",
+      "tallies": [
+        {
+          "name": "pets",
+          "topic": [
+            "cat",
+            "dog"
+          ]
+        }
+      ],
+      "text": "my kitten bit me",
+      "scores": {
+        "pets": 0.35
+      },
+      "want": [
+        "pets"
+      ]
+    },
+    {
+      "name": "a topic doesn't count below its threshold",
+      "tallies": [
+        {
+          "name": "pets",
+          "topic": [
+            "cat",
+            "dog"
+          ]
+        }
+      ],
+      "text": "my kitten bit me",
+      "scores": {
+        "pets": 0.34
+      },
+      "want": []
+    },
+    {
+      "name": "each tally has its own threshold",
+      "tallies": [
+        {
+          "name": "pets",
+          "topic": [
+            "cat"
+          ],
+          "threshold": 35
+        },
+        {
+          "name": "food",
+          "topic": [
+            "pizza"
+          ],
+          "threshold": 45
+        }
+      ],
+      "text": "my cat ate my pizza",
+      "scores": {
+        "pets": 0.4,
+        "food": 0.4
+      },
+      "want": [
+        "pets"
+      ]
+    },
+    {
+      "name": "a tally its words count isn't scored",
+      "tallies": [
+        {
+          "name": "pets",
+          "words": [
+            {
+              "text": "cat"
+            }
+          ],
+          "topic": [
+            "dog"
+          ]
+        }
+      ],
+      "text": "my cat is cute",
+      "scores": {},
+      "want": [
+        "pets"
+      ]
+    },
+    {
+      "name": "a tally that skips the message for its URL isn't scored",
+      "tallies": [
+        {
+          "name": "pets",
+          "topic": [
+            "dog"
+          ],
+          "skip_urls": true
+        }
+      ],
+      "text": "my dog https://x.test",
+      "scores": {},
+      "want": []
+    },
+    {
+      "name": "without a ready model, words only",
+      "tallies": [
+        {
+          "name": "pets",
+          "topic": [
+            "dog"
+          ]
+        },
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ]
+        }
+      ],
+      "text": "my dog likes nodejs",
+      "scores": null,
+      "want": [
+        "js"
+      ]
+    },
+    {
+      "name": "a message of one word isn't scored",
+      "tallies": [
+        {
+          "name": "pets",
+          "topic": [
+            "dog"
+          ]
+        }
+      ],
+      "text": "doggo",
+      "scores": {
+        "pets": 0.9
+      },
+      "want": []
+    },
+    {
+      "name": "tallies stay in order, by words or by topic",
+      "tallies": [
+        {
+          "name": "food",
+          "topic": [
+            "pizza"
+          ]
+        },
+        {
+          "name": "js",
+          "words": [
+            {
+              "text": "js",
+              "mode": "substring"
+            }
+          ]
+        }
+      ],
+      "text": "pizza with nodejs",
+      "scores": {
+        "food": 0.6
+      },
+      "want": [
+        "food",
+        "js"
+      ]
+    }
+  ],
+  "invalid_tallies": [
+    {
+      "name": "no words and no topic",
+      "tally": {
+        "name": "x"
+      }
+    },
+    {
+      "name": "21 examples",
+      "tally": {
+        "name": "x",
+        "topic": [
+          "e0",
+          "e1",
+          "e2",
+          "e3",
+          "e4",
+          "e5",
+          "e6",
+          "e7",
+          "e8",
+          "e9",
+          "e10",
+          "e11",
+          "e12",
+          "e13",
+          "e14",
+          "e15",
+          "e16",
+          "e17",
+          "e18",
+          "e19",
+          "e20"
+        ]
+      }
+    },
+    {
+      "name": "an example over 100 runes",
+      "tally": {
+        "name": "x",
+        "topic": [
+          "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+        ]
+      }
+    },
+    {
+      "name": "a blank example",
+      "tally": {
+        "name": "x",
+        "topic": [
+          "cat",
+          " "
+        ]
+      }
+    },
+    {
+      "name": "threshold 0",
+      "tally": {
+        "name": "x",
+        "topic": [
+          "cat"
+        ],
+        "threshold": 0
+      }
+    },
+    {
+      "name": "threshold 101",
+      "tally": {
+        "name": "x",
+        "topic": [
+          "cat"
+        ],
+        "threshold": 101
+      }
+    }
+  ],
+  "valid_tallies": [
+    {
+      "name": "a topic and no words",
+      "tally": {
+        "name": "x",
+        "topic": [
+          "cat"
+        ]
+      }
+    },
+    {
+      "name": "20 examples of 100 runes",
+      "tally": {
+        "name": "x",
+        "topic": [
+          "00éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "01éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "02éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "03éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "04éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "05éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "06éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "07éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "08éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "09éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "10éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "11éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "12éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "13éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "14éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "15éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "16éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "17éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "18éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+          "19éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+        ]
+      }
+    },
+    {
+      "name": "thresholds 1 and 100",
+      "tally": {
+        "name": "x",
+        "topic": [
+          "cat"
+        ],
+        "threshold": 1
+      }
+    },
+    {
+      "name": "threshold 100 with words",
+      "tally": {
+        "name": "x",
+        "words": [
+          {
+            "text": "cat"
+          }
+        ],
+        "topic": [
+          "cat"
+        ],
+        "threshold": 100
+      }
+    }
+  ],
+  "settings_files": [
+    {
+      "name": "random_mode",
+      "file": "format = 1\nrandom_mode = \"keywords\"\n",
+      "want": {
+        "settings": {
+          "random_mode": "keywords"
+        },
+        "ignored": []
+      }
+    },
+    {
+      "name": "random_mode must be words or keywords",
+      "file": "format = 1\nrandom_mode = \"sometimes\"\n",
+      "invalid": true
+    },
+    {
+      "name": "a tally's topic, its examples read as in section 6.2",
+      "file": "format = 1\n[[tallies]]\nname = \"pets\"\nreaction = \"🐾\"\ntopic = [\" cat \", \"big   dog\", \"cat\"]\ntopic_threshold = 40\n",
+      "want": {
+        "tallies": [
+          {
+            "name": "pets",
+            "reaction": "🐾",
+            "header": "",
+            "cooldown": 0,
+            "skip_urls": false,
+            "words": {
+              "word": [],
+              "substring": []
+            },
+            "topic": [
+              "cat",
+              "big dog"
+            ],
+            "topic_threshold": 40
+          }
+        ],
+        "ignored": []
+      }
+    },
+    {
+      "name": "a topic's threshold defaults to 35",
+      "file": "format = 1\n[[tallies]]\nname = \"pets\"\nreaction = \"🐾\"\ntopic = [\"cat\"]\n",
+      "want": {
+        "tallies": [
+          {
+            "name": "pets",
+            "reaction": "🐾",
+            "header": "",
+            "cooldown": 0,
+            "skip_urls": false,
+            "words": {
+              "word": [],
+              "substring": []
+            },
+            "topic": [
+              "cat"
+            ],
+            "topic_threshold": 35
+          }
+        ],
+        "ignored": []
+      }
+    },
+    {
+      "name": "a blank example refuses the file",
+      "file": "format = 1\n[[tallies]]\nname = \"pets\"\nreaction = \"🐾\"\ntopic = [\"cat\", \"  \"]\n",
+      "invalid": true
+    },
+    {
+      "name": "a tally needs words or a topic",
+      "file": "format = 1\n[[tallies]]\nname = \"pets\"\nreaction = \"🐾\"\n",
+      "invalid": true
+    }
+  ]
+}

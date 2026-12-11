@@ -93,7 +93,7 @@ def test_whitespace_and_newlines_preserved():
     assert out == "line one\nthe `[X]`\n\nend"
 
 
-# Keyword redaction (experimental): the ranking comes from the topic model; here it's given.
+# Keyword redaction (spec 4.6): the ranking comes from the topic model; here it's given.
 def ranked(*groups):
     return lambda text: [list(g) for g in groups]
 

@@ -73,8 +73,9 @@ def _reaction(value: str) -> str:
 def dump(settings: GuildSettings, tallies: list[Tally], header: str = "") -> str:
     """The server's settings and tallies as a settings file. header becomes comment lines on top."""
     data = as_data(settings, tallies)
-    # Python only, experimental: written only when it's not the default, so other implementations
-    # don't report it as ignored for nothing.
+    # Topics are planned in the spec (section 11), so while other implementations lack them (spec 2.3
+    # allows this) random_mode is written only when it's not the default; a tally's topic keys are
+    # written only when it has a topic.
     if data["random_mode"] == "words":
         del data["random_mode"]
     # Dossiers are planned in the spec (section 10), so while other implementations lack them (spec

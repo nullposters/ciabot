@@ -1,4 +1,4 @@
-"""Topics (experimental): keywords and topic scores, with a fake embedding model."""
+"""Topics (spec 11): keywords and topic scores, with a fake embedding model."""
 
 from ciabot.topics import Topics, candidates, plain_text
 

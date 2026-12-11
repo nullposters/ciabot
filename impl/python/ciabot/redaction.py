@@ -126,7 +126,7 @@ def redact(
     in the order the spec gives. Code, links, mentions, timestamps and custom emoji are never
     redacted.
 
-    With keywords (experimental, not in the spec yet), a picked message loses its key word instead:
+    With keywords (spec 4.6 and 11.3), a picked message loses its key word instead:
     every place the top-ranked word appears, then each next-ranked word with the random word chance,
     in rank order. A message without a candidate word falls back to the spec's random words.
     """
