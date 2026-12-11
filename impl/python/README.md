@@ -70,13 +70,17 @@ A small language model, running on the bot's own server, can tell what a message
 
 Mods can have the bot react to someone's messages some of the time: `/cia-admin reactions add user:@someone reaction:lib chance:20` gives that person 🇱🇮🇧 on one message in five. Each person can have several reactions, and a reaction can be typed like a tally's. Like tallies, this ignores the redaction settings but not the bypass prefix, and the reactions go on the censored copy when there is one. New servers start with none; servers the bot already knew keep the old 🇱🇮🇧 joke as an ordinary rule.
 
+### Leaving people out
+
+Mods can leave a user, or everyone with a role, out of some of the bot's features: `/cia-admin exclude add who:@someone` leaves them out of everything, and `features:` picks one of `redaction`, `tallies`, `embeds` or `reactions` (add again for more). Their messages are then never redacted, don't count for tallies, don't get embed fixes (or the tracking sticker), or don't get reactions to people, whatever else is set. While they're left out of tallies, leaderboards skip them; their counts are kept, so they're back once the exclusion goes. With a role, a server can let people opt out themselves through a role-picker bot.
+
 ## Commands
 
 `/cia` is for everyone and `/cia-admin` is for mods (both can go by another name: see `CIABOT_COMMAND_NAME`). Mods are members with the **Manage Messages** permission. Server admins can hand `/cia-admin` to other roles or people in **Server Settings → Integrations**. Replies only you can see, except the leaderboard, and they never ping anyone.
 
 | Command | What it does |
 | --- | --- |
-| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words and styles there are, the bypass prefix, how many tallies, embed-fix sites and reactions there are and whether each is on, the embeds mode, whether the tracking sticker is on and how often it's sent, and where the bot works |
+| `/cia status` | `watching`, `paused until …`, or `off`; the chances, how many words and styles there are, the bypass prefix, how many tallies, embed-fix sites and reactions there are and whether each is on, the embeds mode, whether the tracking sticker is on and how often it's sent, where the bot works, and how many users and roles are left out |
 | `/cia help` | How to use the bot, and every command |
 | `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
@@ -84,6 +88,7 @@ Mods can have the bot react to someone's messages some of the time: `/cia-admin 
 | `/cia-admin export` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. Tally counts aren't in it |
 | `/cia-admin import file` | Loads a file from `export`, edited or not. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
 | `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics-experimental)). The reply shows each old and new value |
+| `/cia-admin exclude add\|remove\|list` | Leave a user or role out of features (see [Leaving people out](#leaving-people-out)). `add who` leaves them out of everything, or of one feature with `features:`; `remove who` lets them back into everything, or into one feature. Up to 500 |
 | `/cia-admin reactions add\|remove\|list` | Reactions to people. `add user reaction` with an optional `chance` (1 to 100%, default 100) adds one, or changes its chance; `remove user` takes off one reaction, or all of theirs when you leave the reaction out. Up to 25 |
 | `/cia-admin embeds add\|remove\|list` | Embed fixes. `add site:instagram.com host:kkinstagram.com` adds a site or changes its fixer (a pasted link works for `site`); optional `keep_query:true`. Up to 20 sites |
 | `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | The sticker for links with tracking junk (see [Embed fixes](#embed-fixes)): one of the server's stickers, by name (autocompleted) or ID; `chance` in % (default 100); `cooldown` per person, like `1h` or `1d` (`off` for none). Options left out keep their values; no options at all turns the sticker off |
@@ -118,6 +123,7 @@ embed_fixes = [
     { site = "instagram.com", host = "kkinstagram.com", keep_query = false },
 ]
 reactions = []
+exclusions = [{ role = 123456789012345678, features = ["tallies"] }]
 
 [words]
 word = ["nuke", "black site"]
@@ -259,8 +265,8 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 
 Matching, URL detection, which messages are looked at, chances, draw order, the censored text,
 random redaction, the replay text, tally counting and reactions, embed fixes, reactions to people,
-the feature switches, the channel scope, the command layout, bulk trigger words and settings files
-(spec sections 2, 3, 4, 5.3, 5.5, 6, 8 and 9) follow the spec exactly and pass every shared case. Where this bot differs from
+the feature switches, the channel scope, the command layout, bulk trigger words, settings files and
+exclusions (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8 and 9) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
 **Not in the spec yet.** [Topics](#topics-experimental) (keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are an experiment. They go into the spec once they've settled. In [settings files](#settings-files), their keys (`random_mode`, and a tally's `topic` and `topic_threshold`) are written only when they're set, and other implementations ignore them.

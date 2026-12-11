@@ -10,7 +10,7 @@ import pytest
 from ciabot.bot import CiaBot, reaction_emoji, webhook_username
 from ciabot.matching import Term
 from ciabot.reactions import ReactionRule
-from ciabot.store import Tally
+from ciabot.store import FEATURES, Exclusion, Tally
 from ciabot.topics import Topics
 
 from .conftest import GUILD_ID, fake_embed, make_channel, make_config, make_message, make_thread, run, sent_message
@@ -900,3 +900,59 @@ def test_topic_model_loads_in_the_background(tmp_path, store, monkeypatch, loade
     assert bot.topics_state == "loading"
     run(bot.load_topics())
     assert (bot.topics, bot.topics_state) == (model, state)
+
+
+def exclude(store, kind, target, *features):
+    def change(s):
+        s.exclusions.append(Exclusion(kind, target, frozenset(features or FEATURES)))
+
+    store.update_guild(GUILD_ID, change)
+
+
+def test_excluded_users_are_left_out_of_everything(fixer, store):
+    always_redact(store, "secret")
+    give_reactions(store, ReactionRule(100, "👀", 100))
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "tracking_sticker", 5))
+    exclude(store, "user", 100)
+    msg = make_message(f"secret nodejs {REEL}?igsh=abc", channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    assert msg.channel.webhook.sent == []
+    msg.delete.assert_not_awaited()
+    msg.add_reaction.assert_not_awaited()
+    msg.channel.send.assert_not_awaited()  # no embed fix, so no sticker either
+    assert store.leaderboard(GUILD_ID, "js") == []
+    # Someone else still gets the works.
+    other = make_message("secret", author_id=101)
+    run(fixer.on_message(other))
+    assert other.channel.webhook.sent
+
+
+@pytest.mark.parametrize("feature", ["redaction", "tallies", "embeds", "reactions"])
+def test_exclusions_are_per_feature(fixer, store, feature):
+    always_redact(store, "secret")
+    give_reactions(store, ReactionRule(100, "👀", 100))
+    exclude(store, "user", 100, feature)
+    # The js tally skips messages with links, so links go in a message of their own.
+    msg, linked = make_message("secret nodejs"), make_message(REEL, channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    run(fixer.on_message(linked))
+    redacted = bool(msg.channel.webhook.sent)
+    (target,) = msg.channel.partials.values() if redacted else (msg,)
+    reacted = [c.args[0] for c in target.add_reaction.call_args_list]
+    assert redacted is (feature != "redaction")
+    assert ("🇧" in reacted) is (feature != "tallies")
+    assert ("👀" in reacted) is (feature != "reactions")
+    assert linked.channel.send.await_count == (0 if feature == "embeds" else 1)
+    assert bool(store.leaderboard(GUILD_ID, "js")) is (feature != "tallies")
+
+
+def test_excluded_roles_cover_their_members(bot, store):
+    never_redact(store)
+    exclude(store, "role", 55, "tallies")
+    member, other = make_message("nodejs"), make_message("nodejs", author_id=101)
+    member.author.roles = [SimpleNamespace(id=GUILD_ID), SimpleNamespace(id=55)]
+    other.author.roles = [SimpleNamespace(id=GUILD_ID)]
+    run(bot.on_message(member))
+    run(bot.on_message(other))
+    member.add_reaction.assert_not_awaited()
+    assert store.leaderboard(GUILD_ID, "js") == [(101, 1)]

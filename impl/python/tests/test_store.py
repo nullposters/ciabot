@@ -5,7 +5,7 @@ import pytest
 from ciabot.embeds import DEFAULT_RULES, Rule
 from ciabot.matching import Term
 from ciabot.reactions import ReactionRule
-from ciabot.store import MAX_TALLIES, GuildSettings, Store, Tally, ValidationError
+from ciabot.store import FEATURES, MAX_TALLIES, Exclusion, GuildSettings, Store, Tally, ValidationError
 
 
 def test_new_server_gets_defaults_and_js_tally(store):
@@ -278,3 +278,38 @@ def test_random_mode_setting(store):
     with pytest.raises(ValidationError):
         store.update_guild(1, lambda s: setattr(s, "random_mode", "vibes"))
     assert GuildSettings.from_json(1, {"random_mode": "vibes"}).random_mode == "words"
+
+
+def test_exclusions_round_trip_and_rules(tmp_path):
+    path = tmp_path / "db.sqlite"
+    store = Store(path)
+    both = Exclusion("user", 7, frozenset({"tallies", "redaction"}))
+    store.update_guild(1, lambda s: s.exclusions.extend([both, Exclusion("role", 8, frozenset(FEATURES))]))
+    store.close()
+    s = Store(path).guild(1)
+    assert s.exclusions == [both, Exclusion("role", 8, frozenset(FEATURES))]
+    assert s.to_json()["exclusions"][0] == {"user": "7", "features": ["redaction", "tallies"]}
+    assert s.excluded_from(7) == {"redaction", "tallies"}
+    assert s.excluded_from(9, [8]) == set(FEATURES)
+    assert s.excluded_from(9, [1]) == set()
+
+
+@pytest.mark.parametrize(
+    "exclusions, problem",
+    [
+        ([Exclusion("user", 0, frozenset({"tallies"}))], "0 isn't a user or role ID"),
+        ([Exclusion("user", 7, frozenset())], "features must be some of"),
+        ([Exclusion("role", 7, frozenset({"tallies", "dancing"}))], "features must be some of"),
+        ([Exclusion("user", 7, frozenset({"tallies"}))] * 2, "excluded twice"),
+        ([Exclusion("user", i, frozenset({"tallies"})) for i in range(1, 502)], "at most 500"),
+    ],
+)
+def test_exclusion_rules(store, exclusions, problem):
+    with pytest.raises(ValidationError, match=problem):
+        store.update_guild(1, lambda s: setattr(s, "exclusions", exclusions))
+
+
+def test_unreadable_stored_exclusions_are_skipped():
+    stored = [{"user": "7", "features": ["nope"]}, {"role": "8", "features": ["embeds"]}]
+    s = GuildSettings.from_json(1, {"exclusions": stored})
+    assert s.exclusions == [Exclusion("role", 8, frozenset({"embeds"}))]
