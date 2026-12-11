@@ -1,0 +1,22 @@
+name: PR
+
+on:
+  pull_request:
+    paths:
+      - 'impl/elide/**'
+      - 'impl/python/**'
+      - 'spec/**'
+      - '.github/workflows/job.check-elide.yml'
+      - '.github/workflows/on.pr.yml'
+      - '.github/workflows/on.push.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-elide-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    uses: ./.github/workflows/job.check-elide.yml

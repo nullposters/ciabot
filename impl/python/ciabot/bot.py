@@ -7,6 +7,7 @@ import logging
 import random
 import re
 import time
+from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
@@ -24,6 +25,9 @@ from .tallies import counted, parse_reaction
 from .topics import Topics
 from .topics import load as load_topics
 
+if TYPE_CHECKING:
+    from discord.abc import MessageableChannel
+
 logger = logging.getLogger(__name__)
 
 
@@ -39,7 +43,7 @@ def reaction_emoji(reaction: str) -> list[str | discord.PartialEmoji]:
     return [discord.PartialEmoji.from_str(e) if e.startswith("<") else e for e in parse_reaction(reaction)]
 
 
-def channel_ids(channel: discord.abc.Messageable) -> set[int]:
+def channel_ids(channel: MessageableChannel) -> set[int]:
     """The channel's ID, plus its parent's for a thread, so a channel's settings also cover its threads."""
     ids = {channel.id}
     parent_id = getattr(channel, "parent_id", None)
@@ -94,6 +98,18 @@ def skip_reason(message: discord.Message) -> str | None:
     return None
 
 
+def message_guild(message: discord.Message) -> discord.Guild:
+    # on_message filters out direct messages before dispatching guild-only features.
+    assert message.guild is not None
+    return message.guild
+
+
+def message_permissions(message: discord.Message) -> discord.Permissions:
+    channel = message.channel
+    assert not isinstance(channel, discord.GroupChannel)
+    return channel.permissions_for(message_guild(message).me)
+
+
 def reply_to(message: discord.Message) -> ReplyTo | None:
     """The message this one replied to, for the replay's quote line."""
     ref = message.reference
@@ -103,7 +119,7 @@ def reply_to(message: discord.Message) -> ReplyTo | None:
     author_id = None
     if isinstance(replied, discord.Message) and not replied.webhook_id:
         author_id = replied.author.id
-    return ReplyTo(ref.guild_id or message.guild.id, ref.channel_id, ref.message_id, author_id)
+    return ReplyTo(ref.guild_id or message_guild(message).id, ref.channel_id, ref.message_id, author_id)
 
 
 class CiaBot(discord.Client):
@@ -138,6 +154,8 @@ class CiaBot(discord.Client):
     async def load_topics(self) -> None:
         """Loads the topic model off the event loop, so the bot starts working right away. Until it's
         ready, keyword redaction acts like random words and topic tallies count only their words."""
+        if self.config.topic_model is None:
+            return
         self.topics = await asyncio.to_thread(load_topics, self.config.topic_model, self.config.model_dir)
         self.topics_state = "ready" if self.topics else "failed"
 
@@ -208,13 +226,13 @@ class CiaBot(discord.Client):
             self._warned[key] = now
             logger.warning("Channel %s: %s", channel_id, problem)
 
-    def in_instance_scope(self, channel: discord.abc.Messageable) -> bool:
+    def in_instance_scope(self, channel: MessageableChannel) -> bool:
         """A test instance (IS_PRODUCTION=false) acts only in its debug channel, and a production
         instance with DEBUG_CHANNEL_ID set leaves that channel to the test instance."""
         in_debug = self.config.debug_channel_id in channel_ids(channel)
         return not in_debug if self.config.is_production else in_debug
 
-    def redacts_in(self, channel: discord.abc.Messageable, settings: GuildSettings) -> bool:
+    def redacts_in(self, channel: MessageableChannel, settings: GuildSettings) -> bool:
         """enabled, the pause and the channel list stop redaction. Tallies, embed fixes and reactions have
         their own switches, and follow the channel list only when it covers everything."""
         if not settings.enabled or settings.is_paused():
@@ -222,11 +240,11 @@ class CiaBot(discord.Client):
         return settings.redacts_in(channel_ids(channel))
 
     async def on_message(self, message: discord.Message) -> None:
-        if not_looked_at(message):
+        if not_looked_at(message) or isinstance(message.channel, discord.GroupChannel):
             return
         if not self.in_instance_scope(message.channel):
             return
-        settings = self.store.ensure_guild(message.guild.id)
+        settings = self.store.ensure_guild(message_guild(message).id)
         if not settings.works_in(channel_ids(message.channel)):
             return
         # The bypass prefix makes the bot leave a message alone entirely: no redaction, tallies,
@@ -253,7 +271,7 @@ class CiaBot(discord.Client):
                 try:
                     reactions.append(reaction_emoji(reaction))
                 except ValueError as e:
-                    logger.error("A reaction in server %s is unreadable: %s", message.guild.id, e)
+                    logger.error("A reaction in server %s is unreadable: %s", settings.guild_id, e)
 
         # The cover-up (spec 4) and, in replace mode, embed fixes (spec 8.5) share one replay.
         censored = None if "redaction" in out else self.censor(message, settings)
@@ -283,7 +301,7 @@ class CiaBot(discord.Client):
     def sticker_due(self, message: discord.Message, settings: GuildSettings) -> bool:
         """The tracking sticker's cooldown, then its chance (spec 8.6, steps 1 and 2). In the
         cooldown, nothing is drawn."""
-        last = self._last_sticker.get((message.guild.id, message.author.id))
+        last = self._last_sticker.get((settings.guild_id, message.author.id))
         cooldown = settings.tracking_sticker_cooldown
         if cooldown and last is not None and message.created_at.timestamp() - last < cooldown:
             return False
@@ -296,7 +314,7 @@ class CiaBot(discord.Client):
         if not fixes.links:
             return False
         channel = message.channel
-        perms = channel.permissions_for(message.guild.me)
+        perms = message_permissions(message)
         can_send = perms.send_messages_in_threads if isinstance(channel, discord.Thread) else perms.send_messages
         if not (can_send and perms.embed_links):
             self.warn_once(channel.id, "missing the Send Messages or Embed Links permission for embed fixes")
@@ -323,13 +341,16 @@ class CiaBot(discord.Client):
 
     @staticmethod
     def reference_to(message: discord.Message, target) -> discord.MessageReference:
-        return discord.MessageReference(message_id=target.id, channel_id=message.channel.id, guild_id=message.guild.id)
+        return discord.MessageReference(
+            message_id=target.id, channel_id=message.channel.id, guild_id=message_guild(message).id
+        )
 
     async def send_tracking_sticker(self, message: discord.Message, target, sticker_id: int) -> None:
         """Replies to target with the server's tracking sticker (spec 8.6), and starts the author's
         cooldown when it went out. Failures are only logged."""
         try:
-            await message.channel.send(
+            # discord.py serializes stickers by ID, including stickers outside the local cache.
+            await message.channel.send(  # ty: ignore[no-matching-overload]
                 stickers=[discord.Object(id=sticker_id)],
                 reference=self.reference_to(message, target),
                 allowed_mentions=discord.AllowedMentions.none(),
@@ -337,7 +358,7 @@ class CiaBot(discord.Client):
         except discord.HTTPException:
             logger.exception("Could not send the tracking sticker %s for message %s", sticker_id, target.id)
             return
-        self._last_sticker[(message.guild.id, message.author.id)] = message.created_at.timestamp()
+        self._last_sticker[(message_guild(message).id, message.author.id)] = message.created_at.timestamp()
 
     async def suppress_embeds(self, channel_id: int, message_id: int) -> None:
         # Message.edit can't do this for a webhook's message (a replay); this endpoint can, with
@@ -367,7 +388,7 @@ class CiaBot(discord.Client):
     async def counted_tallies(self, message: discord.Message) -> list:
         """The tallies a message counts for (spec 5.3): by their words, and, with the topic model
         (experimental), by their topics. Scoring runs off the event loop."""
-        tallies = self.store.tallies(message.guild.id)
+        tallies = self.store.tallies(message_guild(message).id)
         by_words = counted(message.content, tallies)
         link = has_link(message.content)
         topical = [t for t in tallies if t.topic and t not in by_words and not (t.skip_links and link)]
@@ -397,13 +418,12 @@ class CiaBot(discord.Client):
         when there's no webhook, which only the cover-up does."""
         if skip_reason(message):
             return None
-        me = message.guild.me
-        if not message.channel.permissions_for(me).manage_messages:
+        if not message_permissions(message).manage_messages:
             # Without it the original can't be deleted, so leave the message alone.
             self.warn_once(message.channel.id, "missing the Manage Messages permission; not replacing messages here")
             return None
 
-        logger.info("Replacing message %s from %s in %s", message.id, message.author.id, message.guild.id)
+        logger.info("Replacing message %s from %s in %s", message.id, message.author.id, message_guild(message).id)
         # Post the replacement first, and delete the original only once that worked,
         # so a failed post never loses the message.
         try:
@@ -446,23 +466,27 @@ class CiaBot(discord.Client):
             logger.info("The replacement for message %s would be too long; leaving it alone", message.id)
             return None
         author = message.author
-        kwargs = dict(
-            username=webhook_username(author.display_name),
-            avatar_url=author.display_avatar.url,
-            allowed_mentions=discord.AllowedMentions.none(),
-            wait=True,
-        )
-        if thread:
-            kwargs["thread"] = thread
+
+        async def send(hook: discord.Webhook):
+            return await hook.send(
+                text,
+                username=webhook_username(author.display_name),
+                avatar_url=author.display_avatar.url,
+                allowed_mentions=discord.AllowedMentions.none(),
+                wait=True,
+                thread=thread or discord.utils.MISSING,
+            )
+
         try:
-            return await webhook.send(text, **kwargs)
+            return await send(webhook)
         except discord.NotFound:
             # The webhook was deleted: make a new one and try once more.
+            assert parent is not None  # webhook_for was called with this channel.
             self.store.forget_webhook(parent.id)
             webhook = await self.webhook_for(parent)
             if webhook is None:
                 return await self.send_as_bot(message, censored) if as_bot else None
-            return await webhook.send(text, **kwargs)
+            return await send(webhook)
 
     async def webhook_for(self, channel) -> discord.Webhook | None:
         cached = self.store.webhook(channel.id)
@@ -475,7 +499,9 @@ class CiaBot(discord.Client):
             return None
         try:
             # Reuse a webhook this bot made earlier, so they don't pile up if the database is reset.
-            existing = [w for w in await channel.webhooks() if w.user and w.user.id == self.user.id and w.token]
+            existing = [
+                w for w in await channel.webhooks() if w.user and self.user and w.user.id == self.user.id and w.token
+            ]
             webhook = existing[0] if existing else await channel.create_webhook(name=WEBHOOK_NAME)
         except discord.HTTPException:
             logger.exception("Could not set up a webhook in channel %s", channel.id)
@@ -486,15 +512,16 @@ class CiaBot(discord.Client):
     async def send_as_bot(self, message: discord.Message, censored: str) -> discord.Message | None:
         """Not in the spec: without a webhook, the bot posts the copy itself, naming the author and
         replying where the original replied."""
-        reference = None
-        if message.type == discord.MessageType.reply and message.reference:
+        text = replay_text(f"{message.author.mention}:\n{censored}")
+        if text is None:
+            logger.info("The replacement for message %s would be too long; leaving it alone", message.id)
+            return None
+        mentions = discord.AllowedMentions.none()
+        if message.type == discord.MessageType.reply and message.reference and message.reference.message_id is not None:
             reference = discord.MessageReference(
                 message_id=message.reference.message_id,
                 channel_id=message.reference.channel_id,
                 fail_if_not_exists=False,
             )
-        text = replay_text(f"{message.author.mention}:\n{censored}")
-        if text is None:
-            logger.info("The replacement for message %s would be too long; leaving it alone", message.id)
-            return None
-        return await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none(), reference=reference)
+            return await message.channel.send(text, allowed_mentions=mentions, reference=reference)
+        return await message.channel.send(text, allowed_mentions=mentions)

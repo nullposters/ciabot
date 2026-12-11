@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -217,7 +218,7 @@ class _Reader:
                 terms.append(term)
         return terms
 
-    def table_list(self, where: str, value: Any, keys: dict[str, tuple[type, str]], required: set[str]):
+    def table_list(self, where: str, value: Any, keys: Mapping[str, tuple[type, str]], required: set[str]):
         """Each table of a list, with its known keys type-checked; None when anything is wrong."""
         if not self.check(where, value, list, "a list of tables") or not all(isinstance(v, dict) for v in value):
             if isinstance(value, list):
