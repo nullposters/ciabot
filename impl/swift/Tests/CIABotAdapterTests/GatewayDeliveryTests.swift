@@ -37,7 +37,7 @@ private func gatewayDelivery(rollbackFails: Bool) async throws {
         }
         let settings = try await store.settings(for: 10)
         let listed = #"[{"id":"55","type":1,"channel_id":"20","name":"CIABot","token":"dummy","user":{"id":"100","username":"test","discriminator":"0"}}]"#
-        var replies: [RecordingDiscordClient.Reply] = [.init(json: listed), .init(json: #"{"id":"88"}"#)]
+        var replies: [RecordingDiscordClient.Reply] = [.init(json: listed), .init(json: #"{"id":"88","channel_id":"22"}"#)]
         if rollbackFails {
             replies += [.init(403), .init(403)]
         } else {

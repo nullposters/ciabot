@@ -16,14 +16,17 @@ private actor DeliveryRecorder: MessageEffects {
     private(set) var events: [Effect] = []
     private var replayResults: [ReplayOutcome]
     private let failures: [Effect]
+    private let afterPost: @Sendable () -> Void
 
-    init(_ results: [ReplayOutcome] = [], failing: [Effect] = []) {
+    init(_ results: [ReplayOutcome] = [], failing: [Effect] = [], afterPost: @escaping @Sendable () -> Void = {}) {
         replayResults = results
         failures = failing
+        self.afterPost = afterPost
     }
 
     func deliver(_ message: GatewayMessage, body: String) -> ReplayOutcome {
         events.append(.replay(body))
+        afterPost()
         guard !replayResults.isEmpty else {
             Issue.record("Unexpected extra replay for message \(message.messageID)")
             return .original(messageID: message.messageID, reason: .postFailed)
@@ -64,11 +67,12 @@ private let pipelineTime = Date(timeIntervalSince1970: 12345)
 
 private func message(
     _ text: String = "hello " + link, parentID: UInt64? = nil, canReplace: Bool = true,
-    permissions: MessagePermissions = permissions
+    permissions: MessagePermissions = permissions, isCurrent: @escaping @Sendable () -> Bool = { true }
 ) -> GatewayMessage {
     GatewayMessage(
         guildID: 1, channelID: 2, messageID: 3, authorID: 4, content: text,
-        timestamp: pipelineTime, flags: 16, parentID: parentID, permissions: permissions, canReplace: canReplace
+        timestamp: pipelineTime, flags: 16, parentID: parentID, permissions: permissions, canReplace: canReplace,
+        isCurrent: isCurrent
     )
 }
 
@@ -170,7 +174,7 @@ private func replayFallback() async throws {
 private func terminalReplayFailure() async throws {
     let outcomes: [ReplayOutcome] = [
         .cleanupFailed(originalID: 3, replayID: 77), .unconfirmedPost(originalID: 3),
-        .unconfirmedDelete(originalID: 3, replayID: 77),
+        .unconfirmedDelete(originalID: 3, replayID: 77), .sourceChanged(originalID: 3),
     ]
     for outcome in outcomes {
         let recorder = DeliveryRecorder([outcome])
@@ -182,6 +186,29 @@ private func terminalReplayFailure() async throws {
         })
         #expect(await recorder.events == [.replay("`X` " + fixedLink)])
     }
+}
+
+private final class OriginalVersion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = true
+    func changed() { lock.withLock { current = false } }
+    func isCurrent() -> Bool { lock.withLock { current } }
+}
+
+@Test("A pending edit skips original effects, while deleting the original preserves effects on a confirmed replay")
+private func sourceValidity() async throws {
+    let skipped = DeliveryRecorder()
+    try await runPipeline(message(isCurrent: { false }), recorder: skipped, verify: { store in
+        let board = try await store.leaderboard("greeting", for: 1)
+        #expect(board.entries.isEmpty)
+    })
+    #expect(await skipped.events.isEmpty)
+
+    let original = OriginalVersion()
+    let replaced = DeliveryRecorder([.replaced(messageID: 77)], afterPost: { original.changed() })
+    try await runPipeline(message(isCurrent: { original.isCurrent() }), recorder: replaced)
+    #expect(await replaced.events == [.replay("`X` " + fixedLink), .sticker(77, 9),
+                                      .react(77, "🇧"), .react(77, "🇦"), .react(77, "🇩")])
 }
 
 @Test("Thread send permission controls replies on messages with attachments")
