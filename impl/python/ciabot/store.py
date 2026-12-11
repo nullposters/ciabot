@@ -8,7 +8,7 @@ import logging
 import re
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
@@ -45,6 +45,10 @@ MAX_TALLY_WORDS = 50
 MAX_HEADER_LENGTH = 200
 MAX_COOLDOWN = 7 * 86400
 MAX_TOPIC_EXAMPLES = 20
+MAX_EXCLUSIONS = 500
+# The features a user or role can be excluded from (spec 2.2, exclusions).
+Feature = Literal["redaction", "tallies", "embeds", "reactions"]
+FEATURES: tuple[Feature, ...] = ("redaction", "tallies", "embeds", "reactions")
 DEFAULT_TOPIC_THRESHOLD = 35
 
 MIGRATIONS = [
@@ -85,6 +89,26 @@ MIGRATIONS = [
     ALTER TABLE tallies ADD COLUMN topic_threshold INTEGER NOT NULL DEFAULT 35;
     """,
 ]
+
+
+@dataclass(frozen=True)
+class Exclusion:
+    """A user or a role whose messages the bot leaves out of some features."""
+
+    kind: Literal["user", "role"]
+    id: int
+    features: frozenset[str]
+
+    def to_json(self) -> dict[str, Any]:
+        return {self.kind: str(self.id), "features": [f for f in FEATURES if f in self.features]}
+
+    @classmethod
+    def from_json(cls, raw: dict[str, Any]) -> Exclusion:
+        kind = "user" if "user" in raw else "role"
+        features = frozenset(str(f) for f in raw["features"])
+        if not features or not features <= set(FEATURES):
+            raise ValueError(f"bad features: {raw['features']!r}")
+        return cls(kind, int(raw[kind]), features)
 
 
 class ValidationError(ValueError):
@@ -135,6 +159,8 @@ class GuildSettings:
     # for servers stored before this existed.
     reactions: list[ReactionRule] = field(default_factory=list)
     reactions_enabled: bool = True
+    # Users and roles left out of some features, in the order they were added.
+    exclusions: list[Exclusion] = field(default_factory=list)
 
     @property
     def chances(self) -> Chances:
@@ -164,6 +190,15 @@ class GuildSettings:
     def works_in(self, channel_ids: set[int]) -> bool:
         """Whether the bot does anything at all in a channel (given with its parent)."""
         return self.channels_cover == "redaction" or self.redacts_in(channel_ids)
+
+    def excluded_from(self, user_id: int, role_ids: Iterable[int] = ()) -> frozenset[str]:
+        """The features a user, with these roles, is left out of: by their own entry or a role's."""
+        roles = set(role_ids)
+        out: set[str] = set()
+        for e in self.exclusions:
+            if (e.kind == "user" and e.id == user_id) or (e.kind == "role" and e.id in roles):
+                out |= e.features
+        return frozenset(out)
 
     def validate(self) -> None:
         problems = []
@@ -211,6 +246,7 @@ class GuildSettings:
             problems.append("0 isn't a channel ID")
         problems += rule_problems(self.embed_fixes)
         problems += reaction_problems(self.reactions)
+        problems += exclusion_problems(self.exclusions)
         if problems:
             raise ValidationError("; ".join(problems))
 
@@ -220,6 +256,7 @@ class GuildSettings:
         data["channels"] = sorted(self.channels)
         data["embed_fixes"] = [r.to_json() for r in self.embed_fixes]
         data["reactions"] = [r.to_json() for r in self.reactions]
+        data["exclusions"] = [e.to_json() for e in self.exclusions]
         return data
 
     @classmethod
@@ -260,6 +297,8 @@ class GuildSettings:
                         raise ValueError(value)
                 elif f.name == "reactions":
                     value = _read_reactions(value, guild_id)
+                elif f.name == "exclusions":
+                    value = _read_exclusions(value, guild_id)
                 elif f.name in ("enabled", "tallies_enabled", "embeds_enabled", "reactions_enabled"):
                     value = bool(value)
                 elif f.name == "bypass_prefix":
@@ -288,6 +327,31 @@ def _read_reactions(raw: Any, guild_id: int) -> list[ReactionRule]:
         except (TypeError, ValueError, KeyError):
             logger.warning("Ignoring an invalid reaction in server %s: %r", guild_id, item)
     return rules
+
+
+def _read_exclusions(raw: Any, guild_id: int) -> list[Exclusion]:
+    exclusions = []
+    for item in raw:
+        try:
+            exclusions.append(Exclusion.from_json(item))
+        except (TypeError, ValueError, KeyError):
+            logger.warning("Ignoring an invalid exclusion in server %s: %r", guild_id, item)
+    return exclusions
+
+
+def exclusion_problems(exclusions: list[Exclusion]) -> list[str]:
+    problems = []
+    if len(exclusions) > MAX_EXCLUSIONS:
+        problems.append(f"there can be at most {MAX_EXCLUSIONS} excluded users and roles")
+    if any(e.id <= 0 for e in exclusions):
+        problems.append("0 isn't a user or role ID")
+    if any(e.kind not in ("user", "role") for e in exclusions):
+        problems.append("an exclusion must be for a user or a role")
+    if any(not e.features or not e.features <= set(FEATURES) for e in exclusions):
+        problems.append(f"an exclusion's features must be some of {', '.join(FEATURES)}")
+    if len({(e.kind, e.id) for e in exclusions}) != len(exclusions):
+        problems.append("a user or role is excluded twice")
+    return problems
 
 
 def _read_embed_fixes(raw: Any, guild_id: int) -> list[Rule]:

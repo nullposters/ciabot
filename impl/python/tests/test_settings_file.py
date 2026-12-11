@@ -4,7 +4,7 @@ from ciabot.embeds import Rule
 from ciabot.matching import Term
 from ciabot.reactions import ReactionRule
 from ciabot.settings_file import MAX_FILE_SIZE, FileError, dump, load, read
-from ciabot.store import GuildSettings, Tally, ValidationError, default_tallies
+from ciabot.store import FEATURES, Exclusion, GuildSettings, Tally, ValidationError, default_tallies
 
 U = 284876500480557056
 
@@ -31,6 +31,7 @@ def custom() -> tuple[GuildSettings, list[Tally]]:
         embed_fixes=[Rule("x.com", "fxtwitter.com"), Rule("example.com", "fix.example.org", keep_query=True)],
         reactions=[ReactionRule(U, "🇱🇮🇧", 20)],
         reactions_enabled=False,
+        exclusions=[Exclusion("user", U, frozenset({"tallies"})), Exclusion("role", 9, frozenset(FEATURES))],
     )
     tallies = [
         *default_tallies(1),
@@ -66,6 +67,7 @@ def test_the_file_uses_the_spec_names_and_units():
         'name = "pets"',
         "cooldown = 60",
         "skip_urls = true",
+        '[[exclusions]]\nuser = 284876500480557056\nfeatures = [\n    "tallies",\n]',
     ):
         assert line in text
     # The experimental Python-only keys are left out at their defaults.
@@ -192,3 +194,27 @@ def test_store_import_changes_nothing_on_a_problem(store):
     assert store.guild(1).base_chance == 0.2 and [t.name for t in store.tallies(1)] == ["js"]
     store.import_settings(GuildSettings(1, base_chance=0.1), None)
     assert [t.name for t in store.tallies(1)] == ["js"]
+
+
+def test_exclusions_in_files():
+    loaded = roundtrip("format = 1\nexclusions = [{ role = 5 }, { user = 6, features = ['embeds', 'tallies'] }]\n")
+    assert loaded.settings.exclusions == [
+        Exclusion("role", 5, frozenset(FEATURES)),
+        Exclusion("user", 6, frozenset({"embeds", "tallies"})),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text, problem",
+    [
+        ("exclusions = [{ features = ['tallies'] }]", "needs a `user` or a `role`, not both"),
+        ("exclusions = [{ user = 1, role = 2 }]", "needs a `user` or a `role`, not both"),
+        ("exclusions = [{ user = 1, features = ['dancing'] }]", "must be some of redaction"),
+        ("exclusions = [{ user = 1, features = [] }]", "must be some of redaction"),
+        ("exclusions = [{ user = '1' }]", "must be a user ID"),
+        ("exclusions = [{ user = 1 }, { user = 1 }]", "excluded twice"),
+    ],
+)
+def test_exclusion_problems_in_files(text, problem):
+    with pytest.raises(FileError, match=problem.replace("`", ".")):
+        roundtrip(f"format = 1\n{text}\n")
