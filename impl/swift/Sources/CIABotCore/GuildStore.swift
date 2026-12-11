@@ -5,6 +5,9 @@ package actor GuildStore {
     package enum StoreError: Error, Equatable {
         case closed
         case unknownGuild(UInt64)
+        case unknownTally(String)
+        case cannotRenameTally
+        case invalidTimestamp
         case invalidStoredValue
     }
 
@@ -49,6 +52,23 @@ package actor GuildStore {
                     name TEXT NOT NULL,
                     definition TEXT NOT NULL,
                     UNIQUE (guild_id, name)
+                )
+                """)
+            _ = try await database.query("""
+                CREATE TABLE IF NOT EXISTS tally_counts (
+                    guild_id TEXT NOT NULL,
+                    tally_name TEXT NOT NULL,
+                    author_id TEXT NOT NULL,
+                    total TEXT NOT NULL CHECK (total <> '0'),
+                    last_counted_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, tally_name, author_id),
+                    FOREIGN KEY (guild_id, tally_name) REFERENCES tallies(guild_id, name) ON DELETE CASCADE
+                )
+                """)
+            // IDs and totals use unsigned decimal text. Length then digits orders the full UInt64 range.
+            _ = try await database.query("""
+                CREATE INDEX IF NOT EXISTS tally_ranking ON tally_counts (
+                    guild_id, tally_name, length(total) DESC, total DESC, last_counted_at, length(author_id), author_id
                 )
                 """)
         }
@@ -169,5 +189,114 @@ package actor GuildStore {
         } else {
             waiters.removeFirst().resume()
         }
+    }
+}
+
+extension GuildStore {
+    package func createTally(_ tally: TallyDefinition, for guildID: UInt64) async throws {
+        try await transaction {
+            _ = try await requireSettings(for: guildID)
+            let previous = try await storedTallies(for: guildID)
+            _ = try TallyDefinitions(previous.all + [tally])
+            try await insert(tally, for: guildID)
+        }
+    }
+
+    @discardableResult
+    package func updateTally(
+        _ name: String, for guildID: UInt64, _ edit: @Sendable (TallyDefinition) throws -> TallyDefinition
+    ) async throws -> TallyDefinition {
+        try await transaction {
+            let previous = try await requireTally(name, for: guildID)
+            let updated = try edit(previous)
+            guard updated.name == name else { throw StoreError.cannotRenameTally }
+            _ = try await database.query("UPDATE tallies SET definition = ? WHERE guild_id = ? AND name = ?", [
+                try Self.json(updated), .text(String(guildID)), .text(name),
+            ])
+            return updated
+        }
+    }
+
+    package func resetTally(_ name: String, for guildID: UInt64) async throws {
+        try await transaction {
+            _ = try await requireTally(name, for: guildID)
+            _ = try await database.query("DELETE FROM tally_counts WHERE guild_id = ? AND tally_name = ?", [
+                .text(String(guildID)), .text(name),
+            ])
+        }
+    }
+
+    package func deleteTally(_ name: String, for guildID: UInt64) async throws {
+        try await transaction {
+            let deleted = try await database.query("DELETE FROM tallies WHERE guild_id = ? AND name = ? RETURNING name", [
+                .text(String(guildID)), .text(name),
+            ])
+            guard !deleted.isEmpty else { throw StoreError.unknownTally(name) }
+        }
+    }
+
+    private func requireTally(_ name: String, for guildID: UInt64) async throws -> TallyDefinition {
+        let rows = try await database.query("SELECT definition FROM tallies WHERE guild_id = ? AND name = ?", [
+            .text(String(guildID)), .text(name),
+        ])
+        guard let row = rows.first else { throw StoreError.unknownTally(name) }
+        return try Self.decode(TallyDefinition.self, from: row, column: "definition")
+    }
+
+    /// Apply a tally matched against the original message. Cooldown suppresses only the increment.
+    @discardableResult
+    package func recordMatch(
+        _ name: String, for guildID: UInt64, originalAuthorID: UInt64, at timestamp: Date
+    ) async throws -> (count: TallyCount?, reaction: ReactionValue) {
+        guard timestamp.timeIntervalSinceReferenceDate.isFinite else { throw StoreError.invalidTimestamp }
+        return try await transaction {
+            let tally = try await requireTally(name, for: guildID)
+            let update = TallyCountUpdate(
+                tally: tally, guildID: guildID, originalAuthorID: originalAuthorID, messageTimestamp: timestamp
+            )
+            let key: [SQLiteData] = [
+                .text(String(update.key.guildID)), .text(update.key.tallyName), .text(String(update.key.originalAuthorID)),
+            ]
+            let rows = try await database.query("""
+                SELECT total, last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ? AND author_id = ?
+                """, key)
+            let previous = try rows.first.map(Self.count(from:))
+            let next = try update.countToSave(after: previous)
+            if let next {
+                _ = try await database.query("""
+                    INSERT INTO tally_counts (guild_id, tally_name, author_id, total, last_counted_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (guild_id, tally_name, author_id) DO UPDATE SET
+                        total = excluded.total, last_counted_at = excluded.last_counted_at
+                    """, key + [.text(String(next.total)), .float(next.lastCountedAt.timeIntervalSinceReferenceDate)])
+            }
+            return (next, update.reaction)
+        }
+    }
+
+    package func leaderboard(_ name: String, for guildID: UInt64) async throws -> TallyLeaderboard {
+        try await transaction(writing: false) {
+            let tally = try await requireTally(name, for: guildID)
+            let rows = try await database.query("""
+                SELECT author_id, total, last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ?
+                ORDER BY length(total) DESC, total DESC, last_counted_at, length(author_id), author_id LIMIT 10
+                """, [.text(String(guildID)), .text(name)])
+            var counts: [TallyCount.Key: TallyCount] = [:]
+            for row in rows {
+                guard let author = row.column("author_id")?.string.flatMap(UInt64.init) else {
+                    throw StoreError.invalidStoredValue
+                }
+                let key = TallyCount.Key(guildID: guildID, tallyName: name, originalAuthorID: author)
+                counts[key] = try Self.count(from: row)
+            }
+            return TallyLeaderboard(tally: tally, guildID: guildID, counts: counts)
+        }
+    }
+
+    private static func count(from row: SQLiteRow) throws -> TallyCount {
+        guard let total = row.column("total")?.string.flatMap(UInt64.init), total > 0,
+            let timestamp = row.column("last_counted_at")?.double, timestamp.isFinite
+        else { throw StoreError.invalidStoredValue }
+        return TallyCount(total: total, lastCountedAt: Date(timeIntervalSinceReferenceDate: timestamp))
     }
 }
