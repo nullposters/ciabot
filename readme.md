@@ -47,6 +47,10 @@ For the first live run, copy `../python/.env.template` to `.env`, set `CIABOT_TO
 token, and enable the **Message Content Intent** in the Discord Developer Portal. The bot connects
 outbound to Discord and stores its SQLite database at `data/ciabot.db`. [Discord setup and invite instructions](impl/python/README.md#setting-up-the-discord-bot-account)
 
+The Elide checks in CI are advisory and never block a merge. If code passes CI python but fails on
+Elide, report it to [Elide](https://github.com/elide-dev/elide/issues). See
+[When Elide fails](impl/elide/README.md#when-elide-fails).
+
 ## Where to start
 
 - Want to contribute, or start a rewrite in your favorite language? Read [CONTRIBUTING.md](CONTRIBUTING.md).

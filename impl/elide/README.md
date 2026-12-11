@@ -18,6 +18,15 @@ Setup installs Elide's Python component, builds the `audioop-lts` wheel that dis
 
 The individual checks are `mise run lint` (Ruff lint and format), `mise run types` (ty on the bot package) and `mise run test` (pytest on Elide). The tests use Discord test doubles and require no token.
 
+## When Elide fails
+
+The Elide checks in CI are advisory: a failure shows as a warning and never blocks a PR. The bot
+targets CPython, so `impl/python`'s own checks (CI python) are the ones that count.
+
+If code passes CI python but fails on Elide, that's an Elide bug. Report it to Elide at
+<https://github.com/elide-dev/elide/issues> with the job's log, and don't change the bot to work
+around it. If CI python fails too, fix the code first.
+
 ## Run the bot
 
 From `impl/elide`, copy the shared configuration template and set `CIABOT_TOKEN` in the copy. Enable the Message Content Intent for your Discord application.
