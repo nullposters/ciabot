@@ -336,17 +336,20 @@ class CiaBot(discord.Client):
         # Tallies: independent of redaction (enabled and the pause). Counted
         # once per message, at the message's own time (spec 5.3).
         reactions: list[list[str | discord.PartialEmoji]] = []
+        tally_reactions: list[str] = []
         if settings.tallies_enabled and "tallies" not in out:
             sent_at = message.created_at.timestamp()
             for tally in await self.counted_tallies(message):
                 self.store.count(tally, message.author.id, now=sent_at)
                 try:
                     reactions.append(reaction_emoji(tally.reaction))
+                    tally_reactions.append(tally.reaction)
                 except ValueError as e:
                     logger.error("Tally %s in server %s has a bad reaction: %s", tally.name, tally.guild_id, e)
-        # Reactions to people (spec 9): after the tallies' reactions, with their own draws.
+        # Reactions to people (spec 9): after the tallies' reactions, with their own draws, and
+        # never a second spelled word.
         if settings.reactions_enabled and "reactions" not in out:
-            for reaction in drawn(settings.reactions, message.author.id, self.rng.randrange):
+            for reaction in drawn(settings.reactions, message.author.id, self.rng.randrange, tally_reactions):
                 try:
                     reactions.append(reaction_emoji(reaction))
                 except ValueError as e:

@@ -82,7 +82,7 @@ A small language model, running on the bot's own server, can tell what a message
 
 ### Reactions to people
 
-Mods can have the bot react to someone's messages some of the time: `/cia-admin reactions add user:@someone reaction:lib chance:20` gives that person 🇱🇮🇧 on one message in five. Each person can have several reactions, and a reaction can be typed like a tally's. Like tallies, this ignores the redaction settings but not the bypass prefix, and the reactions go on the censored copy when there is one. New servers start with none; servers the bot already knew keep the old 🇱🇮🇧 joke as an ordinary rule.
+Mods can have the bot react to someone's messages some of the time: `/cia-admin reactions add user:@someone reaction:lib chance:20` gives that person 🇱🇮🇧 on one message in five. Each person can have several reactions, and a reaction can be typed like a tally's. Like tallies, this ignores the redaction settings but not the bypass prefix, and the reactions go on the censored copy when there is one. A message gets at most one spelled-out word, so when a tally already spells one (like 🇧🇦🇩), a person's spelled reaction is left out of that message rather than run into it; their emoji reactions still go on. New servers start with none; servers the bot already knew keep the old 🇱🇮🇧 joke as an ordinary rule.
 
 ### Leaving people out
 

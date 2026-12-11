@@ -288,7 +288,8 @@ def test_reactions(case):
         assert draws, "more draws than the case gives"
         return draws.pop(0)
 
-    assert drawn(reaction_rules(case["rules"]), int(case["author"]), draw) == case["want"]
+    got = drawn(reaction_rules(case["rules"]), int(case["author"]), draw, case.get("tallies", []))
+    assert got == case["want"]
     assert draws == [], "fewer draws than the case gives"
 
 

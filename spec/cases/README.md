@@ -398,6 +398,7 @@ own tests.
   - `rules`: the server's `reactions` rules, in order. User IDs are strings, since they don't fit
     every language's JSON numbers.
   - `author`: the message's author.
+  - `tallies`: the message's tally reactions, as stored (section 5.3). Left out means none.
   - `draws`: the results of the `IntN(100)` draws, in order. A runner must use exactly these: one
     left over, or one too few, fails the case.
   - `want`: the reactions added, in order, as stored. `[]` means none.
