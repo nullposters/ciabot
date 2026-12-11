@@ -1,6 +1,6 @@
 """Slash commands (spec/SPEC.md section 6).
 
-- /cia: for anyone (status, help, leaderboard).
+- /cia: for anyone (status, help, leaderboard, and dossiers, which aren't in the spec yet).
 - /cia-admin: settings and tallies, for mods (spec 6.1).
 
 Tallies sit under /cia-admin and the leaderboard under /cia (spec 6), so each audience has one
@@ -28,6 +28,7 @@ import discord
 from discord import app_commands
 
 from .config import Config
+from .dossiers import INTERESTS, MAX_INTEREST_LENGTH, WINDOW_DAYS, File, describe_interests, interests, render
 from .embeds import Rule, parse_host, parse_site
 from .matching import Term
 from .reactions import ReactionRule
@@ -75,7 +76,7 @@ IMPORT_TIMEOUT = 600
 Percent = app_commands.Range[float, 0.0, 100.0]
 WholePercent = app_commands.Range[int, 0, 100]
 MatchMode = Literal["word", "substring"]
-FeatureChoice = Literal["everything", "redaction", "tallies", "embeds", "reactions"]
+FeatureChoice = Literal["everything", "redaction", "tallies", "embeds", "reactions", "dossiers"]
 # The channels the allow and deny lists take: anything people post in, except threads.
 ListChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.ForumChannel
 
@@ -242,6 +243,9 @@ def describe_scope(s: GuildSettings) -> str:
         return "Working everywhere."
     return f"Redacting {where}. Tallies, embed fixes and reactions work everywhere."
 
+
+# How a dossier says why it can't show interests, by the topic model's state.
+DOSSIER_TOPICS = {"off": "off", "loading": "still loading", "failed": "not available"}
 
 TOPIC_STATES = {
     "off": "off (CIABOT_TOPIC_MODEL is off)",
@@ -599,6 +603,7 @@ def register_commands(
             f"tracking sticker {sticker_status(s)} · "
             f"Reactions: {len(s.reactions)}, {on_off(s.reactions_enabled)}",
             describe_scope(s),
+            f"Dossiers: {on_off(s.dossiers_enabled)}, {len(store.agents(s.guild_id))} enlisted",
         ]
         if excluded := describe_exclusions(s):
             lines.append(excluded)
@@ -642,6 +647,80 @@ def register_commands(
             lines.append("Nobody yet.")
         await reply(interaction, "\n".join(lines), public=True)
 
+    dossier = app_commands.Group(
+        name="dossier", description="Your file at the agency, if you enlist (opt-in)", parent=cia
+    )
+
+    def dossiers_on(interaction: discord.Interaction) -> GuildSettings:
+        s = store.guild(guild_id(interaction))
+        if not s.dossiers_enabled:
+            raise UserError(f"Dossiers are off in this server. Mods can switch them on with `/{admin_name} set`.")
+        return s
+
+    def left_out(s: GuildSettings, who: discord.Member | discord.User) -> bool:
+        roles = [r.id for r in getattr(who, "roles", ())]
+        return "dossiers" in s.excluded_from(who.id, roles)
+
+    @dossier.command(name="enlist", description="Lets the agency keep a file on you in this server (opt-in)")
+    async def dossier_enlist(interaction: discord.Interaction):
+        s = dossiers_on(interaction)
+        if left_out(s, interaction.user):
+            raise UserError("The mods have left you out of dossiers in this server.")
+        if not store.enlist(s.guild_id, interaction.user.id):
+            raise UserError(
+                f"You're already enlisted. `/{user_name} dossier view` shows your file; "
+                f"`/{user_name} dossier forget` deletes it."
+            )
+        logger.info("%s enlisted for a dossier in server %s", interaction.user.id, s.guild_id)
+        await reply(
+            interaction,
+            "You're enlisted. From now on the agency keeps a file on you in this server: for each day, how "
+            "many messages you sent, at what hours, in which channels, who you replied to, how many got "
+            "redacted, and which interest each message was closest to. No message text is kept, and days "
+            f"older than {WINDOW_DAYS} are deleted.\n"
+            f"Anyone here can read your file with `/{user_name} dossier view`. "
+            f"`/{user_name} dossier forget` deletes it and takes you off the list.",
+        )
+
+    @dossier.command(name="forget", description="Deletes your file and takes you off the list")
+    async def dossier_forget(interaction: discord.Interaction):
+        # Works even with dossiers off, so nobody is stuck with a file.
+        if not store.forget(guild_id(interaction), interaction.user.id):
+            raise UserError("You don't have a file here. Nothing to delete.")
+        logger.info("%s deleted their dossier in server %s", interaction.user.id, interaction.guild_id)
+        await reply(interaction, "Your file is deleted and you're off the list. The agency has no memory of you.")
+
+    @dossier.command(name="view", description="Shows someone's file, or yours")
+    @app_commands.describe(
+        agent="Whose file (default: yours)", share="Post it in the channel (default: only you see it)"
+    )
+    async def dossier_view(
+        interaction: discord.Interaction, agent: discord.Member | discord.User | None = None, share: bool = False
+    ):
+        s = dossiers_on(interaction)
+        who = agent or interaction.user
+        yours = who.id == interaction.user.id
+        enlisted = store.enlisted_at(s.guild_id, who.id)
+        if enlisted is None or left_out(s, who):
+            if yours:
+                raise UserError(f"You don't have a file. `/{user_name} dossier enlist` opens one.")
+            raise UserError(f"{who.mention} has no file. Files are only kept on people who enlist.")
+        now = time.time()
+        excluded = s.excluded_from(who.id, [r.id for r in getattr(who, "roles", ())])
+        state = topics()[1]
+        text = render(
+            File(
+                name=discord.utils.escape_markdown(who.display_name),
+                user_id=who.id,
+                days_enlisted=(now - enlisted) / 86400,
+                totals=store.dossier(s.guild_id, who.id, int(now // 86400)),
+                known_interests=list(interests(s.dossier_interests)),
+                topics_missing=DOSSIER_TOPICS.get(state),
+                top_tally=None if "tallies" in excluded else store.top_tally(s.guild_id, who.id),
+            )
+        )
+        await reply(interaction, text, public=share)
+
     tree.add_command(cia)
 
     # /cia-admin: settings, for mods (spec 6.1)
@@ -663,6 +742,9 @@ def register_commands(
     )
     exclude = app_commands.Group(
         name="exclude", description="Leave people out: the bot ignores their messages for some features", parent=admin
+    )
+    dossiers_group = app_commands.Group(
+        name="dossiers", description="Dossiers: the interests files are sorted into", parent=admin
     )
 
     @admin.command(name="pause", description="Pauses redaction in this server (tallies keep counting)")
@@ -796,6 +878,7 @@ def register_commands(
         embeds="Switch embed fixes on or off (the sites are kept)",
         embeds_mode="replace: repost the message with fixed links (fakes tracking); reply: reply with them",
         reactions="Switch reactions to people on or off (the rules are kept)",
+        dossiers="Switch dossiers on or off: files on people who enlist (off keeps the files, but stops them)",
         bypass_prefix="The bot ignores messages starting with this; off turns it off",
         base_chance="% chance the first trigger word in a message is redacted",
         escalation="% added for each further trigger word in the same message",
@@ -811,6 +894,7 @@ def register_commands(
         embeds: bool | None = None,
         embeds_mode: EmbedsMode | None = None,
         reactions: bool | None = None,
+        dossiers: bool | None = None,
         bypass_prefix: app_commands.Range[str, 1, MAX_BYPASS_PREFIX] | None = None,
         base_chance: WholePercent | None = None,
         escalation: WholePercent | None = None,
@@ -829,6 +913,7 @@ def register_commands(
             "embeds_enabled": embeds,
             "embeds_mode": embeds_mode,
             "reactions_enabled": reactions,
+            "dossiers_enabled": dossiers,
             "bypass_prefix": bypass_prefix,
             "base_chance": base_chance,
             "escalation": escalation,
@@ -847,6 +932,7 @@ def register_commands(
             "embeds_enabled": "Embed fixes",
             "embeds_mode": "Embed fixes by",
             "reactions_enabled": "Reactions",
+            "dossiers_enabled": "Dossiers",
             "random_mode": "Random redaction picks",
         }
 
@@ -1128,6 +1214,44 @@ def register_commands(
         lines = [f"{len(s.exclusions)} left out:"]
         lines += [f"- {mention(e)}: {describe_features(e.features)}" for e in s.exclusions]
         await reply(interaction, "\n".join(lines), filename="exclusions.txt")
+
+    async def interest_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        own = [i for i in store.guild(guild_id(interaction)).dossier_interests if current.lower() in i.lower()]
+        return [app_commands.Choice(name=i, value=i) for i in own[:25]]
+
+    @dossiers_group.command(name="add-interest", description="Adds an interest, like a game's name")
+    @app_commands.describe(text="A word or short phrase; the topic model compares messages with it")
+    async def dossiers_add_interest(
+        interaction: discord.Interaction, text: app_commands.Range[str, 1, MAX_INTEREST_LENGTH]
+    ):
+        text = text.strip()
+
+        def change(s):
+            if text.lower() in {i.lower() for i in (*INTERESTS, *s.dossier_interests)}:
+                raise UserError(f"`{text}` is already an interest.")
+            s.dossier_interests.append(text)
+
+        update(interaction, change)
+        await reply(interaction, f"Added the interest `{text}`. Messages from now on can count toward it.")
+
+    @dossiers_group.command(name="remove-interest", description="Removes an interest this server added")
+    @app_commands.autocomplete(text=interest_names)
+    async def dossiers_remove_interest(interaction: discord.Interaction, text: str):
+        def change(s):
+            found = next((i for i in s.dossier_interests if i.lower() == text.strip().lower()), None)
+            if found is None:
+                if text.strip().lower() in {i.lower() for i in INTERESTS}:
+                    raise UserError(f"`{text}` is built in, so it can't be removed.")
+                raise UserError(f"`{text}` isn't one of this server's interests.")
+            s.dossier_interests.remove(found)
+            return found
+
+        removed = update(interaction, change)
+        await reply(interaction, f"Removed the interest `{removed}`. Files stop showing it.")
+
+    @dossiers_group.command(name="interests", description="Lists the interests files are sorted into")
+    async def dossiers_interests(interaction: discord.Interaction):
+        await reply(interaction, describe_interests(store.guild(guild_id(interaction)).dossier_interests))
 
     @words.command(name="add", description="Adds a trigger word or phrase")
     @app_commands.describe(

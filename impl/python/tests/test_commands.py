@@ -60,8 +60,11 @@ def test_command_names(tree):
         assert {f"cia-admin {group} list"} <= names
     assert {"cia-admin channels allow", "cia-admin channels deny", "cia-admin channels clear"} <= names
     assert {"cia-admin tally create", "cia-admin tally words-add", "cia-admin tally cooldown"} <= names
-    # Spec 6: /cia has nothing that changes settings.
-    assert {n for n in names if n.startswith("cia ")} == {"cia status", "cia help", "cia leaderboard"}
+    # Spec 6: /cia has nothing that changes settings. Dossiers (not in the spec yet) are each
+    # person's own business.
+    dossier = {f"cia dossier {c}" for c in ("enlist", "forget", "view")}
+    assert {n for n in names if n.startswith("cia ")} == {"cia status", "cia help", "cia leaderboard", *dossier}
+    assert {f"cia-admin dossiers {c}" for c in ("add-interest", "remove-interest", "interests")} <= names
     # Everything sits under the two groups: one for anyone, one for mods.
     assert {c.name for c in tree.get_commands()} == {"cia", "cia-admin"}
 
@@ -670,7 +673,7 @@ def test_exclude_add_remove_list(tree, store):
     assert call(tree, "cia-admin exclude list") == (f"2 left out:\n- <@{A}>: everything\n- <@&{B}>: tallies and embeds")
     assert "Left out of some features: 1 user and 1 role." in call(tree, "cia status")
     assert call(tree, "cia-admin exclude remove", channel(A), "redaction") == (
-        f"<@{A}> is back in redaction, and still left out of tallies, embeds and reactions."
+        f"<@{A}> is back in redaction, and still left out of tallies, embeds, reactions and dossiers."
     )
     assert "isn't left out of redaction" in call(tree, "cia-admin exclude remove", channel(A), "redaction")
     assert call(tree, "cia-admin exclude remove", role(B)) == f"<@&{B}> is back in everything."
