@@ -5,11 +5,13 @@ A missing or unreadable case file fails the run; it is never skipped.
 
 import json
 import random
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
 from ciabot.commands import bulk_add, bulk_entries
+from ciabot.dossiers import File, Totals, closest, interest_problems, interests, render
 from ciabot.embeds import DEFAULT_RULES, Rule, fake_query, find_fixes, fix_text, has_tracking, parse_host, parse_site
 from ciabot.matching import MODES, Term, find, has_link
 from ciabot.reactions import ReactionRule, drawn
@@ -47,6 +49,7 @@ RANDOM_REDACT = load("random_redact.json")
 BULK_WORDS = load("bulk_words.json")
 SETTINGS_FILE = load("settings_file.json")
 EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
+DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests"))
 
 
 def terms(raw):
@@ -324,9 +327,6 @@ def test_settings_file(case):
         return
     loaded, want = apply(), case["want"]
     got = as_data(loaded.settings, tallies if loaded.tallies is None else loaded.tallies)
-    # Dossiers aren't in the spec yet, so its "every feature" means the others.
-    for e in got["exclusions"]:
-        e["features"] = [f for f in e["features"] if f != "dossiers"]
     assert {k: got[k] for k in want.get("settings", {})} == want.get("settings", {})
     if "tallies" in want:
         assert got["tallies"] == want["tallies"]
@@ -372,4 +372,55 @@ def test_every_case_file_is_run():
         "bulk_words.json",
         "settings_file.json",
         "exclusions.json",
+        "dossiers.json",
     }
+
+
+def dossier_totals(raw):
+    hours = [0] * 24
+    for hour, n in raw.get("hours", {}).items():
+        hours[int(hour)] = n
+    return Totals(
+        messages=raw.get("messages", 0),
+        scored=raw.get("scored", 0),
+        redactions=raw.get("redactions", 0),
+        hours=hours,
+        interests=Counter(raw.get("interests", {})),
+        channels=Counter({int(k): v for k, v in raw.get("channels", {}).items()}),
+        replies=Counter({int(k): v for k, v in raw.get("replies", {}).items()}),
+    )
+
+
+@pytest.mark.parametrize("case", DOSSIERS["files"], ids=lambda c: c["name"])
+def test_dossier_files(case):
+    top_tally = case.get("top_tally")
+    f = File(
+        name=case["display_name"],
+        user_id=int(case["agent"]),
+        days_enlisted=case["days_enlisted"],
+        totals=dossier_totals(case["totals"]),
+        known_interests=list(interests(case.get("interests", []))),
+        topics_missing=case.get("topic_model"),
+        top_tally=(top_tally[0], top_tally[1]) if top_tally else None,
+    )
+    assert render(f) == case["want"]
+
+
+@pytest.mark.parametrize("case", DOSSIERS["closest"], ids=lambda c: c["name"])
+def test_dossier_closest_interest(case):
+    assert closest(case["interests"], case["scores"]) == case["want"]
+
+
+@pytest.mark.parametrize("case", DOSSIERS["invalid_interests"], ids=lambda c: c["name"])
+def test_invalid_dossier_interests(case):
+    assert interest_problems(case["interests"])
+
+
+@pytest.mark.parametrize("case", DOSSIERS["valid_interests"], ids=lambda c: c["name"])
+def test_valid_dossier_interests(case):
+    assert not interest_problems(case["interests"])
+
+
+def test_built_in_interests():
+    want = [(i["interest"], tuple(i["examples"])) for i in DOSSIERS["built_in_interests"]]
+    assert list(interests().items()) == want

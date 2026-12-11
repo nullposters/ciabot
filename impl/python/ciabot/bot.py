@@ -7,7 +7,8 @@ import logging
 import random
 import re
 import time
-from typing import TYPE_CHECKING
+from collections.abc import Coroutine
+from typing import TYPE_CHECKING, Any
 
 import discord
 from discord import app_commands
@@ -35,6 +36,8 @@ logger = logging.getLogger(__name__)
 WEBHOOK_NAME = "CIABot"
 # How often to repeat a warning about a missing permission in the same channel.
 WARNING_INTERVAL = 3600
+# How often days past the dossier window are deleted, in seconds.
+PRUNE_INTERVAL = 3600
 # Discord error code: the bot has no access to that server (not in it, or no applications.commands scope).
 MISSING_ACCESS = 50001
 
@@ -143,16 +146,34 @@ class CiaBot(discord.Client):
         # The topic model (experimental): None until it's loaded, and for good when it's off or failed.
         self.topics: Topics | None = None
         self.topics_state = "loading" if config.topic_model else "off"
-        # The last day (since the Unix epoch, UTC) old dossier days were deleted.
-        self._pruned_day = 0
         register_commands(self.tree, store, config, lambda: (self.topics, self.topics_state))
 
     async def setup_hook(self) -> None:
         if self.config.topic_model:
-            task = asyncio.create_task(self.load_topics())
-            self._background.add(task)
-            task.add_done_callback(self._background.discard)
+            self.in_background(self.load_topics())
+        self.in_background(self.prune_dossiers_hourly())
         await self.sync_commands()
+
+    def in_background(self, work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(work)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def prune_dossiers_hourly(self) -> None:
+        """Deletes dossier days past the window in every server, even ones with dossiers off: at
+        startup, then every hour."""
+        while True:
+            self.prune_dossiers()
+            await asyncio.sleep(PRUNE_INTERVAL)
+
+    def prune_dossiers(self, now: float | None = None) -> None:
+        try:
+            deleted = self.store.prune_dossiers(int((time.time() if now is None else now) // 86400))
+        except Exception:
+            logger.exception("Could not delete old dossier days")
+            return
+        if deleted:
+            logger.info("Deleted %d dossier days past the window", deleted)
 
     async def load_topics(self) -> None:
         """Loads the topic model off the event loop, so the bot starts working right away. Until it's
@@ -291,7 +312,6 @@ class CiaBot(discord.Client):
         # If the message was replaced, the reactions go on the replacement.
         target = message.channel.get_partial_message(replay.id) if replay else message
         await self.react(target, reactions)
-        self.prune_dossiers(message)
         if settings.dossiers_enabled and "dossiers" not in out:
             await self.record_dossier(message, settings, redacted=censored is not None and replay is not None)
         if not embeds:
@@ -409,14 +429,6 @@ class CiaBot(discord.Client):
         channel_id = getattr(message.channel, "parent_id", None) or message.channel.id
         activity = Activity(sent.hour, channel_id, scored, interest, replied_to, redacted)
         self.store.record(guild_id, message.author.id, int(sent.timestamp() // 86400), activity)
-
-    def prune_dossiers(self, message: discord.Message) -> None:
-        """Once a day, deletes dossier days past the window in every server, even ones with
-        dossiers off, so no file keeps anything older."""
-        day = int(message.created_at.timestamp() // 86400)
-        if day > self._pruned_day:
-            self.store.prune_dossiers(day)
-            self._pruned_day = day
 
     async def counted_tallies(self, message: discord.Message) -> list:
         """The tallies a message counts for (spec 5.3): by their words, and, with the topic model

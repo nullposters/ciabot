@@ -132,7 +132,8 @@
             "redaction",
             "tallies",
             "embeds",
-            "reactions"
+            "reactions",
+            "dossiers"
           ]
         }
       ],
@@ -141,10 +142,27 @@
         "55"
       ],
       "want": [
+        "dossiers",
         "embeds",
         "reactions",
         "redaction",
         "tallies"
+      ]
+    },
+    {
+      "name": "dossiers alone",
+      "exclusions": [
+        {
+          "user": "100",
+          "features": [
+            "dossiers"
+          ]
+        }
+      ],
+      "author": "100",
+      "roles": [],
+      "want": [
+        "dossiers"
       ]
     }
   ],

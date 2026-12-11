@@ -208,7 +208,8 @@
                 "redaction",
                 "tallies",
                 "embeds",
-                "reactions"
+                "reactions",
+                "dossiers"
               ]
             },
             {

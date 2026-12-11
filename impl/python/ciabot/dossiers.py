@@ -1,4 +1,4 @@
-"""Dossiers (not in the spec yet): an opt-in file on each person who enlists, built only from totals.
+"""Dossiers (spec section 10): an opt-in file on each person who enlists, built only from totals.
 
 A server switches dossiers on; then each person decides for themselves with /cia dossier enlist,
 and /cia dossier forget deletes their file. The bot never keeps message text: each message only
@@ -75,7 +75,7 @@ def closest(labels: Sequence[str], scores: Sequence[float]) -> str | None:
     """The interest a message counts toward: the best score, if it's close enough. Ties go to the
     interest listed first."""
     best = max(range(len(labels)), key=lambda i: scores[i], default=None)
-    if best is None or scores[best] * 100 < INTEREST_THRESHOLD:
+    if best is None or scores[best] < INTEREST_THRESHOLD / 100:
         return None
     return labels[best]
 
@@ -159,7 +159,12 @@ def file_number(user_id: int) -> str:
     return f"{user_id % 10000:04d}"
 
 
-def clearance(days_enlisted: float) -> str:
+def upper(name: str) -> str:
+    """Upper case letter by letter: a letter whose capital is longer (ß) stays, as in Go and Swift."""
+    return "".join(c.upper() if len(c.upper()) == 1 else c for c in name)
+
+
+def clearance(days_enlisted: int) -> str:
     if days_enlisted < 14:
         return "PROVISIONAL"
     if days_enlisted < 60:
@@ -168,13 +173,12 @@ def clearance(days_enlisted: float) -> str:
 
 
 def threat_level(t: Totals) -> str:
-    """From how often the person's messages get redacted, per 100."""
-    rate = 100 * t.redactions / t.messages if t.messages else 0
-    if rate == 0:
+    """From how many of the person's messages got redacted: none, under 5%, under 15%, or more."""
+    if not t.redactions:
         return "GREEN"
-    if rate < 5:
+    if 100 * t.redactions < 5 * t.messages:
         return "YELLOW"
-    if rate < 15:
+    if 100 * t.redactions < 15 * t.messages:
         return "ORANGE"
     return "RED"
 
@@ -196,7 +200,7 @@ def pattern(t: Totals) -> tuple[str, str] | None:
     # The first window with the most (or fewest) messages, so the result is stable.
     peak = max(range(24), key=lambda s: sums[s])
     quiet = min(range(24), key=lambda s: sums[s])
-    if sums[peak] <= 1.5 * sums[quiet]:
+    if 2 * sums[peak] <= 3 * sums[quiet]:  # the peak is at most 1.5 times the quiet
         return "spread across the day, no quiet period", "no observable rest period"
     line = f"most active {show_window(peak)} · quietest {show_window(quiet)}"
     middle = (peak + WINDOW_HOURS // 2) % 24
@@ -208,7 +212,8 @@ def pattern(t: Totals) -> tuple[str, str] | None:
 
 
 def share(count: int, total: int) -> str:
-    return f"{round(100 * count / total)}%"
+    # Whole percent, halves rounded up, in whole numbers so every implementation agrees.
+    return f"{(200 * count + total) // (2 * total)}%"
 
 
 def top(counter: Counter, n: int = SHOWN) -> list[tuple[Any, int]]:
@@ -222,7 +227,8 @@ class File:
 
     name: str
     user_id: int
-    days_enlisted: float
+    # Whole days since enlisting.
+    days_enlisted: int
     totals: Totals
     # The interests the server has now; counts for interests it dropped aren't shown.
     known_interests: Sequence[str] = ()
@@ -234,7 +240,7 @@ class File:
 def render(f: File) -> str:
     t = f.totals
     level = threat_level(t)
-    lines = [f"**FILE #{file_number(f.user_id)} — {f.name.upper()}** · Clearance: {clearance(f.days_enlisted)}"]
+    lines = [f"**FILE #{file_number(f.user_id)} — {upper(f.name)}** · Clearance: {clearance(f.days_enlisted)}"]
     if not t.messages:
         lines.append("No activity on file yet. The agency is patient.")
         lines.append(f"Threat level: **{level}**")
@@ -267,16 +273,17 @@ def assessment(f: File, shown: Counter[str], found: tuple[str, str] | None) -> s
     """One or two sentences from stock phrases keyed to the numbers."""
     t = f.totals
     traits = []
-    per_day = t.messages / max(1.0, min(float(WINDOW_DAYS), f.days_enlisted))
-    if per_day >= 25:
+    # Messages a day, over the days enlisted in the window (at least one).
+    days = max(1, min(WINDOW_DAYS, f.days_enlisted))
+    if t.messages >= 25 * days:
         traits.append("high-volume output")
-    elif per_day < 2:
+    elif t.messages < 2 * days:
         traits.append("low-volume output")
     if found:
         traits.append(found[1])
     if shown:
         label, count = top(shown, 1)[0]
-        if count / t.scored >= 0.3:
+        if 10 * count >= 3 * t.scored:
             traits.append(f"a persistent interest in {label}")
         else:
             traits.append("broad interests")
