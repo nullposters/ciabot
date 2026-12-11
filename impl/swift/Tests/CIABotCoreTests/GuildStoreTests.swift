@@ -185,3 +185,56 @@ private func atomicFirstObservation() async throws {
         #expect(try await store.tallies(for: 13).all.map(\.name) == ["js"])
     }
 }
+
+@Test("Cancelling an edit rolls back before either store starts another transaction")
+private func cancelledGuildStoreEdit() async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { first in
+        let original = try await first.observe(25)
+        try await database.withStore { second in
+            let edit = Task {
+                try await first.updateSettings(for: 25) { settings in
+                    settings.enabled = false
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    try Task.checkCancellation()
+                }
+            }
+            await #expect(throws: CancellationError.self) { try await edit.value }
+
+            await #expect(throws: Never.self) {
+                try await second.updateSettings(for: 25) { settings in
+                    #expect(settings.enabled == original.enabled)
+                    settings.bypassPrefix = "!"
+                }
+            }
+            let saved = try await first.settings(for: 25)
+            #expect(saved.enabled == original.enabled)
+            #expect(saved.bypassPrefix == "!")
+        }
+    }
+}
+
+@Test("A failed rollback retires its store and releases the database for another writer")
+private func failedGuildStoreRollback() async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { first in
+        let original = try await first.observe(25)
+        try await database.withStore { second in
+            try await database.withSQL { connection in
+                _ = try await connection.query("""
+                    CREATE TRIGGER cancel_update BEFORE UPDATE ON guilds WHEN NEW.id = '25'
+                    BEGIN SELECT RAISE(ROLLBACK, 'test forced rollback'); END
+                    """)
+            }
+            let error = try await #require(throws: SQLiteError.self) {
+                try await first.updateSettings(for: 25) { $0.enabled = false }
+            }
+            #expect(error.message == "test forced rollback")
+            await #expect(throws: GuildStore.StoreError.closed) { try await first.settings(for: 25) }
+            #expect(try await second.settings(for: 25).enabled == original.enabled)
+            #expect(try await second.observe(26).enabled)
+        }
+    }
+}
