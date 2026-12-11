@@ -237,3 +237,44 @@ def test_tracking_sticker_chance_and_cooldown(store):
         with pytest.raises(ValidationError):
             store.update_guild(1, lambda s, name=name, value=value: setattr(s, name, value))
     assert store.guild(1).tracking_sticker_chance == 25
+
+
+def test_topic_tallies(store):
+    store.ensure_guild(1)
+    t = Tally(1, "pets", [], "🐾", topic=["cat", "dog"], topic_threshold=40)
+    store.save_tally(t, new=True)
+    assert store.tally(1, "pets").topic == ["cat", "dog"]
+    assert store.tally(1, "pets").topic_threshold == 40
+    for bad in (
+        Tally(1, "empty", [], "🐾"),
+        Tally(1, "big", [], "🐾", topic=["x"] * 21),
+        Tally(1, "blank", [], "🐾", topic=[" "]),
+        Tally(1, "zero", [], "🐾", topic=["cat"], topic_threshold=0),
+    ):
+        with pytest.raises(ValidationError):
+            store.save_tally(bad, new=True)
+
+
+def test_databases_from_before_topics_are_upgraded(tmp_path):
+    from ciabot.store import MIGRATIONS
+
+    path = tmp_path / "db.sqlite"
+    db = sqlite3.connect(path)
+    db.executescript(MIGRATIONS[0])
+    db.execute("INSERT INTO tallies (guild_id, name, words, reaction) VALUES (1, 'old', '[{\"text\": \"x\"}]', '👍')")
+    db.execute("PRAGMA user_version = 1")
+    db.commit()
+    db.close()
+    store = Store(path)
+    old = store.tally(1, "old")
+    assert (old.topic, old.topic_threshold) == ([], 35)
+    store.close()
+
+
+def test_random_mode_setting(store):
+    assert store.ensure_guild(1).random_mode == "words"
+    store.update_guild(1, lambda s: setattr(s, "random_mode", "keywords"))
+    assert store.guild(1).random_mode == "keywords"
+    with pytest.raises(ValidationError):
+        store.update_guild(1, lambda s: setattr(s, "random_mode", "vibes"))
+    assert GuildSettings.from_json(1, {"random_mode": "vibes"}).random_mode == "words"

@@ -15,11 +15,14 @@ from discord.http import handle_message_parameters
 from .commands import register_commands
 from .config import Config
 from .embeds import find_fixes, fix_text, has_tracking
+from .matching import has_link
 from .reactions import drawn
 from .redaction import redact
 from .replay import ReplyTo, replay_text
 from .store import CachedWebhook, GuildSettings, Store
 from .tallies import counted, parse_reaction
+from .topics import Topics
+from .topics import load as load_topics
 
 logger = logging.getLogger(__name__)
 
@@ -115,10 +118,23 @@ class CiaBot(discord.Client):
         # When each (server, person) last got the tracking sticker (spec 8.6), by message time.
         # Memory only, as the spec allows: a restart forgets it.
         self._last_sticker: dict[tuple[int, int], float] = {}
-        register_commands(self.tree, store, config)
+        # The topic model (experimental): None until it's loaded, and for good when it's off or failed.
+        self.topics: Topics | None = None
+        self.topics_state = "loading" if config.topic_model else "off"
+        register_commands(self.tree, store, config, lambda: (self.topics, self.topics_state))
 
     async def setup_hook(self) -> None:
+        if self.config.topic_model:
+            task = asyncio.create_task(self.load_topics())
+            self._background.add(task)
+            task.add_done_callback(self._background.discard)
         await self.sync_commands()
+
+    async def load_topics(self) -> None:
+        """Loads the topic model off the event loop, so the bot starts working right away. Until it's
+        ready, keyword redaction acts like random words and topic tallies count only their words."""
+        self.topics = await asyncio.to_thread(load_topics, self.config.topic_model, self.config.model_dir)
+        self.topics_state = "ready" if self.topics else "failed"
 
     async def sync_commands(self) -> None:
         """Registers the slash commands. A failure is logged and the bot keeps running: redaction and
@@ -218,7 +234,7 @@ class CiaBot(discord.Client):
         reactions: list[list[str | discord.PartialEmoji]] = []
         if settings.tallies_enabled:
             sent_at = message.created_at.timestamp()
-            for tally in counted(message.content, self.store.tallies(message.guild.id)):
+            for tally in await self.counted_tallies(message):
                 self.store.count(tally, message.author.id, now=sent_at)
                 try:
                     reactions.append(reaction_emoji(tally.reaction))
@@ -340,6 +356,21 @@ class CiaBot(discord.Client):
                     logger.exception("Could not react with %s to message %s", e, message.id)
                     break
 
+    async def counted_tallies(self, message: discord.Message) -> list:
+        """The tallies a message counts for (spec 5.3): by their words, and, with the topic model
+        (experimental), by their topics. Scoring runs off the event loop."""
+        tallies = self.store.tallies(message.guild.id)
+        by_words = counted(message.content, tallies)
+        link = has_link(message.content)
+        topical = [t for t in tallies if t.topic and t not in by_words and not (t.skip_links and link)]
+        if not topical or self.topics is None:
+            return by_words
+        scores = await asyncio.to_thread(self.topics.scores, message.content, [t.topic for t in topical])
+        if scores is None:
+            return by_words
+        by_topic = {t.name for t, score in zip(topical, scores, strict=True) if score * 100 >= t.topic_threshold}
+        return [t for t in tallies if t in by_words or t.name in by_topic]
+
     def censor(self, message: discord.Message, settings: GuildSettings) -> str | None:
         """The censored text, if the cover-up picks the message (spec 4); None otherwise."""
         if not self.redacts_in(message.channel, settings):
@@ -349,7 +380,8 @@ class CiaBot(discord.Client):
         content = message.content
         if not content or settings.bypassed(content):
             return None
-        return redact(content, settings.triggers, settings.chances, settings.styles, self.rng)
+        keywords = self.topics.keywords if self.topics and settings.random_mode == "keywords" else None
+        return redact(content, settings.triggers, settings.chances, settings.styles, self.rng, keywords)
 
     async def replace(self, message: discord.Message, text: str, *, as_bot: bool) -> discord.Message | None:
         """Replays text in place of the message, then deletes the original (spec 4.5). Returns the

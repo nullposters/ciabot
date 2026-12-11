@@ -29,6 +29,8 @@ ChannelMode = Literal["all", "allow", "deny"]
 CHANNEL_MODES: tuple[ChannelMode, ...] = ("all", "allow", "deny")
 EmbedsMode = Literal["reply", "replace"]
 EMBEDS_MODES: tuple[EmbedsMode, ...] = ("reply", "replace")
+RandomMode = Literal["words", "keywords"]
+RANDOM_MODES: tuple[RandomMode, ...] = ("words", "keywords")
 ChannelsCover = Literal["redaction", "everything"]
 CHANNELS_COVER: tuple[ChannelsCover, ...] = ("redaction", "everything")
 MAX_TERMS = 200
@@ -40,6 +42,8 @@ TALLY_NAME_LENGTH = 32
 MAX_TALLY_WORDS = 50
 MAX_HEADER_LENGTH = 200
 MAX_COOLDOWN = 7 * 86400
+MAX_TOPIC_EXAMPLES = 20
+DEFAULT_TOPIC_THRESHOLD = 35
 
 MIGRATIONS = [
     """
@@ -73,6 +77,11 @@ MIGRATIONS = [
         token      TEXT NOT NULL
     );
     """,
+    # Topic tallies (experimental): example words, as a JSON list, and the threshold in %.
+    """
+    ALTER TABLE tallies ADD COLUMN topic TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE tallies ADD COLUMN topic_threshold INTEGER NOT NULL DEFAULT 35;
+    """,
 ]
 
 
@@ -91,6 +100,9 @@ class GuildSettings:
     max_chance: float = Chances.max / 100
     random_chance: float = Chances.random / 10000
     random_word_chance: float = Chances.random_word / 10000
+    # How random redaction picks what to redact: random words (spec 4.6), or the message's key
+    # words from the topic model (experimental; needs the model, else it acts like words).
+    random_mode: RandomMode = "words"
     triggers: list[Term] = field(default_factory=list)
     styles: list[str] = field(default_factory=lambda: list(DEFAULT_STYLES))
     bypass_prefix: str = ">>"
@@ -187,6 +199,8 @@ class GuildSettings:
             problems.append("the sticker chance must be between 1% and 100%")
         if not 0 <= self.tracking_sticker_cooldown <= MAX_COOLDOWN:
             problems.append("the sticker cooldown must be between 0 seconds and 7 days")
+        if self.random_mode not in RANDOM_MODES:
+            problems.append(f"the random mode must be one of {', '.join(RANDOM_MODES)}")
         if self.embeds_mode not in EMBEDS_MODES:
             problems.append(f"the embeds mode must be one of {', '.join(EMBEDS_MODES)}")
         if len(self.channels) > MAX_CHANNELS:
@@ -235,6 +249,9 @@ class GuildSettings:
                     value = int(value)
                 elif f.name == "embeds_mode":
                     if value not in EMBEDS_MODES:
+                        raise ValueError(value)
+                elif f.name == "random_mode":
+                    if value not in RANDOM_MODES:
                         raise ValueError(value)
                 elif f.name == "channels_cover":
                     if value not in CHANNELS_COVER:
@@ -319,11 +336,23 @@ class Tally:
     cooldown_s: int = 0
     # Ignore messages that contain a link (so links to .js files don't count as "js").
     skip_links: bool = False
+    # Experimental: example words or phrases for a topic. A message also counts when the topic model
+    # scores it at least topic_threshold % close to one of them.
+    topic: list[str] = field(default_factory=list)
+    topic_threshold: int = DEFAULT_TOPIC_THRESHOLD
 
     def validate(self) -> None:
         problems = []
-        if not 1 <= len(self.terms) <= MAX_TALLY_WORDS:
-            problems.append(f"a tally needs 1 to {MAX_TALLY_WORDS} words")
+        if len(self.terms) > MAX_TALLY_WORDS:
+            problems.append(f"a tally can have at most {MAX_TALLY_WORDS} words")
+        if not self.terms and not self.topic:
+            problems.append("a tally needs words or a topic")
+        if len(self.topic) > MAX_TOPIC_EXAMPLES:
+            problems.append(f"a topic can have at most {MAX_TOPIC_EXAMPLES} examples")
+        if any(not e.strip() or len(e) > MAX_TERM_LENGTH for e in self.topic):
+            problems.append(f"topic examples must be 1 to {MAX_TERM_LENGTH} characters")
+        if not 1 <= self.topic_threshold <= 100:
+            problems.append("the topic threshold must be between 1% and 100%")
         problems += term_problems(self.terms, "tally words")
         try:
             parse_reaction(self.reaction)
@@ -498,10 +527,11 @@ class Store:
 
     def _write_tally(self, t: Tally) -> None:
         self.db.execute(
-            "INSERT INTO tallies (guild_id, name, words, reaction, header, cooldown_s, skip_links) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (guild_id, name) DO UPDATE SET "
+            "INSERT INTO tallies (guild_id, name, words, reaction, header, cooldown_s, skip_links, topic, "
+            "topic_threshold) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (guild_id, name) DO UPDATE SET "
             "words = excluded.words, reaction = excluded.reaction, header = excluded.header, "
-            "cooldown_s = excluded.cooldown_s, skip_links = excluded.skip_links",
+            "cooldown_s = excluded.cooldown_s, skip_links = excluded.skip_links, topic = excluded.topic, "
+            "topic_threshold = excluded.topic_threshold",
             (
                 t.guild_id,
                 t.name,
@@ -510,6 +540,8 @@ class Store:
                 t.header,
                 t.cooldown_s,
                 int(t.skip_links),
+                json.dumps(t.topic),
+                t.topic_threshold,
             ),
         )
 
@@ -523,6 +555,8 @@ class Store:
             header=row["header"],
             cooldown_s=row["cooldown_s"],
             skip_links=bool(row["skip_links"]),
+            topic=[str(e) for e in json.loads(row["topic"])],
+            topic_threshold=row["topic_threshold"],
         )
 
     # Webhook cache

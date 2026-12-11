@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,3 +126,22 @@ def store(tmp_path):
     s = Store(tmp_path / "ciabot.db")
     yield s
     s.close()
+
+
+# A stand-in for the topic model: words in a group point along that group's axis, and every other
+# word adds a little along a shared "other" axis. Close enough to how embeddings behave for tests.
+TOPIC_GROUPS = {
+    "pets": {"pets", "cat", "cats", "dog", "dogs", "vet", "hamster", "parrot"},
+    "food": {"food", "pizza", "ramen", "dinner", "cooking"},
+    "games": {"games", "gaming", "zelda", "boss"},
+}
+
+
+def fake_embed(texts):
+    vectors = []
+    for text in texts:
+        words = re.findall(r"[a-z]+", text.lower())
+        vector = [sum(w in group for w in words) for group in TOPIC_GROUPS.values()]
+        vector.append(0.05 * sum(not any(w in g for g in TOPIC_GROUPS.values()) for w in words) + 0.01)
+        vectors.append(vector)
+    return vectors

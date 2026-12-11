@@ -10,8 +10,10 @@ import pytest
 from ciabot.bot import CiaBot, reaction_emoji, webhook_username
 from ciabot.matching import Term
 from ciabot.reactions import ReactionRule
+from ciabot.store import Tally
+from ciabot.topics import Topics
 
-from .conftest import GUILD_ID, make_channel, make_config, make_message, make_thread, run, sent_message
+from .conftest import GUILD_ID, fake_embed, make_channel, make_config, make_message, make_thread, run, sent_message
 
 
 @pytest.fixture
@@ -815,3 +817,86 @@ def test_a_failed_sticker_starts_no_cooldown(fixer, store):
     second = tracked(1)
     run(fixer.on_message(second))
     assert sticker_sends(second.channel)
+
+
+# Topics (experimental), with the fake model from conftest.
+
+
+@pytest.fixture
+def topical(bot, store):
+    bot.topics, bot.topics_state = Topics(fake_embed), "ready"
+    never_redact(store)
+    store.save_tally(Tally(GUILD_ID, "pets", [], "🐾", topic=["pets", "dog"], topic_threshold=50), new=True)
+    return bot
+
+
+def reactions_on(msg):
+    return [c.args[0] for c in msg.add_reaction.call_args_list]
+
+
+def test_topic_tally_counts_messages_about_it(topical, store):
+    msg = make_message("taking my hamster to the vet")
+    run(topical.on_message(msg))
+    assert reactions_on(msg) == ["🐾"]
+    assert store.leaderboard(GUILD_ID, "pets") == [(100, 1)]
+
+
+def test_topic_tally_skips_other_topics_and_short_messages(topical, store):
+    for text in ("pizza for dinner again", "cat"):
+        msg = make_message(text)
+        run(topical.on_message(msg))
+        assert reactions_on(msg) == []
+    assert store.leaderboard(GUILD_ID, "pets") == []
+
+
+def test_topic_tally_counts_once_with_words_and_topic(topical, store):
+    store.save_tally(Tally(GUILD_ID, "pets", [Term("vet")], "🐾", topic=["pets"], topic_threshold=50))
+    msg = make_message("my dog hates the vet")
+    run(topical.on_message(msg))
+    assert reactions_on(msg) == ["🐾"]
+    assert store.leaderboard(GUILD_ID, "pets") == [(100, 1)]
+
+
+def test_without_the_model_topic_tallies_count_only_words(topical, store):
+    topical.topics, topical.topics_state = None, "failed"
+    msg = make_message("taking my hamster to the vet")
+    run(topical.on_message(msg))
+    assert reactions_on(msg) == []
+
+
+def test_keyword_redaction_redacts_the_key_word(topical, store):
+    def change(s):
+        s.random_chance, s.random_word_chance, s.random_mode, s.styles = 1.0, 0, "keywords", ["[X]"]
+
+    store.update_guild(GUILD_ID, change)
+    msg = make_message("so my cat knocked the coffee over")
+    run(topical.on_message(msg))
+    content, _ = msg.channel.webhook.sent[0]
+    assert content == "so my `[X]` knocked the coffee over"
+
+
+def test_keyword_mode_without_the_model_picks_random_words(topical, store):
+    topical.topics, topical.topics_state = None, "loading"
+
+    def change(s):
+        s.random_chance, s.random_word_chance, s.random_mode, s.styles = 1.0, 1.0, "keywords", ["[X]"]
+
+    store.update_guild(GUILD_ID, change)
+    msg = make_message("my cat")
+    run(topical.on_message(msg))
+    content, _ = msg.channel.webhook.sent[0]
+    assert content == "`[X]` `[X]`"
+
+
+@pytest.mark.parametrize(("loaded", "state"), [(True, "ready"), (False, "failed")])
+def test_topic_model_loads_in_the_background(tmp_path, store, monkeypatch, loaded, state):
+    import dataclasses
+
+    import ciabot.bot
+
+    model = Topics(fake_embed) if loaded else None
+    monkeypatch.setattr(ciabot.bot, "load_topics", lambda name, folder: model)
+    bot = CiaBot(dataclasses.replace(make_config(tmp_path), topic_model="some-model"), store)
+    assert bot.topics_state == "loading"
+    run(bot.load_topics())
+    assert (bot.topics, bot.topics_state) == (model, state)

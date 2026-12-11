@@ -48,6 +48,16 @@ def _command_name() -> str:
     return name
 
 
+def _topic_model() -> str | None:
+    """CIABOT_TOPIC_MODEL: a fastembed model name, or off. Default: a small English model."""
+    from .topics import DEFAULT_MODEL
+
+    raw = os.getenv("CIABOT_TOPIC_MODEL", "").strip()
+    if raw.lower() in {"off", "none", "false", "0"}:
+        return None
+    return raw or DEFAULT_MODEL
+
+
 def _bool(name: str, default: bool) -> bool:
     raw = os.getenv(name, "").strip().lower()
     if not raw:
@@ -67,6 +77,10 @@ class Config:
     log_port: int
     # /<command_name> for anyone, /<command_name>-admin for mods.
     command_name: str = "cia"
+    # The topic model for keyword redaction and topic tallies (experimental), or None for off, and
+    # where its files are kept. It's only used when requirements-topics.txt is installed.
+    topic_model: str | None = None
+    model_dir: Path = Path("data/models")
 
     @classmethod
     def from_env(cls) -> Config:
@@ -92,4 +106,6 @@ class Config:
             log_destination=os.getenv("LOG_DESTINATION") or None,
             log_port=_optional_int("LOG_PORT") or 514,
             command_name=_command_name(),
+            topic_model=_topic_model(),
+            model_dir=Path(os.getenv("CIABOT_MODEL_DIR") or "data/models"),
         )
