@@ -166,3 +166,46 @@ private func adminAndVisibility() throws {
     #expect(admin == .init(viewChannel: true, manageMessages: true, manageWebhooks: true, sendMessages: true,
                            sendMessagesInThreads: true, embedLinks: true, addReactions: true))
 }
+
+@Test("A slash interaction is answered while an earlier message is still being delivered")
+private func interactionsDuringDelivery() async throws {
+    let settings = try StartupSettings(environment: [
+        "DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:", "CIABOT_DEV_GUILD_ID": "42",
+    ])
+    let store = try await GuildStore.open(settings: settings)
+    let client = RecordingDiscordClient([.init(204)])
+    let commands = DiscordCommands(client: client, settings: settings, store: store)
+    let interaction = try decode(Interaction.self, [
+        "id": "250", "application_id": "100", "guild_id": "42", "type": 2,
+        "data": ["id": "150", "name": "cia", "type": 1, "options": [["name": "status", "type": 1]]],
+        "token": "dummy-interaction", "version": 1, "entitlements": [],
+    ])
+    let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+    let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands,
+                               diagnostic: { Issue.record("\($0)") }) { _, _, _ in
+        // Trigger a new interaction only once the message handler is already in flight.
+        input.yield(.init(opcode: .dispatch, data: .interactionCreate(interaction)))
+        input.finish()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while await client.calls.isEmpty, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await client.calls.count == 1, "The interaction must reach Discord before message delivery returns.")
+    }
+    let channel: JSON = ["id": "50", "type": 0]
+    input.yield(try .init(opcode: .dispatch, data: .guildCreate(decode(Gateway.GuildCreate.self, guild(channels: [channel])))))
+    input.yield(try .init(opcode: .dispatch, data: .messageCreate(decode(Gateway.MessageCreate.self, message()))))
+    // Bound the input even if a regression drops the message before its handler starts.
+    let watchdog = Task {
+        do { try await Task.sleep(for: .seconds(5)) } catch { return }
+        input.finish()
+    }
+    defer { watchdog.cancel() }
+    do { try await gateway.run(events) }
+    catch {
+        try? await store.close()
+        throw error
+    }
+    #expect(await client.calls.count == 1)
+    try await store.close()
+}
