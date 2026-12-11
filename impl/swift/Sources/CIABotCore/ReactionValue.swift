@@ -10,13 +10,9 @@ package struct ReactionValue: Sendable {
     package let reactions: [String]
 
     package init(_ raw: String) throws(ValidationError) {
-        let input = raw.unicodeScalars
-        guard let first = input.firstIndex(where: { !$0.properties.isWhitespace }),
-            let last = input.lastIndex(where: { !$0.properties.isWhitespace })
-        else { throw .invalidLength }
-        let scalars = input[first...last]
-        guard scalars.count <= 100 else { throw .invalidLength }
-        stored = String(scalars)
+        stored = raw.trimmingUnicodeWhitespace()
+        let scalars = stored.unicodeScalars
+        guard (1...100).contains(scalars.count) else { throw .invalidLength }
 
         let customEmoji = #/<a?:[A-Za-z0-9_]{2,32}:[0-9]{1,20}>/#.matchingSemantics(.unicodeScalar)
         if stored.wholeMatch(of: customEmoji) != nil {
@@ -40,5 +36,15 @@ package struct ReactionValue: Sendable {
         // Section 5.5 excludes ASCII letters and punctuation except for keycap bases.
         return scalar.properties.generalCategory == .control || ("0"..."9").contains(scalar)
             || scalar == "#" || scalar == "*"
+    }
+}
+
+extension String {
+    func trimmingUnicodeWhitespace() -> String {
+        let scalars = unicodeScalars
+        guard let first = scalars.firstIndex(where: { !$0.properties.isWhitespace }),
+            let last = scalars.lastIndex(where: { !$0.properties.isWhitespace })
+        else { return "" }
+        return String(scalars[first...last])
     }
 }
