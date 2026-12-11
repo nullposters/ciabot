@@ -24,6 +24,7 @@ get censored, and what the censored message looks like).
 | [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. **planned (#131)**: Go runs it once section 2.3 is built. |
 | [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, and which server interests are refused. **planned (#146)**: Go runs it once section 10 is built. |
 | [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. **planned (#150)**: Go runs it once section 2.5 is built. |
+| [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. **planned (#156)**: Go runs it once section 11 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -578,3 +579,69 @@ Tests data files (SPEC.md section 2.5). `now` is the time of the import in Unix 
 
 Until it has dossiers (section 10), an implementation ignores the `dossiers` key, so it skips the `imports` cases with `dossiers` in
 `before` or `file`, and the `invalid` cases with `dossiers` in `file`.
+
+## topics.json
+
+```json
+{
+  "version": 1,
+  "stopwords": ["a", "about", "lol"],
+  "default_threshold": 35,
+  "plain_text": [{ "name": "links are left out", "text": "look at https://x.test/a", "want": "look at", "scored": true }],
+  "candidates": [
+    { "name": "spans merge by key", "text": "The CAT, the cat’s cat", "want": [{ "key": "cat", "spans": ["CAT", "cat"] }, { "key": "cat's", "spans": ["cat’s"] }] }
+  ],
+  "keyword_redact": [
+    {
+      "name": "the key word goes, and the others that win their roll",
+      "styles": ["[A]", "[B]"],
+      "text": "my cat knocked the coffee over",
+      "ranking": ["cat", "knocked", "coffee"],
+      "draws": [0, 800, 0, 0, 1],
+      "want": "my `[A]` knocked the `[B]` over"
+    }
+  ],
+  "counting": [
+    { "name": "a topic counts at its threshold", "tallies": [{ "name": "pets", "topic": ["cat", "dog"] }], "text": "my kitten bit me", "scores": { "pets": 0.35 }, "want": ["pets"] }
+  ],
+  "invalid_tallies": [{ "name": "no words and no topic", "tally": { "name": "x" } }],
+  "valid_tallies": [{ "name": "a topic and no words", "tally": { "name": "x", "topic": ["cat"] } }],
+  "settings_files": [{ "name": "random_mode", "file": "format = 1\nrandom_mode = \"keywords\"\n", "want": { "settings": { "random_mode": "keywords" }, "ignored": [] } }]
+}
+```
+
+Tests SPEC.md section 11 and the parts of sections 2.3, 4.6 and 5 that use it (**planned
+(#156)**). The model itself isn't tested: its scores differ a little between runtimes, so a case
+gives the scores or the ranking the model would produce, and tests everything around them.
+
+- `stopwords` is section 11.3's list. An implementation's stopwords must be exactly these.
+- `default_threshold` is a new topic's threshold. An implementation's default must equal it.
+- `plain_text` tests section 11.2: `want` is the text the model scores, and `scored` is whether
+  the message has enough words to be scored at all.
+- `candidates` tests section 11.3: the message's candidate key words in order of their first
+  span. `spans` are each place the key appears, as written in the message, in message order.
+- `keyword_redact` tests keyword mode (section 4.6):
+  - `ranking` is the candidates' keys as the model ranks them, highest first. It is always the
+    same keys as `candidates` gives for `text`, so a runner can check that. `null` means no model
+    is ready, so the message gets random words, as in `random_redact.json`.
+  - `styles`, `chances`, `triggers` and `text` are as in `random_redact.json`. The random mode is
+    `keywords`.
+  - `draws`: the trigger-word draws, then, only when the message has no trigger occurrence and
+    `random_chance` isn't 0, the pick (`[0, 10000)`), one roll for each candidate after the first,
+    in rank order (`[0, 10000)`), and one style per redacted span, in message order
+    (`[0, len(styles))`). Without a ready model or a candidate, the draws are
+    `random_redact.json`'s. Runners check them as for `redact.json`.
+  - `want`: the censored message, or `null` when the message is left alone.
+- `counting` tests section 5.3 with topics:
+  - `tallies` are the server's tallies: `name`, `words` (like `terms` in `match.json`; left out
+    means none), `topic` (its examples; left out means none), `threshold` (left out means the
+    default) and `skip_urls` (left out means false).
+  - `scores` maps each tally the model is asked about to its score (from -1 to 1). The runner
+    MUST check that the model is asked about exactly these tallies, and asked nothing when the
+    message is too short to score. `null` means no model is ready.
+  - `want` is the tallies that count the message, in the server's order.
+- `invalid_tallies`: each tally, written as in `counting`, MUST be refused (section 5.1).
+- `valid_tallies`: each tally MUST be accepted.
+- `settings_files` are cases in `settings_file.json`'s format, for the topic keys (section 2.3).
+  They're here, not in `settings_file.json`, so that an implementation without topics can still
+  run all of that file.

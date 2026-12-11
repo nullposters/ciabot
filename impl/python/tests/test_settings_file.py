@@ -70,7 +70,7 @@ def test_the_file_uses_the_spec_names_and_units():
         '[[exclusions]]\nuser = 284876500480557056\nfeatures = [\n    "tallies",\n]',
     ):
         assert line in text
-    # The experimental Python-only keys are left out at their defaults.
+    # The planned topic keys are left out at their defaults (spec 2.3).
     plain = dump(GuildSettings(1), default_tallies(1))
     assert "random_mode" not in plain and "topic" not in plain
     assert "tracking_sticker = 0" in plain

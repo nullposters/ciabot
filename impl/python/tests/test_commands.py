@@ -482,7 +482,7 @@ def test_show_duration():
     assert [show_duration(n) for n in (0, 59, 5400, 86400 + 60, 7 * 86400)] == ["0s", "59s", "1h30m", "1d1m", "1w"]
 
 
-# Topics (experimental)
+# Topics (spec 11)
 
 
 @pytest.fixture
@@ -526,7 +526,7 @@ def test_topic_commands_without_the_model(tree, store):
     assert call(tree, "cia-admin tally test", "my cat").startswith("ERROR: The topic model is off")
     got = call(tree, "cia-admin set", random_mode="keywords")
     assert got.startswith("Random redaction picks: words → keywords\nThe topic model is off")
-    assert "Topic model (experimental): off" in call(tree, "cia status")
+    assert "Topic model: off" in call(tree, "cia status")
     assert "then its key word goes" in call(tree, "cia status")
 
 

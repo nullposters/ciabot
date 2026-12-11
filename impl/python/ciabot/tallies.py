@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 import string
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Sequence
 from typing import Protocol, TypeVar
 
 from .matching import Term, has_link, matches_any
@@ -24,16 +24,31 @@ NOT_EMOJI = set(string.ascii_letters) | (set(string.punctuation) - {"#", "*"})
 class Countable(Protocol):
     terms: list[Term]
     skip_links: bool
+    topic: list[str]
+    topic_threshold: int
+
+
+# Scores a message against topics (topics.Topics.scores): None when it's too short to score.
+Scores = Callable[[str, Sequence[Sequence[str]]], "list[float] | None"]
 
 
 T = TypeVar("T", bound=Countable)
 
 
-def counted(text: str, tallies: Iterable[T]) -> list[T]:
-    """The tallies a message counts for: those whose words match it, minus the ones that skip URLs
-    when it has one. Each at most once, however often its words appear (spec 5.3)."""
+def counted(text: str, tallies: Iterable[T], scores: Scores | None = None) -> list[T]:
+    """The tallies a message counts for, in order: those whose words match it and, given scores
+    (the topic model), those whose topic scores at least their threshold, minus the ones that skip
+    URLs when it has one. Each at most once, however often its words appear (spec 5.3). Topics
+    are scored only for tallies their words didn't already count, all at once."""
     link = has_link(text)
-    return [t for t in tallies if not (t.skip_links and link) and matches_any(text, t.terms)]
+    candidates = [t for t in tallies if not (t.skip_links and link)]
+    by_words = [t for t in candidates if matches_any(text, t.terms)]
+    topical = [t for t in candidates if t.topic and t not in by_words]
+    found = scores(text, [t.topic for t in topical]) if topical and scores else None
+    if found is None:
+        return by_words
+    close = [t for t, score in zip(topical, found, strict=True) if score * 100 >= t.topic_threshold]
+    return [t for t in candidates if t in by_words or t in close]
 
 
 def is_letter(c: str) -> bool:

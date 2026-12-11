@@ -822,7 +822,7 @@ def test_a_failed_sticker_starts_no_cooldown(fixer, store):
     assert sticker_sends(second.channel)
 
 
-# Topics (experimental), with the fake model from conftest.
+# Topics (spec 11), with the fake model from conftest.
 
 
 @pytest.fixture

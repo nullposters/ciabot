@@ -19,7 +19,7 @@ One running bot serves any number of servers, each with its own settings.
 ### The cover-up
 
 - **Trigger words.** Moderators choose them per server (`/cia-admin words add`). The bot rolls for each trigger word in a message, in order, and each later one is more likely to be redacted: 20% for the first, +15 points for each next one, up to 90%. With three trigger words, that's 20%, 35% and 50%. Not redacting anything is a normal outcome.
-- **Random messages.** A message with no trigger words is picked 0.5% of the time. In a picked message, each word is redacted with 8%, and at least one always is. Set the chance to 0 to turn this off. With `/cia-admin set random_mode:keywords` (experimental, see [Topics](#topics-experimental)), the bot redacts the message's key word instead: "we're getting pizza tonight" becomes "we're getting `[REDACTED]` tonight".
+- **Random messages.** A message with no trigger words is picked 0.5% of the time. In a picked message, each word is redacted with 8%, and at least one always is. Set the chance to 0 to turn this off. With `/cia-admin set random_mode:keywords` (see [Topics](#topics)), the bot redacts the message's key word instead: "we're getting pizza tonight" becomes "we're getting `[REDACTED]` tonight".
 - **The replacement.** Each redacted word becomes a randomly picked style, like `` `[REDACTED BY CIA]` `` or `` `[MESSAGE SCRUBBED BY THE CCP]` ``; moderators can edit the list. The bot posts the censored copy through a channel webhook, under the author's server nickname and avatar. A reply starts with a quote line linking the message it replied to. The censored copy never pings anyone.
 - **Nothing gets lost.** The bot posts the copy first and deletes the original only once that worked; if the delete fails, it takes the copy down again. A copy that would go over Discord's 2000-character limit means the message is left alone. Without the Manage Webhooks permission, the copy is posted by the bot itself, naming the author. Without Manage Messages, the bot leaves messages alone and says so in its logs.
 - **What's never redacted:** code and code blocks, links, mentions, `@everyone`, timestamps and custom emoji. Messages that have attachments, stickers or polls, system messages, forwards, and the opening message of a forum or media post are left alone.
@@ -70,7 +70,7 @@ Instagram rate-limits and sometimes asks for a login from cloud servers. When it
 
 For people who keep pasting links with the tracking junk still on, mods can pick one of the server's stickers with `/cia-admin embeds sticker`. When a fixed link had tracking junk (something after `?` that the fix faked), the bot replies with that sticker once the fix is out: to the repost in replace mode, to the original in reply mode. To keep it a joke rather than a nag, `chance:` sends it only some of the time (`chance:25` for 1 in 4), and `cooldown:` gives each person a break after getting it (`cooldown:1d`: at most once a day each; the bot forgets these when it restarts). Run the command with no options to turn the sticker off.
 
-### Topics (experimental)
+### Topics
 
 A small language model, running on the bot's own server, can tell what a message is about. Messages never leave the server for it.
 
@@ -106,7 +106,7 @@ The agency can keep a file on each person who asks for one. It's off until a mod
   ```
 
   The file is filled in from a template, with no language model. Clearance goes from PROVISIONAL to RESTRICTED after 14 days enlisted and COMPARTMENTED after 60; the threat level comes from how many of the person's messages got redacted (none: GREEN, under 5%: YELLOW, under 15%: ORANGE, more: RED). The activity pattern needs at least 20 messages.
-- **Interests.** The [topic model](#topics-experimental) compares each message with about 30 built-in interests (gaming, music, programming, politics, pets...) and counts it toward the closest, if it's at least 35% close. Messages of one word aren't scored. Mods can add up to 20 of the server's own with `/cia-admin dossiers add-interest text:` (a game's name, the server's own in-jokes); `/cia-admin dossiers interests` lists them all. Without the model, the file says interests aren't assessed.
+- **Interests.** The [topic model](#topics) compares each message with about 30 built-in interests (gaming, music, programming, politics, pets...) and counts it toward the closest, if it's at least 35% close. Messages of one word aren't scored. Mods can add up to 20 of the server's own with `/cia-admin dossiers add-interest text:` (a game's name, the server's own in-jokes); `/cia-admin dossiers interests` lists them all. Without the model, the file says interests aren't assessed.
 - **Leaving.** `/cia dossier forget` deletes the file and everything in it, and takes the person off the list. It works even while dossiers are off. Turning dossiers off stops recording and hides the files; they're kept, and still go after 90 days.
 - **Opting out.** People [left out](#leaving-people-out) of dossiers can't enlist, and their files, if they had one, stop being recorded and shown. With a role, a server can keep dossiers away from everyone who picks it.
 
@@ -124,7 +124,7 @@ The agency can keep a file on each person who asks for one. It's off until a mod
 | `/cia-admin resume` | Ends a pause |
 | `/cia-admin export [data:] [dossiers:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with the pause and tally counts, and `dossiers:true` adds the dossiers to it (see [Moving to another bot account](#moving-to-another-bot-account)) |
 | `/cia-admin import file` | Loads a settings or data file from `export`. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
-| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions`, `dossiers` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics-experimental)). The reply shows each old and new value |
+| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions`, `dossiers` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics)). The reply shows each old and new value |
 | `/cia-admin exclude add\|remove\|list` | Leave a user or role out of features (see [Leaving people out](#leaving-people-out)). `add who` leaves them out of everything, or of one feature with `features:`; `remove who` lets them back into everything, or into one feature. Up to 500 |
 | `/cia-admin dossiers add-interest\|remove-interest\|interests` | The server's own [dossier](#dossiers) interests, up to 20 of up to 40 characters, on top of the built-in ones (which can't be removed). `interests` lists both |
 | `/cia-admin reactions add\|remove\|list` | Reactions to people. `add user reaction` with an optional `chance` (1 to 100%, default 100) adds one, or changes its chance; `remove user` takes off one reaction, or all of theirs when you leave the reaction out. Up to 25 |
@@ -136,8 +136,8 @@ The agency can keep a file on each person who asks for one. It's off until a mod
 | `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel |
 | `/cia-admin channels scope covers` | `redaction` (default): the list only limits redaction, and tallies, embed fixes and reactions work everywhere. `everything`: the bot does nothing at all outside the list |
 | `/cia-admin tally create name reaction [words] [topic]` | Words separated by commas, a topic's examples separated by commas, or both. Optional: `match:substring`, `header`, `threshold` (for the topic, default 35%) |
-| `/cia-admin tally topic name [examples] [threshold]` | Experimental: give a tally a topic, change it or its threshold, or remove it (no options) |
-| `/cia-admin tally test text` | Experimental: a message's key words, and how every topic scores it |
+| `/cia-admin tally topic name [examples] [threshold]` | Give a tally a topic, change it or its threshold, or remove it (no options) |
+| `/cia-admin tally test text` | A message's key words, and how every topic scores it |
 | `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. `words-add` skips words the tally already has and says which. With a cooldown (`cooldown duration:1h`, up to `1w`; `off` for none), each person counts at most once per that long |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
 
@@ -210,7 +210,7 @@ Like settings files, unknown keys are ignored and listed, and any mistake reject
 
 ## Running it
 
-The bot only makes outgoing connections, so the machine needs no open ports (other than SSH for you), domain name or static IP. It uses about 100 MB of RAM, or about 320 MB with the [topic model](#topics-experimental), and up to about 100 MB more for a moment while it uploads a [video](#videos). Its state is one SQLite file on a Docker volume.
+The bot only makes outgoing connections, so the machine needs no open ports (other than SSH for you), domain name or static IP. It uses about 100 MB of RAM, or about 320 MB with the [topic model](#topics), and up to about 100 MB more for a moment while it uploads a [video](#videos). Its state is one SQLite file on a Docker volume.
 
 ### On a server: Oracle Cloud, a Raspberry Pi or any VPS
 
@@ -312,7 +312,7 @@ Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_N
 | `COMPOSE_PROJECT_NAME` | no | `ciabot` by default; only change it for a second copy of the bot on the same machine |
 | `CIABOT_BRIDGE` | no | The Docker bridge name; only change it for a second copy of the bot on the same machine |
 | `CIABOT_DB` | no | Where the database lives; the Docker image sets `/data/ciabot.db` |
-| `CIABOT_TOPICS` | no | `true` (default) builds the [topic model](#topics-experimental) into the Docker image; `false` leaves it out |
+| `CIABOT_TOPICS` | no | `true` (default) builds the [topic model](#topics) into the Docker image; `false` leaves it out |
 | `CIABOT_FFMPEG` | no | `true` (default) installs ffmpeg in the Docker image, so a [video](#videos) too big to upload whole can be uploaded smaller; `false` leaves it out for a smaller image, and those videos get the link |
 | `CIABOT_YTDLP` | no | Path to yt-dlp for [video uploads](#videos), or `off` to post links only. Default: `yt-dlp` next to Python (in a virtualenv), then on `PATH`. `requirements.txt` installs it |
 | `CIABOT_MEM_LIMIT` | no | The container's memory limit: `512m` by default, `256m` is enough with `CIABOT_TOPICS=false` |
@@ -326,10 +326,10 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 Matching, URL detection, which messages are looked at, chances, draw order, the censored text,
 random redaction, the replay text, tally counting and reactions, embed fixes, reactions to people,
 the feature switches, the channel scope, the command layout, bulk trigger words, settings files,
-exclusions and dossiers (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9 and 10) follow the spec exactly and pass every shared case. Where this bot differs from
+exclusions, dossiers and topics (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 10 and 11) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
-**Not in the spec yet.** [Topics](#topics-experimental) (keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are an experiment. They go into the spec once they've settled. In [settings files](#settings-files), their keys (`random_mode`, and a tally's `topic` and `topic_threshold`) are written only when they're set, and other implementations ignore them.
+**Ahead of the mainline.** [Topics](#topics) (spec section 11: keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are planned in the spec but not built in Go yet (#156). Until they are, [settings files](#settings-files) write `random_mode`, and a tally's `topic` and `topic_threshold`, only when they're set, so exports still load there (spec 2.3 allows this).
 
 **Ahead of the mainline.** [Data files](#moving-to-another-bot-account) (spec section 2.5: `export data:` and `dossiers:`, and importing `cia-data.json`) are planned in the spec but not built in Go yet (#150).
 
