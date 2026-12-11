@@ -1,0 +1,185 @@
+import Foundation
+import SQLiteNIO
+import Testing
+
+@testable import CIABotCore
+
+private struct TemporaryGuildDatabase {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let settings: StartupSettings
+
+    init() throws {
+        settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "STATE_DIRECTORY": directory.path])
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    }
+
+    func withStore(_ body: (GuildStore) async throws -> Void) async throws {
+        let store = try await GuildStore.open(settings: settings)
+        do {
+            try await body(store)
+        } catch {
+            try? await store.close()
+            throw error
+        }
+        try await store.close()
+    }
+
+    func withSQL(_ body: (SQLiteConnection) async throws -> Void) async throws {
+        let connection = try await SQLiteConnection.open(storage: .file(path: settings.databasePath))
+        do {
+            try await body(connection)
+        } catch {
+            try? await connection.close()
+            throw error
+        }
+        try await connection.close()
+    }
+}
+
+@Test("First observation seeds each guild once and settings survive reopening the configured file")
+private func observeAndReopenGuildStore() async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    let guild = UInt64.max
+    try await database.withStore { store in
+        let fresh = try await store.observe(guild)
+        #expect(fresh.embedsMode == .replace)
+        #expect(fresh.words.isEmpty)
+        #expect(fresh.reactions.isEmpty)
+        #expect(try await store.tallies(for: guild).all.map(\.name) == ["js"])
+
+        let previous = try await store.updateSettings(for: guild) { settings in
+            let previous = settings.bypassPrefix
+            settings.bypassPrefix = "!"
+            settings.embedFixes = []
+            settings.enabled = false
+            return previous
+        }
+        #expect(previous == ">>")
+        let other = try await store.observe(guild - 1)
+        #expect(other.bypassPrefix == ">>")
+        #expect(other.enabled)
+        #expect(other.embedFixes == EmbedRules.defaults.all)
+        #expect(try await store.tallies(for: guild - 1).all.map(\.name) == ["js"])
+    }
+    #expect(FileManager.default.fileExists(atPath: database.settings.databasePath))
+    try await database.withStore { store in
+        let reopened = try await store.observe(guild)
+        #expect(reopened.bypassPrefix == "!")
+        #expect(reopened.embedFixes.isEmpty)
+        #expect(!reopened.enabled)
+        #expect(try await store.tallies(for: guild).all.map(\.name) == ["js"])
+        #expect(try await store.settings(for: guild - 1).bypassPrefix == ">>")
+    }
+}
+
+@Test("Observing a preloaded guild with zero tally rows preserves its empty list")
+private func preserveEmptyTallyList() async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { _ in }
+    var settings = GuildSettings.defaults
+    settings.bypassPrefix = "old"
+    let json = String(decoding: try JSONEncoder().encode(settings), as: UTF8.self)
+    try await database.withSQL { connection in
+        _ = try await connection.query("INSERT INTO guilds (id, settings) VALUES (?, ?)", [.text("71"), .text(json)])
+    }
+    try await database.withStore { store in
+        #expect(try await store.observe(71).bypassPrefix == "old")
+        #expect(try await store.tallies(for: 71).all.isEmpty)
+    }
+}
+
+@Test("Invalid settings and throwing edits leave the saved guild intact")
+private func rejectedGuildStoreEdits() async throws {
+    enum Aborted: Error { case edit }
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { store in
+        _ = try await store.observe(25)
+        try await store.updateSettings(for: 25) { $0.styles = ["saved"] }
+        let error = try await #require(throws: GuildSettings.ValidationError.self) {
+            try await store.updateSettings(for: 25) { settings in
+                settings.baseChance = 100
+                settings.styles = []
+                settings.enabled = false
+            }
+        }
+        #expect(error.problems.count == 2)
+        await #expect(throws: Aborted.edit) {
+            try await store.updateSettings(for: 25) { settings in
+                settings.styles = ["aborted"]
+                throw Aborted.edit
+            }
+        }
+    }
+    try await database.withStore { store in
+        let persisted = try await store.settings(for: 25)
+        #expect(persisted.enabled)
+        #expect(persisted.styles == ["saved"])
+        #expect(persisted.baseChance == 20)
+        #expect(try await store.tallies(for: 25).all.map(\.name) == ["js"])
+    }
+}
+
+private func checkConcurrentEdits(first: GuildStore, second: GuildStore) async throws {
+    async let observationA = first.observe(19)
+    async let observationB = second.observe(19)
+    _ = try await (observationA, observationB)
+    let editIDs = Array(1...16)
+    let savedSizes = try await withThrowingTaskGroup(of: Int.self) { group in
+        for id in editIDs {
+            let store = id.isMultiple(of: 2) ? first : second
+            group.addTask {
+                try await store.updateSettings(for: 19) { settings in
+                    settings.channels.append(UInt64(id))
+                    return settings.channels.count
+                }
+            }
+        }
+        var sizes: [Int] = []
+        for try await size in group { sizes.append(size) }
+        return sizes.sorted()
+    }
+    #expect(savedSizes == editIDs)
+    let saved = try await first.settings(for: 19)
+    #expect(saved.channels.sorted() == editIDs.map(UInt64.init))
+    #expect(try await second.tallies(for: 19).all.map(\.name) == ["js"])
+}
+
+@Test("Simultaneous settings edits each see all earlier commits", arguments: [1, 2])
+private func concurrentGuildStoreEdits(handleCount: Int) async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { first in
+        if handleCount == 1 {
+            try await checkConcurrentEdits(first: first, second: first)
+        } else {
+            try await database.withStore { second in
+                try await checkConcurrentEdits(first: first, second: second)
+            }
+        }
+    }
+}
+
+@Test("A failed default tally insert rolls back first observation and the guild can be retried")
+private func atomicFirstObservation() async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { store in
+        try await database.withSQL { connection in
+            _ = try await connection.query("""
+                CREATE TRIGGER reject_seed BEFORE INSERT ON tallies WHEN NEW.guild_id = '13'
+                BEGIN SELECT RAISE(ABORT, 'test seed failure'); END
+                """)
+            await #expect(throws: (any Error).self) { try await store.observe(13) }
+            let guilds = try await connection.query("SELECT id FROM guilds WHERE id = '13'")
+            let tallies = try await connection.query("SELECT name FROM tallies WHERE guild_id = '13'")
+            #expect(guilds.isEmpty)
+            #expect(tallies.isEmpty)
+            _ = try await connection.query("DROP TRIGGER reject_seed")
+        }
+        #expect(try await store.observe(13).enabled)
+        #expect(try await store.tallies(for: 13).all.map(\.name) == ["js"])
+    }
+}
