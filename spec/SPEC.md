@@ -636,7 +636,8 @@ section 5.1 as a whole; if any rule fails, nothing is saved and the reply lists 
   (default) or `substring`. The reaction follows section 5.5. Creating a tally whose name exists, or
   a 26th tally, is refused. New tallies have no header, no cooldown and count messages with URLs.
 - **`words-add tally: words: [match:]`** adds the words (comma-separated, same rules) with the
-  `match` mode; a word already in the tally (case-insensitive) is refused.
+  `match` mode. A word already in the tally (case-insensitive) is skipped and named in the reply
+  (planned, #140: it used to refuse the command); when every word is, the command is refused.
   **`words-remove tally: words:`** removes them; a word not in the tally is refused, and so is
   removing the last word (delete the tally instead).
 - **`reaction tally: reaction:`** sets the reaction (section 5.5).
