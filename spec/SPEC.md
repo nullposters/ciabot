@@ -83,6 +83,7 @@ is re-seeded, so a deleted default tally stays deleted.
 | `embed_fixes` | list of rules | the default rules (section 8.1) | The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
 | `reactions` | list of rules | empty | **planned (#99)**. The reaction rules of section 9.1: at most 25, no two with the same user and reaction. |
 | `reactions_enabled` | bool | `true` | **planned (#119)**. Off: no reactions to people (section 9); the rules are kept. Independent of `enabled`. |
+| `exclusions` | list of entries | empty | **planned (#135)**. Users and roles left out of features (section 2.4). At most 500. Each is a user ID or a role ID (not zero, and not the server's own ID, which is its @everyone role) with a non-empty set of features from `redaction`, `tallies`, `embeds` and `reactions`. No two entries for the same user, or for the same role. |
 
 A change that breaks any rule MUST be rejected as a whole; nothing is saved. Two concurrent changes
 to one server's settings MUST NOT overwrite each other (each applies to the latest saved state).
@@ -109,13 +110,16 @@ of integer IDs; `tracking_sticker` is an integer ID, with `0` meaning none; `sty
 strings. `embed_fixes` is an array of tables with `site` and `host` (strings, read as in section
 8.4), and `keep_query` and `upload` (booleans, default `false`). `reactions` is an array of tables
 with `user` (integer ID), `reaction` (string, read as in section 5.5) and `chance` (integer, default
-`100`). A tally's table has `name` (string, read as in section 6.2), `reaction` (string), `header`
-(string, default empty), `cooldown` (integer seconds, default `0`), `skip_urls` (boolean, default
-`false`) and `words` (a table as above, default empty).
+`100`). `exclusions` (planned, #135) is an array of tables, each with one of `user` or `role` (an
+integer ID) and `features` (an array of feature names, default all four). A tally's table has `name`
+(string, read as in section 6.2), `reaction` (string), `header` (string, default empty), `cooldown`
+(integer seconds, default `0`), `skip_urls` (boolean, default `false`) and `words` (a table as
+above, default empty).
 
 **Exporting** writes every key above with the server's current values, lists in their stored order
-(`channels` ascending), every table key included. It MAY start with comment lines. Tally counts,
-the pause and anything not in the table above are never written.
+(`channels` ascending, an exclusion's `features` in the order `redaction`, `tallies`, `embeds`,
+`reactions`), every table key included. It MAY start with comment lines. Tally counts, the pause and
+anything not in the table above are never written.
 
 **Importing** applies a file to the server's latest saved settings:
 
@@ -134,11 +138,28 @@ the pause and anything not in the table above are never written.
    rules of sections 2.2 and 5.1 (25 tallies at most, unique names) refuse the whole file, and the
    reply lists every problem. An empty `channels` sets `channel_mode` to `all`, as
    `channels clear` does.
-6. Channels the server doesn't have are left out of `channels`, and a `tracking_sticker` that isn't
-   one of the server's stickers becomes none; the reply says so. If that empties the channel list,
+6. Channels the server doesn't have are left out of `channels`, `exclusions` entries for roles it
+   doesn't have are left out, and a `tracking_sticker` that isn't one of the server's stickers
+   becomes none; the reply says so. If that empties the channel list,
    `channel_mode` becomes `all`.
 
 The settings and the tallies are saved together, in one change.
+
+### 2.4 Exclusions
+
+**Planned (#135).** Mods can leave people out of some of the bot's features. The author of a
+message is **excluded from** a feature when an `exclusions` entry for their user ID, or for one of
+the roles they have in the server, has that feature. Excluded from:
+
+- `redaction`: their messages are never redacted, randomly or not (section 4.1, item 9);
+- `tallies`: their messages don't count and get no tally reaction (section 5.3), and leaderboards
+  leave them out (section 5.4);
+- `embeds`: their messages get no embed fix of any kind: no reply, no replacement, no sticker, no
+  upload (section 8.3);
+- `reactions`: their messages get no reactions to people (section 9.2), whatever the rules say.
+
+An exclusion changes nothing else: the person's counts and reaction rules are kept, and they can
+use every command as before.
 
 ## 3. Matching
 
@@ -255,7 +276,8 @@ A message is never redacted when any of these hold:
    alone entirely, like item 3, whatever `enabled` and the pause say;
 7. the message is the opening message of a post in a forum or media channel (deleting it would
    leave the post without its opening message);
-8. the message is not in a server (DMs).
+8. the message is not in a server (DMs);
+9. the author is excluded from `redaction` (section 2.4; planned, #135).
 
 Text inside masked syntax (section 3.5) is never matched, so it is never redacted. Edited
 messages are not looked at again.
@@ -443,15 +465,20 @@ channel lists and attachments stop redaction, not tallies. Messages the pipeline
 (section 4.1, items 1, 2, 3 and 8: bots, webhooks including the bot's own replays, system messages,
 forwards, the bypass prefix (planned, #108), DMs) are not counted, and neither is any message while
 `tallies_enabled` is off or, with `channels_cover` `everything`, outside the channel list (item 6;
-both planned, #119). Edited messages are not looked at
-again. A failure to count or react is logged and never shown in the channel. Shared cases:
+both planned, #119). Nor is a message whose author is excluded from `tallies` (section 2.4; planned,
+#135), and it gets no tally reaction. Edited messages are not looked at again. A failure to count or
+react is logged and never shown in the channel. Shared cases:
 [`cases/tally.json`](cases/tally.json).
 
 ### 5.4 Leaderboard
 
 The leaderboard of a tally is its top 10 users by count (users with count 0 are not listed), under
 the tally's header, or `<name> leaderboard` when the header is empty. Ties go to the user whose last
-counted message is earlier, then to the lower user ID. Users are shown as mentions (so their names
+counted message is earlier, then to the lower user ID. Users excluded from `tallies` (section 2.4;
+planned, #135) are left out and the next ones move up; their counts are kept. Finding who has an
+excluded role may need a lookup per user: an implementation MAY look at only the 20 users after the
+top 10 (not counting users excluded by their own entry), showing fewer than 10 when more are left
+out. A user who left the server has no roles. Users are shown as mentions (so their names
 show), but the leaderboard MUST NOT ping them. With no counts yet it says so. Unlike other command
 replies, the leaderboard is visible to the whole channel.
 
@@ -504,6 +531,7 @@ short friendly message (details go to the log, never to the user).
 | `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
 | `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | planned (#114, #123) | Pick the sticker for links with tracking junk (section 8.6), how often it's sent, or turn it off. |
 | `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
+| `/cia-admin exclude add\|remove\|list` | mods | planned (#135) | Leave users and roles out of features (section 2.4). |
 | `/cia-admin tally create name: words: reaction: [match:]` | mods | built, moving (#121) | Create a tally; `words` comma-separated; `match:substring` opt-in. |
 | `/cia-admin tally words-add\|words-remove` | mods | built, moving (#121) | Edit a tally's words. |
 | `/cia-admin tally reaction` | mods | built, moving (#121) | Change the reaction. |
@@ -576,6 +604,15 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   cooldown (section 6.2). Options left out keep their values; with no options at all, the sticker
   is turned off (`tracking_sticker` none, the chance and cooldown kept). The reply shows the
   sticker, its chance and its cooldown.
+- **`exclude add who: [features:]`** (planned, #135) `who` is a user or a role (a mentionable
+  option); the server's @everyone role is refused. `features` is `redaction`, `tallies`, `embeds`,
+  `reactions` or `everything` (default). It adds those features to the user's or role's entry, or
+  adds an entry at the end; when the entry already has all of them, it is refused.
+  **`exclude remove who: [features:]`** takes those features (default: all) off the entry, and
+  removes the entry when none are left; a user or role without the feature, or without an entry,
+  is refused. **`exclude list`** shows the entries in order, users and roles as mentions (never
+  pinging), each with its features, or `everything` when it has all four. Replies say what the
+  user or role is now left out of.
 - **`export`** (planned, #131) replies with the server's settings file (section 2.3) attached. It
   MAY be named `<command name>-settings.toml`, like `cia-settings.toml`.
 - **`import file:`** (planned, #131) reads the attached file as section 2.3 says. A file that can't
@@ -704,7 +741,8 @@ Each remaining link is fixed like this:
 Messages the pipeline doesn't look at (section 4.1, items 1, 2, 3 and 8: bots, webhooks including
 the bot's own replays, system messages, forwards, the bypass prefix (planned, #108), DMs) are left
 alone, and so is every message while `embeds_enabled` is off or, with `channels_cover` `everything`,
-outside the channel list (item 6; planned, #119). Otherwise embed fixes are independent of
+outside the channel list (item 6; planned, #119), and every message whose author is excluded from
+`embeds` (section 2.4; planned, #135). Otherwise embed fixes are independent of
 redaction: `enabled`, the pause and the channel lists don't affect them. Edited messages are not
 looked at again.
 
@@ -868,8 +906,9 @@ stored) are not allowed; one user can have several rules with different reaction
 
 Messages the pipeline doesn't look at (section 4.1, items 1, 2, 3 and 8: including those starting
 with the bypass prefix) are left alone, and so is every message while `reactions_enabled` is off or,
-with `channels_cover` `everything`, outside the channel list (item 6; both planned, #119).
-Otherwise, like tallies, reactions are independent of redaction: the pause, `enabled`, the channel
+with `channels_cover` `everything`, outside the channel list (item 6; both planned, #119), and
+every message whose author is excluded from `reactions` (section 2.4; planned, #135). Otherwise,
+like tallies, reactions are independent of redaction: the pause, `enabled`, the channel
 lists and attachments don't affect them. For each rule whose user is the message's author, in rule
 order:
 

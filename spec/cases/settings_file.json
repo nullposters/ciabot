@@ -197,6 +197,33 @@
       }
     },
     {
+      "name": "exclusions, with every feature by default",
+      "file": "format = 1\nexclusions = [{ role = 55 }, { user = 100, features = [\"tallies\", \"embeds\"] }]\n",
+      "want": {
+        "settings": {
+          "exclusions": [
+            {
+              "role": 55,
+              "features": [
+                "redaction",
+                "tallies",
+                "embeds",
+                "reactions"
+              ]
+            },
+            {
+              "user": 100,
+              "features": [
+                "tallies",
+                "embeds"
+              ]
+            }
+          ]
+        },
+        "ignored": []
+      }
+    },
+    {
       "name": "no format",
       "file": "enabled = true\n",
       "invalid": true
@@ -294,6 +321,21 @@
     {
       "name": "a tally cooldown over 7 days",
       "file": "format = 1\ntallies = [{ name = \"a\", reaction = \"🎉\", cooldown = 604801, words = { word = [\"x\"] } }]\n",
+      "invalid": true
+    },
+    {
+      "name": "an exclusion with a user and a role",
+      "file": "format = 1\nexclusions = [{ user = 1, role = 2 }]\n",
+      "invalid": true
+    },
+    {
+      "name": "an exclusion with neither user nor role",
+      "file": "format = 1\nexclusions = [{ features = [\"tallies\"] }]\n",
+      "invalid": true
+    },
+    {
+      "name": "an exclusion with an unknown feature",
+      "file": "format = 1\nexclusions = [{ user = 1, features = [\"dancing\"] }]\n",
       "invalid": true
     }
   ]
