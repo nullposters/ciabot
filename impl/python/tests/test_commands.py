@@ -1,5 +1,6 @@
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import discord
 import pytest
@@ -52,7 +53,8 @@ def channel(channel_id):
 def test_command_names(tree):
     names = {c.qualified_name for c in tree.walk_commands() if isinstance(c, app_commands.Command)}
     assert {"cia status", "cia help", "cia leaderboard"} <= names
-    assert {"cia-admin pause", "cia-admin resume", "cia-admin set"} <= names
+    assert {"cia-admin pause", "cia-admin resume", "cia-admin set", "cia-admin export", "cia-admin import"} <= names
+    assert "cia-admin words add-bulk" in names
     assert {f"cia-admin embeds {c}" for c in ("add", "remove", "list", "sticker")} <= names
     for group in ("words", "styles", "channels"):
         assert {f"cia-admin {group} list"} <= names
@@ -508,3 +510,141 @@ def test_topic_commands_without_the_model(tree, store):
     assert got.startswith("Random redaction picks: words → keywords\nThe topic model is off")
     assert "Topic model (experimental): off" in call(tree, "cia status")
     assert "then its key word goes" in call(tree, "cia status")
+
+
+def test_words_add_bulk(tree, store):
+    call(tree, "cia-admin words add", "glow")
+    text = call(tree, "cia-admin words add-bulk", " nuke,, dirty   bomb ,GLOW, Nuke\nblack site," + "x" * 101 + ",")
+    assert text == (
+        "Added 3 trigger words (whole word). Trigger words: 4 of 1000.\n"
+        "Last word added: **black site**.\n"
+        "Skipped 1 already listed, 1 listed twice, 1 over 100 characters."
+    )
+    triggers = store.guild(GUILD_ID).triggers
+    assert triggers == [Term("glow"), Term("nuke"), Term("dirty bomb"), Term("black site")]
+    assert "(substring)" in call(tree, "cia-admin words add-bulk", "js", match="substring")
+    assert call(tree, "cia-admin words add-bulk", " , ,").startswith("ERROR: I couldn't find any words")
+
+
+def test_words_add_bulk_cuts_off_at_the_limit(tree, store):
+    call(tree, "cia-admin words add-bulk", ", ".join(f"w{i}" for i in range(995)))
+    text = call(tree, "cia-admin words add-bulk", "a, b, c, d, e, f, g, a")
+    assert text == (
+        "Added 5 trigger words (whole word). Trigger words: 1000 of 1000.\n"
+        "Last word added: **e**.\n"
+        "2 cut off: the limit is 1000 trigger words.\n"
+        "Skipped 1 listed twice."
+    )
+    assert call(tree, "cia-admin words add-bulk", "w1, zz").startswith(
+        "Added no trigger words (whole word). Trigger words: 1000 of 1000.\n1 cut off"
+    )
+
+
+def guild_interaction(channels=(), stickers=()):
+    interaction = make_interaction()
+    interaction.guild = SimpleNamespace(
+        name="Spooks",
+        channels=[SimpleNamespace(id=c) for c in channels],
+        stickers=[SimpleNamespace(id=s) for s in stickers],
+    )
+    interaction.response.edit_message = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    return interaction
+
+
+def attachment(text, filename="ciabot-settings.toml"):
+    data = text.encode()
+    return SimpleNamespace(filename=filename, size=len(data), read=AsyncMock(return_value=data))
+
+
+def run_command(tree, path, interaction, *args):
+    try:
+        run(command(tree, path).callback(interaction, *args))
+    except UserError as e:
+        return f"ERROR: {e}", {}
+    sent = interaction.response.send_message.call_args
+    return sent.args[0], sent.kwargs
+
+
+def press(view, label):
+    button = next(item for item in view.children if item.label == label)
+    pressed = guild_interaction()
+    run(button.callback(pressed))
+    return pressed.response.edit_message.call_args.kwargs["content"]
+
+
+def test_export(tree, store):
+    call(tree, "cia-admin words add", "nuke")
+    text, kwargs = run_command(tree, "cia-admin export", guild_interaction())
+    assert "load it with `/cia-admin import`" in text and kwargs["ephemeral"]
+    file = kwargs["file"]
+    assert file.filename == "cia-settings.toml"
+    content = file.fp.read().decode()
+    assert content.startswith("# CIABot settings for Spooks, exported ")
+    assert 'word = [\n    "nuke",\n]' in content and 'name = "js"' in content
+
+
+def test_import_previews_then_saves(tree, store):
+    store.ensure_guild(GUILD_ID)
+    store.count(store.tally(GUILD_ID, "js"), 7)
+    file = attachment(
+        "format = 1\nbase_chance = 30\ncolour = 1\nwords = { word = ['nuke', 'black site'] }\n"
+        "[[tallies]]\nname = 'pets'\nreaction = '🐾'\nwords = { word = ['cat'] }\n"
+    )
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(), file)
+    assert text == (
+        "Importing **ciabot-settings.toml** would change:\n"
+        "- `base_chance`: 20 → 30\n"
+        "- Trigger words: 0 → 2 (2 added)\n"
+        "- New tally **pets**\n"
+        "- Deleted tally **js**, with its counts\n"
+        "Ignored, as this bot doesn't know them: `colour`.\n"
+        "Press **Import** to save all of it, or **Cancel**."
+    )
+    # Nothing changes until Import is pressed.
+    assert store.guild(GUILD_ID).base_chance == 0.2
+    done = press(kwargs["view"], "Import")
+    assert done.startswith("Imported **ciabot-settings.toml**:\n- `base_chance`: 20 → 30\n")
+    assert store.guild(GUILD_ID).base_chance == 0.3
+    assert [t.name for t in store.tallies(GUILD_ID)] == ["pets"]
+    assert store.guild(GUILD_ID).triggers == [Term("nuke"), Term("black site")]
+
+
+def test_import_can_be_cancelled_or_time_out(tree, store):
+    file = attachment("format = 1\nenabled = false\n")
+    interaction = guild_interaction()
+    _, kwargs = run_command(tree, "cia-admin import", interaction, file)
+    assert press(kwargs["view"], "Cancel") == "Not imported. Nothing changed."
+    assert store.guild(GUILD_ID).enabled
+    run(kwargs["view"].on_timeout())
+    assert "nobody pressed Import" in interaction.edit_original_response.call_args.kwargs["content"]
+
+
+def test_import_applies_to_the_latest_settings(tree, store):
+    _, kwargs = run_command(tree, "cia-admin import", guild_interaction(), attachment("format = 1\nenabled = false\n"))
+    call(tree, "cia-admin words add", "added meanwhile")
+    press(kwargs["view"], "Import")
+    s = store.guild(GUILD_ID)
+    assert not s.enabled and s.triggers == [Term("added meanwhile")]
+
+
+def test_import_leaves_out_what_this_server_lacks(tree, store):
+    file = attachment("format = 1\nchannel_mode = 'allow'\nchannels = [1, 2]\ntracking_sticker = 9\n")
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(channels=[2], stickers=[]), file)
+    assert "- Channel list: everywhere → only in <#2>" in text
+    assert "Left out 1 channel this server doesn't have." in text
+    assert "Left out the tracking sticker" in text
+    press(kwargs["view"], "Import")
+    s = store.guild(GUILD_ID)
+    assert (s.channel_mode, s.channels, s.tracking_sticker) == ("allow", {2}, None)
+    text, _ = run_command(tree, "cia-admin import", guild_interaction(), file)
+    assert "which empties the channel list: the bot works everywhere" in text
+
+
+def test_import_errors_and_no_ops(tree, store):
+    bad = run_command(tree, "cia-admin import", guild_interaction(), attachment("format = 1\nbase_chance = 'x'\n"))
+    assert bad[0] == "ERROR: Not imported: `base_chance` must be a whole percent."
+    assert "isn't valid TOML" in run_command(tree, "cia-admin import", guild_interaction(), attachment("x ="))[0]
+    same = run_command(tree, "cia-admin import", guild_interaction(), attachment("format = 1\nenabled = true\n"))
+    assert same[0] == "**ciabot-settings.toml** matches this server's settings. Nothing to import."
+    assert "view" not in same[1]
