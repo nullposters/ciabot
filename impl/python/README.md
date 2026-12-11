@@ -80,7 +80,7 @@ Mods can have the bot react to someone's messages some of the time: `/cia-admin 
 | `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel |
 | `/cia-admin channels scope covers` | `redaction` (default): the list only limits redaction, and tallies, embed fixes and reactions work everywhere. `everything`: the bot does nothing at all outside the list |
 | `/cia-admin tally create name words reaction` | Words separated by commas. Optional: `match:substring`, `header` |
-| `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown, each person counts at most once per that many seconds |
+| `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown (`cooldown duration:1h`, up to `1w`; `off` for none), each person counts at most once per that long |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
 
 Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies, embed fixes or reactions; they have their own switches (`tallies`, `embeds`, `reactions`).
@@ -214,7 +214,6 @@ the feature switches, the channel scope and the command layout (spec sections 2,
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
 | 6: the commands in the table | Extra commands: `/cia help` and `/cia-admin styles reset`; `/cia status` also shows the embeds mode, whether the tracking sticker is on and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
-| 6.2: `tally cooldown` takes a duration like `30m` or `off` | Takes whole seconds (`seconds:1800`; 0 turns it off). The tracking sticker's cooldown takes a duration, as the spec says |
 | 9.1: a server starts with no reaction rules | Servers this bot stored before reactions to people existed start with the 🇱🇮🇧 rule it used to have built in, so nothing changes for them |
 
 ## ɴᴜʟʟposting
