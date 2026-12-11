@@ -586,7 +586,7 @@ def test_export(tree, store):
     call(tree, "cia-admin words add", "nuke")
     text, kwargs = run_command(tree, "cia-admin export", guild_interaction())
     assert "load it with `/cia-admin import`" in text and kwargs["ephemeral"]
-    file = kwargs["file"]
+    [file] = kwargs["files"]
     assert file.filename == "cia-settings.toml"
     content = file.fp.read().decode()
     assert content.startswith("# CIABot settings for Spooks, exported ")

@@ -79,7 +79,7 @@ Mods can leave a user, or everyone with a role, out of some of the bot's feature
 The agency can keep a file on each person who asks for one. It's off until a mod turns it on (`/cia-admin set dossiers:true`), and then each person decides for themselves: nobody has a file until they run `/cia dossier enlist`.
 
 - **What's kept.** For each day: how many messages the person sent, at what hours (UTC), in which channels (a thread counts toward its channel), who they replied to, how many got redacted, and which interest each message was closest to. Never any message text. Days older than 90 are deleted.
-- **Reading a file.** `/cia dossier view` shows your own; `agent:@someone` shows theirs, and `share:true` posts it in the channel. Anyone in the server can read an enlisted person's file, and enlisting says so.
+- **Reading a file.** `/cia dossier view` shows your own; `agent:@someone` shows theirs, and `share:true` posts it in the channel. Anyone in the server can read an enlisted person's file, and enlisting says so, along with the fact that mods can move files to another bot account run for the server (see [Moving to another bot account](#moving-to-another-bot-account)).
 
   ```
   FILE #5678 — AGENT SMITH · Clearance: RESTRICTED
@@ -108,8 +108,8 @@ The agency can keep a file on each person who asks for one. It's off until a mod
 | `/cia dossier enlist\|forget\|view` | [Dossiers](#dossiers): `enlist` opens a file on you, `forget` deletes it, `view [agent:] [share:]` shows yours or someone's |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
-| `/cia-admin export` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. Tally counts aren't in it |
-| `/cia-admin import file` | Loads a file from `export`, edited or not. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
+| `/cia-admin export [data:] [dossiers:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with the pause and tally counts, and `dossiers:true` adds the dossiers to it (see [Moving to another bot account](#moving-to-another-bot-account)) |
+| `/cia-admin import file` | Loads a settings or data file from `export`. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
 | `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions`, `dossiers` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics-experimental)). The reply shows each old and new value |
 | `/cia-admin exclude add\|remove\|list` | Leave a user or role out of features (see [Leaving people out](#leaving-people-out)). `add who` leaves them out of everything, or of one feature with `features:`; `remove who` lets them back into everything, or into one feature. Up to 500 |
 | `/cia-admin dossiers add-interest\|remove-interest\|interests` | The server's own [dossier](#dossiers) interests, up to 20 of up to 40 characters, on top of the built-in ones (which can't be removed). `interests` lists both |
@@ -169,6 +169,22 @@ The names and units are the spec's: chances in whole percents, random chances in
 - Keys the bot doesn't know are ignored and listed, so a file from a newer or different version still loads.
 - Channels and the tracking sticker are per server: ones the server doesn't have are left out, and the reply says so.
 - Any mistake in the file rejects all of it, and the reply lists every problem.
+
+### Moving to another bot account
+
+When someone else takes over running the bot for your server, the settings file isn't enough: it leaves out the pause and what the bot has recorded. `/cia-admin export data:true` also sends `cia-data.json`, which holds:
+
+- **The pause**, if the bot is paused.
+- **Every tally's counts**: who, how many, and when each person was last counted, so leaderboards and cooldowns carry over.
+- **Dossiers**, only with `dossiers:true`: who enlisted and when, and each day's totals still in the 90-day window. They're people's activity, so only give them to whoever runs the bot for this server. Enlisting tells people their file can move this way.
+
+On the new bot, import the settings file first, then the data file, each with `/cia-admin import`. Importing the data file replaces only what it holds:
+
+- **The pause** becomes the file's.
+- **Each tally in the file** gets exactly the file's counts. The new bot's own counts for that tally are replaced, not added to, so importing the same file twice is harmless. A tally the server doesn't have is skipped and listed: that's why the settings go first. Tallies not in the file keep their counts.
+- **Each person in the file** gets exactly their file from it. People not in it keep theirs, and a data file without dossiers leaves every file alone.
+
+Like settings files, unknown keys are ignored and listed, and any mistake rejects the whole file. It can be up to 8 MB. Webhooks aren't moved: each bot account makes its own, and their tokens shouldn't travel. What only lives in memory (sticker cooldowns, permission warnings) starts fresh.
 
 ## Setting up the Discord bot account
 
@@ -298,6 +314,8 @@ exclusions and dossiers (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9 and 10) f
 [SPEC.md](../../spec/SPEC.md):
 
 **Not in the spec yet.** [Topics](#topics-experimental) (keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are an experiment. They go into the spec once they've settled. In [settings files](#settings-files), their keys (`random_mode`, and a tally's `topic` and `topic_threshold`) are written only when they're set, and other implementations ignore them.
+
+**Not in the spec yet.** [Data files](#moving-to-another-bot-account) (`export data:` and `dossiers:`, and importing `cia-data.json`) go into the spec next.
 
 **Ahead of the mainline.** [Dossiers](#dossiers) (spec section 10) are planned in the spec but not built in Go yet (#146). Until they are, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features`, so exports still load there (spec 2.3 allows this). An exclusion from some features that include `dossiers` names it, and Go refuses that file until it has dossiers.
 

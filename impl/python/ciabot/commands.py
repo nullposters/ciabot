@@ -27,6 +27,7 @@ from typing import Any, Literal, TypeVar
 import discord
 from discord import app_commands
 
+from . import data_file
 from .config import Config
 from .dossiers import INTERESTS, MAX_INTEREST_LENGTH, WINDOW_DAYS, File, describe_interests, interests, render
 from .embeds import Rule, parse_host, parse_site
@@ -34,7 +35,7 @@ from .matching import Term
 from .reactions import ReactionRule
 from .redaction import DEFAULT_STYLES
 from .replay import MAX_MESSAGE_LENGTH
-from .settings_file import MAX_FILE_SIZE, FileError, Loaded, as_data, dump, load, read
+from .settings_file import FileError, Loaded, as_data, dump, load, read
 from .store import (
     DEFAULT_TOPIC_THRESHOLD,
     FEATURES,
@@ -678,7 +679,8 @@ def register_commands(
             "many messages you sent, at what hours, in which channels, who you replied to, how many got "
             "redacted, and which interest each message was closest to. No message text is kept, and days "
             f"older than {WINDOW_DAYS} are deleted.\n"
-            f"Anyone here can read your file with `/{user_name} dossier view`. "
+            f"Anyone here can read your file with `/{user_name} dossier view`, and if this server moves to another "
+            "bot account, mods can move your file with it. "
             f"`/{user_name} dossier forget` deletes it and takes you off the list.",
         )
 
@@ -771,7 +773,11 @@ def register_commands(
         await reply(interaction, "The agency is back at work." if was_paused else "Redaction wasn't paused.")
 
     @admin.command(name="export", description="Sends this server's settings and tallies as a file to edit or import")
-    async def export(interaction: discord.Interaction):
+    @app_commands.describe(
+        data="Also send the data: the pause and tally counts, to move the server to another bot account",
+        dossiers="Also send the dossiers with the data (only to move them to another bot run for this server)",
+    )
+    async def export(interaction: discord.Interaction, data: bool = False, dossiers: bool = False):
         server_id = guild_id(interaction)
         settings, tallies = store.guild(server_id), store.tallies(server_id)
         server = interaction.guild.name if interaction.guild else str(server_id)
@@ -780,14 +786,30 @@ def register_commands(
             f"Load them with /{admin_name} import, in this server or another. A key you leave out keeps its\n"
             "current value; a key that's here replaces it whole (all trigger words, all tallies...).\n"
             "Chances are whole percents, random chances hundredths of a percent (50 is 0.5%), cooldowns\n"
-            "seconds; tracking_sticker 0 means none. Tally counts aren't in the file."
+            "seconds; tracking_sticker 0 means none. Tally counts aren't in this file: export data:true\n"
+            "sends them, with the pause, in a data file."
         )
-        file = discord.File(io.BytesIO(dump(settings, tallies, header).encode()), filename=f"{user_name}-settings.toml")
+        files = [
+            discord.File(io.BytesIO(dump(settings, tallies, header).encode()), filename=f"{user_name}-settings.toml")
+        ]
+        text = (
+            f"This server's settings and tallies. Edit the file if you like, and load it with `/{admin_name} import`."
+        )
+        if data or dossiers:
+            content = data_file.dump(store, server_id, dossiers=dossiers, now=time.time()).encode()
+            if len(content) > data_file.MAX_DATA_SIZE:
+                mb = data_file.MAX_DATA_SIZE // (1024 * 1024)
+                raise UserError(f"The data file would be over {mb} MB, more than an import takes.")
+            files.append(discord.File(io.BytesIO(content), filename=f"{user_name}-data.json"))
+            held = "the pause, tally counts and dossiers" if dossiers else "the pause and tally counts"
+            text = (
+                f"This server's settings and tallies, and its data: {held}. To move the server to another bot "
+                f"account, import the settings file there first, then the data file, each with `/{admin_name} import`."
+            )
+            if dossiers:
+                text += " The dossiers are people's activity: only give them to someone running the bot here."
         await interaction.response.send_message(
-            f"This server's settings and tallies. Edit the file if you like, and load it with `/{admin_name} import`.",
-            file=file,
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
+            text, files=files, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
     def prepare_import(interaction: discord.Interaction, raw: dict[str, Any]) -> tuple[Loaded, list[str]]:
@@ -823,19 +845,23 @@ def register_commands(
             notes.append("Left out the tracking sticker: it isn't one of this server's stickers.")
         return loaded, notes
 
-    @admin.command(name="import", description="Loads settings and tallies from a file, after showing what changes")
-    @app_commands.describe(file=f"A .toml file from /{admin_name} export, edited or not")
+    @admin.command(name="import", description="Loads settings and tallies, or data, after showing what changes")
+    @app_commands.describe(file=f"A settings (.toml) or data (.json) file from /{admin_name} export")
     async def import_settings(interaction: discord.Interaction, file: discord.Attachment):
-        if file.size > MAX_FILE_SIZE:
-            raise UserError(f"Not imported: the file is over {MAX_FILE_SIZE // 1024} KB.")
+        if file.size > data_file.MAX_DATA_SIZE:
+            raise UserError(f"Not imported: the file is over {data_file.MAX_DATA_SIZE // (1024 * 1024)} MB.")
+        content = await file.read()
+        name = discord.utils.escape_markdown(file.filename)
+        if data_file.is_data(content):
+            await import_data(interaction, content, name)
+            return
         try:
-            raw = read(await file.read())
+            raw = read(content)
         except FileError as e:
             raise UserError(f"Not imported: {e}.") from e
         loaded, notes = prepare_import(interaction, raw)
         server_id = loaded.settings.guild_id
         changes = describe_import(store.guild(server_id), store.tallies(server_id), loaded)
-        name = discord.utils.escape_markdown(file.filename)
         if not changes:
             same = f"**{name}** matches this server's settings. Nothing to import."
             await reply(interaction, "\n".join([same, *notes]))
@@ -857,6 +883,11 @@ def register_commands(
             lines = [f"Imported **{name}**:", *(f"- {line}" for line in done), *latest_notes]
             return "\n".join(fit(lines, MAX_MESSAGE_LENGTH))
 
+        await preview_import(interaction, name, changes, notes, apply)
+
+    async def preview_import(
+        interaction: discord.Interaction, name: str, changes: list[str], notes: list[str], apply: Callable[[], str]
+    ) -> None:
         lines = [
             f"Importing **{name}** would change:",
             *(f"- {line}" for line in changes),
@@ -870,6 +901,32 @@ def register_commands(
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    async def import_data(interaction: discord.Interaction, content: bytes, name: str) -> None:
+        server_id = guild_id(interaction)
+
+        def prepare() -> tuple[data_file.Data, list[str], list[str]]:
+            now = time.time()
+            try:
+                data = data_file.load(content, today=int(now // 86400))
+            except data_file.DataError as e:
+                raise UserError(f"Not imported: {e}.") from e
+            return data, *data_file.describe(store, server_id, data, now)
+
+        data, changes, notes = prepare()
+        if not changes:
+            same = f"**{name}** matches this server's data. Nothing to import."
+            await reply(interaction, "\n".join([same, *notes]))
+            return
+
+        def apply() -> str:
+            latest, done, latest_notes = prepare()
+            data_file.apply(store, server_id, latest)
+            logger.info("%s (%s) imported data into server %s", interaction.user, interaction.user.id, server_id)
+            lines = [f"Imported **{name}**:", *(f"- {line}" for line in done or ["nothing changed"]), *latest_notes]
+            return "\n".join(fit(lines, MAX_MESSAGE_LENGTH))
+
+        await preview_import(interaction, name, changes, notes, apply)
 
     @admin.command(name="set", description="Changes chances, the bypass prefix, or switches features on or off")
     @app_commands.describe(

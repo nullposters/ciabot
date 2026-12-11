@@ -11,7 +11,7 @@ lenient about what's left out and strict about what's there:
   newer version, still loads.
 - Every problem is collected and reported at once; a file with any problem changes nothing.
 
-Tally counts are never in the file. A tally that keeps its name keeps its counts.
+Tally counts are never in the file (data_file.py moves them). A tally that keeps its name keeps its counts.
 """
 
 from __future__ import annotations
