@@ -123,23 +123,27 @@ class Totals:
         self.channels.update(other.channels)
         self.replies.update(other.replies)
 
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "messages": self.messages,
+            "scored": self.scored,
+            "redactions": self.redactions,
+            "hours": list(self.hours),
+            "interests": dict(sorted(self.interests.items())),
+            # JSON keys are strings; IDs go back to ints in from_dict.
+            "channels": {str(k): v for k, v in sorted(self.channels.items())},
+            "replies": {str(k): v for k, v in sorted(self.replies.items())},
+        }
+
     def to_json(self) -> str:
-        return json.dumps(
-            {
-                "messages": self.messages,
-                "scored": self.scored,
-                "redactions": self.redactions,
-                "hours": self.hours,
-                "interests": dict(self.interests),
-                # JSON keys are strings; IDs go back to ints in from_json.
-                "channels": {str(k): v for k, v in self.channels.items()},
-                "replies": {str(k): v for k, v in self.replies.items()},
-            }
-        )
+        return json.dumps(self.as_dict())
 
     @classmethod
     def from_json(cls, text: str) -> Totals:
-        raw: dict[str, Any] = json.loads(text)
+        return cls.from_dict(json.loads(text))
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> Totals:
         hours = [int(h) for h in raw.get("hours", [])][:24]
         return cls(
             messages=int(raw.get("messages", 0)),

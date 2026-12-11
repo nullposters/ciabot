@@ -798,6 +798,64 @@ class Store:
             self.db.execute("BEGIN")
             return self.db.execute("DELETE FROM dossier_days WHERE day <= ?", (today - WINDOW_DAYS,)).rowcount
 
+    def dossier_files(self, guild_id: int) -> list[tuple[int, float, dict[int, Totals]]]:
+        """Every file in a server: (user ID, when they enlisted, their totals by day), by user ID."""
+        days: dict[int, dict[int, Totals]] = {}
+        rows = self.db.execute(
+            "SELECT user_id, day, totals FROM dossier_days WHERE guild_id = ? ORDER BY user_id, day", (guild_id,)
+        ).fetchall()
+        for row in rows:
+            days.setdefault(row["user_id"], {})[row["day"]] = Totals.from_json(row["totals"])
+        return [(user, at, days.get(user, {})) for user, at in sorted(self.agents(guild_id).items())]
+
+    def tally_counts(self, guild_id: int, name: str) -> list[tuple[int, int, float]]:
+        """A tally's counts: (user ID, count, when they were last counted), by user ID."""
+        rows = self.db.execute(
+            "SELECT user_id, count, last_at FROM tally_counts WHERE guild_id = ? AND tally = ? ORDER BY user_id",
+            (guild_id, name),
+        ).fetchall()
+        return [(r["user_id"], r["count"], r["last_at"]) for r in rows]
+
+    def import_data(
+        self,
+        guild_id: int,
+        *,
+        paused_until: float | None = None,
+        counts: dict[str, list[tuple[int, int, float]]] | None = None,
+        files: list[tuple[int, float, dict[int, Totals]]] | None = None,
+    ) -> None:
+        """Moves in a data file, all at once: the pause (None keeps it), each named tally's counts,
+        made exactly these, and each person's file, made exactly this. Tallies the server doesn't
+        have and people left out are untouched."""
+        settings = self.ensure_guild(guild_id)
+        if paused_until is not None:
+            settings = copy.deepcopy(settings)
+            settings.paused_until = paused_until
+        with self.db:
+            self.db.execute("BEGIN")
+            if paused_until is not None:
+                self._write_guild(settings)
+            for name, rows in (counts or {}).items():
+                if self.tally(guild_id, name) is None:
+                    continue
+                self.db.execute("DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", (guild_id, name))
+                self.db.executemany(
+                    "INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, ?, ?)",
+                    [(guild_id, name, user, count, last) for user, count, last in rows],
+                )
+            for user, enlisted_at, days in files or []:
+                self.db.execute("DELETE FROM dossier_agents WHERE guild_id = ? AND user_id = ?", (guild_id, user))
+                self.db.execute(
+                    "INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?)",
+                    (guild_id, user, enlisted_at),
+                )
+                self.db.executemany(
+                    "INSERT INTO dossier_days (guild_id, user_id, day, totals) VALUES (?, ?, ?, ?)",
+                    [(guild_id, user, day, totals.to_json()) for day, totals in days.items()],
+                )
+        self._guilds[guild_id] = settings
+        self._agents.pop(guild_id, None)
+
     def top_tally(self, guild_id: int, user_id: int) -> tuple[str, int] | None:
         """Someone's highest tally count, as (tally, count)."""
         row = self.db.execute(
