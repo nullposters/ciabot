@@ -1,0 +1,96 @@
+import Foundation
+
+/// Channel permissions after applying the bot's roles and channel overwrites.
+/// Threads inherit these bits from their parent, including their independent send permission.
+package struct MessagePermissions: Equatable, Sendable {
+    package var viewChannel: Bool
+    package var manageMessages: Bool
+    package var manageWebhooks: Bool
+    package var sendMessages: Bool
+    package var sendMessagesInThreads: Bool
+    package var embedLinks: Bool
+    package var addReactions: Bool
+
+    package init(
+        viewChannel: Bool = false, manageMessages: Bool = false, manageWebhooks: Bool = false,
+        sendMessages: Bool = false, sendMessagesInThreads: Bool = false,
+        embedLinks: Bool = false, addReactions: Bool = false
+    ) {
+        self.viewChannel = viewChannel
+        self.manageMessages = manageMessages
+        self.manageWebhooks = manageWebhooks
+        self.sendMessages = sendMessages
+        self.sendMessagesInThreads = sendMessagesInThreads
+        self.embedLinks = embedLinks
+        self.addReactions = addReactions
+    }
+}
+
+/// A guild member's original message, after excluding edits, bots, webhooks, forwards and system events.
+package struct GatewayMessage: Sendable {
+    package let guildID: UInt64
+    package let channelID: UInt64
+    package let messageID: UInt64
+    package let authorID: UInt64
+    package let content: String
+    package let timestamp: Date
+    package let flags: UInt64
+    /// Only threads have a parent here. Category IDs never affect channel-list or webhook selection.
+    package let parentID: UInt64?
+    package let permissions: MessagePermissions
+    /// Deleting this message would preserve its contents and any forum or media opening post.
+    package let canReplace: Bool
+    package let reply: ReplayText.Reply?
+    package let username: String
+    package let nickname: String?
+    package let displayName: String?
+    package let serverAvatarURL: String?
+    package let userAvatarURL: String?
+    package let defaultAvatarURL: String
+
+    package init(
+        guildID: UInt64, channelID: UInt64, messageID: UInt64, authorID: UInt64, content: String,
+        timestamp: Date = Date(), flags: UInt64 = 0, parentID: UInt64? = nil,
+        permissions: MessagePermissions = .init(), canReplace: Bool = true, reply: ReplayText.Reply? = nil,
+        username: String = "", nickname: String? = nil, displayName: String? = nil,
+        serverAvatarURL: String? = nil, userAvatarURL: String? = nil, defaultAvatarURL: String = ""
+    ) {
+        self.guildID = guildID
+        self.channelID = channelID
+        self.messageID = messageID
+        self.authorID = authorID
+        self.content = content
+        self.timestamp = timestamp
+        self.flags = flags
+        self.parentID = parentID
+        self.permissions = permissions
+        self.canReplace = canReplace
+        self.reply = reply
+        self.username = username
+        self.nickname = nickname
+        self.displayName = displayName
+        self.serverAvatarURL = serverAvatarURL
+        self.userAvatarURL = userAvatarURL
+        self.defaultAvatarURL = defaultAvatarURL
+    }
+}
+
+package struct MessageEligibility: Sendable {
+    package let canRedact: Bool
+
+    package static func bypasses(_ content: String, prefix: String) -> Bool {
+        !prefix.isEmpty && content.utf8.starts(with: prefix.utf8)
+    }
+
+    /// A bypass excludes every effect. The remaining gates affect redaction alone.
+    package static func evaluate(_ message: GatewayMessage, settings: GuildSettings, now: Date) -> Self? {
+        guard !bypasses(message.content, prefix: settings.bypassPrefix) else { return nil }
+        let listed = settings.channels.contains(message.channelID) || message.parentID.map(settings.channels.contains) == true
+        let allowsChannel = switch settings.channelMode {
+        case .all: true
+        case .allow: listed
+        case .deny: !listed
+        }
+        return Self(canRedact: message.canReplace && settings.enabled && !settings.isPaused(at: now) && allowsChannel)
+    }
+}
