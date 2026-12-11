@@ -213,6 +213,8 @@ You need a Pi 3, 4, 5 or Zero 2 W running the **64-bit** Raspberry Pi OS (Lite i
 
 ### On your own computer, for development
 
+The same bot also runs on Elide. For the mise setup and Elide test commands, see [impl/elide](../elide/README.md).
+
 ```sh
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt

@@ -1,0 +1,32 @@
+name: CI Elide
+
+on:
+  pull_request:
+    paths:
+      - "impl/elide/**"
+      - "impl/python/**"
+      - "spec/**"
+      - ".github/workflows/elide.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Elide Python checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: impl/elide
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          working_directory: impl/elide
+      - name: Install Python support and dependencies
+        run: mise run setup
+      - name: Lint, type-check, and run the shared tests
+        run: mise run check

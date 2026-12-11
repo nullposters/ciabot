@@ -112,7 +112,9 @@ def _fix(link: str, rules: Iterable[Rule]) -> tuple[str, str | None] | None:
     if not scheme:
         return None
     rest = link[scheme.end() :]
-    authority, path, query = re.match(r"([^/?#]*)([^?#]*)(\?[^#]*)?", rest).groups()
+    parts = re.match(r"([^/?#]*)([^?#]*)(\?[^#]*)?", rest)
+    assert parts is not None  # Every group allows an empty match.
+    authority, path, query = parts.groups()
     host = authority.lower()
     if "@" in host or ":" in host or path in ("", "/"):
         return None

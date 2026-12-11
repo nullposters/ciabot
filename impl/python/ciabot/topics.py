@@ -139,7 +139,7 @@ def load(model: str, cache_dir: Path, threads: int = 2) -> Topics | None:
     """Loads the embedding model, downloading it into cache_dir the first time. None when the optional
     dependencies aren't installed or the model can't be loaded; the bot then works without topics."""
     try:
-        from fastembed import TextEmbedding
+        from fastembed import TextEmbedding  # ty: ignore[import-not-found] (optional topics dependency)
     except ImportError:
         logger.info("Topics are off: install requirements-topics.txt to use keyword redaction and topic tallies")
         return None

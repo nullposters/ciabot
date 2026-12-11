@@ -1,0 +1,40 @@
+[tools."github:elide-dev/elide"]
+version = "1.7.0+20261205"
+bin_path = "bin"
+
+[tools."github:elide-dev/elide".platforms]
+linux-x64 = { asset_pattern = "elide.linux-amd64.tgz" }
+linux-arm64 = { asset_pattern = "elide.linux-arm64.tgz" }
+macos-arm64 = { asset_pattern = "elide.macos-arm64.tgz" }
+
+[tasks.setup]
+description = "Install Elide Python and the shared bot and test dependencies"
+run = [
+  "elide setup python",
+  "./build-audioop.sh .dev/wheels",
+  "elide uv install --find-links .dev/wheels -r ../python/requirements-test.txt",
+  "elide uv check",
+]
+
+[tasks.run]
+description = "Start CIABot"
+run = "elide --allow-env python -m ciabot"
+
+[tasks.test]
+description = "Run the Python unit tests and shared spec cases on Elide"
+run = "elide python -m pytest -q ../python/tests"
+
+[tasks.lint]
+description = "Check formatting and lint the shared Python implementation"
+run = [
+  "elide ruff format --check ../python/ciabot ../python/tests",
+  "elide ruff check ../python/ciabot ../python/tests",
+]
+
+[tasks.types]
+description = "Type-check the bot against its Elide packages"
+run = "elide ty check --project ../python --python-version 3.13 --extra-search-path .dev/dependencies/pypi/site-packages ../python/ciabot"
+
+[tasks.check]
+description = "Run the Elide lint, type, and test tasks"
+depends = ["lint", "types", "test"]
