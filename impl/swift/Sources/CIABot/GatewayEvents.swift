@@ -38,7 +38,7 @@ actor GatewayEvents {
 
     /// Keep message delivery and guild/channel changes ordered. An interaction has a short
     /// response deadline and can be acknowledged while a webhook or reaction is rate-limited.
-    func run(_ events: DiscordAsyncSequence<Gateway.Event>) async throws {
+    func run<Events: AsyncSequence & Sendable>(_ events: Events) async throws where Events.Element == Gateway.Event {
         let (ordered, queue) = AsyncStream<Gateway.Event.Payload>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
@@ -46,12 +46,14 @@ actor GatewayEvents {
             }
             group.addTask {
                 defer { queue.finish() }
-                for await event in events {
-                    guard let payload = event.data else { continue }
-                    if case .interactionCreate = payload {
-                        try await self.handle(payload)
-                    } else {
-                        queue.yield(payload)
+                try await withThrowingDiscardingTaskGroup { interactions in
+                    for try await event in events {
+                        guard let payload = event.data else { continue }
+                        if case .interactionCreate = payload {
+                            interactions.addTask { try await self.handle(payload) }
+                        } else {
+                            queue.yield(payload)
+                        }
                     }
                 }
             }
@@ -95,11 +97,6 @@ actor GatewayEvents {
             } ?? [:]
             for thread in sync.threads { guilds[sync.guild_id]?.channels[thread.id] = thread }
         case .interactionCreate(let interaction):
-            // An interaction can arrive while READY cleanup is still processing earlier guilds.
-            if let id = interaction.guild_id.flatMap({ UInt64($0.rawValue) }) {
-                do { try await store.observe(id) }
-                catch { diagnostic("Observe guild \(id) for an interaction failed.") }
-            }
             await commands.handle(interaction)
         case .messageCreate(let raw):
             await handleMessage(raw)
@@ -255,4 +252,24 @@ actor GatewayEvents {
 
 private extension DiscordChannel {
     var isThread: Bool { type == .publicThread || type == .privateThread || type == .announcementThread }
+}
+
+extension DiscordMessageEffects: MessageEffects {}
+
+extension GatewayEvents {
+    static func makePipeline(
+        client: any DiscordClient, store: GuildStore, botUserID: UInt64,
+        diagnostic: @escaping @Sendable (String) -> Void
+    ) -> MessagePipeline {
+        let replays = DiscordReplay(client: client, botUserID: botUserID, log: diagnostic)
+        return MessagePipeline(store: store, effects: DiscordMessageEffects(client: client, diagnostic: diagnostic), replay: { message, body in
+            let author = ReplayAuthor(username: message.username, nickname: message.nickname, displayName: message.displayName,
+                                      serverAvatarURL: message.serverAvatarURL, userAvatarURL: message.userAvatarURL,
+                                      defaultAvatarURL: message.defaultAvatarURL)
+            let source = ReplaySource(channelID: message.channelID, parentChannelID: message.parentID, messageID: message.messageID,
+                                      manageMessages: message.permissions.manageMessages, manageWebhooks: message.permissions.manageWebhooks,
+                                      author: author)
+            return await replays.deliver(source, body: body)
+        }, diagnostic: diagnostic)
+    }
 }

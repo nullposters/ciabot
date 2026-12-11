@@ -5,15 +5,23 @@ import Foundation
 @main
 struct CIABot {
     static func main() async {
+        let diagnostic: @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         let settings: StartupSettings
         do {
             settings = try StartupSettings(environment: ProcessInfo.processInfo.environment)
         } catch {
-            FileHandle.standardError.write(Data("\(error.description)\n".utf8))
+            diagnostic(error.description)
+            exit(EXIT_FAILURE)
+        }
+        let store: GuildStore
+        do {
+            store = try await GuildStore.open(settings: settings)
+        } catch {
+            diagnostic("Could not open the guild store. Check CIABOT_DB and its directory.")
             exit(EXIT_FAILURE)
         }
 
-        // DiscordBM 1.16.2 includes the interaction token in HTTP endpoint metadata, even on rate-limit warnings.
+        // The HTTP client can include webhook and interaction tokens in endpoint metadata on warnings.
         let makeLogger = DiscordGlobalConfiguration.makeLogger
         DiscordGlobalConfiguration.makeLogger = { label in
             var logger = makeLogger(label)
@@ -21,13 +29,39 @@ struct CIABot {
             return logger
         }
         let bot = await BotGatewayManager(
-            token: settings.token,
-            intents: [.guilds, .guildMessages, .messageContent]
+            // A 5xx response to a webhook POST is ambiguous. Repeating it can send a second replay.
+            clientConfiguration: .init(retryPolicy: .init(statuses: [.tooManyRequests])),
+            token: settings.token, intents: [.guilds, .guildMessages, .messageContent]
         )
+        guard let botID = bot.client.appId.flatMap({ UInt64($0.rawValue) }), botID != 0 else {
+            diagnostic("Could not identify the bot application from DISCORD_TOKEN.")
+            try? await store.close()
+            exit(EXIT_FAILURE)
+        }
+        let commands = DiscordCommands(client: bot.client, settings: settings, store: store, diagnostic: diagnostic)
+        do {
+            try await commands.register()
+        } catch {
+            // The registration handler already reported a credential-free diagnostic.
+            try? await store.close()
+            exit(EXIT_FAILURE)
+        }
+
+        let pipeline = GatewayEvents.makePipeline(client: bot.client, store: store, botUserID: botID, diagnostic: diagnostic)
+        let gateway = GatewayEvents(client: bot.client, botID: botID, store: store, commands: commands, diagnostic: diagnostic) {
+            await pipeline.handle($0, settings: $1, eligibility: $2)
+        }
         let events = await bot.events
         await bot.connect()
-        for await _ in events {
-            // Message and interaction handlers will be added as the spec is implemented.
+        do {
+            try await gateway.run(events)
+            await bot.disconnect()
+            try await store.close()
+        } catch {
+            diagnostic("Could not process guild state or close the guild store.")
+            await bot.disconnect()
+            try? await store.close()
+            exit(EXIT_FAILURE)
         }
     }
 }
