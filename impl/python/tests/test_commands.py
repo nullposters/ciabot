@@ -278,17 +278,27 @@ def test_parsers():
 def test_embeds(tree, store):
     assert "Embed fixes: 6 sites" in call(tree, "cia status")
     listed = call(tree, "cia-admin embeds list")
-    assert "- instagram.com → kkinstagram.com (fakes the query)" in listed and "x.com → fxtwitter.com" in listed
+    assert "- instagram.com → kkinstagram.com (fakes the query, uploads videos)" in listed
+    assert "x.com → fxtwitter.com" in listed
     # A pasted link works for the site; an existing site's rule is replaced.
     text = call(tree, "cia-admin embeds add", "https://www.instagram.com/reel/x/", " https://InstagramFix.com/ ")
     assert text == "Embed fix for instagram.com: kkinstagram.com → instagramfix.com"
-    assert store.guild(GUILD_ID).embed_fixes[0] == Rule("instagram.com", "instagramfix.com")
+    # Left out, upload keeps the site's setting; a new site starts without it.
+    assert store.guild(GUILD_ID).embed_fixes[0] == Rule("instagram.com", "instagramfix.com", upload=True)
     assert call(tree, "cia-admin embeds add", "youtube.com", "yt.example", keep_query=True) == (
         "Added the embed fix youtube.com → yt.example (keeps the query)."
+    )
+    assert call(tree, "cia-admin embeds add", "instagram.com", "instagramfix.com", upload=False) == (
+        "Embed fix for instagram.com: instagramfix.com (fakes the query, uploads videos) → "
+        "instagramfix.com (fakes the query)"
+    )
+    assert call(tree, "cia-admin embeds add", "x.com", "fxtwitter.com", upload=True) == (
+        "Embed fix for x.com: fxtwitter.com (fakes the query) → fxtwitter.com (fakes the query, uploads videos)"
     )
     assert "isn't a domain" in call(tree, "cia-admin embeds add", "not a site", "kk.com")
     assert "not a fixer" in call(tree, "cia-admin embeds add", "instagram.com", "m.instagram.com")
     assert len(store.guild(GUILD_ID).embed_fixes) == 7
+    assert [r.site for r in store.guild(GUILD_ID).embed_fixes if r.upload] == ["x.com"]
     assert call(tree, "cia-admin embeds remove", "WWW.TikTok.com") == "Links to tiktok.com aren't fixed anymore."
     assert "has no embed fix" in call(tree, "cia-admin embeds remove", "tiktok.com")
     assert [r.site for r in store.guild(GUILD_ID).embed_fixes] == [

@@ -205,7 +205,7 @@ def test_tally_reaction(case):
 
 
 def rules(raw):
-    return [Rule(r["site"], r["host"], r.get("keep_query", False)) for r in raw]
+    return [Rule(r["site"], r["host"], r.get("keep_query", False), r.get("upload", False)) for r in raw]
 
 
 def test_default_embed_rules():
@@ -217,6 +217,8 @@ def test_embed_fixes(case):
     got = find_fixes(case["text"], rules(case.get("rules", EMBED["default_rules"])))
     assert got.links == case["want"]
     assert got.hide_previews is case["hide_previews"]
+    if "upload" in case:
+        assert [u.source for u in got.uploads] == case["upload"]
 
 
 def read(parse, case):

@@ -91,7 +91,7 @@ def test_keys_left_out_keep_their_values():
 def test_unknown_keys_are_ignored_and_reported():
     text = """format = 1
 colour = "blue"
-embed_fixes = [{ site = "instagram.com", host = "kkinstagram.com", upload = true }]
+embed_fixes = [{ site = "instagram.com", host = "kkinstagram.com", upload = true, mirror = 1 }]
 [words]
 word = ["nuke"]
 regex = ["n.ke"]
@@ -102,8 +102,8 @@ words = { word = ["x"] }
 emoji = "no"
 """
     loaded = roundtrip(text)
-    assert loaded.ignored == ["colour", "embed_fixes[1].upload", "words.regex", "tallies[1].emoji"]
-    assert loaded.settings.embed_fixes == [Rule("instagram.com", "kkinstagram.com")]
+    assert loaded.ignored == ["colour", "embed_fixes[1].mirror", "words.regex", "tallies[1].emoji"]
+    assert loaded.settings.embed_fixes == [Rule("instagram.com", "kkinstagram.com", upload=True)]
 
 
 @pytest.mark.parametrize(

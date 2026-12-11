@@ -54,6 +54,14 @@ def test_command_name(monkeypatch):
             Config.from_env()
 
 
+def test_ytdlp(monkeypatch):
+    monkeypatch.setenv("CIABOT_TOKEN", "t")
+    monkeypatch.delenv("CIABOT_YTDLP", raising=False)
+    assert Config.from_env().ytdlp == ""  # look for it
+    monkeypatch.setenv("CIABOT_YTDLP", " off ")
+    assert Config.from_env().ytdlp == "off"
+
+
 def test_topic_model(monkeypatch):
     monkeypatch.setenv("CIABOT_TOKEN", "t")
     monkeypatch.delenv("CIABOT_TOPIC_MODEL", raising=False)

@@ -161,13 +161,21 @@ def test_embed_fixes_setting(store):
     assert GuildSettings.from_json(1, {"embed_fixes": []}).embed_fixes == []
     # The first version stored {"instagram": host}; a missing key meant off.
     old = GuildSettings.from_json(1, {"embed_fixes": {"instagram": "instagramfix.com"}}).embed_fixes
-    assert old[0] == Rule("instagram.com", "instagramfix.com") and old[1:] == list(DEFAULT_RULES[1:])
+    assert old[0] == Rule("instagram.com", "instagramfix.com", upload=True) and old[1:] == list(DEFAULT_RULES[1:])
     assert GuildSettings.from_json(1, {"embed_fixes": {}}).embed_fixes == list(DEFAULT_RULES[1:])
     # Settings round-trip, and bad stored rules are dropped.
     s = GuildSettings(1)
     assert GuildSettings.from_json(1, s.to_json()).embed_fixes == s.embed_fixes
     raw = [{"site": "x.com", "host": "x.com"}, {"site": "bsky.app", "host": "bskx.app", "keep_query": True}]
     assert GuildSettings.from_json(1, {"embed_fixes": raw}).embed_fixes == [Rule("bsky.app", "bskx.app", True)]
+    # Rules stored before upload existed get their site's default (spec 8.1); a stored value wins.
+    raw = [{"site": "instagram.com", "host": "kk.com"}, {"site": "x.com", "host": "fx.com"}]
+    assert [r.upload for r in GuildSettings.from_json(1, {"embed_fixes": raw}).embed_fixes] == [True, False]
+    raw = [
+        {"site": "instagram.com", "host": "kk.com", "upload": False},
+        {"site": "x.com", "host": "fx.com", "upload": True},
+    ]
+    assert [r.upload for r in GuildSettings.from_json(1, {"embed_fixes": raw}).embed_fixes] == [False, True]
     bad_lists = (
         [Rule("instagram.com", "instagram.com")],
         [Rule("instagram.com", "KK.com")],

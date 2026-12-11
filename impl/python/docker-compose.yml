@@ -11,6 +11,8 @@ services:
       args:
         # false leaves out the topic model (experimental): a smaller image and less memory.
         CIABOT_TOPICS: ${CIABOT_TOPICS:-true}
+        # false leaves out ffmpeg: videos too big to upload whole get the link instead.
+        CIABOT_FFMPEG: ${CIABOT_FFMPEG:-true}
     restart: unless-stopped
     env_file: .env
     volumes:

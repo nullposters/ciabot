@@ -10,7 +10,7 @@ import random
 import re
 import string
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .matching import URL, code_spans
@@ -34,19 +34,25 @@ class Rule:
     host: str
     # Keep the query string (?...); by default it's swapped for a fake, since it's usually tracking.
     keep_query: bool = False
+    # Post the linked post's video itself, with the fixed link as the fallback (spec 8.8).
+    upload: bool = False
 
     def to_json(self) -> dict[str, Any]:
-        return {"site": self.site, "host": self.host, "keep_query": self.keep_query}
+        return {"site": self.site, "host": self.host, "keep_query": self.keep_query, "upload": self.upload}
 
     @classmethod
     def from_json(cls, raw: dict[str, Any]) -> Rule:
+        """A stored rule. One stored before upload existed gets its site's default (spec 8.1)."""
         site = parse_site(str(raw["site"]))
-        return cls(site, parse_host(str(raw["host"]), site), bool(raw.get("keep_query", False)))
+        upload = raw["upload"] if "upload" in raw else default_upload(site)
+        return cls(site, parse_host(str(raw["host"]), site), bool(raw.get("keep_query", False)), bool(upload))
 
     @property
     def fixer(self) -> str:
-        """The host and what happens to the query, like "kkinstagram.com (fakes the query)"."""
-        return f"{self.host} ({'keeps' if self.keep_query else 'fakes'} the query)"
+        """The host, what happens to the query and whether videos are uploaded, like
+        "kkinstagram.com (fakes the query, uploads videos)"."""
+        uploads = ", uploads videos" if self.upload else ""
+        return f"{self.host} ({'keeps' if self.keep_query else 'fakes'} the query{uploads})"
 
     def __str__(self) -> str:
         return f"{self.site} → {self.fixer}"
@@ -54,7 +60,7 @@ class Rule:
 
 # Instagram, Twitter (its links are on twitter.com and x.com), TikTok, Reddit and Bluesky.
 DEFAULT_RULES: tuple[Rule, ...] = (
-    Rule("instagram.com", "kkinstagram.com"),
+    Rule("instagram.com", "kkinstagram.com", upload=True),
     Rule("twitter.com", "fxtwitter.com"),
     Rule("x.com", "fxtwitter.com"),
     Rule("tiktok.com", "tnktok.com"),
@@ -63,11 +69,39 @@ DEFAULT_RULES: tuple[Rule, ...] = (
 )
 
 
+def default_upload(site: str) -> bool:
+    """Whether a site uploads videos in the default rules (spec 8.1): only instagram.com."""
+    return any(r.site == site and r.upload for r in DEFAULT_RULES)
+
+
+@dataclass(frozen=True)
+class Upload:
+    """A fixed link whose video the bot tries to post itself (spec 8.8)."""
+
+    # The link's index in Fixes.links: the fallback when the upload doesn't work.
+    index: int
+    # Where the video is fetched from: the post on its own site, with the query only if the rule
+    # keeps it, so a tracking query is never sent.
+    source: str
+
+
 @dataclass(frozen=True)
 class Fixes:
     links: list[str]
     # Whether to hide the original's previews: only when every link that can preview was fixed.
     hide_previews: bool
+    # The links whose rule uploads the video, in the order of links.
+    uploads: list[Upload] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _Fixed:
+    link: str
+    # The query the rule doesn't keep, when it has anything after the ? (spec 8.6), else None.
+    junk: str | None
+    rule: Rule
+    # The post on its own site (spec 8.8, step 2).
+    source: str
 
 
 def _inside(pos: int, spans: list[tuple[int, int]]) -> bool:
@@ -103,10 +137,10 @@ def trim(link: str) -> str:
     return link
 
 
-def _fix(link: str, rules: Iterable[Rule]) -> tuple[str, str | None] | None:
-    """The fixed link for a link that a rule matches (spec 8.2), and the tracking junk it dropped
-    (its query, when it has one and the rule doesn't keep it, spec 8.6), else None for that part.
-    None when no rule fixes the link."""
+def _fix(link: str, rules: Iterable[Rule]) -> _Fixed | None:
+    """The fixed link for a link that a rule matches (spec 8.2), the tracking junk it dropped (its
+    query, when it has one and the rule doesn't keep it, spec 8.6), the rule and the post on its
+    own site. None when no rule fixes the link."""
     link = trim(link)
     scheme = _SCHEME.match(link)
     if not scheme:
@@ -124,7 +158,7 @@ def _fix(link: str, rules: Iterable[Rule]) -> tuple[str, str | None] | None:
     rule = max(matching, key=lambda r: len(r.site))
     kept = (query or "") if rule.keep_query else ""
     junk = query if not rule.keep_query and len(query or "") > 1 else None
-    return f"https://{rule.host}{path}{kept}", junk
+    return _Fixed(f"https://{rule.host}{path}{kept}", junk, rule, f"https://{host}{path}{kept}")
 
 
 _KINDS = (string.ascii_lowercase, string.ascii_uppercase, string.digits)
@@ -150,16 +184,15 @@ def fake_query(query: str, rng: random.Random) -> str:
     return query[0] + "&".join(params)
 
 
-def _posted(fixed: tuple[str, str | None], rng: random.Random | None) -> str:
+def _posted(fixed: _Fixed, rng: random.Random | None) -> str:
     """The fixed link as the bot posts it: with a fake query for its tracking junk, given rng."""
-    link, junk = fixed
-    return link + fake_query(junk, rng) if junk and rng else link
+    return fixed.link + fake_query(fixed.junk, rng) if fixed.junk and rng else fixed.link
 
 
 def fix_link(link: str, rules: Iterable[Rule]) -> str | None:
     """The fixed link for a link that a rule matches (spec 8.2), else None."""
     fixed = _fix(link, rules)
-    return fixed[0] if fixed else None
+    return fixed.link if fixed else None
 
 
 def _fixable(text: str) -> Iterable[re.Match]:
@@ -174,16 +207,16 @@ def _fixable(text: str) -> Iterable[re.Match]:
 
 def has_tracking(text: str, rules: Sequence[Rule]) -> bool:
     """Whether a link in text has tracking junk: it's fixed, and its query isn't kept (spec 8.6)."""
-    return any((fixed := _fix(m.group(), rules)) and fixed[1] for m in _fixable(text))
+    return any((fixed := _fix(m.group(), rules)) and fixed.junk for m in _fixable(text))
 
 
 def find_fixes(text: str, rules: Sequence[Rule], rng: random.Random | None = None) -> Fixes:
-    """The fixed links for a message (at most 5, repeats dropped, in order), and whether its
-    previews can be hidden (spec 8.2 and 8.3). Given rng, tracking junk is faked (spec 8.7)
-    after repeats are dropped."""
+    """The fixed links for a message (at most 5, repeats dropped, in order), whether its previews
+    can be hidden, and the ones whose video to upload (spec 8.2, 8.3 and 8.8). Given rng, tracking
+    junk is faked (spec 8.7) after repeats are dropped."""
     code = code_spans(text)
     spoilers = spoiler_spans(text, code)
-    found: dict[str, tuple[str, str | None]] = {}
+    found: dict[str, _Fixed] = {}
     all_fixed = True
     for m in URL.finditer(text):
         start = m.start()
@@ -192,12 +225,17 @@ def find_fixes(text: str, rules: Sequence[Rule], rng: random.Random | None = Non
         fixed = None if _inside(start, spoilers) else _fix(m.group(), rules)
         if fixed is None:
             all_fixed = False
-        elif fixed[0] not in found:
+        elif fixed.link not in found:
             if len(found) < MAX_LINKS:
-                found[fixed[0]] = fixed
+                found[fixed.link] = fixed
             else:
                 all_fixed = False
-    return Fixes([_posted(f, rng) for f in found.values()], bool(found) and all_fixed)
+    fixes = list(found.values())
+    return Fixes(
+        [_posted(f, rng) for f in fixes],
+        bool(fixes) and all_fixed,
+        [Upload(i, f.source) for i, f in enumerate(fixes) if f.rule.upload],
+    )
 
 
 def fix_text(text: str, rules: Sequence[Rule], rng: random.Random | None = None) -> str | None:
