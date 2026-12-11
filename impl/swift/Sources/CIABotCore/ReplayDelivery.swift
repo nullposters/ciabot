@@ -19,10 +19,12 @@ package struct ReplaySource: Sendable {
     package let manageMessages: Bool
     package let manageWebhooks: Bool
     package let author: ReplayAuthor
+    package let isCurrent: @Sendable () -> Bool
 
     package init(
         channelID: UInt64, parentChannelID: UInt64? = nil, messageID: UInt64,
-        manageMessages: Bool, manageWebhooks: Bool, author: ReplayAuthor
+        manageMessages: Bool, manageWebhooks: Bool, author: ReplayAuthor,
+        isCurrent: @escaping @Sendable () -> Bool = { true }
     ) {
         self.channelID = channelID
         self.parentChannelID = parentChannelID
@@ -30,6 +32,7 @@ package struct ReplaySource: Sendable {
         self.manageMessages = manageMessages
         self.manageWebhooks = manageWebhooks
         self.author = author
+        self.isCurrent = isCurrent
     }
 
     package var webhookChannelID: UInt64 { parentChannelID ?? channelID }
@@ -46,6 +49,8 @@ package enum ReplayFailure: Sendable, Equatable {
 package enum ReplayOutcome: Sendable, Equatable {
     case original(messageID: UInt64, reason: ReplayFailure)
     case replaced(messageID: UInt64)
+    /// The author edited or deleted the message before replacement completed.
+    case sourceChanged(originalID: UInt64)
     case cleanupFailed(originalID: UInt64, replayID: UInt64)
     /// Discord may have accepted the post, but its message ID is unavailable.
     case unconfirmedPost(originalID: UInt64)
