@@ -24,7 +24,7 @@ enum SharedFixtures {
         }
     }
 
-    private static let directory = URL(fileURLWithPath: #filePath)
+    fileprivate static let directory = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .appendingPathComponent("../../../../spec/cases", isDirectory: true)
 
@@ -48,6 +48,30 @@ enum SharedFixtures {
             throw FixtureError.emptyCases(file)
         }
         return fixture.cases
+    }
+}
+
+@Test("Every shared JSON file and section has a Swift fixture runner")
+private func sharedFixtureCatalog() throws {
+    let covered: [String: Set<String>] = [
+        "embed.json": ["default_rules", "cases", "sites", "hosts"],
+        "embed_replace.json": ["cases", "tracking"],
+        "fake_query.json": ["cases"],
+        "match.json": ["cases"],
+        "reactions.json": ["cases", "invalid"],
+        "redact.json": ["default_chances", "default_styles", "chances", "cases"],
+        "replay.json": ["max_length", "cases"],
+        "tally.json": ["default_tallies", "counting", "reactions"],
+        "url.json": ["cases"],
+    ]
+    let files = try FileManager.default.contentsOfDirectory(at: SharedFixtures.directory, includingPropertiesForKeys: nil)
+        .filter { $0.pathExtension == "json" }
+    #expect(Set(files.map(\.lastPathComponent)) == Set(covered.keys))
+    for file in files {
+        let sections = try #require(covered[file.lastPathComponent], "Missing fixture runner for \(file.lastPathComponent)")
+        let document = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
+        let fields = try #require(document as? [String: Any])
+        #expect(Set(fields.keys).subtracting(["version"]) == sections, "Uncovered or missing section in \(file.lastPathComponent)")
     }
 }
 
