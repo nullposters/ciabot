@@ -31,10 +31,12 @@ from .store import (
     CHANNELS_COVER,
     DEFAULT_TOPIC_THRESHOLD,
     EMBEDS_MODES,
+    FEATURES,
     MAX_TALLIES,
     RANDOM_MODES,
     TALLY_NAME,
     TALLY_NAME_LENGTH,
+    Exclusion,
     GuildSettings,
     Tally,
 )
@@ -104,6 +106,7 @@ def as_data(settings: GuildSettings, tallies: list[Tally]) -> dict[str, Any]:
         "tracking_sticker_cooldown": s.tracking_sticker_cooldown,
         "embed_fixes": [{"site": r.site, "host": r.host, "keep_query": r.keep_query} for r in s.embed_fixes],
         "reactions": [{"user": r.user_id, "reaction": r.reaction, "chance": r.chance} for r in s.reactions],
+        "exclusions": [{e.kind: e.id, "features": [f for f in FEATURES if f in e.features]} for e in s.exclusions],
         "words": _words(s.triggers),
         "tallies": [_dump_tally(t) for t in tallies],
     }
@@ -375,6 +378,26 @@ def _reactions(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
         s.reactions = [ReactionRule(t["user"], _reaction(t["reaction"]), t.get("chance", 100)) for t in tables]
 
 
+def _exclusions(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
+    keys = {"user": (int, "a user ID"), "role": (int, "a role ID"), "features": (list, "a list of features")}
+    tables = reader.table_list(key, value, keys, set())
+    if tables is None:
+        return
+    exclusions = []
+    for i, item in enumerate(tables):
+        here = f"{key}[{i + 1}]"
+        if ("user" in item) == ("role" in item):
+            reader.problems.append(f"`{here}` needs a `user` or a `role`, not both")
+            continue
+        kind = "user" if "user" in item else "role"
+        features = item.get("features", list(FEATURES))
+        if not features or not all(f in FEATURES for f in features):
+            reader.problems.append(f"`{here}.features` must be some of {', '.join(FEATURES)}")
+            continue
+        exclusions.append(Exclusion(kind, item[kind], frozenset(features)))
+    s.exclusions = exclusions
+
+
 _SETTINGS = {
     "enabled": _bool,
     "base_chance": _percent(100),
@@ -397,5 +420,6 @@ _SETTINGS = {
     "tracking_sticker_cooldown": _int,
     "embed_fixes": _embed_fixes,
     "reactions": _reactions,
+    "exclusions": _exclusions,
     "words": _words_setting,
 }

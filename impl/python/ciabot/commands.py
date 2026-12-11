@@ -36,6 +36,7 @@ from .replay import MAX_MESSAGE_LENGTH
 from .settings_file import MAX_FILE_SIZE, FileError, Loaded, as_data, dump, load, read
 from .store import (
     DEFAULT_TOPIC_THRESHOLD,
+    FEATURES,
     FOREVER,
     MAX_BYPASS_PREFIX,
     MAX_COOLDOWN,
@@ -48,6 +49,7 @@ from .store import (
     TALLY_NAME_LENGTH,
     ChannelsCover,
     EmbedsMode,
+    Exclusion,
     GuildSettings,
     RandomMode,
     Store,
@@ -63,12 +65,16 @@ PAUSE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
 MAX_PAUSE = 100 * 365 * 86400
 # The longest text Discord takes in a string option.
 MAX_OPTION_LENGTH = 6000
+LEADERBOARD_SIZE = 10
+# How many more people the leaderboard looks at when it has to check roles to leave some out.
+LEADERBOARD_ROLE_CHECKS = 20
 # How long the Import and Cancel buttons wait.
 IMPORT_TIMEOUT = 600
 
 Percent = app_commands.Range[float, 0.0, 100.0]
 WholePercent = app_commands.Range[int, 0, 100]
 MatchMode = Literal["word", "substring"]
+FeatureChoice = Literal["everything", "redaction", "tallies", "embeds", "reactions"]
 # The channels the allow and deny lists take: anything people post in, except threads.
 ListChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.ForumChannel
 
@@ -375,6 +381,8 @@ def describe_import(old: GuildSettings, old_tallies: list[Tally], loaded: Loaded
                 lines.append("Embed fixes: new order")
         elif key == "reactions":
             lines.append(describe_list_change("Reactions to people", was, value))
+        elif key == "exclusions":
+            lines.append(describe_list_change("Users and roles left out", was, value))
         elif key == "tallies":
             old_by_name = {t.name: t for t in old_tallies}
             new_names = {t.name for t in loaded.tallies or []}
@@ -432,16 +440,36 @@ def fit(lines: list[str], limit: int) -> list[str]:
     return kept
 
 
+def describe_features(features: frozenset[str] | set[str]) -> str:
+    if set(features) >= set(FEATURES):
+        return "everything"
+    names = [f for f in FEATURES if f in features]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def mention(e: Exclusion) -> str:
+    return f"<@&{e.id}>" if e.kind == "role" else f"<@{e.id}>"
+
+
+def describe_exclusions(s: GuildSettings) -> str | None:
+    users = sum(e.kind == "user" for e in s.exclusions)
+    roles = len(s.exclusions) - users
+    parts = [plural(n, what) for n, what in ((users, "user"), (roles, "role")) if n]
+    return f"Left out of some features: {' and '.join(parts)}." if parts else None
+
+
 async def reply(interaction: discord.Interaction, text: str, *, public: bool = False, filename: str = "") -> None:
     """Sends text, or, when it doesn't fit in one message, its first line with the rest attached
     as a text file (spec 6.1)."""
     kwargs = dict(ephemeral=not public, allowed_mentions=discord.AllowedMentions.none())
+    # After a defer, the answer goes out as a follow-up.
+    send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
     if len(text) > MAX_MESSAGE_LENGTH:
         first = text.split("\n", 1)[0][: MAX_MESSAGE_LENGTH - 40]
         file = discord.File(io.BytesIO(text.encode()), filename=filename or "list.txt")
-        await interaction.response.send_message(f"{first}\n(The full list is attached.)", file=file, **kwargs)
+        await send(f"{first}\n(The full list is attached.)", file=file, **kwargs)
     else:
-        await interaction.response.send_message(text, **kwargs)
+        await send(text, **kwargs)
 
 
 def register_commands(
@@ -496,6 +524,40 @@ def register_commands(
         words = [t.text for t in store.guild(interaction.guild_id).triggers if current.lower() in t.text.lower()]
         return [app_commands.Choice(name=w[:100], value=w[:100]) for w in words[:25]]
 
+    async def leaderboard_rows(interaction: discord.Interaction, t: Tally) -> list[tuple[int, int]]:
+        """The top of a tally, leaving out people excluded from tallies. Their counts are kept, so
+        they're back once the exclusion goes. A role's members are looked up only when a role is
+        excluded, among the next few places."""
+        s = store.guild(t.guild_id)
+        users = {e.id for e in s.exclusions if e.kind == "user" and "tallies" in e.features}
+        roles = {e.id for e in s.exclusions if e.kind == "role" and "tallies" in e.features}
+        extra = len(users) + (LEADERBOARD_ROLE_CHECKS if roles else 0)
+        rows = store.leaderboard(t.guild_id, t.name, LEADERBOARD_SIZE + extra)
+        if roles:
+            await interaction.response.defer(thinking=True)
+        shown = []
+        for user_id, count in rows:
+            if user_id in users or (roles and await has_role(interaction.guild, user_id, roles)):
+                continue
+            shown.append((user_id, count))
+            if len(shown) == LEADERBOARD_SIZE:
+                break
+        return shown
+
+    async def has_role(guild: discord.Guild | None, user_id: int, roles: set[int]) -> bool:
+        if guild is None:
+            return False
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except discord.NotFound:
+                return False  # not in the server any more: no roles
+            except discord.HTTPException:
+                logger.warning("Couldn't look up member %s of server %s for a leaderboard", user_id, guild.id)
+                return False
+        return any(role.id in roles for role in member.roles)
+
     @tree.error
     async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         original = getattr(error, "original", error)
@@ -532,6 +594,8 @@ def register_commands(
             f"Reactions: {len(s.reactions)}, {on_off(s.reactions_enabled)}",
             describe_scope(s),
         ]
+        if excluded := describe_exclusions(s):
+            lines.append(excluded)
         state = topics()[1]
         if state != "off" or s.random_mode == "keywords":
             lines.append(f"Topic model (experimental): {TOPIC_STATES[state]}.")
@@ -565,7 +629,7 @@ def register_commands(
     @app_commands.autocomplete(tally=tally_names)
     async def leaderboard(interaction: discord.Interaction, tally: str):
         t = get_tally(interaction, tally)
-        rows = store.leaderboard(t.guild_id, t.name)
+        rows = await leaderboard_rows(interaction, t)
         lines = [t.header or f"**{t.name}** leaderboard"]
         lines += [f"{i}. <@{user_id}>: {count}" for i, (user_id, count) in enumerate(rows, start=1)]
         if not rows:
@@ -590,6 +654,9 @@ def register_commands(
     )
     reactions_group = app_commands.Group(
         name="reactions", description="Reactions to people: react to someone's messages now and then", parent=admin
+    )
+    exclude = app_commands.Group(
+        name="exclude", description="Leave people out: the bot ignores their messages for some features", parent=admin
     )
 
     @admin.command(name="pause", description="Pauses redaction in this server (tallies keep counting)")
@@ -654,6 +721,12 @@ def register_commands(
                     s.channel_mode = "all"
                     note += ", which empties the channel list: the bot works everywhere"
                 notes.append(note + ".")
+        if guild is not None and "exclusions" in raw:
+            roles = {r.id for r in guild.roles}
+            missing = [e for e in s.exclusions if e.kind == "role" and e.id not in roles]
+            if missing:
+                s.exclusions = [e for e in s.exclusions if e not in missing]
+                notes.append(f"Left out {plural(len(missing), 'excluded role')} this server doesn't have.")
         stickers = {x.id for x in guild.stickers} if guild is not None else set()
         if guild is not None and "tracking_sticker" in raw and s.tracking_sticker not in {None, *stickers}:
             s.tracking_sticker = None
@@ -975,6 +1048,77 @@ def register_commands(
             return
         lines = [f"{len(rules)} reactions:"] + [f"- {describe_rule(r)}" for r in rules]
         await reply(interaction, "\n".join(lines), filename="reactions.txt")
+
+    def exclusion_target(interaction: discord.Interaction, who) -> tuple[str, int]:
+        if isinstance(who, discord.Role):
+            if who.id == interaction.guild_id:
+                raise UserError(f"That's @everyone. To switch a feature off for everyone, use `/{admin_name} set`.")
+            return "role", who.id
+        return "user", who.id
+
+    @exclude.command(name="add", description="Leaves a user's or role's messages out of some features, or all")
+    @app_commands.describe(
+        who="A user, or a role: everyone with it is left out",
+        features="What to leave them out of (default: everything). Add again for more",
+    )
+    async def exclude_add(
+        interaction: discord.Interaction,
+        who: discord.Member | discord.User | discord.Role,
+        features: FeatureChoice = "everything",
+    ):
+        kind, target = exclusion_target(interaction, who)
+        adding = frozenset(FEATURES if features == "everything" else (features,))
+
+        def change(s):
+            for i, e in enumerate(s.exclusions):
+                if (e.kind, e.id) == (kind, target):
+                    if adding <= e.features:
+                        raise UserError(f"{mention(e)} is already left out of {describe_features(adding)}.")
+                    s.exclusions[i] = Exclusion(kind, target, e.features | adding)
+                    return s.exclusions[i]
+            s.exclusions.append(Exclusion(kind, target, adding))
+            return s.exclusions[-1]
+
+        e = update(interaction, change)
+        await reply(interaction, f"{mention(e)} is now left out of {describe_features(e.features)}.")
+
+    @exclude.command(name="remove", description="Lets a user's or role's messages back into some features, or all")
+    @app_commands.describe(who="A user or role", features="What to let them back into (default: everything)")
+    async def exclude_remove(
+        interaction: discord.Interaction,
+        who: discord.Member | discord.User | discord.Role,
+        features: FeatureChoice = "everything",
+    ):
+        kind, target = exclusion_target(interaction, who)
+        removing = frozenset(FEATURES if features == "everything" else (features,))
+        shown = f"<@&{target}>" if kind == "role" else f"<@{target}>"
+
+        def change(s):
+            for i, e in enumerate(s.exclusions):
+                if (e.kind, e.id) != (kind, target):
+                    continue
+                if not removing & e.features:
+                    raise UserError(f"{shown} isn't left out of {describe_features(removing)}.")
+                left = e.features - removing
+                if left:
+                    s.exclusions[i] = Exclusion(kind, target, left)
+                    back = describe_features(removing & e.features)
+                    return f"{shown} is back in {back}, and still left out of {describe_features(left)}."
+                del s.exclusions[i]
+                return f"{shown} is back in everything."
+            raise UserError(f"{shown} isn't left out of anything. `/{admin_name} exclude list` shows who is.")
+
+        await reply(interaction, update(interaction, change))
+
+    @exclude.command(name="list", description="Lists the users and roles left out of features")
+    async def exclude_list(interaction: discord.Interaction):
+        s = store.guild(interaction.guild_id)
+        if not s.exclusions:
+            await reply(interaction, f"Nobody is left out. Add someone with `/{admin_name} exclude add`.")
+            return
+        lines = [f"{len(s.exclusions)} left out:"]
+        lines += [f"- {mention(e)}: {describe_features(e.features)}" for e in s.exclusions]
+        await reply(interaction, "\n".join(lines), filename="exclusions.txt")
 
     @words.command(name="add", description="Adds a trigger word or phrase")
     @app_commands.describe(

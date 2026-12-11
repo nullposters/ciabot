@@ -540,12 +540,13 @@ def test_words_add_bulk_cuts_off_at_the_limit(tree, store):
     )
 
 
-def guild_interaction(channels=(), stickers=()):
+def guild_interaction(channels=(), stickers=(), roles=()):
     interaction = make_interaction()
     interaction.guild = SimpleNamespace(
         name="Spooks",
         channels=[SimpleNamespace(id=c) for c in channels],
         stickers=[SimpleNamespace(id=s) for s in stickers],
+        roles=[SimpleNamespace(id=r) for r in roles],
     )
     interaction.response.edit_message = AsyncMock()
     interaction.edit_original_response = AsyncMock()
@@ -648,3 +649,76 @@ def test_import_errors_and_no_ops(tree, store):
     same = run_command(tree, "cia-admin import", guild_interaction(), attachment("format = 1\nenabled = true\n"))
     assert same[0] == "**ciabot-settings.toml** matches this server's settings. Nothing to import."
     assert "view" not in same[1]
+
+
+def role(role_id):
+    r = discord.Role.__new__(discord.Role)
+    r.id = role_id
+    return r
+
+
+def test_exclude_add_remove_list(tree, store):
+    assert call(tree, "cia-admin exclude add", channel(A)) == f"<@{A}> is now left out of everything."
+    assert "already left out of tallies" in call(tree, "cia-admin exclude add", channel(A), "tallies")
+    assert call(tree, "cia-admin exclude add", role(B), "tallies") == f"<@&{B}> is now left out of tallies."
+    assert call(tree, "cia-admin exclude add", role(B), "embeds") == f"<@&{B}> is now left out of tallies and embeds."
+    assert call(tree, "cia-admin exclude list") == (f"2 left out:\n- <@{A}>: everything\n- <@&{B}>: tallies and embeds")
+    assert "Left out of some features: 1 user and 1 role." in call(tree, "cia status")
+    assert call(tree, "cia-admin exclude remove", channel(A), "redaction") == (
+        f"<@{A}> is back in redaction, and still left out of tallies, embeds and reactions."
+    )
+    assert "isn't left out of redaction" in call(tree, "cia-admin exclude remove", channel(A), "redaction")
+    assert call(tree, "cia-admin exclude remove", role(B)) == f"<@&{B}> is back in everything."
+    assert "isn't left out of anything" in call(tree, "cia-admin exclude remove", role(B))
+    assert [e.id for e in store.guild(GUILD_ID).exclusions] == [A]
+    call(tree, "cia-admin exclude remove", channel(A))
+    assert call(tree, "cia-admin exclude list").startswith("Nobody is left out.")
+    assert "That's @everyone" in call(tree, "cia-admin exclude add", role(GUILD_ID))
+
+
+def leaderboard_with(tree, store, members=None):
+    store.ensure_guild(GUILD_ID)
+    js = store.tally(GUILD_ID, "js")
+    for user, times in ((A, 3), (B, 2), (C, 1)):
+        for i in range(times):
+            store.count(js, user, now=1000 + i)
+    interaction = make_interaction()
+    interaction.response.defer = AsyncMock()
+    interaction.followup = SimpleNamespace(send=AsyncMock())
+    deferred = []
+    interaction.response.defer.side_effect = lambda **k: deferred.append(True)
+    interaction.response.is_done = lambda: bool(deferred)
+
+    async def fetch_member(user_id):
+        if user_id not in (members or {}):
+            raise discord.NotFound(SimpleNamespace(status=404, reason="gone"), "Unknown Member")
+        return SimpleNamespace(roles=[SimpleNamespace(id=r) for r in members[user_id]])
+
+    interaction.guild = SimpleNamespace(id=GUILD_ID, get_member=lambda user_id: None, fetch_member=fetch_member)
+    run(command(tree, "cia leaderboard").callback(interaction, "js"))
+    sent = interaction.followup.send if deferred else interaction.response.send_message
+    return sent.call_args.args[0]
+
+
+def test_leaderboard_leaves_out_excluded_users_and_keeps_their_counts(tree, store):
+    call(tree, "cia-admin exclude add", channel(A), "tallies")
+    assert leaderboard_with(tree, store).split("\n")[1:] == [f"1. <@{B}>: 2", f"2. <@{C}>: 1"]
+    call(tree, "cia-admin exclude remove", channel(A))
+    assert f"1. <@{A}>: 3" in call(tree, "cia leaderboard", "js")
+
+
+def test_leaderboard_leaves_out_excluded_roles(tree, store):
+    call(tree, "cia-admin exclude add", role(55), "tallies")
+    call(tree, "cia-admin exclude add", role(66), "embeds")  # other features don't hide anyone
+    text = leaderboard_with(tree, store, members={A: [55], B: [66]})
+    # C has left the server: no roles, so shown.
+    assert text.split("\n")[1:] == [f"1. <@{B}>: 2", f"2. <@{C}>: 1"]
+
+
+def test_import_leaves_out_roles_this_server_lacks(tree, store):
+    file = attachment("format = 1\nexclusions = [{ role = 1 }, { role = 2 }, { user = 3 }]\n")
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(roles=[2]), file)
+    assert "- Users and roles left out: 0 → 2 (2 added)" in text
+    assert "Left out 1 excluded role this server doesn't have." in text
+    press(kwargs["view"], "Import")
+    assert [(e.kind, e.id) for e in store.guild(GUILD_ID).exclusions] == [("role", 2), ("user", 3)]

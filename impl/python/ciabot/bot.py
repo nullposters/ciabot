@@ -74,6 +74,11 @@ def not_looked_at(message: discord.Message) -> str | None:
     return None
 
 
+def author_roles(message: discord.Message) -> list[int]:
+    """The IDs of the author's roles. Discord sends them with every server message."""
+    return [role.id for role in getattr(message.author, "roles", ())]
+
+
 def skip_reason(message: discord.Message) -> str | None:
     """Why the message must never be redacted (spec 4.1), or None. Settings are checked elsewhere."""
     if reason := not_looked_at(message):
@@ -228,11 +233,13 @@ class CiaBot(discord.Client):
         # embed fixes or reactions (spec 4.1, item 3).
         if settings.bypassed(message.content):
             return
+        # Users and roles a mod left out of some features.
+        out = settings.excluded_from(message.author.id, author_roles(message))
 
         # Tallies: independent of redaction (enabled and the pause). Counted
         # once per message, at the message's own time (spec 5.3).
         reactions: list[list[str | discord.PartialEmoji]] = []
-        if settings.tallies_enabled:
+        if settings.tallies_enabled and "tallies" not in out:
             sent_at = message.created_at.timestamp()
             for tally in await self.counted_tallies(message):
                 self.store.count(tally, message.author.id, now=sent_at)
@@ -241,7 +248,7 @@ class CiaBot(discord.Client):
                 except ValueError as e:
                     logger.error("Tally %s in server %s has a bad reaction: %s", tally.name, tally.guild_id, e)
         # Reactions to people (spec 9): after the tallies' reactions, with their own draws.
-        if settings.reactions_enabled:
+        if settings.reactions_enabled and "reactions" not in out:
             for reaction in drawn(settings.reactions, message.author.id, self.rng.randrange):
                 try:
                     reactions.append(reaction_emoji(reaction))
@@ -249,9 +256,10 @@ class CiaBot(discord.Client):
                     logger.error("A reaction in server %s is unreadable: %s", message.guild.id, e)
 
         # The cover-up (spec 4) and, in replace mode, embed fixes (spec 8.5) share one replay.
-        censored = self.censor(message, settings)
+        censored = None if "redaction" in out else self.censor(message, settings)
+        embeds = settings.embeds_enabled and "embeds" not in out
         fixed = None
-        if settings.embeds_enabled and settings.embeds_mode == "replace":
+        if embeds and settings.embeds_mode == "replace":
             fixed = fix_text(censored or message.content, settings.embed_fixes, self.fake_rng)
         replay = None
         if fixed is not None:
@@ -262,7 +270,7 @@ class CiaBot(discord.Client):
         # If the message was replaced, the reactions go on the replacement.
         target = message.channel.get_partial_message(replay.id) if replay else message
         await self.react(target, reactions)
-        if not settings.embeds_enabled:
+        if not embeds:
             return
         if replay and fixed is not None:
             fixed_to = target  # the replay carries the fixed links
