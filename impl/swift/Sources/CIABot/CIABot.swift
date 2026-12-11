@@ -47,7 +47,11 @@ struct CIABot {
             exit(EXIT_FAILURE)
         }
 
-        let pipeline = GatewayEvents.makePipeline(client: bot.client, store: store, botUserID: botID, diagnostic: diagnostic)
+        // Replays act on a particular version of a message. A delayed retry could delete a later edit.
+        let replayWrites = await DefaultDiscordClient(token: settings.token, configuration: .init(retryPolicy: nil))
+        let pipeline = GatewayEvents.makePipeline(
+            client: bot.client, replayWrites: replayWrites, store: store, botUserID: botID, diagnostic: diagnostic
+        )
         let gateway = GatewayEvents(client: bot.client, botID: botID, store: store, commands: commands, diagnostic: diagnostic) {
             await pipeline.handle($0, settings: $1, eligibility: $2)
         }

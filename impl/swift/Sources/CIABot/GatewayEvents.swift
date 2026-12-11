@@ -347,10 +347,10 @@ extension DiscordMessageEffects: MessageEffects {}
 
 extension GatewayEvents {
     static func makePipeline(
-        client: any DiscordClient, store: GuildStore, botUserID: UInt64,
+        client: any DiscordClient, replayWrites: any DiscordClient, store: GuildStore, botUserID: UInt64,
         diagnostic: @escaping @Sendable (String) -> Void
     ) -> MessagePipeline {
-        let replays = DiscordReplay(client: client, botUserID: botUserID, log: diagnostic)
+        let replays = DiscordReplay(client: client, botUserID: botUserID, writeClient: replayWrites, log: diagnostic)
         return MessagePipeline(store: store, effects: DiscordMessageEffects(client: client, diagnostic: diagnostic), replay: { message, body in
             let author = ReplayAuthor(username: message.username, nickname: message.nickname, displayName: message.displayName,
                                       serverAvatarURL: message.serverAvatarURL, userAvatarURL: message.userAvatarURL,

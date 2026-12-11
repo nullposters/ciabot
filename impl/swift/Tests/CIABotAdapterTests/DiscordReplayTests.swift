@@ -231,21 +231,24 @@ private func revalidateMovedWebhook() async {
     #expect(await client.calls.map(operation) == ["list 30", "post 9", "delete 31/700", "check 9"])
 }
 
-@Test("A webhook moved during execution is evicted and the misplaced copy is removed in its actual channel")
+@Test("A misplaced copy is removed with bot or webhook credentials, and inconclusive cleanup preserves the original")
 private func misplacedPost() async {
     for (cleanup, outcome) in [
-        (Reply(204), ReplayOutcome.original(messageID: 700, reason: .rolledBack)),
-        (denied, .cleanupFailed(originalID: 700, replayID: 800)),
-        (Reply.lostResponse, .cleanupFailed(originalID: 700, replayID: 800)),
+        ([Reply(204)], ReplayOutcome.original(messageID: 700, reason: .rolledBack)),
+        ([denied, Reply(204)], .original(messageID: 700, reason: .rolledBack)),
+        ([denied, unknownMessage, Reply(204)], .original(messageID: 700, reason: .rolledBack)),
+        ([denied, denied, denied], .cleanupFailed(originalID: 700, replayID: 800)),
+        ([Reply.lostResponse, unknownMessage, unknownMessage], .cleanupFailed(originalID: 700, replayID: 800)),
     ] {
-        let (delivery, client, log) = adapter([
-            list([hook(9)]), post(channel: 40), cleanup, list([hook(10)]), post(801), Reply(204),
-        ])
+        let (delivery, client, log) = adapter([list([hook(9)]), post(channel: 40)] + cleanup + [list([hook(10)]), post(801), Reply(204)])
         #expect(await delivery.deliver(source(), body: replayBody) == outcome)
         #expect(await delivery.deliver(source(message: 701), body: "next") == .replaced(messageID: 801))
-        #expect(await client.calls.map(operation) == [
-            "list 30", "post 9", "delete 40/800", "list 30", "post 10", "delete 31/701",
-        ])
+        let calls = await client.calls
+        let webhookDeletes = calls.filter { operation($0) == "rollback 9/800" }
+        #expect(calls.map(operation) == ["list 30", "post 9", "delete 40/800"] +
+                Array(repeating: "rollback 9/800", count: cleanup.count - 1) + ["list 30", "post 10", "delete 31/701"])
+        #expect(webhookDeletes.map { query("thread_id", $0) } == Array(([nil, "40"] as [String?]).prefix(cleanup.count - 1)))
+        #expect(webhookDeletes.allSatisfy { usesCredential($0, dummyToken) })
         #expect(log.text.contains("700") && log.text.contains("800") && !log.text.contains(dummyToken))
     }
 }
@@ -258,50 +261,77 @@ private final class ChangingReplaySource: @unchecked Sendable {
     func change() { lock.withLock { current = false } }
 }
 
-private struct ChangingReplayClient: DiscordClient {
-    enum ChangeAt { case discovery, post, delete }
+private struct ObservedReplayClient: DiscordClient {
     let recorder: RecordingDiscordClient
-    let source: ChangingReplaySource
-    let changeAt: ChangeAt
+    let beforeSending: @Sendable (DiscordHTTPRequest) throws -> Void
     var appId: ApplicationSnowflake? { recorder.appId }
 
     func send(request: DiscordHTTPRequest) async throws -> DiscordHTTPResponse {
-        let response: DiscordHTTPResponse = try await recorder.send(request: request)
-        switch (changeAt, request.endpoint) {
-        case (.discovery, .api(.listChannelWebhooks)), (.delete, .api(.deleteMessage)): source.change()
-        default: break
-        }
-        return response
+        try beforeSending(request)
+        return try await recorder.send(request: request)
     }
 
     func send<E: Sendable & Encodable & ValidatablePayload>(
         request: DiscordHTTPRequest, payload: E
     ) async throws -> DiscordHTTPResponse {
-        try await recorder.send(request: request, payload: payload)
+        try beforeSending(request)
+        return try await recorder.send(request: request, payload: payload)
     }
 
     func sendMultipart<E: Sendable & MultipartEncodable & ValidatablePayload>(
         request: DiscordHTTPRequest, payload: E
     ) async throws -> DiscordHTTPResponse {
-        let response: DiscordHTTPResponse = try await recorder.sendMultipart(request: request, payload: payload)
-        if changeAt == .post { source.change() }
-        return response
+        try beforeSending(request)
+        return try await recorder.sendMultipart(request: request, payload: payload)
     }
 }
 
 @Test("Edits and deletions during webhook setup or POST preserve the source and undo any posted replay")
 private func changesDuringReplay() async {
+    enum ChangeAt { case discovery, post, delete }
     for (stage, replies, calls, result) in [
-        (ChangingReplayClient.ChangeAt.discovery, [list([hook(9)])], ["list 30"], ReplayOutcome.sourceChanged(originalID: 700)),
+        (ChangeAt.discovery, [list([hook(9)])], ["list 30"], ReplayOutcome.sourceChanged(originalID: 700)),
         (.post, [list([hook(9)]), posted, Reply(204)], ["list 30", "post 9", "rollback 9/800"], .sourceChanged(originalID: 700)),
         (.post, [list([hook(9)]), posted, denied], ["list 30", "post 9", "rollback 9/800"], .cleanupFailed(originalID: 700, replayID: 800)),
         (.delete, [list([hook(9)]), posted, Reply(204)], ["list 30", "post 9", "delete 31/700"], .replaced(messageID: 800)),
     ] {
         let recorder = RecordingDiscordClient(replies)
         let validity = ChangingReplaySource()
-        let client = ChangingReplayClient(recorder: recorder, source: validity, changeAt: stage)
+        let client = ObservedReplayClient(recorder: recorder) { request in
+            switch (stage, request.endpoint) {
+            case (.discovery, .api(.listChannelWebhooks)), (.post, .api(.executeWebhook)), (.delete, .api(.deleteMessage)):
+                validity.change()
+            default: break
+            }
+        }
         let delivery = DiscordReplay(client: client, botUserID: 100, log: { _ in })
         #expect(await delivery.deliver(source(isCurrent: validity.isCurrent), body: replayBody) == result)
         #expect(await recorder.calls.map(operation) == calls)
+    }
+}
+
+@Test("Rate-limited replay writes leave the source intact and roll back any confirmed post with the ordinary client")
+private func rateLimitedWrites() async {
+    for duringPost in [true, false] {
+        for limitedBeforeSend in [true, false] {
+            let client = RecordingDiscordClient(duringPost ? [list([hook(9)])] : [list([hook(9)]), Reply(204)])
+            let expectedWrites: [Reply] = duringPost ? [] : [posted]
+            let writes = RecordingDiscordClient(expectedWrites + (limitedBeforeSend ? [] : [Reply(429)]))
+            let writeClient = ObservedReplayClient(recorder: writes) { request in
+                guard limitedBeforeSend else { return }
+                switch (duringPost, request.endpoint) {
+                case (true, .api(.executeWebhook)), (false, .api(.deleteMessage)):
+                    throw DiscordHTTPError.rateLimited(url: "dummy-sensitive-url")
+                default: break
+                }
+            }
+            let log = ReplayLog()
+            let replay = DiscordReplay(client: client, botUserID: 100, writeClient: writeClient, log: log.append)
+            #expect(await replay.deliver(source(), body: replayBody) == .original(messageID: 700, reason: duringPost ? .postFailed : .rolledBack))
+            #expect(await client.calls.map(operation) == (duringPost ? ["list 30"] : ["list 30", "rollback 9/800"]))
+            let attempted = duringPost ? ["post 9"] : ["post 9", "delete 31/700"]
+            #expect(await writes.calls.map(operation) == (limitedBeforeSend ? Array(attempted.dropLast()) : attempted))
+            #expect(!log.text.contains("dummy-sensitive-url"))
+        }
     }
 }

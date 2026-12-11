@@ -44,7 +44,7 @@ private func gatewayDelivery(rollbackFails: Bool) async throws {
             replies += [.init(204), .init(), .init(204)]
         }
         let client = RecordingDiscordClient(replies)
-        let pipeline = GatewayEvents.makePipeline(client: client, store: store, botUserID: 100, diagnostic: { _ in })
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100, diagnostic: { _ in })
         let message = GatewayMessage(
             guildID: 10, channelID: 22, messageID: 33, authorID: 44, content: "js https://x.com/p?q=0",
             parentID: 20, permissions: .init(

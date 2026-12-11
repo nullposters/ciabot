@@ -15,12 +15,15 @@ actor DiscordReplay {
     }
 
     private let client: any DiscordClient
+    private let writeClient: any DiscordClient
     private let botUserID: UserSnowflake
     private let log: @Sendable (String) -> Void
     private var webhooks: [UInt64: CachedWebhook] = [:]
 
-    init(client: any DiscordClient, botUserID: UInt64, log: @escaping @Sendable (String) -> Void) {
+    init(client: any DiscordClient, botUserID: UInt64, writeClient: (any DiscordClient)? = nil,
+         log: @escaping @Sendable (String) -> Void) {
         self.client = client
+        self.writeClient = writeClient ?? client
         self.botUserID = UserSnowflake(botUserID)
         self.log = log
     }
@@ -52,7 +55,7 @@ actor DiscordReplay {
             let response: DiscordHTTPResponse
             guard source.isCurrent() else { return .sourceChanged(originalID: source.messageID) }
             do {
-                response = try await client.executeWebhookWithResponse(
+                response = try await writeClient.executeWebhookWithResponse(
                     address: address, threadId: source.threadID.map { ChannelSnowflake($0) }, payload: payload
                 ).httpResponse
             } catch DiscordHTTPError.rateLimited {
@@ -98,10 +101,9 @@ actor DiscordReplay {
                 invalidate(address, in: channel)
                 log("Replay \(id) for original \(source.messageID) landed in unexpected channel \(actualID). Removing replay.")
                 return await Task {
-                    do {
-                        let removed = try await client.deleteMessage(channelId: actualChannel, messageId: posted.id)
-                        if Self.removed(removed) { return Self.afterRollback(source, originalGone: false) }
-                    } catch { /* The cleanup may have reached Discord. */ }
+                    if await removeMisplaced(posted.id, in: actualChannel, using: address) {
+                        return Self.afterRollback(source, originalGone: false)
+                    }
                     log("Could not confirm removal of misplaced replay \(id) for original \(source.messageID).")
                     return .cleanupFailed(originalID: source.messageID, replayID: id)
                 }.value
@@ -109,6 +111,20 @@ actor DiscordReplay {
             // Once the destination is confirmed, finish the delete/rollback even if the gateway task is cancelled.
             return await Task { await finish(source: source, address: address, replayID: id) }.value
         }
+    }
+
+    private func removeMisplaced(_ id: MessageSnowflake, in channel: ChannelSnowflake, using address: WebhookAddress) async -> Bool {
+        if let deletion = try? await client.deleteMessage(channelId: channel, messageId: id), Self.removed(deletion) {
+            return true
+        }
+        // The bot may lack access to the destination, but the posting webhook can remove its own
+        // message. The post identifies the channel without saying whether it is a thread.
+        for threadID in [nil, channel] {
+            let deletion = try? await client.deleteWebhookMessage(address: address, messageId: id, threadId: threadID)
+            // Unknown Message on an inferred route could refer to the wrong channel.
+            if let deletion, deletion.asError() == nil { return true }
+        }
+        return false
     }
 
     private static func postFailed(_ source: ReplaySource) -> ReplayOutcome {
@@ -127,7 +143,7 @@ actor DiscordReplay {
             return await rollback(source, address: address, replayID: replayID, originalGone: true)
         }
         do {
-            let deleted = try await client.deleteMessage(channelId: .init(source.channelID), messageId: .init(originalID))
+            let deleted = try await writeClient.deleteMessage(channelId: .init(source.channelID), messageId: .init(originalID))
             guard deleted.status.code < 500 else {
                 log("Could not confirm deletion of original \(originalID) (HTTP \(deleted.status.code)). Preserving replay \(replayID).")
                 return .unconfirmedDelete(originalID: originalID, replayID: replayID)
