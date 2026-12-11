@@ -10,19 +10,29 @@ package struct EmbedRule: Equatable, Sendable {
     package let keepQuery: Bool
 
     package init(site: String, host: String, keepQuery: Bool = false) throws(ValidationError) {
-        self.site = try Self.normalizedSite(site)
-        guard let host = Self.domain(host, droppingWWW: false) else { throw .invalidHost }
-        guard !Self.covers(host, site: self.site) else { throw .hostUnderSite }
+        try self.init(
+            storedSite: Self.cleanedDomain(site, droppingWWW: true),
+            storedHost: Self.cleanedDomain(host, droppingWWW: false), keepQuery: keepQuery
+        )
+    }
+
+    /// Stored domains already had the moderator-input transformations applied.
+    init(storedSite site: String, storedHost host: String, keepQuery: Bool) throws(ValidationError) {
+        guard Self.isDomain(site) else { throw .invalidSite }
+        guard Self.isDomain(host) else { throw .invalidHost }
+        guard !Self.covers(host, site: site) else { throw .hostUnderSite }
+        self.site = site
         self.host = host
         self.keepQuery = keepQuery
     }
 
     package static func normalizedSite(_ input: String) throws(ValidationError) -> String {
-        guard let site = domain(input, droppingWWW: true) else { throw .invalidSite }
+        let site = cleanedDomain(input, droppingWWW: true)
+        guard isDomain(site) else { throw .invalidSite }
         return site
     }
 
-    private static func domain(_ input: String, droppingWWW: Bool) -> String? {
+    private static func cleanedDomain(_ input: String, droppingWWW: Bool) -> String {
         var value = input.trimmingUnicodeWhitespace().lowercased().unicodeScalars[...]
         for scheme in ["https://", "http://"] where value.starts(with: scheme.unicodeScalars) {
             value = value.dropFirst(scheme.utf8.count)
@@ -32,11 +42,13 @@ package struct EmbedRule: Equatable, Sendable {
         if droppingWWW && value.starts(with: "www.".unicodeScalars) {
             value = value.dropFirst(4)
         }
-        let domain = String(value)
+        return String(value)
+    }
+
+    private static func isDomain(_ domain: String) -> Bool {
         let pattern = #/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+/#
             .matchingSemantics(.unicodeScalar)
-        guard domain.utf8.count <= 253, domain.wholeMatch(of: pattern) != nil else { return nil }
-        return domain
+        return domain.utf8.count <= 253 && domain.wholeMatch(of: pattern) != nil
     }
 
     fileprivate static func covers(_ host: String, site: String) -> Bool {
