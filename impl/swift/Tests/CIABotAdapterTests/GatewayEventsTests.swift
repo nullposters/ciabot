@@ -265,7 +265,7 @@ private func pendingCreates(newSession: Bool) async throws {
         object.merge(changes) { _, new in new }
         return .messageUpdate(try decode(DiscordChannel.PartialMessage.self, object))
     }
-    var events = try (1...8).map { id in
+    var events = try (1...10).map { id in
         Gateway.Event.Payload.messageCreate(try decode(Gateway.MessageCreate.self, message(["id": String(id)])))
     }
     events += try [
@@ -274,8 +274,11 @@ private func pendingCreates(newSession: Bool) async throws {
         .messageDelete(decode(Gateway.MessageDelete.self, ["id": "3", "channel_id": "50", "guild_id": "42"])),
         .messageDeleteBulk(decode(Gateway.MessageDeleteBulk.self, ["ids": ["4", "5"], "channel_id": "50", "guild_id": "42"])),
         update(6, ["content": "js", "embeds": [["type": "link"]], "attachments": [], "flags": 0]),
+        update(6, ["flags": 4, "embeds": []]), // Our own preview suppression is also a MESSAGE_UPDATE.
         update(7, ["edited_timestamp": "2026-01-02T04:05:06.000000+00:00"]),
         update(8, ["attachments": [["id": "22", "filename": "f", "size": 1, "url": "url", "proxy_url": "url"]]]),
+        update(9, ["message_reference": ["type": 1, "message_id": "99"]]),
+        update(10, ["flags": 1 << 14]),
     ]
     if newSession {
         events.append(.ready(try decode(Gateway.Ready.self, [

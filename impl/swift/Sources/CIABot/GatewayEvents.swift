@@ -43,7 +43,11 @@ actor GatewayEvents {
                 invalidate()
             } else if update.poll != nil && original.poll == nil {
                 invalidate()
-            } else if let flags = update.flags, flags.rawValue != (original.flags?.rawValue ?? 0) {
+            } else if let kind = update.type, kind != original.type {
+                invalidate()
+            } else if update.message_reference?.type == .forward || update.message_snapshots?.isEmpty == false
+                        || update.flags?.contains(.hasSnapshot) == true {
+                // Suppress Embeds can change after our own reply. Only a forward flag affects eligibility.
                 invalidate()
             }
         }
