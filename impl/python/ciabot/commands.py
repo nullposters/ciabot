@@ -864,7 +864,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         for t in tallies:
             extras = []
             if t.cooldown_s:
-                extras.append(f"cooldown {t.cooldown_s}s")
+                extras.append(f"cooldown {show_duration(t.cooldown_s)}")
             if t.skip_links:
                 extras.append("ignores messages with links")
             suffix = f" ({', '.join(extras)})" if extras else ""
@@ -915,14 +915,14 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         save_tally(t)
         await reply(interaction, f"`{t.name}` header: {text}")
 
-    @tally.command(name="cooldown", description="Counts each person at most once per this many seconds (0: off)")
+    @tally.command(name="cooldown", description="Counts each person at most once per this long (off: no cooldown)")
+    @app_commands.describe(duration="Like 30m, 1h or 1d, at most 1w; off turns the cooldown off")
     @app_commands.autocomplete(name=tally_names)
-    async def tally_cooldown(
-        interaction: discord.Interaction, name: str, seconds: app_commands.Range[int, 0, MAX_COOLDOWN]
-    ):
+    async def tally_cooldown(interaction: discord.Interaction, name: str, duration: app_commands.Range[str, 1, 30]):
         t = get_tally(interaction, name)
-        t.cooldown_s = seconds
+        t.cooldown_s = seconds = parse_cooldown(duration)
         save_tally(t)
-        await reply(interaction, f"`{t.name}` cooldown: {seconds} seconds.")
+        how = f"each person counts at most once every {show_duration(seconds)}" if seconds else "off"
+        await reply(interaction, f"`{t.name}` cooldown: {how}.")
 
     tree.add_command(admin)

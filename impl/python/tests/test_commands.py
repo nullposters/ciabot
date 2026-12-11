@@ -215,8 +215,15 @@ def test_tallies(tree, store):
     assert call(tree, "cia-admin tally create", "dotnet", "x", "bad").startswith("ERROR")
     assert call(tree, "cia-admin tally words-add", "dotnet", "DOTNET").startswith("ERROR: Already in")
     call(tree, "cia-admin tally words-add", "dotnet", "csharp")
-    call(tree, "cia-admin tally cooldown", "dotnet", 60)
-    assert store.tally(GUILD_ID, "dotnet").cooldown_s == 60
+    got = call(tree, "cia-admin tally cooldown", "dotnet", "1h 30m")
+    assert got == "`dotnet` cooldown: each person counts at most once every 1h30m."
+    assert store.tally(GUILD_ID, "dotnet").cooldown_s == 5400
+    assert "(cooldown 1h30m)" in call(tree, "cia-admin tally list")
+    assert call(tree, "cia-admin tally cooldown", "dotnet", "8d").startswith("ERROR: A cooldown can be")
+    assert call(tree, "cia-admin tally cooldown", "dotnet", "60").startswith("ERROR: I couldn't read")
+    assert call(tree, "cia-admin tally cooldown", "dotnet", "OFF") == "`dotnet` cooldown: off."
+    assert store.tally(GUILD_ID, "dotnet").cooldown_s == 0
+    call(tree, "cia-admin tally cooldown", "dotnet", "1m")
     store.count(store.tally(GUILD_ID, "dotnet"), 5)
     board, kwargs = call_full(tree, "cia leaderboard", "dotnet")
     assert board.startswith("Kings of Microsoft") and "<@5>: 1" in board
