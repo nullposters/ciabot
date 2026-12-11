@@ -1,0 +1,189 @@
+import Foundation
+import Testing
+
+@testable import CIABotCore
+
+private enum Effect: Equatable {
+    case replay(String)
+    case reply(UInt64, String)
+    case suppress(UInt64, UInt64)
+    case sticker(UInt64, UInt64)
+    case react(UInt64, String)
+}
+
+private actor DeliveryRecorder: MessageEffects {
+    enum Failure: Error { case rejected }
+    private(set) var events: [Effect] = []
+    private var replayResults: [ReplayOutcome]
+    private let failures: [Effect]
+
+    init(_ results: [ReplayOutcome] = [], failing: [Effect] = []) {
+        replayResults = results
+        failures = failing
+    }
+
+    func deliver(_ message: GatewayMessage, body: String) -> ReplayOutcome {
+        events.append(.replay(body))
+        guard !replayResults.isEmpty else {
+            Issue.record("Unexpected extra replay for message \(message.messageID)")
+            return .original(messageID: message.messageID, reason: .postFailed)
+        }
+        return replayResults.removeFirst()
+    }
+
+    private func record(_ event: Effect, channelID: UInt64) throws {
+        #expect(channelID == 2)
+        events.append(event)
+        if failures.contains(event) { throw Failure.rejected }
+    }
+
+    func reply(channelID: UInt64, messageID: UInt64, content: String) throws {
+        try record(.reply(messageID, content), channelID: channelID)
+    }
+
+    func suppress(channelID: UInt64, messageID: UInt64, flags: UInt64) throws {
+        try record(.suppress(messageID, flags), channelID: channelID)
+    }
+
+    func sticker(channelID: UInt64, messageID: UInt64, stickerID: UInt64) throws {
+        try record(.sticker(messageID, stickerID), channelID: channelID)
+    }
+
+    func react(channelID: UInt64, messageID: UInt64, emoji: String) throws {
+        try record(.react(messageID, emoji), channelID: channelID)
+    }
+}
+
+private let permissions = MessagePermissions(
+    viewChannel: true, manageMessages: true, manageWebhooks: true, sendMessages: true,
+    sendMessagesInThreads: true, embedLinks: true, addReactions: true
+)
+private let link = "https://x.com/a?t=z"
+private let fixedLink = "https://fxtwitter.com/a?t=b"
+private let pipelineTime = Date(timeIntervalSince1970: 12345)
+
+private func message(
+    _ text: String = "hello " + link, parentID: UInt64? = nil, canReplace: Bool = true,
+    permissions: MessagePermissions = permissions
+) -> GatewayMessage {
+    GatewayMessage(
+        guildID: 1, channelID: 2, messageID: 3, authorID: 4, content: text,
+        timestamp: pipelineTime, flags: 16, parentID: parentID, permissions: permissions, canReplace: canReplace
+    )
+}
+
+private func runPipeline(
+    _ message: GatewayMessage, recorder: DeliveryRecorder, edit: (inout GuildSettings) throws -> Void = { _ in },
+    verify: (GuildStore) async throws -> Void = { _ in }
+) async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { store in
+        var settings = try await store.observe(1)
+        settings.baseChance = 100
+        settings.maxChance = 100
+        settings.words = [MatchTerm(text: "hello")]
+        settings.styles = ["X"]
+        settings.trackingSticker = 9
+        try edit(&settings)
+        let tally = try TallyDefinition(name: "greeting", words: settings.words, reaction: "🇧🇦🇩")
+        try await store.createTally(tally, for: 1)
+        let pipeline = MessagePipeline(store: store, effects: recorder, replay: { await recorder.deliver($0, body: $1) },
+                                       diagnostic: { _ in }, draw: { _ in 0 }, fakeQuery: { _ in "?t=b" })
+        let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: pipelineTime))
+        await pipeline.handle(message, settings: settings, eligibility: eligibility)
+        try await verify(store)
+    }
+}
+
+@Test("The combined replay credits the original message, sends the tracking sticker once, and orders reactions")
+private func combinedEffects() async throws {
+    let recorder = DeliveryRecorder([.replaced(messageID: 77)], failing: [.react(77, "🇦")])
+    try await runPipeline(message(), recorder: recorder) { settings in
+        settings.reactions = [try UserReactionRule(userID: 4, reaction: "🌵", chance: 100)]
+    } verify: { store in
+        let entries = try await store.leaderboard("greeting", for: 1).entries
+        #expect(entries.map(\.userID) == [4])
+        #expect(entries.map(\.count) == [1])
+    }
+    #expect(await recorder.events == [
+        .replay("`X` " + fixedLink), .sticker(77, 9), .react(77, "🇧"), .react(77, "🇦"), .react(77, "🌵"),
+    ])
+}
+
+@Test("A rejected combined post retries censorship alone and replies to the surviving replay")
+private func retryCensored() async throws {
+    let recorder = DeliveryRecorder([.original(messageID: 3, reason: .postFailed), .replaced(messageID: 77)])
+    try await runPipeline(message(), recorder: recorder)
+    #expect(await recorder.events == [
+        .replay("`X` " + fixedLink), .replay("`X` " + link), .reply(77, fixedLink), .suppress(77, 0),
+        .sticker(77, 9), .react(77, "🇧"), .react(77, "🇦"), .react(77, "🇩"),
+    ])
+}
+
+@Test("An oversized fixed body still allows a censored replay within the limit")
+private func oversizedReplacement() async throws {
+    let prefix = String(repeating: "a", count: 1973) + " "
+    let recorder = DeliveryRecorder([.replaced(messageID: 77)])
+    try await runPipeline(message(prefix + "hello " + link), recorder: recorder)
+    let events = await recorder.events
+    #expect(events.first == .replay(prefix + "`X` " + link))
+    #expect(events.contains(.reply(77, fixedLink)))
+    #expect(events.contains(.sticker(77, 9)))
+}
+
+@Test("After rollback or missing replay permissions the embed reply targets the original")
+private func replayFallback() async throws {
+    for reason in [ReplayFailure.rolledBack, .missingPermissions] {
+        let recorder = DeliveryRecorder([.original(messageID: 3, reason: reason)])
+        try await runPipeline(message(), recorder: recorder)
+        #expect(await recorder.events == [
+            .replay("`X` " + fixedLink), .reply(3, fixedLink), .suppress(3, 16), .sticker(3, 9),
+            .react(3, "🇧"), .react(3, "🇦"), .react(3, "🇩"),
+        ])
+    }
+}
+
+@Test("An unconfirmed survivor stops delivery after recording the tally")
+private func terminalReplayFailure() async throws {
+    let outcomes: [ReplayOutcome] = [
+        .cleanupFailed(originalID: 3, replayID: 77), .unconfirmedPost(originalID: 3),
+        .unconfirmedDelete(originalID: 3, replayID: 77),
+    ]
+    for outcome in outcomes {
+        let recorder = DeliveryRecorder([outcome])
+        try await runPipeline(message(), recorder: recorder) { settings in
+            settings.reactions = [try UserReactionRule(userID: 4, reaction: "🌵", chance: 100)]
+        } verify: { store in
+            let board = try await store.leaderboard("greeting", for: 1)
+            #expect(board.entries.first?.count == 1)
+        }
+        #expect(await recorder.events == [.replay("`X` " + fixedLink)])
+    }
+}
+
+@Test("Thread send permission controls replies on messages with attachments")
+private func threadReplyPermission() async throws {
+    var channelOnly = permissions
+    channelOnly.sendMessagesInThreads = false
+    let denied = DeliveryRecorder()
+    try await runPipeline(message(parentID: 20, canReplace: false, permissions: channelOnly), recorder: denied)
+    #expect(await denied.events == [.react(3, "🇧"), .react(3, "🇦"), .react(3, "🇩")])
+
+    var threadOnly = permissions
+    threadOnly.sendMessages = false
+    let allowed = DeliveryRecorder()
+    try await runPipeline(message(parentID: 20, canReplace: false, permissions: threadOnly), recorder: allowed)
+    #expect(await allowed.events == [.reply(3, fixedLink), .suppress(3, 16), .sticker(3, 9),
+                                     .react(3, "🇧"), .react(3, "🇦"), .react(3, "🇩")])
+}
+
+@Test("A failed reply skips suppression and sticker, while failed suppression keeps the delivered fix")
+private func failedReplyEffects() async throws {
+    let failed = DeliveryRecorder(failing: [.reply(3, fixedLink)])
+    try await runPipeline(message(canReplace: false), recorder: failed)
+    #expect(await failed.events == [.reply(3, fixedLink), .react(3, "🇧"), .react(3, "🇦"), .react(3, "🇩")])
+    let delivered = DeliveryRecorder(failing: [.suppress(3, 16)])
+    try await runPipeline(message(canReplace: false), recorder: delivered)
+    #expect(await delivered.events.contains(.sticker(3, 9)))
+}
