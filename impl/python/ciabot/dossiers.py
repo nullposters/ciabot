@@ -4,7 +4,8 @@ A server switches dossiers on; then each person decides for themselves with /cia
 and /cia dossier forget deletes their file. The bot never keeps message text: each message only
 adds to that day's totals (how many, at what hour, in which channel, who it replied to, whether it
 was redacted, and its closest interest from the topic model). Days older than WINDOW_DAYS are
-deleted. A file is rendered from the totals with a template, no language model.
+deleted. A file is rendered from the totals with a template. Only its assessment can come from a
+language model instead (assessor.py, Python only), which then gets only facts(file).
 """
 
 from __future__ import annotations
@@ -241,7 +242,8 @@ class File:
     top_tally: tuple[str, int] | None = None
 
 
-def render(f: File) -> str:
+def render(f: File, written: str | None = None) -> str:
+    """The file as a message. written replaces the template's assessment (see assessor.py)."""
     t = f.totals
     level = threat_level(t)
     lines = [f"**FILE #{file_number(f.user_id)} — {upper(f.name)}** · Clearance: {clearance(f.days_enlisted)}"]
@@ -269,13 +271,20 @@ def render(f: File) -> str:
     if f.top_tally:
         redactions += f" · top tally: {f.top_tally[0]} ({f.top_tally[1]:,})"
     lines.append(redactions)
-    lines.append(f"Assessment: {assessment(f, shown, found)} Threat level: **{level}**")
+    lines.append(f"Assessment: {assessment(f, shown, found, written)} Threat level: **{level}**")
     return "\n".join(lines)
 
 
-def assessment(f: File, shown: Counter[str], found: tuple[str, str] | None) -> str:
-    """One or two sentences from stock phrases keyed to the numbers."""
+def assessment(f: File, shown: Counter[str], found: tuple[str, str] | None, written: str | None = None) -> str:
+    """One or two sentences from stock phrases keyed to the numbers, or the written ones."""
     t = f.totals
+    if written:
+        text = written if written[-1] in ".!?…" else written + "."
+        if t.replies:
+            # The model never sees IDs, so the bot names the associate itself.
+            associate, _ = top(t.replies, 1)[0]
+            text += f" Frequent contact with <@{associate}> noted."
+        return text
     traits = []
     # Messages a day, over the days enlisted in the window (at least one).
     days = max(1, min(WINDOW_DAYS, f.days_enlisted))
@@ -300,6 +309,28 @@ def assessment(f: File, shown: Counter[str], found: tuple[str, str] | None) -> s
         associate, _ = top(t.replies, 1)[0]
         text += f" Frequent contact with <@{associate}> noted."
     return text
+
+
+def facts(f: File) -> dict[str, Any]:
+    """What a language model gets to write a file's assessment from: the file's totals, without the
+    person's name or any user or channel ID."""
+    t = f.totals
+    known = set(f.known_interests)
+    shown = Counter({k: v for k, v in t.interests.items() if k in known})
+    found = pattern(t)
+    days = max(1, min(WINDOW_DAYS, f.days_enlisted))
+    return {
+        "days_enlisted": f.days_enlisted,
+        "window_days": WINDOW_DAYS,
+        "messages": t.messages,
+        "messages_per_day": round(t.messages / days, 1),
+        "interests": {k: share(v, t.scored) for k, v in top(shown)} if t.scored else None,
+        "activity": None if found is None else {"pattern": found[1], "when": found[0]},
+        "channels": len(t.channels),
+        "known_associates": len(t.replies),
+        "redacted_messages": t.redactions,
+        "top_tally": None if f.top_tally is None else {"name": f.top_tally[0], "count": f.top_tally[1]},
+    }
 
 
 def describe_interests(extra: Sequence[str]) -> str:

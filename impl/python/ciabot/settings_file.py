@@ -85,6 +85,9 @@ def dump(settings: GuildSettings, tallies: list[Tally], header: str = "") -> str
         del data["dossiers_enabled"]
     if not data["dossier_interests"]:
         del data["dossier_interests"]
+    # Python only, not in the spec yet (#160): written only when a model is picked.
+    if not data["dossier_model"]:
+        del data["dossier_model"]
     for e in data["exclusions"]:
         if set(e["features"]) == set(FEATURES):
             del e["features"]
@@ -115,6 +118,7 @@ def as_data(settings: GuildSettings, tallies: list[Tally]) -> dict[str, Any]:
         "reactions_enabled": s.reactions_enabled,
         "dossiers_enabled": s.dossiers_enabled,
         "dossier_interests": list(s.dossier_interests),
+        "dossier_model": s.dossier_model,
         "tracking_sticker": s.tracking_sticker or 0,
         "tracking_sticker_chance": s.tracking_sticker_chance,
         "tracking_sticker_cooldown": s.tracking_sticker_cooldown,
@@ -354,6 +358,11 @@ def _interests(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
         s.dossier_interests = [i.strip() for i in interests]
 
 
+def _dossier_model(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
+    if reader.check(key, value, str, "an OpenRouter model ID, or empty for the template"):
+        s.dossier_model = value.strip()
+
+
 def _channels(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
     if not reader.check(key, value, list, "a list of channel IDs"):
         return
@@ -443,6 +452,7 @@ _SETTINGS = {
     "reactions_enabled": _bool,
     "dossiers_enabled": _bool,
     "dossier_interests": _interests,
+    "dossier_model": _dossier_model,
     "tracking_sticker": _sticker,
     "tracking_sticker_chance": _int,
     "tracking_sticker_cooldown": _int,
