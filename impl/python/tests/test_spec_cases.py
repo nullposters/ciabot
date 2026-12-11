@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from ciabot import data_file
 from ciabot.commands import bulk_add, bulk_entries
 from ciabot.dossiers import File, Totals, closest, interest_problems, interests, render
 from ciabot.embeds import DEFAULT_RULES, Rule, fake_query, find_fixes, fix_text, has_tracking, parse_host, parse_site
@@ -21,7 +22,7 @@ from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
 from ciabot.settings_file import FileError, as_data
 from ciabot.settings_file import load as load_settings
 from ciabot.settings_file import read as read_settings
-from ciabot.store import MAX_TERMS, Exclusion, GuildSettings, Tally, default_tallies
+from ciabot.store import MAX_TERMS, Exclusion, GuildSettings, Store, Tally, default_tallies
 from ciabot.tallies import counted, parse_reaction
 
 CASES = Path(__file__).resolve().parents[3] / "spec" / "cases"
@@ -48,6 +49,7 @@ FAKE_QUERY = load("fake_query.json")
 RANDOM_REDACT = load("random_redact.json")
 BULK_WORDS = load("bulk_words.json")
 SETTINGS_FILE = load("settings_file.json")
+DATA_FILE = load("data_file.json", sections=("imports", "invalid"))
 EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
 DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests"))
 
@@ -373,6 +375,7 @@ def test_every_case_file_is_run():
         "settings_file.json",
         "exclusions.json",
         "dossiers.json",
+        "data_file.json",
     }
 
 
@@ -424,3 +427,59 @@ def test_valid_dossier_interests(case):
 def test_built_in_interests():
     want = [(i["interest"], tuple(i["examples"])) for i in DOSSIERS["built_in_interests"]]
     assert list(interests().items()) == want
+
+
+DAY = 86400
+DATA_NOW = 1765000000
+
+
+def data_server(before, now):
+    store = Store(":memory:")
+    store.ensure_guild(1)
+    for t in list(store.tallies(1)):
+        store.delete_tally(1, t.name)
+    for name in before.get("tallies", {}):
+        store.save_tally(Tally(1, name, [Term(name)], "👀"), new=True)
+    raw = {"ciabot_data": 1, "pause": before.get("pause")}
+    raw["tallies"] = [{"name": k, "counts": v} for k, v in before.get("tallies", {}).items()]
+    if "dossiers" in before:
+        raw["dossiers"] = before["dossiers"]
+    data_file.apply(store, 1, data_file.load(json.dumps(raw).encode(), today=now // DAY))
+    return store
+
+
+def by(rows, key):
+    return sorted(rows, key=lambda r: r[key])
+
+
+def full_day(raw):
+    totals = {"messages": 0, "scored": 0, "redactions": 0, "hours": [0] * 24}
+    totals |= {"interests": {}, "channels": {}, "replies": {}}
+    return {"day": raw["day"], "totals": totals | raw["totals"]}
+
+
+def dossier_rows(rows):
+    return [dict(d, days=by([full_day(day) for day in d["days"]], "day")) for d in by(rows, "user")]
+
+
+@pytest.mark.parametrize("case", DATA_FILE["imports"], ids=lambda c: c["name"])
+def test_data_file_import(case):
+    now, want = case["now"], case["want"]
+    store = data_server(case["before"], now)
+    data = data_file.load(json.dumps(case["file"]).encode(), today=now // DAY)
+    data_file.apply(store, 1, data)
+    got = json.loads(data_file.dump(store, 1, dossiers=True, now=now))
+    assert got["pause"] == want["pause"]
+    assert {t["name"]: by(t["counts"], "user") for t in got["tallies"]} == {
+        name: by(counts, "user") for name, counts in want["tallies"].items()
+    }
+    assert dossier_rows(got["dossiers"]) == dossier_rows(want["dossiers"])
+    assert sorted(n for n in data.counts if store.tally(1, n) is None) == want["skipped"]
+    assert sorted(data.ignored) == sorted(want["ignored"])
+
+
+@pytest.mark.parametrize("case", DATA_FILE["invalid"], ids=lambda c: c["name"])
+def test_invalid_data_file(case):
+    text = case["text"] if "text" in case else json.dumps(case["file"])
+    with pytest.raises(data_file.DataError):
+        data_file.load(text.encode(), today=DATA_NOW // DAY)
