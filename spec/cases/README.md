@@ -273,7 +273,8 @@ Each case builds the text of one replay (SPEC.md section 4.5) from an already ce
       "name": "a reel, as shared from the app",
       "text": "https://www.instagram.com/reel/DgtXpWsukeY/?avpt=dTh0bmJrdGt2dmFk",
       "want": ["https://kkinstagram.com/reel/DgtXpWsukeY/"],
-      "hide_previews": true
+      "hide_previews": true,
+      "upload": ["https://www.instagram.com/reel/DgtXpWsukeY/"]
     },
     {
       "name": "no rules",

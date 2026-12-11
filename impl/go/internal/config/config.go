@@ -88,13 +88,13 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("token_set", c.Token != ""),
 		slog.String("db", c.DBPath),
 		slog.String("dev_guild_id", c.devGuildString()),
-		slog.String("ytdlp", c.YtDlp),
+		slog.String("yt_dlp", c.YtDlp),
 	)
 }
 
 // String implements fmt.Stringer without the token, so %v and %s are safe too.
 func (c Config) String() string {
-	return fmt.Sprintf("Config{token_set:%t db:%q dev_guild_id:%q}", c.Token != "", c.DBPath, c.devGuildString())
+	return fmt.Sprintf("Config{token_set:%t db:%q dev_guild_id:%q yt_dlp:%q}", c.Token != "", c.DBPath, c.devGuildString(), c.YtDlp)
 }
 
 // GoString implements fmt.GoStringer so %#v doesn't print the token either.

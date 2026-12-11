@@ -42,16 +42,19 @@ and falls back to the fixer link when it can't ([spec section 8.8](../../spec/SP
 next to `ciabot` works. Keep it current (`yt-dlp -U`), since sites change and old versions stop working.
 Without yt-dlp the bot logs a warning at startup and only posts links.
 
-- The video is held in memory only, never written anywhere but a short-lived temp file for the case
-  below, and dropped once it's posted. One video is fetched at a time; at most 50 MiB, or less when the
-  server's upload limit is lower (20 MiB, 50 MiB at boost level 2, 100 MiB at level 3).
+- The video is held in memory, not kept anywhere, and dropped once it's posted (the smaller-version
+  case below also writes a temp file, deleted right after). One video at a time is fetched and posted;
+  at most 50 MiB, or less when the server's upload limit is lower (20 MiB, 50 MiB at boost level 2,
+  100 MiB at level 3). If a video takes too long, its link goes out instead.
 - The full file usually fits, and needs nothing but yt-dlp. When it doesn't, and `ffmpeg` and `ffprobe`
   are next to the binary or on `PATH`, the bot picks the best smaller version that fits and stream-copies
   it with its audio into one MP4 (no re-encoding). Without them, a video too big gets the link.
 - `ciabot video [-limit MiB] <link>` fetches one video the way an upload would and reports what it got,
   without Discord. Use it to check a host: `ciabot video -limit 1 <link>` makes it pick a smaller version.
-- On Linux under systemd, the soft memory limit follows the cgroup's `MemoryMax`, so a video in memory
-  doesn't push the service past it.
+- Memory, with systemd's `MemoryMax` in mind: posting a video holds it about twice (disgo builds the
+  request in memory), and the standalone `yt-dlp_linux` unpacks about 85 MB into `/tmp` while it runs,
+  which a private tmpfs `/tmp` counts against the service. A stopped yt-dlp gets SIGTERM, so it cleans
+  that up. The Go heap's soft limit is set to 3/4 of the cgroup's `MemoryMax`, unless `GOMEMLIMIT` is set.
 
 ## Build
 

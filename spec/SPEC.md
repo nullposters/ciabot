@@ -652,8 +652,8 @@ back to the steps below when it can't. With `reply`:
    their videos first, and this reply holds only the links that weren't uploaded; with none left,
    it is skipped.
 4. If every link that can show a preview was fixed, hide the previews of the message replied to
-   (suppress its embeds; needs Manage Messages). An uploaded link counts as fixed. Links that can show a preview are all links
-   except those in code spans or preceded by `<`; spoilered links count. A link left out by the
+   (suppress its embeds; needs Manage Messages). An uploaded link counts as fixed. Links that can
+   show a preview are all links except those in code spans or preceded by `<`; spoilered links count. A link left out by the
    limit of 5 counts as not fixed. Suppressing removes all of a message's previews, so a message
    that also links elsewhere keeps them. If hiding fails, log it and keep the reply.
 

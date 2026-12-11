@@ -29,16 +29,18 @@ type videoFetcher interface {
 	Fetch(ctx context.Context, url string, limit int64) (*media.Video, error)
 }
 
-// fetchTimeout bounds one video fetch, waiting for the fetch before it included.
-const fetchTimeout = time.Minute
-
-// uploadTimeout bounds a whole message's embed fix when it uploads videos. It replaces the
-// pipeline's shorter deadline: fetching and posting videos takes longer than a cover-up. Like
-// that deadline, shutdown waits for it rather than cancelling it.
-const uploadTimeout = 2 * time.Minute
-
-// typingEvery re-sends the typing indicator, which Discord shows for about 10 seconds.
-const typingEvery = 8 * time.Second
+const (
+	// fetchTimeout bounds fetching one video.
+	fetchTimeout = time.Minute
+	// uploadTimeout bounds all of a message's video replies, waiting for the upload slot included.
+	// It replaces the pipeline's shorter deadline, which a cover-up fits but a video doesn't.
+	uploadTimeout = 90 * time.Second
+	// replyTimeout bounds the fixed-link reply and hiding previews after video replies, with a
+	// deadline of their own so slow videos never cost the links.
+	replyTimeout = 30 * time.Second
+	// typingEvery re-sends the typing indicator, which Discord shows for about 10 seconds.
+	typingEvery = 8 * time.Second
+)
 
 // embedFixer replies to links that barely preview in Discord with fixed links that do, and hides
 // the original's previews (spec section 8). For rules that upload, it posts the video itself
@@ -51,9 +53,17 @@ type embedFixer struct {
 	api      embedAPI
 	// videos fetches videos to upload; nil switches uploads off (no yt-dlp on this host).
 	videos videoFetcher
+	// slot lets one video at a time be fetched and posted, so at most one is in memory; nil
+	// doesn't limit them.
+	slot chan struct{}
+	// stopping is done when the bot shuts down: video fetches and replies stop, and the links
+	// still go out. nil never stops them.
+	stopping context.Context
 	// limit is a server's upload limit in bytes (uploadLimit by its boost tier).
 	limit func(guildID snowflake.ID) int64
 	log   *slog.Logger
+	// uploadFor overrides uploadTimeout, for tests.
+	uploadFor time.Duration
 }
 
 // hook is the embed fixer's messageHook. It replies to the replay when the cover-up replaced the
@@ -99,13 +109,15 @@ func (f *embedFixer) hook(ctx context.Context, in incoming, out outcome) {
 	}
 	guildID, channelID := in.GuildID, m.ChannelID
 	ref := &discord.MessageReference{MessageID: &target, ChannelID: &channelID, GuildID: &guildID}
+
+	uploaded := make([]bool, len(fixes.Links))
 	if len(fixes.Uploads) > 0 && f.videos != nil {
+		uploaded = f.upload(log, guildID, channelID, ch, ref, fixes)
+		// The pipeline's deadline may have passed while the videos went out.
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), uploadTimeout)
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), replyTimeout)
 		defer cancel()
 	}
-
-	uploaded := f.upload(ctx, log, guildID, channelID, ch, ref, fixes)
 	var links []string
 	for i, l := range fixes.Links {
 		if !uploaded[i] {
@@ -145,13 +157,10 @@ func (f *embedFixer) hook(ctx context.Context, in incoming, out outcome) {
 
 // upload posts the video of each link whose rule uploads, each as its own reply (spec section
 // 8.8), and reports which of fixes.Links went out as a video. A link whose video can't be fetched,
-// doesn't fit or fails to post is left for the fixed-link reply. The video is only ever in memory,
-// and dropped as soon as it's posted.
-func (f *embedFixer) upload(ctx context.Context, log *slog.Logger, guildID, channelID snowflake.ID, ch channelInfo, ref *discord.MessageReference, fixes embed.Fixes) []bool {
+// doesn't fit or fails to post is left for the fixed-link reply. The video is held in memory, not
+// kept anywhere, and dropped once it's posted.
+func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, ch channelInfo, ref *discord.MessageReference, fixes embed.Fixes) []bool {
 	uploaded := make([]bool, len(fixes.Links))
-	if len(fixes.Uploads) == 0 || f.videos == nil {
-		return uploaded
-	}
 	if missing := ch.missing(discord.PermissionAttachFiles); len(missing) > 0 {
 		log.Warn("embed fixes: can't upload videos, posting links", slog.String("missing", strings.Join(missing, ", ")))
 		return uploaded
@@ -160,38 +169,65 @@ func (f *embedFixer) upload(ctx context.Context, log *slog.Logger, guildID, chan
 	if f.limit != nil {
 		limit = f.limit(guildID)
 	}
+	base := f.stopping
+	if base == nil {
+		base = context.Background()
+	}
+	timeout := f.uploadFor
+	if timeout <= 0 {
+		timeout = uploadTimeout
+	}
+	ctx, cancel := context.WithTimeout(base, timeout)
+	defer cancel()
 	stopTyping := f.keepTyping(ctx, channelID)
 	defer stopTyping()
-	defer debug.FreeOSMemory() // give the videos' memory back right away, not at the next GC
 
 	for _, u := range fixes.Uploads {
-		ulog := log.With(slog.String("source", u.Source))
-		start := time.Now()
-		fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
-		v, err := f.videos.Fetch(fctx, u.Source, limit)
-		cancel()
-		if err != nil {
-			ulog.Info("embed fixes: no video to upload, posting the link", slog.Any("err", err))
-			continue
+		if f.uploadOne(ctx, log.With(slog.String("source", u.Source)), channelID, ref, u.Source, limit) {
+			uploaded[u.Index] = true
 		}
-		fetched := time.Since(start)
-		_, err = f.api.CreateMessage(channelID, discord.MessageCreate{
-			Files:            []*discord.File{discord.NewFile(v.Name, "", bytes.NewReader(v.Data))},
-			MessageReference: ref,
-			AllowedMentions:  noMentions(),
-		}, rest.WithCtx(ctx))
-		if err != nil {
-			ulog.Error("embed fixes: video reply failed, posting the link",
-				slog.Int("bytes", len(v.Data)),
-				slog.String("missing", permissionHint(err, "Attach Files")),
-				slog.Any("err", safeErr(err)))
-			continue
-		}
-		uploaded[u.Index] = true
-		ulog.Info("embed fixes: uploaded the video", slog.Int("bytes", len(v.Data)), slog.String("how", v.How),
-			slog.Duration("fetch", fetched.Round(time.Millisecond)), slog.Duration("total", time.Since(start).Round(time.Millisecond)))
 	}
 	return uploaded
+}
+
+// uploadOne fetches and posts one video while holding the upload slot, and reports whether it went
+// out.
+func (f *embedFixer) uploadOne(ctx context.Context, log *slog.Logger, channelID snowflake.ID, ref *discord.MessageReference, source string, limit int64) bool {
+	if f.slot != nil {
+		select {
+		case f.slot <- struct{}{}:
+			defer func() { <-f.slot }()
+		case <-ctx.Done():
+			log.Info("embed fixes: no time left for the video, posting the link", slog.Any("err", ctx.Err()))
+			return false
+		}
+	}
+	defer debug.FreeOSMemory() // give the video's memory back now, not at some later GC
+
+	start := time.Now()
+	fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	v, err := f.videos.Fetch(fctx, source, limit)
+	cancel()
+	if err != nil {
+		log.Info("embed fixes: no video to upload, posting the link", slog.Any("err", safeErr(err)))
+		return false
+	}
+	fetched := time.Since(start)
+	_, err = f.api.CreateMessage(channelID, discord.MessageCreate{
+		Files:            []*discord.File{discord.NewFile(v.Name, "", bytes.NewReader(v.Data))},
+		MessageReference: ref,
+		AllowedMentions:  noMentions(),
+	}, rest.WithCtx(ctx))
+	if err != nil {
+		log.Error("embed fixes: video reply failed, posting the link",
+			slog.Int("bytes", len(v.Data)),
+			slog.String("missing", permissionHint(err, "Attach Files")),
+			slog.Any("err", safeErr(err)))
+		return false
+	}
+	log.Info("embed fixes: uploaded the video", slog.Int("bytes", len(v.Data)), slog.String("how", v.How),
+		slog.Duration("fetch", fetched.Round(time.Millisecond)), slog.Duration("total", time.Since(start).Round(time.Millisecond)))
+	return true
 }
 
 // keepTyping shows the typing indicator in the channel until the returned func is called. It is
@@ -218,8 +254,8 @@ func (f *embedFixer) keepTyping(ctx context.Context, channelID snowflake.ID) (st
 	}
 }
 
-// defaultUploadLimit is Discord's upload limit for every server without a higher boost tier
-// (20 MiB since September 2026).
+// defaultUploadLimit is Discord's upload limit for a server below Boost Level 2 (spec section 8.8,
+// step 3).
 const defaultUploadLimit = 20 << 20
 
 // uploadLimit is a server's upload limit by its boost tier (spec section 8.8, step 3).

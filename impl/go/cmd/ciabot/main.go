@@ -31,17 +31,21 @@ func main() {
 }
 
 // videoCmd fetches one post's video the way an upload would, without Discord, and reports what it
-// got; nothing is written. For checking a host: ciabot video https://www.instagram.com/reel/<id>/
-// -limit (MiB) tries a smaller upload limit, to see the ffmpeg path work.
+// got; the video isn't kept. For checking a host: ciabot video https://www.instagram.com/reel/<id>/
+// -limit (MiB) tries another upload limit: a small one shows the ffmpeg path working.
 func videoCmd(args []string) int {
 	fs := flag.NewFlagSet("video", flag.ContinueOnError)
-	limit := fs.Int64("limit", 20, "upload limit in MiB")
-	if err := fs.Parse(args); err != nil || fs.NArg() != 1 || *limit <= 0 {
+	limit := fs.Int64("limit", 20, "upload limit in MiB, 1 to 100")
+	if err := fs.Parse(args); err != nil || fs.NArg() != 1 || *limit < 1 || *limit > 100 {
 		fmt.Fprintln(os.Stderr, "usage: ciabot video [-limit MiB] <link>")
 		return 2
 	}
-	args = fs.Args()
-	tools, err := media.FindTools(strings.TrimSpace(os.Getenv(config.EnvYtDlp)))
+	ytdlp := strings.TrimSpace(os.Getenv(config.EnvYtDlp))
+	if strings.EqualFold(ytdlp, media.Off) {
+		fmt.Fprintf(os.Stderr, "%s=off: video uploads are switched off\n", config.EnvYtDlp)
+		return 1
+	}
+	tools, err := media.FindTools(ytdlp)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -49,8 +53,12 @@ func videoCmd(args []string) int {
 	fmt.Printf("yt-dlp %s, ffmpeg %q, ffprobe %q\n", tools.YtDlp, tools.FFmpeg, tools.FFprobe)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	f := media.New(tools)
+	f.MaxBytes = *limit << 20
 	start := time.Now()
-	v, err := media.New(tools).Fetch(ctx, args[0], *limit<<20)
+	v, err := f.Fetch(ctx, fs.Arg(0), *limit<<20)
 	if err != nil {
 		fmt.Printf("no video after %v: %v\n", time.Since(start).Round(time.Millisecond), err)
 		return 1

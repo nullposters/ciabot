@@ -1,11 +1,14 @@
 // Package media fetches a post's video so the bot can upload it (spec section 8.8). yt-dlp finds
-// the post's formats; the video is held in memory until it's posted and never stored.
+// the post's formats; the video is held in memory until it's posted and never kept.
 //
 // The usual case needs no ffmpeg: Instagram's progressive MP4 already has its audio and is already
 // faststart, so it's streamed into memory as is. Only when that file is over the limit does the
 // fetcher pick a smaller DASH rendition that fits and stream-copy it with the audio track into one
 // MP4 (no re-encode). ffmpeg can't write a faststart MP4 to a pipe, so that remux goes through a
 // temp file (in the service's private /tmp, which is RAM on a tmpfs host), deleted right away.
+//
+// A Fetcher doesn't limit how many fetches run at once: the caller does, since a video's memory is
+// only freed once it's posted.
 package media
 
 import (
@@ -16,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,12 +40,18 @@ var (
 // Off is the CIABOT_YTDLP value that switches uploads off.
 const Off = "off"
 
+// maxInfo caps yt-dlp's JSON answer. A post's is tens of KiB; a carousel's, a few hundred.
+const maxInfo = 16 << 20
+
+// stopGrace is how long a cancelled command gets to exit after SIGTERM before it's killed.
+const stopGrace = 5 * time.Second
+
 // Video is a fetched video, held in memory until it's posted.
 type Video struct {
 	// Name is the file name to upload it as, like "DgtXpWsukeY.mp4".
 	Name string
 	Data []byte
-	// How says how it was made, for logs: "progressive" or "dash <rung> + audio".
+	// How says how it was made, for logs: "progressive" or "dash <size> <kbps> + audio".
 	How string
 }
 
@@ -53,11 +63,8 @@ type Fetcher struct {
 	ytdlp, ffmpeg, ffprobe string
 	run                    Runner
 	http                   *http.Client
-	slots                  chan struct{}
 	// MaxBytes caps the upload limit to bound memory (spec section 8.8, step 3, allows it).
 	MaxBytes int64
-	// MinShortSide is the smallest DASH rendition picked to fit, by its shorter side in pixels.
-	MinShortSide int
 	// TempDir is where the DASH remux writes its short-lived file; "" means os.TempDir().
 	TempDir string
 }
@@ -98,38 +105,72 @@ func lookPath(name string) string {
 	return ""
 }
 
-// New returns a fetcher that runs one fetch at a time, so at most one video is in memory.
+// New returns a fetcher using the given tools.
 func New(t Tools) *Fetcher {
 	return &Fetcher{
 		ytdlp: t.YtDlp, ffmpeg: t.FFmpeg, ffprobe: t.FFprobe,
-		run:          execRunner,
-		http:         &http.Client{Timeout: 2 * time.Minute},
-		slots:        make(chan struct{}, 1),
-		MaxBytes:     50 << 20,
-		MinShortSide: 320,
+		run:      execRunner,
+		http:     &http.Client{Timeout: 2 * time.Minute, CheckRedirect: httpsRedirectsOnly},
+		MaxBytes: 50 << 20,
 	}
+}
+
+// httpsRedirectsOnly keeps a download that started on https from being redirected off it.
+func httpsRedirectsOnly(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("redirected from https to %s", req.URL.Scheme)
+	}
+	return nil
 }
 
 func execRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	stopGently(cmd)
+	cmd.WaitDelay = stopGrace
+	stdout := &cappedBuffer{max: maxInfo}
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	cmd.Stdout, cmd.Stderr = stdout, &stderr
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		killGroup(cmd) // anything that ignored SIGTERM
+	}
+	if err == nil && stdout.over {
+		err = fmt.Errorf("more than %d bytes of output", maxInfo)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(name), err, lastLine(stderr.String()))
 	}
-	return out, nil
+	return stdout.Bytes(), nil
 }
 
-// Fetch gets the video of the post at url, at most limit bytes (capped at MaxBytes). It waits for
-// the fetch before it to finish, or for ctx.
-func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, error) {
-	select {
-	case f.slots <- struct{}{}:
-		defer func() { <-f.slots }()
-	case <-ctx.Done():
-		return nil, ctx.Err()
+// cappedBuffer keeps the first max bytes written to it and drops the rest.
+type cappedBuffer struct {
+	bytes.Buffer
+	max  int
+	over bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if room := b.max - b.Len(); len(p) > room {
+		b.over = true
+		b.Buffer.Write(p[:max(room, 0)])
+		return len(p), nil
 	}
+	return b.Buffer.Write(p)
+}
+
+// Version returns yt-dlp's version, to check at startup that it runs.
+func (f *Fetcher) Version(ctx context.Context) (string, error) {
+	out, err := f.run(ctx, f.ytdlp, "--version")
+	return strings.TrimSpace(string(out)), err
+}
+
+// Fetch gets the video of the post at url, at most limit bytes (capped at MaxBytes). Errors never
+// hold the video's CDN address (it's signed); they may hold url.
+func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, error) {
 	if f.MaxBytes > 0 && limit > f.MaxBytes {
 		limit = f.MaxBytes
 	}
@@ -175,16 +216,13 @@ func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, e
 			return nil, fmt.Errorf("read the duration: %w", err)
 		}
 	}
-	rung, ok := pickRung(video, audio, secs, limit, f.MinShortSide)
+	rung, ok := pickRung(video, audio, secs, limit)
 	if !ok {
 		return nil, fmt.Errorf("%w: %.0f s is too long for %d MiB", ErrTooBig, secs, limit>>20)
 	}
-	data, err := f.remux(ctx, rung, audio)
+	data, err := f.remux(ctx, rung, audio, limit)
 	if err != nil {
 		return nil, err
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: the remux came out at %d bytes", ErrTooBig, len(data))
 	}
 	how := fmt.Sprintf("dash %dx%d %.0f kbps", rung.Width, rung.Height, rung.TBR)
 	if audio != nil {
@@ -214,6 +252,7 @@ func (f format) known() bool    { return f.VCodec != nil && f.ACodec != nil }
 // come with no video codec and acodec "none", though they hold the audio, so only a format that
 // names both codecs is taken at its word.
 func (f format) videoOnly() bool { return f.known() && f.hasVideo() && !f.hasAudio() }
+
 func (f format) direct() bool {
 	return (f.Protocol == "https" || f.Protocol == "http") &&
 		(strings.HasPrefix(f.URL, "https://") || strings.HasPrefix(f.URL, "http://"))
@@ -227,10 +266,12 @@ type info struct {
 }
 
 // resolve asks yt-dlp for the post's formats. A carousel comes back as a playlist: its first
-// entry with a video is taken. The generic extractor is off, so only sites yt-dlp knows are read.
+// entry with a video is taken. Only sites yt-dlp knows are read (no generic extractor), and a
+// playlist (a profile link, say) stops at 20 entries, a carousel's most.
 func (f *Fetcher) resolve(ctx context.Context, url string) (*info, error) {
 	out, err := f.run(ctx, f.ytdlp, "-J", "--no-warnings", "--no-progress", "--ignore-config",
-		"--no-cache-dir", "--socket-timeout", "20", "--use-extractors", "default,-generic", "--", url)
+		"--no-cache-dir", "--socket-timeout", "20", "--playlist-end", "20",
+		"--use-extractors", "default,-generic", "--", url)
 	if err != nil {
 		return nil, err
 	}
@@ -306,10 +347,10 @@ func dash(fs []format) ([]format, *format) {
 	return video, audio
 }
 
-// pickRung returns the best video rendition whose estimated size, with the audio, fits limit and
-// whose shorter side is at least minSide (unknown sizes pass). The estimate adds 5% for the
-// container and bitrate swings; the result is checked again after the remux.
-func pickRung(video []format, audio *format, secs float64, limit int64, minSide int) (format, bool) {
+// pickRung returns the best video rendition whose estimated size, with the audio, fits limit.
+// Renditions without a bitrate can't be estimated and are skipped. The estimate adds 5% for the
+// container and bitrate swings; the remux's real size is checked too.
+func pickRung(video []format, audio *format, secs float64, limit int64) (format, bool) {
 	aKbps := 0.0
 	if audio != nil {
 		aKbps = audio.TBR
@@ -318,9 +359,7 @@ func pickRung(video []format, audio *format, secs float64, limit int64, minSide 
 		if v.TBR <= 0 {
 			continue
 		}
-		est := (v.TBR + aKbps) * 1000 / 8 * secs * 1.05
-		short := min(v.Width, v.Height)
-		if est <= float64(limit) && (short == 0 || short >= minSide) {
+		if est := (v.TBR + aKbps) * 1000 / 8 * secs * 1.05; est <= float64(limit) {
 			return v, true
 		}
 	}
@@ -331,14 +370,17 @@ func pickRung(video []format, audio *format, secs float64, limit int64, minSide 
 func (f *Fetcher) download(ctx context.Context, fm format, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fm.URL, nil)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("download: bad address")
 	}
 	for k, v := range fm.Headers {
-		req.Header.Set(k, v)
+		// Go decompresses on its own only if it asked for compression itself.
+		if !strings.EqualFold(k, "Accept-Encoding") && !strings.EqualFold(k, "Host") {
+			req.Header.Set(k, v)
+		}
 	}
 	resp, err := f.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("download: %w", err)
+		return nil, fmt.Errorf("download: %w", withoutURL(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -350,12 +392,21 @@ func (f *Fetcher) download(ctx context.Context, fm format, limit int64) ([]byte,
 	buf := bytes.NewBuffer(make([]byte, 0, max(resp.ContentLength, 0)))
 	n, err := io.Copy(buf, io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, fmt.Errorf("download: %w", err)
+		return nil, fmt.Errorf("download: %w", withoutURL(err))
 	}
 	if n > limit {
 		return nil, fmt.Errorf("%w: over %d bytes", ErrTooBig, limit)
 	}
 	return buf.Bytes(), nil
+}
+
+// withoutURL drops the request address from a *url.Error: the CDN's is signed.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s: %w", ue.Op, ue.Err)
+	}
+	return err
 }
 
 // inputArgs are ffmpeg/ffprobe's options for one network input: https only, with yt-dlp's headers.
@@ -389,8 +440,10 @@ func (f *Fetcher) duration(ctx context.Context, fm format) (float64, error) {
 	return secs, nil
 }
 
-// remux stream-copies a DASH video rendition and the audio track into one faststart MP4.
-func (f *Fetcher) remux(ctx context.Context, video format, audio *format) ([]byte, error) {
+// remux stream-copies a DASH video rendition and the audio track into one faststart MP4 of at most
+// limit bytes. ffmpeg stops a little past limit (-fs) if the estimate was wrong, so the temp file
+// stays bounded, and a file over limit is refused before it's read.
+func (f *Fetcher) remux(ctx context.Context, video format, audio *format, limit int64) ([]byte, error) {
 	tmp, err := os.CreateTemp(f.TempDir, "ciabot-video-*.mp4")
 	if err != nil {
 		return nil, err
@@ -407,9 +460,16 @@ func (f *Fetcher) remux(ctx context.Context, video format, audio *format) ([]byt
 		maps = append(maps, "-map", "1:a:0")
 	}
 	args = append(args, maps...)
-	args = append(args, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", name)
+	args = append(args, "-c", "copy", "-movflags", "+faststart", "-fs", strconv.FormatInt(limit+1<<20, 10), "-f", "mp4", name)
 	if _, err := f.run(ctx, f.ffmpeg, args...); err != nil {
 		return nil, err
+	}
+	st, err := os.Stat(name)
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() > limit {
+		return nil, fmt.Errorf("%w: the remux came out at %d bytes", ErrTooBig, st.Size())
 	}
 	return os.ReadFile(name)
 }
@@ -424,11 +484,16 @@ func fileName(id string) string {
 	return id + ".mp4"
 }
 
+var urlRe = regexp.MustCompile(`https?://\S+`)
+
+// lastLine is the last line of a tool's error output, short, with addresses taken out: ffmpeg's
+// errors quote the signed CDN address.
 func lastLine(s string) string {
 	s = strings.TrimSpace(s)
 	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
 		s = s[i+1:]
 	}
+	s = urlRe.ReplaceAllString(s, "<address>")
 	if len(s) > 300 {
 		s = s[:300]
 	}

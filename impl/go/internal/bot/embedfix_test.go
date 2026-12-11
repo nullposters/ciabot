@@ -6,10 +6,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
@@ -33,7 +35,8 @@ type fakeEmbedAPI struct {
 	replies   []sentReply
 	updates   []suppressed
 	createErr error
-	fileErr   error // for messages with files only
+	fileErr   error  // for messages with files only
+	onFile    func() // called as a message with files is sent
 	updateErr error
 	typing    atomic.Int32
 }
@@ -41,6 +44,9 @@ type fakeEmbedAPI struct {
 func (f *fakeEmbedAPI) CreateMessage(ch snowflake.ID, m discord.MessageCreate, _ ...rest.RequestOpt) (*discord.Message, error) {
 	if f.createErr != nil {
 		return nil, f.createErr
+	}
+	if len(m.Files) > 0 && f.onFile != nil {
+		f.onFile()
 	}
 	if f.fileErr != nil && len(m.Files) > 0 {
 		return nil, f.fileErr
@@ -58,6 +64,7 @@ func (f *fakeEmbedAPI) SendTyping(snowflake.ID, ...rest.RequestOpt) error {
 type fakeVideos struct {
 	calls []fetchCall
 	errs  map[string]error
+	hang  bool // wait for the context to end, like a stuck fetch
 }
 
 type fetchCall struct {
@@ -65,8 +72,12 @@ type fetchCall struct {
 	limit int64
 }
 
-func (f *fakeVideos) Fetch(_ context.Context, url string, limit int64) (*media.Video, error) {
+func (f *fakeVideos) Fetch(ctx context.Context, url string, limit int64) (*media.Video, error) {
 	f.calls = append(f.calls, fetchCall{url, limit})
+	if f.hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if err := f.errs[url]; err != nil {
 		return nil, err
 	}
@@ -299,6 +310,7 @@ func replyText(t *testing.T, r sentReply) string {
 }
 
 func replyTexts(t *testing.T, h *embedHarness) []string {
+	t.Helper()
 	var out []string
 	for _, r := range h.api.replies {
 		out = append(out, replyText(t, r))
@@ -439,6 +451,94 @@ func TestEmbedFixUploadsReplyToReplay(t *testing.T) {
 	h.run("https://instagram.com/reel/AbC bomb", outcome{Replay: replay})
 	if len(h.api.replies) != 1 || *h.api.replies[0].create.MessageReference.MessageID != replay.ID {
 		t.Errorf("replies = %+v, want the video replying to the replay", h.api.replies)
+	}
+}
+
+func TestEmbedFixLinksSurviveSlowVideos(t *testing.T) {
+	// The videos' time running out, or the pipeline's, never costs the links (spec 8.8 step 4).
+	h, v := newUploadHarness(uploadPerms())
+	v.hang = true
+	h.f.uploadFor = 50 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the pipeline's deadline is long gone by the time the links go out
+	h.f.hook(ctx, incoming{GuildID: testGuild, Message: message("https://instagram.com/reel/A https://instagram.com/reel/B")}, outcome{})
+
+	want := []string{"https://kkinstagram.com/reel/A\nhttps://kkinstagram.com/reel/B"}
+	if got := replyTexts(t, h); !slices.Equal(got, want) {
+		t.Errorf("replies = %q, want %q", got, want)
+	}
+	if len(h.api.updates) != 1 {
+		t.Errorf("updates = %+v, want previews hidden", h.api.updates)
+	}
+}
+
+func TestEmbedFixShutdownStopsVideos(t *testing.T) {
+	h, v := newUploadHarness(uploadPerms())
+	v.hang = true
+	stopping, stop := context.WithCancel(context.Background())
+	h.f.stopping = stopping
+	stop()
+	done := make(chan struct{})
+	go func() {
+		h.run("https://instagram.com/reel/A", outcome{})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hook is still fetching after shutdown")
+	}
+	if got := replyTexts(t, h); !slices.Equal(got, []string{"https://kkinstagram.com/reel/A"}) {
+		t.Errorf("replies = %q, want the link", got)
+	}
+}
+
+func TestEmbedFixHoldsTheSlotThroughThePost(t *testing.T) {
+	// One video at a time is in memory: the slot is only free once the video is posted.
+	h, _ := newUploadHarness(uploadPerms())
+	h.f.slot = make(chan struct{}, 1)
+	h.api.onFile = func() {
+		if len(h.f.slot) != 1 {
+			t.Error("the slot was free while a video was being posted")
+		}
+	}
+	h.run("https://instagram.com/reel/A https://instagram.com/reel/B", outcome{})
+	if len(h.f.slot) != 0 {
+		t.Error("the slot is still held after the hook")
+	}
+	if n := len(h.api.replies); n != 2 {
+		t.Errorf("replies = %d, want both videos", n)
+	}
+}
+
+func TestEmbedFixWaitsForTheSlot(t *testing.T) {
+	h, v := newUploadHarness(uploadPerms())
+	h.f.slot = make(chan struct{}, 1)
+	h.f.slot <- struct{}{} // another message's video, never done
+	h.f.uploadFor = 50 * time.Millisecond
+	h.run("https://instagram.com/reel/A", outcome{})
+	if len(v.calls) != 0 {
+		t.Errorf("fetched %+v without the slot", v.calls)
+	}
+	if got := replyTexts(t, h); !slices.Equal(got, []string{"https://kkinstagram.com/reel/A"}) {
+		t.Errorf("replies = %q, want the link", got)
+	}
+}
+
+func TestEmbedFixNoTypingWithoutUploads(t *testing.T) {
+	h, _ := newUploadHarness(uploadPerms())
+	h.run("https://x.com/a/status/1", outcome{})
+	if n := h.api.typing.Load(); n != 0 {
+		t.Errorf("typing sent %d times for a message with nothing to upload", n)
+	}
+}
+
+func TestEmbedFixFetchErrorLogHasNoAddress(t *testing.T) {
+	h, v := newUploadHarness(uploadPerms())
+	v.errs = map[string]error{"https://instagram.com/reel/A": &url.Error{Op: "Get", URL: "https://cdn.example/v.mp4?sig=secret", Err: errors.New("timeout")}}
+	h.run("https://instagram.com/reel/A", outcome{})
+	if strings.Contains(h.logs.String(), "secret") {
+		t.Errorf("log holds the signed address:\n%s", h.logs)
 	}
 }
 

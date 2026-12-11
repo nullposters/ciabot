@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 func str(s string) *string { return &s }
@@ -162,10 +161,21 @@ func TestFetchSmallerVersionWhenTooBig(t *testing.T) {
 		t.Fatalf("ffmpeg ran %d times", len(ff))
 	}
 	args := strings.Join(ff[0], " ")
-	for _, want := range []string{"-i " + srv.URL + "/mid.mp4", "-i " + srv.URL + "/a.mp4", "-map 0:v:0 -map 1:a:0", "-c copy", "+faststart", "-protocol_whitelist https,tls,tcp", "Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n"} {
+	for _, want := range []string{"-i " + srv.URL + "/mid.mp4", "-i " + srv.URL + "/a.mp4", "-map 0:v:0 -map 1:a:0", "-c copy", "+faststart",
+		"Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n",
+		"-fs 3048576 ", // the limit plus 1 MiB: ffmpeg stops there if the estimate was wrong
+	} {
 		if !strings.Contains(args, want) {
 			t.Errorf("ffmpeg args lack %q:\n%s", want, args)
 		}
+	}
+	for i, a := range ff[0] {
+		if a == "-protocol_whitelist" && ff[0][i+1] != "https,tls,tcp" {
+			t.Errorf("protocol whitelist = %q, want https,tls,tcp only", ff[0][i+1])
+		}
+	}
+	if n := strings.Count(args, "-protocol_whitelist https,tls,tcp "); n != 2 {
+		t.Errorf("%d inputs limited to https, want both", n)
 	}
 	out := ff[0][len(ff[0])-1]
 	if filepath.Dir(out) != f.TempDir {
@@ -198,7 +208,6 @@ func TestFetchGivesUp(t *testing.T) {
 			srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, 200_000)})
 			tools := &fakeTools{info: infoJSON(srv.URL, tt.audio), secs: tt.secs, ffErr: tt.ffErr, remuxed: make([]byte, 100_001)}
 			f := newTestFetcher(t, tools, tt.ffmpeg)
-			f.MinShortSide = 0
 			_, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", tt.limit)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("Fetch() = %v, want an error about %q", err, tt.wantErr)
@@ -289,41 +298,155 @@ func TestProgressive(t *testing.T) {
 
 func TestPickRung(t *testing.T) {
 	video := []format{
+		{ID: "unknown"}, // no bitrate: can't be estimated
 		{ID: "hi", TBR: 3000, Width: 720, Height: 1280},
 		{ID: "mid", TBR: 1000, Width: 720, Height: 1280},
 		{ID: "lo", TBR: 100, Width: 240, Height: 426},
 	}
 	audio := &format{TBR: 128}
+	// mid with audio for 100 s: (1000+128) kbps × 100 s = 14,100,000 bytes, 14,805,000 with the 5%.
 	tests := []struct {
-		secs    float64
-		limit   int64
-		minSide int
-		want    string // "": none fits
+		secs  float64
+		limit int64
+		want  string // "": none fits
 	}{
-		{10, 10 << 20, 320, "hi"},  // hi: 4.1 MB
-		{60, 10 << 20, 320, "mid"}, // hi: 24.6 MB, mid: 8.9 MB
-		{300, 10 << 20, 320, ""},   // mid: 44 MB; lo fits but is under 320 px
-		{300, 10 << 20, 0, "lo"},   // lo: 9.0 MB
-		{600, 10 << 20, 0, ""},     // lo: 18 MB
+		{10, 10 << 20, "hi"},     // hi: 4.1 MB
+		{60, 10 << 20, "mid"},    // hi: 24.6 MB, mid: 8.9 MB
+		{100, 14_805_001, "mid"}, // just over mid's estimate
+		{100, 14_804_999, "lo"},  // just under it: the margin counts
+		{600, 10 << 20, ""},      // lo: 18 MB
+		{0.001, 1, ""},           // nothing fits a byte
+		{300, 10 << 20, "lo"},    // lo: 9.0 MB, whatever its size in pixels
 	}
 	for _, tt := range tests {
-		got, ok := pickRung(video, audio, tt.secs, tt.limit, tt.minSide)
+		got, ok := pickRung(video, audio, tt.secs, tt.limit)
 		if ok != (tt.want != "") || got.ID != tt.want {
-			t.Errorf("pickRung(%v s, %d B, %d px) = %q %v, want %q", tt.secs, tt.limit, tt.minSide, got.ID, ok, tt.want)
+			t.Errorf("pickRung(%v s, %d B) = %q %v, want %q", tt.secs, tt.limit, got.ID, ok, tt.want)
 		}
 	}
-}
-
-func TestFetchOneAtATime(t *testing.T) {
-	f := New(Tools{YtDlp: "yt-dlp"})
-	f.slots <- struct{}{} // a fetch in progress
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	if _, err := f.Fetch(ctx, "https://instagram.com/reel/x", 1); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Fetch() while another runs = %v, want it to wait until the deadline", err)
+	if got, ok := pickRung(video, nil, 100, 14_100_000*105/100+1); !ok || got.ID != "mid" {
+		// Without audio: 1000 kbps × 100 s = 12.5 MB, 13.1 MB with the margin.
+		t.Errorf("without audio: %q %v, want mid", got.ID, ok)
 	}
 }
 
+func TestFetchUsesYtDlpDuration(t *testing.T) {
+	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, 2_000_001)})
+	info := strings.Replace(infoJSON(srv.URL, true), `"id":"AbC_1-x"`, `"duration":10,"id":"AbC_1-x"`, 1)
+	tools := &fakeTools{info: info, secs: "garbage", remuxed: []byte("remuxed")}
+	f := newTestFetcher(t, tools, true)
+	if _, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", 2_000_000); err != nil {
+		t.Fatal(err)
+	}
+	if len(tools.ran("ffprobe")) != 0 {
+		t.Error("ffprobe ran though yt-dlp gave the duration")
+	}
+}
+
+func TestFetchFFprobeFails(t *testing.T) {
+	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, 2_000_001)})
+	tools := &fakeTools{info: infoJSON(srv.URL, true), secs: "N/A\n"}
+	f := newTestFetcher(t, tools, true)
+	_, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", 2_000_000)
+	if err == nil || !strings.Contains(err.Error(), "read the duration") {
+		t.Errorf("Fetch() = %v, want the duration error", err)
+	}
+	probe := tools.ran("ffprobe")
+	if len(probe) != 1 || !slices.Contains(probe[0], srv.URL+"/lo.mp4") && !slices.Contains(probe[0], srv.URL+"/hi.mp4") {
+		t.Errorf("ffprobe ran as %q", probe)
+	}
+	if len(tools.ran("ffmpeg")) != 0 {
+		t.Error("ffmpeg ran without a duration")
+	}
+}
+
+func TestFetchTriesNextProgressiveCopy(t *testing.T) {
+	// Two progressive files: the first too big, the second fits.
+	srv := newServer(t, map[string][]byte{"/big.mp4": make([]byte, 2000), "/small.mp4": []byte("small")})
+	info := `{"id":"x","formats":[` +
+		`{"format_id":"0","url":"` + srv.URL + `/big.mp4","protocol":"https","acodec":"none"},` +
+		`{"format_id":"1","url":"` + srv.URL + `/small.mp4","protocol":"https","acodec":"none"}]}`
+	f := newTestFetcher(t, &fakeTools{info: info}, false)
+	v, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", 1000)
+	if err != nil || string(v.Data) != "small" {
+		t.Fatalf("Fetch() = %v, %v; want the second copy", v, err)
+	}
+
+	// A copy that fails for another reason isn't retried with the next one.
+	srv.files = map[string][]byte{"/small.mp4": []byte("small")} // big.mp4 now 404s
+	srv.headers = nil
+	if _, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", 1000); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Errorf("Fetch() = %v, want the 404", err)
+	}
+	if len(srv.headers) != 1 {
+		t.Errorf("%d downloads, want 1: a failed copy isn't retried", len(srv.headers))
+	}
+}
+
+func TestNewDefaults(t *testing.T) {
+	f := New(Tools{YtDlp: "yt-dlp"})
+	if f.MaxBytes != 50<<20 {
+		t.Errorf("MaxBytes = %d, want 50 MiB", f.MaxBytes)
+	}
+}
+
+func TestDownloadDropsHeaders(t *testing.T) {
+	srv := newServer(t, map[string][]byte{"/v.mp4": []byte("v")})
+	f := New(Tools{})
+	fm := format{URL: srv.URL + "/v.mp4", Headers: map[string]string{"Accept-Encoding": "gzip, deflate", "Host": "evil.example", "Referer": "r"}}
+	if _, err := f.download(context.Background(), fm, 100); err != nil {
+		t.Fatal(err)
+	}
+	h := srv.headers[0]
+	if h.Get("Accept-Encoding") == "gzip, deflate" || h.Get("Referer") != "r" {
+		t.Errorf("headers sent = %v; want Referer kept and Go's own Accept-Encoding", h)
+	}
+}
+
+func TestHTTPSRedirectsOnly(t *testing.T) {
+	req := func(u string) *http.Request {
+		r, _ := http.NewRequest(http.MethodGet, u, nil)
+		return r
+	}
+	if err := httpsRedirectsOnly(req("http://cdn/x"), []*http.Request{req("https://cdn/a")}); err == nil {
+		t.Error("https → http redirect allowed")
+	}
+	if err := httpsRedirectsOnly(req("https://cdn2/x"), []*http.Request{req("https://cdn/a")}); err != nil {
+		t.Errorf("https → https redirect refused: %v", err)
+	}
+}
+
+func TestErrorsHoldNoCDNAddress(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	addr := srv.URL + "/v.mp4?sig=secret"
+	srv.Close() // connection refused
+	_, err := New(Tools{}).download(context.Background(), format{URL: addr}, 100)
+	if err == nil || strings.Contains(err.Error(), "secret") {
+		t.Errorf("download error = %v, want one without the address", err)
+	}
+	if got := lastLine("frame=1\nhttps://cdn.example/v.mp4?sig=secret: Server returned 403 Forbidden"); strings.Contains(got, "secret") || !strings.Contains(got, "403") {
+		t.Errorf("lastLine = %q, want the 403 without the address", got)
+	}
+}
+
+func TestCappedBuffer(t *testing.T) {
+	b := &cappedBuffer{max: 5}
+	b.Write([]byte("abc"))
+	if n, err := b.Write([]byte("defg")); n != 4 || err != nil {
+		t.Errorf("Write = %d, %v; want all of it taken", n, err)
+	}
+	if b.String() != "abcde" || !b.over {
+		t.Errorf("buffer = %q, over %v; want the first 5 bytes, over", b.String(), b.over)
+	}
+}
+
+func TestVersion(t *testing.T) {
+	tools := &fakeTools{info: "2026.12.06\n"}
+	f := newTestFetcher(t, tools, false)
+	if v, err := f.Version(context.Background()); err != nil || v != "2026.12.06" {
+		t.Errorf("Version() = %q, %v", v, err)
+	}
+}
 func TestFileName(t *testing.T) {
 	for id, want := range map[string]string{
 		"DgtXpWsukeY": "DgtXpWsukeY.mp4",
