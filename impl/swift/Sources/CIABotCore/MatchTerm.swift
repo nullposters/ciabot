@@ -27,21 +27,26 @@ package struct MatchTerm: Sendable {
         normalizedScalars = Self.normalize(text)
     }
 
-    fileprivate static func normalize(_ text: String) -> [Unicode.Scalar] {
-        var normalized: [Unicode.Scalar] = []
+    /// The spelling stored by commands, with whitespace runs collapsed and case preserved.
+    package static func cleanedText(_ text: String) -> String {
+        var cleaned = String.UnicodeScalarView()
         var pendingSpace = false
         for scalar in text.unicodeScalars {
             if scalar.properties.isWhitespace {
-                pendingSpace = !normalized.isEmpty
+                pendingSpace = !cleaned.isEmpty
                 continue
             }
             if pendingSpace {
-                normalized.append(" ")
+                cleaned.append(" ")
                 pendingSpace = false
             }
-            normalized.append(scalar.simpleLowercase)
+            cleaned.append(scalar)
         }
-        return normalized
+        return String(cleaned)
+    }
+
+    fileprivate static func normalize(_ text: String) -> [Unicode.Scalar] {
+        cleanedText(text).unicodeScalars.map(\.simpleLowercase)
     }
 }
 

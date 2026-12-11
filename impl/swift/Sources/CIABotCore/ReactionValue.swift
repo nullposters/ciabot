@@ -1,8 +1,16 @@
 package struct ReactionValue: Sendable {
-    package enum ValidationError: Error {
+    package enum ValidationError: Error, CustomStringConvertible {
         case invalidLength
         case invalidSpelledWord
         case invalidEmoji
+
+        package var description: String {
+            switch self {
+            case .invalidLength: "A reaction must be between 1 and 100 characters after trimming whitespace."
+            case .invalidSpelledWord: "A spelled reaction takes up to 10 distinct regional-indicator letters."
+            case .invalidEmoji: "Choose a Unicode emoji, a custom server emoji, or a word in regional-indicator letters."
+            }
+        }
     }
 
     package let stored: String
