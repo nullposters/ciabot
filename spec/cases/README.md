@@ -23,6 +23,7 @@ get censored, and what the censored message looks like).
 | [`exclusions.json`](exclusions.json) | Exclusions: which features a message's author is left out of, and which lists are refused. **planned (#135)**: Go runs it once section 2.4 is built. |
 | [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. **planned (#131)**: Go runs it once section 2.3 is built. |
 | [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, and which server interests are refused. **planned (#146)**: Go runs it once section 10 is built. |
+| [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. **planned (#150)**: Go runs it once section 2.5 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -537,3 +538,43 @@ section 2.3 step 6 (channels and stickers the server doesn't have) doesn't apply
   `null` for none.
 - `invalid_interests` tests section 2.2: each `dossier_interests` list must be refused as a whole.
 - `valid_interests`: each list must be accepted.
+
+## data_file.json
+
+```json
+{
+  "version": 1,
+  "imports": [
+    {
+      "name": "a tally's counts are replaced",
+      "before": { "tallies": { "js": [{ "user": "323456789012345678", "count": 4, "last": 1764999900 }] } },
+      "file": { "ciabot_data": 1, "tallies": [{ "name": "js", "counts": [] }] },
+      "now": 1765000000,
+      "want": { "pause": null, "tallies": { "js": [] }, "dossiers": [], "skipped": [], "ignored": [] }
+    }
+  ],
+  "invalid": [
+    { "name": "a newer format", "file": { "ciabot_data": 2 } },
+    { "name": "not JSON", "text": "{\"ciabot_data\": 1," }
+  ]
+}
+```
+
+Tests data files (SPEC.md section 2.5). `now` is the time of the import in Unix seconds; today is
+`now` divided by 86400, rounded down (section 10.2).
+
+- `imports`: the server starts with `before`, written like a data file's keys: `pause` (left out
+  means not paused), `tallies` as a map from tally name to its counts, and `dossiers`. The server
+  has exactly the tallies named in `before.tallies`, with those counts. Then `file` is imported, and
+  the server MUST end up as `want`:
+  - `pause`, `tallies` (every tally of the server, as a map) and `dossiers` (everyone enlisted)
+    are what an export with `dossiers:true` would write. Compare counts in any order of users,
+    dossiers in any order of people, and days in any order. `want` writes every key of a day's
+    `totals`; a key left out is zero or empty.
+  - `skipped`: the tallies in the file that the server doesn't have, sorted.
+  - `ignored`: the paths of the ignored keys, in any order.
+- `invalid`: the file MUST be refused. It is given as JSON in `file`, or as raw text in `text`
+  when it isn't valid JSON. Today is 1765000000 divided by 86400, as above.
+
+Until it has dossiers (section 10), an implementation ignores the `dossiers` key, so it skips the `imports` cases with `dossiers` in
+`before` or `file`, and the `invalid` cases with `dossiers` in `file`.
