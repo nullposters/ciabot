@@ -624,6 +624,52 @@
       }
     },
     {
+      "name": "unknown tally keys are ignored and listed",
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "file": {
+        "ciabot_data": 1,
+        "colour": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 1,
+                "last": 1765000000,
+                "mood": "x"
+              }
+            ],
+            "emoji": "x"
+          }
+        ]
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 1,
+              "last": 1765000000
+            }
+          ]
+        },
+        "dossiers": [],
+        "skipped": [],
+        "ignored": [
+          "colour",
+          "tallies[0].emoji",
+          "tallies[0].counts[0].mood"
+        ]
+      }
+    },
+    {
       "name": "unknown keys are ignored and listed",
       "before": {
         "tallies": {

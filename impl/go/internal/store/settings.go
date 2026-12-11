@@ -327,17 +327,9 @@ func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 func (s *Store) UpdateSettings(ctx context.Context, guildID snowflake.ID, fn func(*Settings) error) (Settings, error) {
 	var st Settings
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		var raw string
-		err := tx.QueryRowContext(ctx, "SELECT settings FROM guild_settings WHERE guild_id = ?", int64(guildID)).Scan(&raw)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			st = DefaultSettings()
-		case err != nil:
-			return fmt.Errorf("load settings for guild %s: %w", guildID, err)
-		default:
-			if st, err = decodeSettings(raw, guildID); err != nil {
-				return err
-			}
+		var err error
+		if st, err = loadSettings(ctx, tx, guildID); err != nil {
+			return err
 		}
 		if err := fn(&st); err != nil {
 			return err
@@ -348,6 +340,19 @@ func (s *Store) UpdateSettings(ctx context.Context, guildID snowflake.ID, fn fun
 		return Settings{}, err
 	}
 	return st, nil
+}
+
+// loadSettings returns the server's settings in tx, or the defaults if it has none stored.
+func loadSettings(ctx context.Context, tx *sql.Tx, guildID snowflake.ID) (Settings, error) {
+	var raw string
+	err := tx.QueryRowContext(ctx, "SELECT settings FROM guild_settings WHERE guild_id = ?", int64(guildID)).Scan(&raw)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return DefaultSettings(), nil
+	case err != nil:
+		return Settings{}, fmt.Errorf("load settings for guild %s: %w", guildID, err)
+	}
+	return decodeSettings(raw, guildID)
 }
 
 // SaveSettings validates st and stores it as the server's settings.

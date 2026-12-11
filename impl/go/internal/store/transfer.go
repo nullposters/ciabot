@@ -1,0 +1,174 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/disgoorg/snowflake/v2"
+)
+
+// ValidTallyName reports whether name is a valid tally name (spec section 5.1).
+func ValidTallyName(name string) bool { return tallyName.MatchString(name) }
+
+// TallyCount is one user's count for a tally.
+type TallyCount struct {
+	UserID snowflake.ID
+	Count  int
+	// Last is when their last counted message was, to the second.
+	Last time.Time
+}
+
+// TallyCounts returns every count of a tally, ordered by user ID, or ErrNotFound.
+func (s *Store) TallyCounts(ctx context.Context, guildID snowflake.ID, tally string) ([]TallyCount, error) {
+	var out []TallyCount
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := tallyExists(ctx, tx, guildID, tally); err != nil {
+			return err
+		}
+		var err error
+		out, err = tallyCounts(ctx, tx, guildID, tally)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("counts of tally %q: %w", tally, err)
+	}
+	return out, nil
+}
+
+func tallyCounts(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, tally string) ([]TallyCount, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT user_id, count, last_at FROM tally_counts
+		WHERE guild_id = ? AND tally = ? AND count > 0 ORDER BY user_id`, int64(guildID), tally)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TallyCount{}
+	for rows.Next() {
+		var (
+			id, last int64
+			c        TallyCount
+		)
+		if err := rows.Scan(&id, &c.Count, &last); err != nil {
+			return nil, err
+		}
+		c.UserID, c.Last = snowflake.ID(id), time.Unix(last, 0)
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ImportSettings loads the server's latest settings and tallies, lets fn change them and saves
+// both, all in one transaction (spec section 2.3). fn may change the settings and replace the
+// tally list; the server then has exactly the tallies in the list, matched by name: a tally that
+// exists keeps its counts, a new one is created, and one not listed is deleted with its counts. If
+// fn returns an error or anything doesn't validate, nothing is saved.
+func (s *Store) ImportSettings(ctx context.Context, guildID snowflake.ID, fn func(st *Settings, tallies *[]Tally) error) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		st, err := loadSettings(ctx, tx, guildID)
+		if err != nil {
+			return err
+		}
+		tallies, err := listTallies(ctx, tx, guildID)
+		if err != nil {
+			return err
+		}
+		old := make(map[string]bool, len(tallies))
+		for _, t := range tallies {
+			old[t.Name] = true
+		}
+		if err := fn(&st, &tallies); err != nil {
+			return err
+		}
+		if len(tallies) > MaxTallies {
+			return ErrTooManyTallies
+		}
+		if err := saveSettings(ctx, tx, guildID, st, time.Now()); err != nil {
+			return err
+		}
+		keep := make(map[string]bool, len(tallies))
+		for _, t := range tallies {
+			if keep[t.Name] {
+				return fmt.Errorf("tally %q: %w", t.Name, ErrExists)
+			}
+			keep[t.Name] = true
+			if old[t.Name] {
+				err = updateTally(ctx, tx, guildID, t)
+			} else {
+				err = insertTally(ctx, tx, guildID, t)
+			}
+			if err != nil {
+				return fmt.Errorf("tally %q: %w", t.Name, err)
+			}
+		}
+		for name := range old {
+			if !keep[name] {
+				if _, err := tx.ExecContext(ctx, "DELETE FROM tallies WHERE guild_id = ? AND name = ?", int64(guildID), name); err != nil {
+					return fmt.Errorf("delete tally %q: %w", name, err)
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// Pause is a server's pause: until resumed (Forever), until a time, or none (zero).
+type Pause struct {
+	Until   time.Time
+	Forever bool
+}
+
+// DataImport is what a data file changes (spec section 2.5).
+type DataImport struct {
+	// Pause, when set, replaces the pause.
+	Pause *Pause
+	// Counts replace the counts of each tally named, if the server has it. A tally it doesn't
+	// have is skipped.
+	Counts map[string][]TallyCount
+}
+
+// ImportData applies d to the server in one transaction. It returns the tallies in d.Counts that
+// the server doesn't have, which are skipped.
+func (s *Store) ImportData(ctx context.Context, guildID snowflake.ID, d DataImport) (skipped []string, err error) {
+	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		skipped = nil
+		if d.Pause != nil {
+			st, err := loadSettings(ctx, tx, guildID)
+			if err != nil {
+				return err
+			}
+			st.PausedUntil, st.PausedForever = d.Pause.Until, d.Pause.Forever
+			if err := saveSettings(ctx, tx, guildID, st, time.Now()); err != nil {
+				return err
+			}
+		}
+		for name, counts := range d.Counts {
+			switch err := tallyExists(ctx, tx, guildID, name); {
+			case errors.Is(err, ErrNotFound):
+				skipped = append(skipped, name)
+				continue
+			case err != nil:
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", int64(guildID), name); err != nil {
+				return err
+			}
+			for _, c := range counts {
+				_, err := tx.ExecContext(ctx, `
+					INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, ?, ?)`,
+					int64(guildID), name, int64(c.UserID), c.Count, c.Last.Unix())
+				if err != nil {
+					return fmt.Errorf("tally %q: %w", name, err)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("import data for guild %s: %w", guildID, err)
+	}
+	return skipped, nil
+}

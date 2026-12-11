@@ -1,0 +1,366 @@
+package bot
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/disgoorg/snowflake/v2"
+
+	"github.com/nullposters/ciabot/impl/go/internal/store"
+)
+
+// Data files (spec section 2.5): what a settings file leaves out, for moving a server to a bot
+// account run by someone else. /cia-admin export data:true sends one next to the settings file:
+// JSON with the pause and every tally's counts. Importing it replaces what it holds and nothing
+// else:
+//
+//   - pause, when it's there, replaces the pause;
+//   - each tally in tallies that the server has gets exactly those counts. A tally the server
+//     doesn't have is skipped (import the settings file first), and tallies left out keep theirs.
+//
+// Webhooks aren't in it: each bot account makes its own, and their tokens shouldn't travel. This
+// bot has no dossiers (spec section 10) yet, so it ignores a file's dossiers and lists them, like
+// any key it doesn't know. A file with any problem changes nothing.
+
+const (
+	dataKind   = "ciabot_data"
+	dataFormat = 1
+	// maxDataFile is the largest data file: below Discord's 10 MB upload limit, so an export
+	// always fits.
+	maxDataFile = 8 * 1024 * 1024
+)
+
+// dataFile is a loaded data file.
+type dataFile struct {
+	// pause replaces the pause when set; nil when the file has none.
+	pause *store.Pause
+	// counts are each tally's counts, by tally name, in names, the file's order.
+	counts map[string][]store.TallyCount
+	names  []string
+	// ignored are the keys this bot doesn't know, like "tallies[0].colour".
+	ignored []string
+}
+
+// isDataFile reports whether an attachment is a data file rather than a settings file. A TOML
+// file can't start with a brace, so it never takes a settings file for one.
+func isDataFile(data []byte) bool {
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	return bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("{"))
+}
+
+type dataCount struct {
+	User  string `json:"user"`
+	Count int    `json:"count"`
+	Last  int64  `json:"last"`
+}
+
+type dataTally struct {
+	Name   string      `json:"name"`
+	Counts []dataCount `json:"counts"`
+}
+
+// dumpData writes the server's data file at now.
+func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now time.Time) ([]byte, error) {
+	s, err := st.Settings(ctx, guildID)
+	if err != nil {
+		return nil, err
+	}
+	var pause any // null: not paused
+	switch {
+	case s.PausedForever:
+		pause = "forever"
+	case s.Paused(now):
+		pause = s.PausedUntil.Unix()
+	}
+	tallies, err := st.Tallies(ctx, guildID)
+	if err != nil {
+		return nil, err
+	}
+	var b bytes.Buffer
+	line := func(v any) string {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			panic(err) // only plain strings and numbers
+		}
+		return string(raw)
+	}
+	fmt.Fprintf(&b, "{\n  %q: %d,\n  \"pause\": %s,\n  \"tallies\": [", dataKind, dataFormat, line(pause))
+	// One tally per line: small enough to send, and still readable.
+	for i, t := range tallies {
+		counts, err := st.TallyCounts(ctx, guildID, t.Name)
+		if err != nil {
+			return nil, err
+		}
+		dt := dataTally{Name: t.Name, Counts: make([]dataCount, len(counts))}
+		for j, c := range counts {
+			dt.Counts[j] = dataCount{User: c.UserID.String(), Count: c.Count, Last: c.Last.Unix()}
+		}
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString("\n    " + line(dt))
+	}
+	if len(tallies) > 0 {
+		b.WriteString("\n  ")
+	}
+	b.WriteString("]\n}\n")
+	return b.Bytes(), nil
+}
+
+// loadDataFile parses and checks a data file. It returns fileProblems listing every problem.
+func loadDataFile(data []byte) (dataFile, error) {
+	if len(data) > maxDataFile {
+		return dataFile{}, fileProblems{fmt.Sprintf("the file is over %d MB", maxDataFile/(1024*1024))}
+	}
+	data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	if !utf8.Valid(data) {
+		return dataFile{}, fileProblems{"the file isn't UTF-8 text"}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var raw any
+	if err := dec.Decode(&raw); err != nil {
+		return dataFile{}, fileProblems{fmt.Sprintf("it isn't valid JSON: %v", err)}
+	}
+	if _, err := dec.Token(); err == nil {
+		return dataFile{}, fileProblems{"it isn't valid JSON: there's more after the object"}
+	}
+	obj, _ := raw.(map[string]any)
+	format, ok := wholeNumber(obj[dataKind])
+	if !ok {
+		return dataFile{}, fileProblems{fmt.Sprintf("it isn't a data file: it needs `%q: %d` at the top", dataKind, dataFormat)}
+	}
+	if format > dataFormat {
+		return dataFile{}, fileProblems{fmt.Sprintf("it's format %d, from a newer version of the bot; this one reads format %d", format, dataFormat)}
+	}
+	r := &fileReader{}
+	out := dataFile{counts: map[string][]store.TallyCount{}}
+	for _, key := range sortedKeys(obj) {
+		switch key {
+		case dataKind:
+		case "pause":
+			out.pause = r.pause(obj[key])
+		case "tallies":
+			r.tallyCounts(obj[key], &out)
+		default:
+			r.ignored = append(r.ignored, key)
+		}
+	}
+	if len(r.problems) > 0 {
+		return dataFile{}, fileProblems(r.problems)
+	}
+	out.ignored = r.ignored
+	return out, nil
+}
+
+// wholeNumber is a JSON number with no fraction or exponent.
+func wholeNumber(v any) (int64, bool) {
+	n, ok := v.(json.Number)
+	if !ok || strings.ContainsAny(string(n), ".eE") {
+		return 0, false
+	}
+	i, err := n.Int64()
+	return i, err == nil
+}
+
+// unixTime is a JSON number of Unix seconds, at least 0, kept to the second (rounded down).
+func unixTime(v any) (time.Time, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return time.Time{}, false
+	}
+	f, err := n.Float64()
+	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) || f < 0 || f > 1e15 {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(math.Floor(f)), 0), true
+}
+
+func (r *fileReader) pause(v any) *store.Pause {
+	switch {
+	case v == nil:
+		return &store.Pause{}
+	case v == "forever":
+		return &store.Pause{Forever: true}
+	}
+	at, ok := unixTime(v)
+	if !r.want("pause", ok, `null, "forever", or a time in Unix seconds`) {
+		return nil
+	}
+	return &store.Pause{Until: at}
+}
+
+// objects reads a JSON array of objects, listing unknown keys as ignored and each missing key
+// as a problem. It returns where each object is, numbered from 0, and the objects that have
+// every key.
+func (r *fileReader) objects(where string, v any, keys ...string) (places []string, objs []map[string]any) {
+	items, ok := v.([]any)
+	if !r.want(where, ok, "a list") {
+		return nil, nil
+	}
+	for i, item := range items {
+		here := fmt.Sprintf("%s[%d]", where, i)
+		obj, ok := item.(map[string]any)
+		if !r.want(here, ok, "an object") {
+			continue
+		}
+		for _, k := range sortedKeys(obj) {
+			if !slices.Contains(keys, k) {
+				r.ignored = append(r.ignored, here+"."+k)
+			}
+		}
+		var missing []string
+		for _, k := range keys {
+			if _, has := obj[k]; !has {
+				missing = append(missing, "`"+k+"`")
+			}
+		}
+		if len(missing) > 0 {
+			r.problem("`%s` needs %s", here, strings.Join(missing, ", "))
+			continue
+		}
+		places, objs = append(places, here), append(objs, obj)
+	}
+	return places, objs
+}
+
+func (r *fileReader) tallyCounts(v any, out *dataFile) {
+	places, tallies := r.objects("tallies", v, "name", "counts")
+	for i, t := range tallies {
+		here := places[i]
+		name, ok := t["name"].(string)
+		if !r.want(here+".name", ok && store.ValidTallyName(name), "a tally name") {
+			continue
+		}
+		if _, dup := out.counts[name]; dup {
+			r.problem("tally `%s` is listed twice", name)
+			continue
+		}
+		counts := []store.TallyCount{}
+		users := map[snowflake.ID]bool{}
+		cplaces, cobjs := r.objects(here+".counts", t["counts"], "user", "count", "last")
+		for j, c := range cobjs {
+			at := cplaces[j]
+			user, userOK := userID(c["user"])
+			r.want(at+".user", userOK, "a user ID, as text")
+			count, countOK := wholeNumber(c["count"])
+			countOK = countOK && count >= 1 && count <= math.MaxInt32
+			r.want(at+".count", countOK, "a whole number, at least 1")
+			last, lastOK := unixTime(c["last"])
+			r.want(at+".last", lastOK, "a time, in Unix seconds")
+			switch {
+			case userOK && users[user]:
+				r.problem("tally `%s` counts user %s twice", name, user)
+			case userOK && countOK && lastOK:
+				users[user] = true
+				counts = append(counts, store.TallyCount{UserID: user, Count: int(count), Last: last})
+			}
+		}
+		out.counts[name] = counts
+		out.names = append(out.names, name)
+	}
+}
+
+// userID is a user ID written as a decimal string, not zero.
+func userID(v any) (snowflake.ID, bool) {
+	s, ok := v.(string)
+	if !ok || s == "" || strings.TrimLeft(s, "0123456789") != "" {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(s, 10, 64)
+	if err != nil || n == 0 {
+		return 0, false
+	}
+	return snowflake.ID(n), true
+}
+
+// describeData lists what importing d would change at now, and notes on what it leaves out.
+func describeData(ctx context.Context, st *store.Store, guildID snowflake.ID, d dataFile, now time.Time) (changes, notes []string, err error) {
+	if d.pause != nil {
+		s, err := st.Settings(ctx, guildID)
+		if err != nil {
+			return nil, nil, err
+		}
+		was := showPause(store.Pause{Until: s.PausedUntil, Forever: s.PausedForever}, now)
+		if is := showPause(*d.pause, now); was != is {
+			changes = append(changes, fmt.Sprintf("Pause: %s → %s", was, is))
+		}
+	}
+	for _, name := range d.names {
+		current, err := st.TallyCounts(ctx, guildID, name)
+		if errors.Is(err, store.ErrNotFound) {
+			notes = append(notes, fmt.Sprintf("Skipped tally `%s`: this server has none by that name. Import the settings file first.", name))
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		counts := slices.Clone(d.counts[name])
+		slices.SortFunc(counts, func(a, b store.TallyCount) int { return compareIDs(a.UserID, b.UserID) })
+		if slices.EqualFunc(counts, current, func(a, b store.TallyCount) bool {
+			return a.UserID == b.UserID && a.Count == b.Count && a.Last.Equal(b.Last)
+		}) {
+			continue
+		}
+		if len(counts) > 0 {
+			changes = append(changes, fmt.Sprintf("Tally `%s`: counts for %s replace the counts for %s", name, people(len(counts)), people(len(current))))
+		} else {
+			changes = append(changes, fmt.Sprintf("Tally `%s`: its counts for %s are cleared", name, people(len(current))))
+		}
+	}
+	if len(d.ignored) > 0 {
+		notes = append(notes, ignoredNote(d.ignored))
+	}
+	return changes, notes, nil
+}
+
+// applyData imports d into the server, against its latest saved state.
+func applyData(ctx context.Context, st *store.Store, guildID snowflake.ID, d dataFile) error {
+	_, err := st.ImportData(ctx, guildID, store.DataImport{Pause: d.pause, Counts: d.counts})
+	return err
+}
+
+func showPause(p store.Pause, now time.Time) string {
+	switch {
+	case p.Forever:
+		return "until resumed"
+	case now.Before(p.Until):
+		return fmt.Sprintf("until <t:%d:f>", p.Until.Unix())
+	}
+	return "none"
+}
+
+func people(n int) string {
+	if n == 1 {
+		return "1 person"
+	}
+	return fmt.Sprintf("%d people", n)
+}
+
+func compareIDs(a, b snowflake.ID) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
+
+// ignoredNote lists the keys of a file this bot doesn't know.
+func ignoredNote(keys []string) string {
+	quoted := make([]string, len(keys))
+	for i, k := range keys {
+		quoted[i] = "`" + strings.ReplaceAll(k, "`", "'") + "`"
+	}
+	return "Ignored, as this bot doesn't know them: " + strings.Join(quoted, ", ") + "."
+}

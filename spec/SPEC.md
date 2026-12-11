@@ -96,7 +96,7 @@ Redaction is **paused** at time `now` when `paused_forever` is true or `now < pa
 
 ### 2.3 Settings files
 
-**Planned (#131).** `/cia-admin export` and `/cia-admin import` (section 6.1) move a server's
+`/cia-admin export` and `/cia-admin import` (section 6.1) move a server's
 settings and tallies through a file: a UTF-8 [TOML 1.0](https://toml.io/en/v1.0.0) document of at
 most 256 KiB. Its top-level keys:
 
@@ -172,7 +172,7 @@ use every command as before.
 
 ### 2.5 Data files
 
-**Planned (#150).** A settings file leaves out the pause and everything the bot records. To move a
+A settings file leaves out the pause and everything the bot records. To move a
 server to a bot account run by someone else, `/cia-admin export data:true` (section 6.1) also sends
 a **data file**: a UTF-8 JSON object of at most 8 MiB. Its keys:
 
@@ -186,7 +186,8 @@ a **data file**: a UTF-8 JSON object of at most 8 MiB. Its keys:
 A day's `totals` is an object with `messages`, `scored` and `redactions` (integers, at least 0),
 `hours` (24 integers, at least 0, hour 0 first), and `interests`, `channels` and `replies` (objects
 mapping an interest, or a channel or user ID as a decimal string, to an integer, at least 1), as
-section 10.2 counts them. Keys left out are zero or empty. Times are numbers and MAY have fractions.
+section 10.2 counts them. Keys left out are zero or empty. Times are numbers and MAY have fractions;
+an implementation MAY keep them to the whole second, rounding down.
 
 **Exporting** writes `ciabot_data`, `pause` (`null` when not paused), and `tallies` with every
 tally of the server and all its counts. Only when asked to (`dossiers:true`) does it write
@@ -573,8 +574,8 @@ short friendly message (details go to the log, never to the user).
 | `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances (with the random chances, planned #119), number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on (and whether tallies and reactions are on, planned #119), and whether dossiers are on with how many people enlisted (planned, #146). |
 | `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
 | `/cia-admin resume` | mods | built | End a pause. |
-| `/cia-admin export [data:] [dossiers:]` | mods | planned (#131; `data` and `dossiers` #150) | Send the server's settings and tallies as a settings file (section 2.3), and with `data` or `dossiers` its data file (section 2.5). |
-| `/cia-admin import file:` | mods | planned (#131; data files #150) | Load a settings file or a data file, after showing what would change. |
+| `/cia-admin export [data:] [dossiers:]` | mods | built (`dossiers` planned, #146) | Send the server's settings and tallies as a settings file (section 2.3), and with `data` or `dossiers` its data file (section 2.5). |
+| `/cia-admin import file:` | mods | built | Load a settings file or a data file, after showing what would change. |
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
 | `/cia-admin words add-bulk words: [match:]` | mods | planned (#103) | Add many trigger words at once, comma-separated. |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
@@ -674,15 +675,15 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   refused. **`dossiers remove-interest text:`** removes one, compared case-insensitively, and offers
   them as autocomplete; a built-in interest, or one the server doesn't have, is refused.
   **`dossiers interests`** lists the built-in interests and the server's own.
-- **`export [data:] [dossiers:]`** (planned, #131) replies with the server's settings file (section
+- **`export [data:] [dossiers:]`** replies with the server's settings file (section
   2.3) attached. It MAY be named `<command name>-settings.toml`, like `cia-settings.toml`. With
-  `data:true` (planned, #150) the server's data file (section 2.5) is attached too, without
+  `data:true` the server's data file (section 2.5) is attached too, without
   dossiers; with `dossiers:true` it is attached with them. It MAY be named `<command
   name>-data.json`. The reply then says to import the settings file first and the data file after,
   and with dossiers, that they are people's activity, to be given only to whoever runs the bot for
   the server. A data file over 8 MiB is refused.
-- **`import file:`** (planned, #131) reads the attached file as section 2.3 says, or, when its first
-  character after an optional byte order mark and whitespace is `{` (planned, #150), as a data file
+- **`import file:`** reads the attached file as section 2.3 says, or, when its first
+  character after an optional byte order mark and whitespace is `{`, as a data file
   (section 2.5). Both kinds then work the same way. A file that can't
   be read, or that breaks a rule, is refused with every problem listed; nothing is saved. Otherwise
   the reply lists each change it would make (deleted tallies included), the keys it ignores and
@@ -1008,7 +1009,7 @@ the time they enlisted. Their **days enlisted** are the whole days (86400 second
   (section 2.4), and for a person who already enlisted. Its reply MUST say what is kept (section
   10.2), that no message text is kept, that days older than 90 are deleted, that anyone in the
   server can read the file, that mods can move it with the server to another bot account (section
-  2.5, planned #150), and how to delete it.
+  2.5), and how to delete it.
 - `/cia dossier forget` deletes the person's file and everything in it, and takes them off the
   list. It works while `dossiers_enabled` is off. Without a file, it is refused.
 - `/cia dossier view [agent:] [share:]` shows the file of `agent` (a user; default: the person
