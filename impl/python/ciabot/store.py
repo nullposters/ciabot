@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -33,12 +34,13 @@ RandomMode = Literal["words", "keywords"]
 RANDOM_MODES: tuple[RandomMode, ...] = ("words", "keywords")
 ChannelsCover = Literal["redaction", "everything"]
 CHANNELS_COVER: tuple[ChannelsCover, ...] = ("redaction", "everything")
-MAX_TERMS = 200
+MAX_TERMS = 1000
 MAX_STYLES = 50
 MAX_TERM_LENGTH = 100
 MAX_STYLE_LENGTH = 100
 MAX_BYPASS_PREFIX = 10
 TALLY_NAME_LENGTH = 32
+TALLY_NAME = re.compile(rf"[a-z0-9_-]{{1,{TALLY_NAME_LENGTH}}}")
 MAX_TALLY_WORDS = 50
 MAX_HEADER_LENGTH = 200
 MAX_COOLDOWN = 7 * 86400
@@ -463,6 +465,39 @@ class Store:
             "ON CONFLICT (guild_id) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at",
             (settings.guild_id, json.dumps(settings.to_json()), time.time()),
         )
+
+    def import_settings(self, settings: GuildSettings, tallies: list[Tally] | None) -> None:
+        """Saves a server's settings and, unless tallies is None, makes its tallies exactly these, all
+        at once. A tally that keeps its name keeps its counts; one left out is deleted with its counts.
+        On any error nothing changes."""
+        settings.validate()
+        if tallies is not None:
+            problems = []
+            for tally in tallies:
+                try:
+                    tally.validate()
+                except ValidationError as e:
+                    problems.append(f"tally {tally.name}: {e}")
+            if len({t.name for t in tallies}) != len(tallies):
+                problems.append("two tallies have the same name")
+            if len(tallies) > MAX_TALLIES:
+                problems.append(f"a server can have at most {MAX_TALLIES} tallies")
+            if problems:
+                raise ValidationError("; ".join(problems))
+        with self.db:
+            self.db.execute("BEGIN")
+            self._write_guild(settings)
+            if tallies is not None:
+                names = {t.name for t in tallies}
+                for old in self.tallies(settings.guild_id):
+                    if old.name not in names:
+                        self.db.execute(
+                            "DELETE FROM tallies WHERE guild_id = ? AND name = ?", (settings.guild_id, old.name)
+                        )
+                for tally in tallies:
+                    self._write_tally(tally)
+        self._guilds[settings.guild_id] = settings
+        self._tallies.pop(settings.guild_id, None)
 
     # Tallies
 

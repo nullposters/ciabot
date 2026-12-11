@@ -14,12 +14,15 @@ user gets a short apology. No reply ever pings anyone.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
 import re
 import time
 from collections.abc import Callable
-from typing import Literal
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal
 
 import discord
 from discord import app_commands
@@ -30,6 +33,7 @@ from .matching import Term
 from .reactions import ReactionRule
 from .redaction import DEFAULT_STYLES
 from .replay import MAX_MESSAGE_LENGTH
+from .settings_file import MAX_FILE_SIZE, FileError, Loaded, as_data, dump, load, read
 from .store import (
     DEFAULT_TOPIC_THRESHOLD,
     FOREVER,
@@ -38,7 +42,9 @@ from .store import (
     MAX_HEADER_LENGTH,
     MAX_STYLE_LENGTH,
     MAX_TERM_LENGTH,
+    MAX_TERMS,
     MAX_TOPIC_EXAMPLES,
+    TALLY_NAME,
     TALLY_NAME_LENGTH,
     ChannelsCover,
     EmbedsMode,
@@ -53,9 +59,12 @@ from .topics import Topics
 
 logger = logging.getLogger(__name__)
 
-TALLY_NAME = re.compile(rf"[a-z0-9_-]{{1,{TALLY_NAME_LENGTH}}}")
 PAUSE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
 MAX_PAUSE = 100 * 365 * 86400
+# The longest text Discord takes in a string option.
+MAX_OPTION_LENGTH = 6000
+# How long the Import and Cancel buttons wait.
+IMPORT_TIMEOUT = 600
 
 Percent = app_commands.Range[float, 0.0, 100.0]
 WholePercent = app_commands.Range[int, 0, 100]
@@ -255,6 +264,168 @@ def sticker_status(s: GuildSettings) -> str:
     )
 
 
+@dataclass
+class BulkAdd:
+    """What /cia-admin words add-bulk did with each entry of its list."""
+
+    added: list[Term] = field(default_factory=list)
+    listed: int = 0
+    repeated: int = 0
+    too_long: int = 0
+    cut: int = 0
+
+
+def bulk_add(triggers: list[Term], entries: list[Term]) -> BulkAdd:
+    """Adds entries to triggers in order, skipping words already listed, repeats within the list and
+    words over the length limit, and cutting off whole words once the list is full (#103)."""
+    result = BulkAdd()
+    known = {t.key for t in triggers}
+    seen: set[str] = set()
+    for term in entries:
+        if len(term.text) > MAX_TERM_LENGTH:
+            result.too_long += 1
+        elif term.key in seen:
+            result.repeated += 1
+        elif term.key in known:
+            result.listed += 1
+        elif len(triggers) >= MAX_TERMS:
+            result.cut += 1
+        else:
+            triggers.append(term)
+            result.added.append(term)
+        seen.add(term.key)
+    return result
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def describe_bulk_add(result: BulkAdd, mode: str, total: int) -> str:
+    how = "whole word" if mode == "word" else "substring"
+    added = plural(len(result.added), "trigger word") if result.added else "no trigger words"
+    lines = [f"Added {added} ({how}). Trigger words: {total} of {MAX_TERMS}."]
+    if result.added:
+        lines.append(f"Last word added: **{discord.utils.escape_markdown(result.added[-1].text)}**.")
+    if result.cut:
+        lines.append(f"{result.cut} cut off: the limit is {MAX_TERMS} trigger words.")
+    skipped = [
+        f"{n} {what}"
+        for n, what in (
+            (result.listed, "already listed"),
+            (result.repeated, "listed twice"),
+            (result.too_long, f"over {MAX_TERM_LENGTH} characters"),
+        )
+        if n
+    ]
+    if skipped:
+        lines.append(f"Skipped {', '.join(skipped)}.")
+    return "\n".join(lines)
+
+
+def show_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return f"`{value}`" if isinstance(value, str) else str(value)
+
+
+def describe_list_change(what: str, before: list, after: list) -> str | None:
+    if before == after:
+        return None
+    added = sum(item not in before for item in after)
+    removed = sum(item not in after for item in before)
+    if not added and not removed:
+        return f"{what}: same ones, new order"
+    parts = [f"{n} {how}" for n, how in ((added, "added"), (removed, "removed")) if n]
+    return f"{what}: {len(before)} → {len(after)} ({', '.join(parts)})"
+
+
+def describe_import(old: GuildSettings, old_tallies: list[Tally], loaded: Loaded) -> list[str]:
+    """Each change an import makes, in plain words, in the file's order."""
+    before = as_data(old, old_tallies)
+    after = as_data(loaded.settings, old_tallies if loaded.tallies is None else loaded.tallies)
+    lines: list[str | None] = []
+    for key, value in after.items():
+        was = before[key]
+        # The channel list gets one line below, for its mode and channels together.
+        if was == value or key in ("format", "channel_mode", "channels"):
+            continue
+        if key == "words":
+            terms = [(mode, t.lower()) for mode, texts in was.items() for t in texts]
+            new_terms = [(mode, t.lower()) for mode, texts in value.items() for t in texts]
+            lines.append(describe_list_change("Trigger words", terms, new_terms) or "Trigger words: new spelling")
+        elif key == "styles":
+            lines.append(describe_list_change("Styles", was, value))
+        elif key == "embed_fixes":
+            old_rules = {r.site: r for r in old.embed_fixes}
+            new_rules = {r.site: r for r in loaded.settings.embed_fixes}
+            for site, rule in new_rules.items():
+                if site not in old_rules:
+                    lines.append(f"New embed fix: {rule}")
+                elif old_rules[site] != rule:
+                    lines.append(f"Embed fix for {site}: {describe_change(old_rules[site], rule)}")
+            lines += [f"No more embed fix for {site}" for site in old_rules if site not in new_rules]
+            if list(old_rules) != list(new_rules) and old_rules.keys() == new_rules.keys():
+                lines.append("Embed fixes: new order")
+        elif key == "reactions":
+            lines.append(describe_list_change("Reactions to people", was, value))
+        elif key == "tallies":
+            old_by_name = {t.name: t for t in old_tallies}
+            new_names = {t.name for t in loaded.tallies or []}
+            for t in loaded.tallies or []:
+                if t.name not in old_by_name:
+                    lines.append(f"New tally **{t.name}**")
+                elif old_by_name[t.name] != t:
+                    lines.append(f"Changed tally **{t.name}** (its counts stay)")
+            lines += [f"Deleted tally **{name}**, with its counts" for name in old_by_name if name not in new_names]
+        else:
+            lines.append(f"`{key}`: {show_value(was)} → {show_value(value)}")
+    if (old.channel_mode, old.channels) != (loaded.settings.channel_mode, loaded.settings.channels):
+        lines.append(f"Channel list: {describe_channels(old)} → {describe_channels(loaded.settings)}")
+    return [line for line in lines if line]
+
+
+class ImportView(discord.ui.View):
+    """The Import and Cancel buttons under an import's preview. apply does the import and returns
+    the reply; it runs against the settings as they are when Import is pressed."""
+
+    def __init__(self, apply: Callable[[], str], preview: discord.Interaction):
+        super().__init__(timeout=IMPORT_TIMEOUT)
+        self.apply = apply
+        self.preview = preview
+
+    @discord.ui.button(label="Import", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.stop()
+        try:
+            text = self.apply()
+        except UserError as e:
+            text = str(e)
+        await interaction.response.edit_message(content=text, view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.stop()
+        await interaction.response.edit_message(content="Not imported. Nothing changed.", view=None)
+
+    async def on_timeout(self) -> None:
+        with contextlib.suppress(discord.HTTPException):
+            await self.preview.edit_original_response(
+                content=f"Not imported: nobody pressed Import within {IMPORT_TIMEOUT // 60} minutes.", view=None
+            )
+
+
+def fit(lines: list[str], limit: int) -> list[str]:
+    """As many lines as fit in limit characters, with a note for the rest."""
+    kept, size = [], 0
+    for i, line in enumerate(lines):
+        if size + len(line) + 1 > limit - 40:
+            return [*kept, f"…and {len(lines) - i} more."]
+        kept.append(line)
+        size += len(line) + 1
+    return kept
+
+
 async def reply(interaction: discord.Interaction, text: str, *, public: bool = False, filename: str = "") -> None:
     """Sends text, or, when it doesn't fit in one message, its first line with the rest attached
     as a text file (spec 6.1)."""
@@ -437,6 +608,98 @@ def register_commands(
 
         was_paused = update(interaction, change)
         await reply(interaction, "The agency is back at work." if was_paused else "Redaction wasn't paused.")
+
+    @admin.command(name="export", description="Sends this server's settings and tallies as a file to edit or import")
+    async def export(interaction: discord.Interaction):
+        settings, tallies = store.guild(interaction.guild_id), store.tallies(interaction.guild_id)
+        server = interaction.guild.name if interaction.guild else str(interaction.guild_id)
+        header = (
+            f"CIABot settings for {server}, exported {datetime.now(UTC):%Y-%m-%d %H:%M} UTC.\n"
+            f"Load them with /{admin_name} import, in this server or another. A key you leave out keeps its\n"
+            "current value; a key that's here replaces it whole (all trigger words, all tallies...).\n"
+            "Chances are whole percents, random chances hundredths of a percent (50 is 0.5%), cooldowns\n"
+            "seconds; tracking_sticker 0 means none. Tally counts aren't in the file."
+        )
+        file = discord.File(io.BytesIO(dump(settings, tallies, header).encode()), filename=f"{user_name}-settings.toml")
+        await interaction.response.send_message(
+            f"This server's settings and tallies. Edit the file if you like, and load it with `/{admin_name} import`.",
+            file=file,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    def prepare_import(interaction: discord.Interaction, raw: dict[str, Any]) -> tuple[Loaded, list[str]]:
+        """The file applied over the server's latest settings, and notes on what was left out."""
+        try:
+            loaded = load(raw, store.guild(interaction.guild_id), store.tallies(interaction.guild_id))
+        except FileError as e:
+            raise UserError(f"Not imported: {e}.") from e
+        notes = []
+        if loaded.ignored:
+            notes.append(f"Ignored, as this bot doesn't know them: {', '.join(f'`{k}`' for k in loaded.ignored)}.")
+        guild, s = interaction.guild, loaded.settings
+        if guild is not None and "channels" in raw:
+            known = {c.id for c in guild.channels}
+            missing = s.channels - known
+            if missing:
+                s.channels -= missing
+                note = f"Left out {plural(len(missing), 'channel')} this server doesn't have"
+                if not s.channels and s.channel_mode != "all":
+                    s.channel_mode = "all"
+                    note += ", which empties the channel list: the bot works everywhere"
+                notes.append(note + ".")
+        stickers = {x.id for x in guild.stickers} if guild is not None else set()
+        if guild is not None and "tracking_sticker" in raw and s.tracking_sticker not in {None, *stickers}:
+            s.tracking_sticker = None
+            notes.append("Left out the tracking sticker: it isn't one of this server's stickers.")
+        return loaded, notes
+
+    @admin.command(name="import", description="Loads settings and tallies from a file, after showing what changes")
+    @app_commands.describe(file=f"A .toml file from /{admin_name} export, edited or not")
+    async def import_settings(interaction: discord.Interaction, file: discord.Attachment):
+        if file.size > MAX_FILE_SIZE:
+            raise UserError(f"Not imported: the file is over {MAX_FILE_SIZE // 1024} KB.")
+        try:
+            raw = read(await file.read())
+        except FileError as e:
+            raise UserError(f"Not imported: {e}.") from e
+        loaded, notes = prepare_import(interaction, raw)
+        changes = describe_import(store.guild(interaction.guild_id), store.tallies(interaction.guild_id), loaded)
+        name = discord.utils.escape_markdown(file.filename)
+        if not changes:
+            same = f"**{name}** matches this server's settings. Nothing to import."
+            await reply(interaction, "\n".join([same, *notes]))
+            return
+
+        def apply() -> str:
+            latest, latest_notes = prepare_import(interaction, raw)
+            done = describe_import(store.guild(interaction.guild_id), store.tallies(interaction.guild_id), latest)
+            try:
+                store.import_settings(latest.settings, latest.tallies)
+            except ValidationError as e:
+                raise UserError(f"Not imported: {e}.") from e
+            logger.info(
+                "%s (%s) imported settings into server %s",
+                interaction.user,
+                interaction.user.id,
+                interaction.guild_id,
+            )
+            lines = [f"Imported **{name}**:", *(f"- {line}" for line in done), *latest_notes]
+            return "\n".join(fit(lines, MAX_MESSAGE_LENGTH))
+
+        lines = [
+            f"Importing **{name}** would change:",
+            *(f"- {line}" for line in changes),
+            *notes,
+            "Press **Import** to save all of it, or **Cancel**.",
+        ]
+        text = "\n".join([*fit(lines[:-1], MAX_MESSAGE_LENGTH - 60), lines[-1]])
+        await interaction.response.send_message(
+            text,
+            view=ImportView(apply, interaction),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     @admin.command(name="set", description="Changes chances, the bypass prefix, or switches features on or off")
     @app_commands.describe(
@@ -729,6 +992,26 @@ def register_commands(
 
         count = update(interaction, change)
         await reply(interaction, f"Added **{discord.utils.escape_markdown(str(term))}**. Trigger words: {count}.")
+
+    @words.command(name="add-bulk", description="Adds many trigger words or phrases at once, separated by commas")
+    @app_commands.describe(
+        words="Separated by commas, like: nuke, dirty bomb, black site",
+        match="Whole words only (default) or anywhere, inside other words",
+    )
+    async def words_add_bulk(
+        interaction: discord.Interaction,
+        words: app_commands.Range[str, 1, MAX_OPTION_LENGTH],
+        match: MatchMode = "word",
+    ):
+        entries = [t for t in (Term.parse(part, match) for part in re.split(r"[,\n]", words)) if t]
+        if not entries:
+            raise UserError("I couldn't find any words in that. Separate words or phrases with commas.")
+
+        def change(s):
+            return bulk_add(s.triggers, entries), len(s.triggers)
+
+        result, total = update(interaction, change)
+        await reply(interaction, describe_bulk_add(result, match, total))
 
     @words.command(name="remove", description="Removes a trigger word or phrase")
     @app_commands.autocomplete(text=word_names)

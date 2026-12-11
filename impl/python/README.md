@@ -81,11 +81,14 @@ Mods can have the bot react to someone's messages some of the time: `/cia-admin 
 | `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
+| `/cia-admin export` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. Tally counts aren't in it |
+| `/cia-admin import file` | Loads a file from `export`, edited or not. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
 | `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics-experimental)). The reply shows each old and new value |
 | `/cia-admin reactions add\|remove\|list` | Reactions to people. `add user reaction` with an optional `chance` (1 to 100%, default 100) adds one, or changes its chance; `remove user` takes off one reaction, or all of theirs when you leave the reaction out. Up to 25 |
 | `/cia-admin embeds add\|remove\|list` | Embed fixes. `add site:instagram.com host:kkinstagram.com` adds a site or changes its fixer (a pasted link works for `site`); optional `keep_query:true`. Up to 20 sites |
 | `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | The sticker for links with tracking junk (see [Embed fixes](#embed-fixes)): one of the server's stickers, by name (autocompleted) or ID; `chance` in % (default 100); `cooldown` per person, like `1h` or `1d` (`off` for none). Options left out keep their values; no options at all turns the sticker off |
-| `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case |
+| `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case. Up to 1000 |
+| `/cia-admin words add-bulk words` | Many at once, separated by commas: `nuke, dirty bomb, black site` (up to 6000 characters), all with the same `match`. Words already listed, repeated or too long are skipped, and once the list is full the rest are cut off at a whole word. The reply counts each and names the last word added, so you know where to pick up |
 | `/cia-admin styles add\|remove\|list\|reset` | What redacted words are replaced with. The last style can't be removed |
 | `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel |
 | `/cia-admin channels scope covers` | `redaction` (default): the list only limits redaction, and tallies, embed fixes and reactions work everywhere. `everything`: the bot does nothing at all outside the list |
@@ -96,6 +99,46 @@ Mods can have the bot react to someone's messages some of the time: `/cia-admin 
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
 
 Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies, embed fixes or reactions; they have their own switches (`tallies`, `embeds`, `reactions`).
+
+### Settings files
+
+`/cia-admin export` sends a file like this (shortened, with comments added):
+
+```toml
+# CIABot settings for Spooks, exported 2026-12-11 17:20 UTC.
+format = 1
+enabled = true
+base_chance = 20
+random_chance = 50          # hundredths of a percent: 0.5%
+bypass_prefix = ">>"
+channel_mode = "all"
+channels = []
+tracking_sticker = 0        # 0: none
+embed_fixes = [
+    { site = "instagram.com", host = "kkinstagram.com", keep_query = false },
+]
+reactions = []
+
+[words]
+word = ["nuke", "black site"]
+substring = ["glow"]
+
+[[tallies]]
+name = "js"
+reaction = "🇧🇦🇩"
+header = "Biggest JS enjoyers"
+cooldown = 0                # seconds
+skip_urls = true
+words = { substring = ["js"] }
+```
+
+The names and units are the spec's: chances in whole percents, random chances in hundredths of a percent, cooldowns in seconds, IDs as numbers. `/cia-admin import` reads it like this:
+
+- A key you leave out keeps its current value, so a file with only `format = 1` and a `[words]` table replaces just the trigger words. A key that's there replaces that setting whole: all the trigger words, all the styles, all the tallies.
+- Tallies are matched by name. A tally that's still there keeps its counts, even if its settings change; a tally left out of `tallies` is deleted with its counts. The preview says so before you press **Import**.
+- Keys the bot doesn't know are ignored and listed, so a file from a newer or different version still loads.
+- Channels and the tracking sticker are per server: ones the server doesn't have are left out, and the reply says so.
+- Any mistake in the file rejects all of it, and the reply lists every problem.
 
 ## Setting up the Discord bot account
 
@@ -219,6 +262,8 @@ the feature switches, the channel scope and the command layout (spec sections 2,
 [SPEC.md](../../spec/SPEC.md):
 
 **Not in the spec yet.** [Topics](#topics-experimental) (keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are an experiment. They go into the spec once they've settled.
+
+**Coming to the spec.** `/cia-admin words add-bulk`, the 1000-word limit (#103) and [settings files](#settings-files) (`/cia-admin export` and `import`) are built here first; the spec follows in its own PR.
 
 **On purpose.** This is a feature of this bot, and staying:
 
