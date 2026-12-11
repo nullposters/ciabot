@@ -1,0 +1,44 @@
+package struct ReactionValue: Sendable {
+    package enum ValidationError: Error {
+        case invalidLength
+        case invalidSpelledWord
+        case invalidEmoji
+    }
+
+    package let stored: String
+    /// Each entry is one Discord reaction. Spelled words keep their letter order.
+    package let reactions: [String]
+
+    package init(_ raw: String) throws(ValidationError) {
+        let input = raw.unicodeScalars
+        guard let first = input.firstIndex(where: { !$0.properties.isWhitespace }),
+            let last = input.lastIndex(where: { !$0.properties.isWhitespace })
+        else { throw .invalidLength }
+        let scalars = input[first...last]
+        guard scalars.count <= 100 else { throw .invalidLength }
+        stored = String(scalars)
+
+        let customEmoji = #/<a?:[A-Za-z0-9_]{2,32}:[0-9]{1,20}>/#.matchingSemantics(.unicodeScalar)
+        if stored.wholeMatch(of: customEmoji) != nil {
+            reactions = [stored]
+        } else if scalars.allSatisfy({ (0x1F1E6...0x1F1FF).contains($0.value) }) {
+            guard scalars.count <= 10, Set(scalars).count == scalars.count else {
+                throw .invalidSpelledWord
+            }
+            reactions = scalars.map { String($0) }
+        } else {
+            guard scalars.contains(where: { !$0.isASCII }), scalars.allSatisfy(Self.allowedInUnicodeEmoji) else {
+                throw .invalidEmoji
+            }
+            reactions = [stored]
+        }
+    }
+
+    private static func allowedInUnicodeEmoji(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isWhitespace { return false }
+        if !scalar.isASCII { return true }
+        // Section 5.5 excludes ASCII letters and punctuation except for keycap bases.
+        return scalar.properties.generalCategory == .control || ("0"..."9").contains(scalar)
+            || scalar == "#" || scalar == "*"
+    }
+}
