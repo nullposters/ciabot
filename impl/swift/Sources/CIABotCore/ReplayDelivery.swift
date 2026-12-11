@@ -52,7 +52,7 @@ package enum ReplayOutcome: Sendable, Equatable {
     /// The author edited or deleted the message before replacement completed.
     case sourceChanged(originalID: UInt64)
     case cleanupFailed(originalID: UInt64, replayID: UInt64)
-    /// Discord may have accepted the post, but its message ID is unavailable.
+    /// Discord may have accepted the post, but its message or destination is unconfirmed.
     case unconfirmedPost(originalID: UInt64)
     /// Deleting the replay could remove the only surviving copy.
     case unconfirmedDelete(originalID: UInt64, replayID: UInt64)

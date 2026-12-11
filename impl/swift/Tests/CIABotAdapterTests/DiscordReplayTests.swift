@@ -11,23 +11,26 @@ private typealias JSON = [String: Any]
 
 private let replayBody = "> ↪ Replying to <@123>: https://discord.com/channels/1/2/3\n@everyone <@&456>"
 private let dummyToken = "dummy-webhook-credential"
-private let posted = Reply(json: #"{"id":"800"}"#)
+private func post(_ id: Int = 800, channel: Int = 31) -> Reply {
+    Reply(json: #"{"id":"\#(id)","channel_id":"\#(channel)"}"#)
+}
+private let posted = post()
 private let denied = Reply(403, json: #"{"code":50013,"message":"dummy-sensitive-upstream-error"}"#)
 private let unknownMessage = Reply(404, json: #"{"code":10008,"message":"Unknown Message"}"#)
 private let unknownWebhook = Reply(404, json: #"{"code":10015,"message":"Unknown Webhook"}"#)
 
 private func source(
     channel: UInt64 = 31, parent: UInt64? = 30, message: UInt64 = 700,
-    messages: Bool = true, webhooks: Bool = true
+    messages: Bool = true, webhooks: Bool = true, isCurrent: @escaping @Sendable () -> Bool = { true }
 ) -> ReplaySource {
     ReplaySource(channelID: channel, parentChannelID: parent, messageID: message, manageMessages: messages,
                  manageWebhooks: webhooks,
                  author: ReplayAuthor(username: "username", nickname: "agent", serverAvatarURL: "https://cdn.invalid/avatar.png",
-                                     defaultAvatarURL: "https://cdn.invalid/default.png"))
+                                     defaultAvatarURL: "https://cdn.invalid/default.png"), isCurrent: isCurrent)
 }
 
-private func hook(_ id: Int, name: String = "CIABot", owner: Int = 100, type: Int = 1, token: String = dummyToken) -> String {
-    #"{"id":"\#(id)","type":\#(type),"name":"\#(name)","user":{"id":"\#(owner)","username":"bot","discriminator":"0"},"token":"\#(token)"}"#
+private func hook(_ id: Int, channel: Int = 30, name: String = "CIABot", owner: Int = 100, type: Int = 1, token: String = dummyToken) -> String {
+    #"{"id":"\#(id)","channel_id":"\#(channel)","type":\#(type),"name":"\#(name)","user":{"id":"\#(owner)","username":"bot","discriminator":"0"},"token":"\#(token)"}"#
 }
 
 private func list(_ hooks: [String]) -> Reply { Reply(json: "[" + hooks.joined(separator: ",") + "]") }
@@ -50,6 +53,7 @@ private func operation(_ call: Call) -> String {
     switch call.request.endpoint {
     case let .api(.listChannelWebhooks(channel)): return "list \(channel.rawValue)"
     case let .api(.createWebhook(channel)): return "create \(channel.rawValue)"
+    case let .api(.getWebhook(id)): return "check \(id.rawValue)"
     case let .api(.executeWebhook(id, _)): return "post \(id.rawValue)"
     case let .api(.deleteMessage(channel, message)): return "delete \(channel.rawValue)/\(message.rawValue)"
     case let .api(.deleteWebhookMessage(id, _, message)): return "rollback \(id.rawValue)/\(message.rawValue)"
@@ -70,11 +74,11 @@ private func usesCredential(_ call: Call, _ expected: String) -> Bool {
 @Test("Thread replay reuses the bot's own incoming CIABot webhook and posts before deleting the original")
 private func replayThreadAndReuse() async throws {
     let hooks = [hook(1, owner: 101), hook(2, type: 2), hook(3, name: "other"), hook(4, token: ""), hook(5)]
-    let (delivery, client, _) = adapter([list(hooks), posted, Reply(204), Reply(json: #"{"id":"801"}"#), Reply(204)])
+    let (delivery, client, _) = adapter([list(hooks), posted, Reply(204), Reply(json: hook(5)), post(801, channel: 32), Reply(204)])
     #expect(await delivery.deliver(source(), body: replayBody) == .replaced(messageID: 800))
     #expect(await delivery.deliver(source(channel: 32, message: 701), body: "second") == .replaced(messageID: 801))
     let calls = await client.calls
-    try #require(calls.map(operation) == ["list 30", "post 5", "delete 31/700", "post 5", "delete 32/701"])
+    try #require(calls.map(operation) == ["list 30", "post 5", "delete 31/700", "check 5", "post 5", "delete 32/701"])
     let message = try calls[1].json(as: JSON.self)
     #expect(message["content"] as? String == replayBody)
     #expect(message["username"] as? String == "agent")
@@ -84,13 +88,13 @@ private func replayThreadAndReuse() async throws {
     #expect(mentions["replied_user"] as? Bool == false)
     #expect(mentions["roles"] == nil && mentions["users"] == nil)
     #expect(query("wait", calls[1]) == "true" && query("thread_id", calls[1]) == "31")
-    #expect(query("thread_id", calls[3]) == "32")
-    #expect(usesCredential(calls[1], dummyToken) && usesCredential(calls[3], dummyToken))
+    #expect(query("thread_id", calls[4]) == "32")
+    #expect(usesCredential(calls[1], dummyToken) && usesCredential(calls[4], dummyToken))
 }
 
 @Test("An ordinary channel creates its own CIABot webhook and executes without a thread")
 private func replayChannelCreates() async throws {
-    let (delivery, client, _) = adapter([list([]), Reply(json: hook(8)), posted, Reply(204)])
+    let (delivery, client, _) = adapter([list([]), Reply(json: hook(8, channel: 40)), post(channel: 40), Reply(204)])
     #expect(await delivery.deliver(source(channel: 40, parent: nil), body: replayBody) == .replaced(messageID: 800))
     let calls = await client.calls
     try #require(calls.map(operation) == ["list 40", "create 40", "post 8", "delete 40/700"])
@@ -149,7 +153,7 @@ private func replayStaleHook() async throws {
 @Test("Failed webhook discovery can recover on a later message and caches stay local to each parent")
 private func replayDiscoveryRecovery() async {
     let (delivery, client, _) = adapter([
-        denied, list([hook(5)]), posted, Reply(204), list([hook(6)]), Reply(json: #"{"id":"801"}"#), Reply(204),
+        denied, list([hook(5)]), posted, Reply(204), list([hook(6, channel: 40)]), post(801, channel: 41), Reply(204),
     ])
     #expect(await delivery.deliver(source(), body: replayBody) == .original(messageID: 700, reason: .postFailed))
     #expect(await delivery.deliver(source(message: 701), body: "later") == .replaced(messageID: 800))
@@ -176,14 +180,14 @@ private func replayRollback() async throws {
         #expect(log.text.contains("700") && log.text.contains("800"))
         #expect(!log.text.contains(dummyToken) && !log.text.contains("dummy-sensitive-upstream-error"))
     }
-    let (delivery, client, _) = adapter([list([hook(9)]), posted, unknownMessage])
-    #expect(await delivery.deliver(source(), body: replayBody) == .replaced(messageID: 800))
-    #expect(await client.calls.map(operation) == ["list 30", "post 9", "delete 31/700"])
+    let (delivery, client, _) = adapter([list([hook(9)]), posted, unknownMessage, Reply(204)])
+    #expect(await delivery.deliver(source(), body: replayBody) == .sourceChanged(originalID: 700))
+    #expect(await client.calls.map(operation) == ["list 30", "post 9", "delete 31/700", "rollback 9/800"])
 }
 
 @Test("A lost post or delete response stops before another write could duplicate or lose the message")
 private func replayAmbiguousResponses() async {
-    for response in [Reply.lostResponse, Reply(204), Reply(json: #"{"id":"0"}"#), Reply(502)] {
+    for response in [Reply.lostResponse, Reply(204), Reply(json: #"{"id":"0"}"#), Reply(json: #"{"id":"800"}"#), Reply(502)] {
         let (delivery, client, _) = adapter([list([hook(9)]), response])
         #expect(await delivery.deliver(source(), body: replayBody) == .unconfirmedPost(originalID: 700))
         #expect(await client.calls.map(operation) == ["list 30", "post 9"])
@@ -195,19 +199,109 @@ private func replayAmbiguousResponses() async {
     }
 }
 
-@Test("Concurrent sibling thread replays share one webhook lookup and creation")
+@Test("Concurrent messages share one webhook setup and post independently")
 private func replayConcurrentSetup() async {
-    // The two posts and two deletes may interleave. Delete endpoints ignore the response body.
-    let responses = (800...803).map { Reply(json: #"{"id":"\#($0)"}"#) }
-    let (delivery, client, _) = adapter([list([]), Reply(json: hook(1))] + responses)
-    async let first = delivery.deliver(source(channel: 31, message: 700), body: "first")
-    async let second = delivery.deliver(source(channel: 32, message: 701), body: "second")
+    // Either call can start after the first setup finishes and recheck the cache. Use a response
+    // with the required fields for both GET and POST, regardless of task scheduling.
+    let responses = Array(repeating: Reply(json: hook(800)), count: 6)
+    let (delivery, client, _) = adapter([list([])] + responses)
+    async let first = delivery.deliver(source(channel: 30, parent: nil, message: 700), body: "first")
+    async let second = delivery.deliver(source(channel: 30, parent: nil, message: 701), body: "second")
     let outcomes = await [first, second]
-    let ids = outcomes.compactMap { outcome -> UInt64? in
-        if case let .replaced(id) = outcome { return id }
-        return nil
-    }
-    #expect(Set(ids).count == 2)
+    #expect(outcomes == [.replaced(messageID: 800), .replaced(messageID: 800)])
     let operations = await client.calls.map(operation)
-    #expect(operations.sorted() == ["list 30", "create 30", "post 1", "post 1", "delete 31/700", "delete 32/701"].sorted())
+    #expect(operations.filter { $0 != "check 800" }.sorted() == ["list 30", "create 30", "post 800", "post 800", "delete 30/700", "delete 30/701"].sorted())
+}
+
+@Test("A moved or inaccessible cached webhook is rediscovered before sending another message's content")
+private func revalidateMovedWebhook() async {
+    for moved in [Reply(json: hook(9, channel: 40)), unknownWebhook, denied] {
+        let (delivery, client, _) = adapter([
+            list([hook(9)]), posted, Reply(204), moved, list([hook(10)]), post(801), Reply(204),
+        ])
+        #expect(await delivery.deliver(source(), body: "first") == .replaced(messageID: 800))
+        #expect(await delivery.deliver(source(message: 701), body: "second") == .replaced(messageID: 801))
+        #expect(await client.calls.map(operation) == [
+            "list 30", "post 9", "delete 31/700", "check 9", "list 30", "post 10", "delete 31/701",
+        ])
+    }
+    let (delivery, client, _) = adapter([list([hook(9)]), posted, Reply(204), Reply(503)])
+    #expect(await delivery.deliver(source(), body: "first") == .replaced(messageID: 800))
+    #expect(await delivery.deliver(source(message: 701), body: "second") == .original(messageID: 701, reason: .postFailed))
+    #expect(await client.calls.map(operation) == ["list 30", "post 9", "delete 31/700", "check 9"])
+}
+
+@Test("A webhook moved during execution is evicted and the misplaced copy is removed in its actual channel")
+private func misplacedPost() async {
+    for (cleanup, outcome) in [
+        (Reply(204), ReplayOutcome.original(messageID: 700, reason: .rolledBack)),
+        (denied, .cleanupFailed(originalID: 700, replayID: 800)),
+        (Reply.lostResponse, .cleanupFailed(originalID: 700, replayID: 800)),
+    ] {
+        let (delivery, client, log) = adapter([
+            list([hook(9)]), post(channel: 40), cleanup, list([hook(10)]), post(801), Reply(204),
+        ])
+        #expect(await delivery.deliver(source(), body: replayBody) == outcome)
+        #expect(await delivery.deliver(source(message: 701), body: "next") == .replaced(messageID: 801))
+        #expect(await client.calls.map(operation) == [
+            "list 30", "post 9", "delete 40/800", "list 30", "post 10", "delete 31/701",
+        ])
+        #expect(log.text.contains("700") && log.text.contains("800") && !log.text.contains(dummyToken))
+    }
+}
+
+/// Model a gateway edit or deletion arriving while an HTTP operation is in flight.
+private final class ChangingReplaySource: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = true
+    func isCurrent() -> Bool { lock.withLock { current } }
+    func change() { lock.withLock { current = false } }
+}
+
+private struct ChangingReplayClient: DiscordClient {
+    enum ChangeAt { case discovery, post, delete }
+    let recorder: RecordingDiscordClient
+    let source: ChangingReplaySource
+    let changeAt: ChangeAt
+    var appId: ApplicationSnowflake? { recorder.appId }
+
+    func send(request: DiscordHTTPRequest) async throws -> DiscordHTTPResponse {
+        let response: DiscordHTTPResponse = try await recorder.send(request: request)
+        switch (changeAt, request.endpoint) {
+        case (.discovery, .api(.listChannelWebhooks)), (.delete, .api(.deleteMessage)): source.change()
+        default: break
+        }
+        return response
+    }
+
+    func send<E: Sendable & Encodable & ValidatablePayload>(
+        request: DiscordHTTPRequest, payload: E
+    ) async throws -> DiscordHTTPResponse {
+        try await recorder.send(request: request, payload: payload)
+    }
+
+    func sendMultipart<E: Sendable & MultipartEncodable & ValidatablePayload>(
+        request: DiscordHTTPRequest, payload: E
+    ) async throws -> DiscordHTTPResponse {
+        let response: DiscordHTTPResponse = try await recorder.sendMultipart(request: request, payload: payload)
+        if changeAt == .post { source.change() }
+        return response
+    }
+}
+
+@Test("Edits and deletions during webhook setup or POST preserve the source and undo any posted replay")
+private func changesDuringReplay() async {
+    for (stage, replies, calls, result) in [
+        (ChangingReplayClient.ChangeAt.discovery, [list([hook(9)])], ["list 30"], ReplayOutcome.sourceChanged(originalID: 700)),
+        (.post, [list([hook(9)]), posted, Reply(204)], ["list 30", "post 9", "rollback 9/800"], .sourceChanged(originalID: 700)),
+        (.post, [list([hook(9)]), posted, denied], ["list 30", "post 9", "rollback 9/800"], .cleanupFailed(originalID: 700, replayID: 800)),
+        (.delete, [list([hook(9)]), posted, Reply(204)], ["list 30", "post 9", "delete 31/700"], .replaced(messageID: 800)),
+    ] {
+        let recorder = RecordingDiscordClient(replies)
+        let validity = ChangingReplaySource()
+        let client = ChangingReplayClient(recorder: recorder, source: validity, changeAt: stage)
+        let delivery = DiscordReplay(client: client, botUserID: 100, log: { _ in })
+        #expect(await delivery.deliver(source(isCurrent: validity.isCurrent), body: replayBody) == result)
+        #expect(await recorder.calls.map(operation) == calls)
+    }
 }
