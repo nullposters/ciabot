@@ -60,8 +60,8 @@ def test_command_names(tree):
         assert {f"cia-admin {group} list"} <= names
     assert {"cia-admin channels allow", "cia-admin channels deny", "cia-admin channels clear"} <= names
     assert {"cia-admin tally create", "cia-admin tally words-add", "cia-admin tally cooldown"} <= names
-    # Spec 6: /cia has nothing that changes settings. Dossiers (not in the spec yet) are each
-    # person's own business.
+    # Spec 6: /cia has nothing that changes settings. Dossiers (spec 10) are each person's
+    # own business.
     dossier = {f"cia dossier {c}" for c in ("enlist", "forget", "view")}
     assert {n for n in names if n.startswith("cia ")} == {"cia status", "cia help", "cia leaderboard", *dossier}
     assert {f"cia-admin dossiers {c}" for c in ("add-interest", "remove-interest", "interests")} <= names

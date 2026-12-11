@@ -77,9 +77,9 @@ def dump(settings: GuildSettings, tallies: list[Tally], header: str = "") -> str
     # don't report it as ignored for nothing.
     if data["random_mode"] == "words":
         del data["random_mode"]
-    # Dossiers aren't in the spec yet either: their keys are written only when set, and an
-    # exclusion from every feature leaves out its features, which every implementation reads as all
-    # of its own. Only an exclusion from some features, dossiers among them, names dossiers.
+    # Dossiers are planned in the spec (section 10), so while other implementations lack them (spec
+    # 2.3 allows this) their keys are written only when set, and an exclusion from every feature
+    # leaves out its features, which every implementation reads as all of its own.
     if not data["dossiers_enabled"]:
         del data["dossiers_enabled"]
     if not data["dossier_interests"]:

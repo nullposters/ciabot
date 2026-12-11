@@ -1,5 +1,6 @@
-"""Dossiers (not in the spec yet): the totals, the template, the store, the bot and the commands."""
+"""Dossiers (spec section 10): the totals, the template, the store, the bot and the commands."""
 
+import asyncio
 import sqlite3
 import time
 from collections import Counter
@@ -25,7 +26,9 @@ from ciabot.dossiers import (
     interests,
     pattern,
     render,
+    share,
     threat_level,
+    upper,
 )
 from ciabot.settings_file import as_data, load, read
 from ciabot.store import FEATURES, Exclusion, GuildSettings, Store
@@ -99,7 +102,7 @@ def test_interests_and_problems():
 def test_file_number_clearance_and_threat():
     assert file_number(AGENT) == "5678"
     assert file_number(7) == "0007"
-    assert [clearance(d) for d in (0, 13.9, 14, 59, 60)] == [
+    assert [clearance(d) for d in (0, 13, 14, 59, 60)] == [
         "PROVISIONAL",
         "PROVISIONAL",
         "RESTRICTED",
@@ -150,7 +153,7 @@ def test_render_full_file():
     f = File("Agent Smith", AGENT, 30, t, known_interests=list(INTERESTS), top_tally=("js", 12))
     assert render(f) == (
         "**FILE #5678 — AGENT SMITH** · Clearance: RESTRICTED\n"
-        "• Interests: pets 50% · food 12%\n"
+        "• Interests: pets 50% · food 13%\n"
         "• Activity: 40 messages in 90 days · most active 20:00–00:00 UTC · quietest 00:00–04:00 UTC\n"
         "• Channels: <#500> 75% · <#501> 25%\n"
         f"• Known associates: <@{FRIEND}> (3)\n"
@@ -158,6 +161,11 @@ def test_render_full_file():
         "Assessment: Subject exhibits low-volume output, nocturnal activity and a persistent interest in pets. "
         f"Frequent contact with <@{FRIEND}> noted. Threat level: **ORANGE**"
     )
+
+
+def test_upper_and_shares():
+    assert upper("straße agent") == "STRAßE AGENT"
+    assert [share(1, 8), share(3, 8), share(1, 3), share(2, 3)] == ["13%", "38%", "33%", "67%"]
 
 
 def test_render_interest_cases():
@@ -364,21 +372,35 @@ def test_replying_to_yourself_is_not_an_associate(bot, store):
     assert store.dossier(GUILD_ID, AGENT, SENT_DAY).replies == Counter()
 
 
-def test_old_days_pruned_once_a_day(bot, store):
+def test_old_days_pruned_hourly_in_every_server(bot, store, monkeypatch):
     store.enlist(GUILD_ID, FRIEND)
+    store.enlist(GUILD_ID + 1, FRIEND)
     store.record(GUILD_ID, FRIEND, SENT_DAY - WINDOW_DAYS, Activity(1, 500))
-    store.enlist(GUILD_ID, AGENT)
-    run(bot.on_message(message()))
-    assert store.db.execute("SELECT COUNT(*) FROM dossier_days WHERE user_id = ?", (FRIEND,)).fetchone()[0] == 0
-    assert bot._pruned_day == SENT_DAY
-
-
-def test_old_days_pruned_with_dossiers_off(bot, store):
-    store.enlist(GUILD_ID, FRIEND)
-    store.record(GUILD_ID, FRIEND, SENT_DAY - WINDOW_DAYS, Activity(1, 500))
+    store.record(GUILD_ID + 1, FRIEND, SENT_DAY - WINDOW_DAYS, Activity(1, 500))
+    store.record(GUILD_ID, FRIEND, SENT_DAY, Activity(1, 500))
     store.update_guild(GUILD_ID, lambda s: setattr(s, "dossiers_enabled", False))
-    run(bot.on_message(message()))
-    assert store.db.execute("SELECT COUNT(*) FROM dossier_days").fetchone()[0] == 0
+    monkeypatch.setattr("ciabot.bot.time.time", lambda: SENT.timestamp())
+    sleeps = []
+
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("ciabot.bot.asyncio.sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        run(bot.prune_dossiers_hourly())
+    assert sleeps == [3600]
+    days = store.db.execute("SELECT guild_id, day FROM dossier_days").fetchall()
+    assert [tuple(d) for d in days] == [(GUILD_ID, SENT_DAY)]
+
+
+def test_prune_failure_is_logged(bot, store, monkeypatch, caplog):
+    def broken(day):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(store, "prune_dossiers", broken)
+    bot.prune_dossiers()
+    assert "Could not delete old dossier days" in caplog.text
 
 
 # Commands

@@ -182,7 +182,7 @@ class GuildSettings:
     reactions_enabled: bool = True
     # Users and roles left out of some features, in the order they were added.
     exclusions: list[Exclusion] = field(default_factory=list)
-    # Dossiers (not in the spec yet; see dossiers.py): off until a server turns them on, plus the
+    # Dossiers (spec 10; see dossiers.py): off until a server turns them on, plus the
     # server's own interests on top of the built-in ones.
     dossiers_enabled: bool = False
     dossier_interests: list[str] = field(default_factory=list)

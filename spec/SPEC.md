@@ -12,7 +12,8 @@ them updates this file.
 
 CIABot is a joke Discord bot. It watches messages for trigger words, and every so often "the
 government" deletes a message and replays a censored copy under the author's name and avatar. It
-also keeps per-word reaction tallies with leaderboards. Everything is configurable per server.
+also keeps per-word reaction tallies with leaderboards, and joke files on people who ask for one.
+Everything is configurable per server.
 
 Out of scope for this spec: storage engine, logging format, process supervision, deployment.
 
@@ -83,7 +84,9 @@ is re-seeded, so a deleted default tally stays deleted.
 | `embed_fixes` | list of rules | the default rules (section 8.1) | The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
 | `reactions` | list of rules | empty | **planned (#99)**. The reaction rules of section 9.1: at most 25, no two with the same user and reaction. |
 | `reactions_enabled` | bool | `true` | **planned (#119)**. Off: no reactions to people (section 9); the rules are kept. Independent of `enabled`. |
-| `exclusions` | list of entries | empty | **planned (#135)**. Users and roles left out of features (section 2.4). At most 500. Each is a user ID or a role ID (not zero, and not the server's own ID, which is its @everyone role) with a non-empty set of features from `redaction`, `tallies`, `embeds` and `reactions`. No two entries for the same user, or for the same role. |
+| `exclusions` | list of entries | empty | **planned (#135)**. Users and roles left out of features (section 2.4). At most 500. Each is a user ID or a role ID (not zero, and not the server's own ID, which is its @everyone role) with a non-empty set of features from `redaction`, `tallies`, `embeds`, `reactions` and `dossiers` (planned, #146). No two entries for the same user, or for the same role. |
+| `dossiers_enabled` | bool | `false` | **planned (#146)**. On: people can enlist for dossiers, and enlisted people's messages are recorded (section 10). Off: neither, and files can't be viewed; they are kept. |
+| `dossier_interests` | list of strings | empty | **planned (#146)**. The server's own dossier interests (section 10.3), after the built-in ones. At most 20, each 1 to 40 runes, no leading or trailing whitespace, no duplicates and none equal to a built-in interest, compared case-insensitively. |
 
 A change that breaks any rule MUST be rejected as a whole; nothing is saved. Two concurrent changes
 to one server's settings MUST NOT overwrite each other (each applies to the latest saved state).
@@ -111,14 +114,18 @@ strings. `embed_fixes` is an array of tables with `site` and `host` (strings, re
 8.4), and `keep_query` and `upload` (booleans, default `false`). `reactions` is an array of tables
 with `user` (integer ID), `reaction` (string, read as in section 5.5) and `chance` (integer, default
 `100`). `exclusions` (planned, #135) is an array of tables, each with one of `user` or `role` (an
-integer ID) and `features` (an array of feature names, default all four). A tally's table has `name`
+integer ID) and `features` (an array of feature names, default all of them). `dossier_interests`
+(planned, #146) is an array of strings. A tally's table has `name`
 (string, read as in section 6.2), `reaction` (string), `header` (string, default empty), `cooldown`
 (integer seconds, default `0`), `skip_urls` (boolean, default `false`) and `words` (a table as
 above, default empty).
 
 **Exporting** writes every key above with the server's current values, lists in their stored order
 (`channels` ascending, an exclusion's `features` in the order `redaction`, `tallies`, `embeds`,
-`reactions`), every table key included. It MAY start with comment lines. Tally counts, the pause and
+`reactions`, `dossiers`), every table key included. It MAY start with comment lines. While dossiers
+are planned (#146), an export MAY leave out `dossiers_enabled` and `dossier_interests` when they
+have their defaults, and the `features` of an exclusion that has every feature, so the file loads in
+implementations without dossiers. Tally counts, the pause and
 anything not in the table above are never written.
 
 **Importing** applies a file to the server's latest saved settings:
@@ -156,7 +163,9 @@ the roles they have in the server, has that feature. Excluded from:
   leave them out (section 5.4);
 - `embeds`: their messages get no embed fix of any kind: no reply, no replacement, no sticker, no
   upload (section 8.3);
-- `reactions`: their messages get no reactions to people (section 9.2), whatever the rules say.
+- `reactions`: their messages get no reactions to people (section 9.2), whatever the rules say;
+- `dossiers` (planned, #146): they can't enlist, and if they did, their messages aren't recorded and
+  their file can't be viewed (section 10). Their file is kept, and still loses its old days.
 
 An exclusion changes nothing else: the person's counts and reaction rules are kept, and they can
 use every command as before.
@@ -517,7 +526,7 @@ short friendly message (details go to the log, never to the user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|
-| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances (with the random chances, planned #119), number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on (and whether tallies and reactions are on, planned #119). |
+| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances (with the random chances, planned #119), number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on (and whether tallies and reactions are on, planned #119), and whether dossiers are on with how many people enlisted (planned, #146). |
 | `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
 | `/cia-admin resume` | mods | built | End a pause. |
 | `/cia-admin export` | mods | planned (#131) | Send the server's settings and tallies as a settings file (section 2.3). |
@@ -525,13 +534,14 @@ short friendly message (details go to the log, never to the user).
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
 | `/cia-admin words add-bulk words: [match:]` | mods | planned (#103) | Add many trigger words at once, comma-separated. |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
-| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110), the random chances, tallies and reactions (planned, #119). |
+| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110), the random chances, tallies and reactions (planned, #119), and dossiers (planned, #146). |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
 | `/cia-admin channels scope covers:` | mods | planned (#119) | Choose whether the channel list covers redaction only or everything. |
 | `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
 | `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | planned (#114, #123) | Pick the sticker for links with tracking junk (section 8.6), how often it's sent, or turn it off. |
 | `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
 | `/cia-admin exclude add\|remove\|list` | mods | planned (#135) | Leave users and roles out of features (section 2.4). |
+| `/cia-admin dossiers add-interest\|remove-interest\|interests` | mods | planned (#146) | Edit the server's own dossier interests (section 10.3); `interests` lists the built-in ones and the server's. |
 | `/cia-admin tally create name: words: reaction: [match:]` | mods | built, moving (#121) | Create a tally; `words` comma-separated; `match:substring` opt-in. |
 | `/cia-admin tally words-add\|words-remove` | mods | built, moving (#121) | Edit a tally's words. |
 | `/cia-admin tally reaction` | mods | built, moving (#121) | Change the reaction. |
@@ -542,6 +552,8 @@ short friendly message (details go to the log, never to the user).
 | `/cia-admin tally reset` | mods | built, moving (#121) | Clear counts, keep configuration. |
 | `/cia-admin tally list` | mods | built, moving (#121) | List the server's tallies. |
 | `/cia leaderboard tally:` | anyone | built, moving (#121) | Show the leaderboard (section 5.4), visible to the channel. |
+| `/cia dossier enlist\|forget` | anyone | planned (#146) | Open or delete your own file (section 10.1). |
+| `/cia dossier view [agent:] [share:]` | anyone | planned (#146) | Show your file or someone's (section 10.4), visible to the channel with `share:true`. |
 
 Tally name options autocomplete from the server's tallies. Settings changes follow the rules in
 section 2.2 and section 5.1; a rejected change says what was wrong in plain words.
@@ -606,13 +618,18 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   sticker, its chance and its cooldown.
 - **`exclude add who: [features:]`** (planned, #135) `who` is a user or a role (a mentionable
   option); the server's @everyone role is refused. `features` is `redaction`, `tallies`, `embeds`,
-  `reactions` or `everything` (default). It adds those features to the user's or role's entry, or
+  `reactions`, `dossiers` (planned, #146) or `everything` (default). It adds those features to the user's or role's entry, or
   adds an entry at the end; when the entry already has all of them, it is refused.
   **`exclude remove who: [features:]`** takes those features (default: all) off the entry, and
   removes the entry when none are left; a user or role without the feature, or without an entry,
   is refused. **`exclude list`** shows the entries in order, users and roles as mentions (never
-  pinging), each with its features, or `everything` when it has all four. Replies say what the
+  pinging), each with its features, or `everything` when it has all of them. Replies say what the
   user or role is now left out of.
+- **`dossiers add-interest text:`** (planned, #146) adds an interest to `dossier_interests`,
+  surrounding whitespace trimmed; one already there or built in (compared case-insensitively) is
+  refused. **`dossiers remove-interest text:`** removes one, compared case-insensitively, and offers
+  them as autocomplete; a built-in interest, or one the server doesn't have, is refused.
+  **`dossiers interests`** lists the built-in interests and the server's own.
 - **`export`** (planned, #131) replies with the server's settings file (section 2.3) attached. It
   MAY be named `<command name>-settings.toml`, like `cia-settings.toml`.
 - **`import file:`** (planned, #131) reads the attached file as section 2.3 says. A file that can't
@@ -923,7 +940,160 @@ follow the same rules as section 5.3, step 4: on the replay if the cover-up repl
 letters of a spelled word in order, the rest of a word skipped if one letter fails. A failure is
 logged and never shown in the channel.
 
-## 10. Changing the spec
+## 10. Dossiers
+
+**planned (#146)**
+
+The agency can keep a file on each person who asks for one: a joke profile built from totals, never
+from what anyone wrote. A server turns dossiers on with `dossiers_enabled` (section 2.2); then each
+person decides for themselves. Shared cases: [`cases/dossiers.json`](cases/dossiers.json).
+
+### 10.1 Enlisting
+
+A person **enlists** in one server with `/cia dossier enlist` and from then has a file there, with
+the time they enlisted. Their **days enlisted** are the whole days (86400 seconds) since then.
+
+- `enlist` is refused while `dossiers_enabled` is off, for a person excluded from `dossiers`
+  (section 2.4), and for a person who already enlisted. Its reply MUST say what is kept (section
+  10.2), that no message text is kept, that days older than 90 are deleted, that anyone in the
+  server can read the file, and how to delete it.
+- `/cia dossier forget` deletes the person's file and everything in it, and takes them off the
+  list. It works while `dossiers_enabled` is off. Without a file, it is refused.
+- `/cia dossier view [agent:] [share:]` shows the file of `agent` (a user; default: the person
+  asking), rendered as section 10.4 says. It is refused while `dossiers_enabled` is off, and for a
+  person who hasn't enlisted or is excluded from `dossiers`; the reply doesn't say which. With
+  `share:true` the reply is visible to the channel. Like every reply, it never pings anyone.
+
+Turning `dossiers_enabled` off stops recording and viewing; files are kept, and still lose their old
+days (section 10.2). Excluding someone from `dossiers` does the same for their file.
+
+### 10.2 Recording
+
+Each message that tallies would look at (section 5.3: not the messages of section 4.1, items 1, 2,
+3 and 8, nor any outside the channel list with `channels_cover` `everything`), in a server with
+`dossiers_enabled` on, from an author who enlisted there and isn't excluded from `dossiers`, adds
+to the author's totals for its **day**: its Discord timestamp in whole days since the Unix epoch
+(UTC). Like tallies, recording ignores the pause, `enabled` and the other switches. A day's totals:
+
+| Total | What one message adds |
+|---|---|
+| messages | 1. |
+| hours | 1 to the hour (UTC, 0–23) of its timestamp. |
+| channels | 1 to its channel; a thread's message counts toward the thread's parent channel. |
+| replies | 1 to the author of the message it replies to, when that is known, isn't a webhook, and isn't the author. |
+| redactions | 1 when the cover-up replaced it (section 4.5). |
+| scored | 1 when it was scored for interests (section 10.3). |
+| interests | 1 to its interest, when it has one (section 10.3). |
+
+Message text MUST NOT be kept, nor anything else about a message. A file covers the **window**: the
+90 days up to and including today. Days before it MUST be deleted at least once a day, in every
+server, whether `dossiers_enabled` is on or off. A failure to record is logged and never shown.
+
+### 10.3 Interests
+
+A server's **interests** are the built-in ones below, in this order, then its `dossier_interests`
+in their order. Each has examples; a server's own interest is its only example.
+
+| Interest | Examples |
+|---|---|
+| gaming | video games, playing games, gaming, boss fight |
+| music | music, songs and albums, concerts |
+| movies and TV | movies, tv shows, watching a series |
+| anime | anime, manga |
+| books | books, reading a novel |
+| food | food, eating, restaurants, pasta and pizza |
+| cooking | cooking, recipes, baking, made dinner from scratch |
+| sports | sports, football match, basketball game |
+| fitness | working out, gym, running |
+| programming | programming, code, software bugs |
+| tech | computers, phones and gadgets, technology, internet and vpn |
+| AI | artificial intelligence, chatbots, machine learning |
+| crypto | crypto, bitcoin, blockchain |
+| money | money, stocks and investing, prices |
+| work | work, my job, boss and coworkers |
+| school | school, homework, exams |
+| politics | politics, elections, government, senate passed a bill |
+| news | news, current events |
+| science | science, physics, biology |
+| space | space, rockets, planets |
+| conspiracy theories | conspiracy theories, cover-up, aliens |
+| weather | weather, rain, forecast |
+| travel | travel, vacation, flights |
+| cars | cars, driving |
+| pets | pets, cats, dogs |
+| memes | memes, jokes |
+| art | art, drawing, design |
+| health | health, doctor, sleep, feeling tired or sick |
+| dating | dating, relationships |
+| languages | languages, grammar, translation |
+| history | history, ancient times, wars |
+
+An implementation MAY score messages against interests with a text-embedding model running on the
+bot's own machine; messages MUST NOT be sent anywhere else for it. A scored message gets a score
+from -1 to 1 for each interest, its best match among the interest's examples. Its **interest** is
+the one with the highest score, the first listed on a tie, when that score is at least 0.35; below
+that it has none. A message the model can't score (such as one of fewer than two words) isn't
+scored. Without a model, no message is scored.
+
+### 10.4 The file
+
+A file is rendered from the person's totals summed over the window, with no language model. Its
+lines, joined with `\n`:
+
+1. `**FILE #<number> — <NAME>** · Clearance: <clearance>`. `<number>` is the user ID modulo 10000,
+   as 4 digits with leading zeros. `<NAME>` is the person's display name in the server, with
+   Markdown escaped, in upper case letter by letter (a letter whose upper case is more than one
+   letter, like `ß`, stays). `<clearance>` is `PROVISIONAL` under 14 days enlisted, `RESTRICTED`
+   under 60, else `COMPARTMENTED`.
+
+With no messages in the window, the file is that line, then `No activity on file yet. The agency is
+patient.`, then `Threat level: **GREEN**`. Otherwise these lines follow:
+
+2. `• Interests: ` and one of:
+   - `not assessed (the topic model is <state>)`, when no message in the window was scored and the
+     implementation has no model ready; `<state>` says why, like `off`;
+   - `none established yet`, when no message counts toward one of the server's interests now
+     (counts toward interests the server dropped are not shown);
+   - the top 4 interests by count, each `<interest> <share>`, joined with ` · `, where each share
+     is of the scored messages.
+3. `• Activity: <messages> messages in 90 days` (`message` for 1), then, with at least 20 messages,
+   ` · ` and the pattern below.
+4. `• Channels: ` and the top 4 channels, each `<#id> <share>` of all messages, joined with ` · `.
+5. Only when there are replies: `• Known associates: ` and the top 4, each `<@id> (<count>)`,
+   joined with ` · `.
+6. `• Redactions: <redactions>`, then, when the person has a count in a tally and isn't excluded
+   from `tallies`, ` · top tally: <name> (<count>)` for their highest count (ties: the tally name
+   first in byte order).
+7. `Assessment: <assessment> Threat level: **<level>**`.
+
+Numbers of 1000 or more have commas between groups of three digits (`1,204`). A **share** is the
+whole percent rounded half up, `(200 × count + total) div (2 × total)`, then `%`. **Top** means
+highest count first, ties by the key's text in byte order (an ID as its decimal digits).
+
+**Pattern.** For each starting hour `s` (0–23), its window's count is the sum of the hours `s` to
+`s + 3`, wrapping past midnight. The **peak** is the first `s` with the highest count and the
+**quiet** the first with the lowest. When `2 × peak count ≤ 3 × quiet count`, the pattern is
+`spread across the day, no quiet period` and its phrase `no observable rest period`. Otherwise it is
+`most active <peak window> · quietest <quiet window>`, each window written `HH:00–HH:00 UTC` (start
+and start + 4, modulo 24); its phrase depends on the peak's middle hour `m = (peak + 2) mod 24`:
+`nocturnal activity` when `m ≥ 22` or `m < 4`, `early-morning activity` when `m < 9`, else
+`regular daytime activity`.
+
+**Assessment.** Traits, in this order, where `d` is the days enlisted, at least 1 and at most 90:
+
+- `high-volume output` when `messages ≥ 25 × d`, else `low-volume output` when `messages < 2 × d`;
+- the pattern's phrase, when there is a pattern;
+- when interests are shown (line 2, third case): `a persistent interest in <interest>` for the top
+  one when `10 × its count ≥ 3 × scored`, else `broad interests`.
+
+With traits, the assessment is `Subject exhibits <traits>.`, the traits joined with `, ` and the
+last with ` and `. Without, it is `Subject's profile is unremarkable, which is itself remarkable.`
+With replies, ` Frequent contact with <@id> noted.` follows, for the top associate.
+
+**Threat level**, from the redactions: `GREEN` with none, `YELLOW` when `100 × redactions < 5 ×
+messages`, `ORANGE` when `100 × redactions < 15 × messages`, else `RED`.
+
+## 11. Changing the spec
 
 A PR that changes behavior updates this file and adds or adjusts cases in `spec/cases/` in the same
 PR. A PR that builds a **planned** section removes its marker and adds cases for it. When an

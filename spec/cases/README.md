@@ -22,6 +22,7 @@ get censored, and what the censored message looks like).
 | [`bulk_words.json`](bulk_words.json) | Adding trigger words in bulk: what is added, skipped and cut off. **planned (#103)**: Go runs it once `words add-bulk` is built. |
 | [`exclusions.json`](exclusions.json) | Exclusions: which features a message's author is left out of, and which lists are refused. **planned (#135)**: Go runs it once section 2.4 is built. |
 | [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. **planned (#131)**: Go runs it once section 2.3 is built. |
+| [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, and which server interests are refused. **planned (#146)**: Go runs it once section 10 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -488,3 +489,51 @@ section 2.3 step 6 (channels and stickers the server doesn't have) doesn't apply
   strings, as in `reactions.json`. `want` is the features the author is excluded from, sorted.
 - `invalid` tests section 2.2: each `exclusions` list, as a whole, must be refused.
 - `valid`: each list must be accepted.
+
+## dossiers.json
+
+```json
+{
+  "version": 1,
+  "built_in_interests": [{ "interest": "gaming", "examples": ["video games", "playing games", "gaming", "boss fight"] }],
+  "files": [
+    {
+      "name": "a full file",
+      "agent": "123456789012345678",
+      "display_name": "Agent Smith",
+      "days_enlisted": 30,
+      "totals": {
+        "messages": 40,
+        "scored": 40,
+        "redactions": 2,
+        "hours": { "23": 30, "12": 10 },
+        "interests": { "pets": 20, "food": 5 },
+        "channels": { "500": 30, "501": 10 },
+        "replies": { "223456789012345678": 3 }
+      },
+      "top_tally": ["js", 12],
+      "want": "**FILE #5678 — AGENT SMITH** · Clearance: RESTRICTED\n• Interests: pets 50% · food 13%\n…"
+    }
+  ],
+  "closest": [{ "name": "a tie goes to the first listed", "interests": ["pets", "food"], "scores": [0.4, 0.4], "want": "pets" }],
+  "invalid_interests": [{ "name": "a built-in interest, another case", "interests": ["Pets"] }],
+  "valid_interests": [{ "name": "a phrase", "interests": ["elden ring"] }]
+}
+```
+
+- `built_in_interests` is SPEC.md section 10.3's table, in order. An implementation's built-in
+  interests and their examples must be exactly these.
+- `files` tests section 10.4: render the file and compare it with `want` exactly.
+  - `agent` is the user ID (a string). `display_name` is the name as shown, with no Markdown in
+    it, so it needs no escaping.
+  - `days_enlisted` is whole days.
+  - `totals` are summed over the window. Keys left out are zero or empty. `hours` maps an hour
+    (0–23, as a string) to its messages. `channels` and `replies` map IDs (strings) to counts.
+  - `interests` (default empty) is the server's `dossier_interests`.
+  - `topic_model` is the `<state>` when the implementation has no model ready (default: it has
+    one, or the case doesn't depend on it).
+  - `top_tally` is the person's highest tally count as `[name, count]`, or left out for none.
+- `closest` tests section 10.3: given each interest's score, `want` is the message's interest, or
+  `null` for none.
+- `invalid_interests` tests section 2.2: each `dossier_interests` list must be refused as a whole.
+- `valid_interests`: each list must be accepted.

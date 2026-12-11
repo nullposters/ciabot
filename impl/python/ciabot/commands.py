@@ -1,6 +1,6 @@
 """Slash commands (spec/SPEC.md section 6).
 
-- /cia: for anyone (status, help, leaderboard, and dossiers, which aren't in the spec yet).
+- /cia: for anyone (status, help, leaderboard, and dossiers: spec section 10).
 - /cia-admin: settings and tallies, for mods (spec 6.1).
 
 Tallies sit under /cia-admin and the leaderboard under /cia (spec 6), so each audience has one
@@ -712,7 +712,7 @@ def register_commands(
             File(
                 name=discord.utils.escape_markdown(who.display_name),
                 user_id=who.id,
-                days_enlisted=(now - enlisted) / 86400,
+                days_enlisted=int((now - enlisted) // 86400),
                 totals=store.dossier(s.guild_id, who.id, int(now // 86400)),
                 known_interests=list(interests(s.dossier_interests)),
                 topics_missing=DOSSIER_TOPICS.get(state),
