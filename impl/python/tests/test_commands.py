@@ -11,8 +11,9 @@ from ciabot.embeds import Rule
 from ciabot.matching import Term
 from ciabot.store import FOREVER
 from ciabot.tallies import show_reaction
+from ciabot.topics import Topics
 
-from .conftest import GUILD_ID, make_config, make_interaction, run
+from .conftest import GUILD_ID, fake_embed, make_config, make_interaction, run
 
 A, B, C = 123456789012345678, 223456789012345678, 323456789012345678
 
@@ -206,13 +207,13 @@ def test_tallies(tree, store):
         tree,
         "cia-admin tally create",
         "DotNet",
-        ".net, dotnet",
         "<:dotnet:123456789012345678>",
+        ".net, dotnet",
         header="Kings of Microsoft",
     )
     t = store.tally(GUILD_ID, "dotnet")
     assert t.terms == [Term(".net"), Term("dotnet")] and t.header == "Kings of Microsoft"
-    assert call(tree, "cia-admin tally create", "dotnet", "x", "bad").startswith("ERROR")
+    assert call(tree, "cia-admin tally create", "dotnet", "bad", "x").startswith("ERROR")
     assert call(tree, "cia-admin tally words-add", "dotnet", "DOTNET").startswith("ERROR: Already in")
     call(tree, "cia-admin tally words-add", "dotnet", "csharp")
     got = call(tree, "cia-admin tally cooldown", "dotnet", "1h 30m")
@@ -459,3 +460,51 @@ def test_embeds_sticker_chance_and_cooldown(tree, store):
 
 def test_show_duration():
     assert [show_duration(n) for n in (0, 59, 5400, 86400 + 60, 7 * 86400)] == ["0s", "59s", "1h30m", "1d1m", "1w"]
+
+
+# Topics (experimental)
+
+
+@pytest.fixture
+def topic_bot(tmp_path, store):
+    bot = CiaBot(make_config(tmp_path), store)
+    bot.topics, bot.topics_state = Topics(fake_embed), "ready"
+    return bot
+
+
+def test_topic_tallies_commands(topic_bot, store):
+    tree = topic_bot.tree
+    assert call(tree, "cia-admin tally create", "pets", "🐾") == "ERROR: A tally needs `words`, a `topic`, or both."
+    call(tree, "cia-admin tally create", "pets", "🐾", topic="pets, dog,, dog ")
+    t = store.tally(GUILD_ID, "pets")
+    assert (t.terms, t.topic, t.topic_threshold) == ([], ["pets", "dog"], 35)
+    assert "**pets** 🐾: topic pets, dog (from 35%)" in call(tree, "cia-admin tally list")
+    assert call(tree, "cia-admin tally topic", "pets", None, 60) == "`pets`: topic pets, dog (from 60%)."
+    assert call(tree, "cia-admin tally topic", "pets").startswith("ERROR: `pets` has no words")
+    call(tree, "cia-admin tally words-add", "pets", "vet")
+    call(tree, "cia-admin tally words-remove", "pets", "vet")  # the topic keeps it going
+    assert store.tally(GUILD_ID, "pets").terms == []
+    call(tree, "cia-admin tally words-add", "pets", "vet")
+    assert call(tree, "cia-admin tally topic", "pets") == "`pets` has no topic now."
+    assert store.tally(GUILD_ID, "pets").topic == []
+    assert call(tree, "cia-admin tally words-remove", "pets", "vet").startswith("ERROR: A tally needs words or a topic")
+
+
+def test_tally_test_shows_keywords_and_scores(topic_bot, store):
+    tree = topic_bot.tree
+    call(tree, "cia-admin tally create", "pets", "🐾", topic="pets, dog", threshold=50)
+    call(tree, "cia-admin tally create", "food", "🍕", topic="food")
+    got = call(tree, "cia-admin tally test", "so my cat knocked the coffee over")
+    lines = got.split("\n")
+    assert lines[0].startswith("Key words: cat, ")
+    assert lines[1].startswith("- `pets`: ") and lines[1].endswith("(counts; from 50%)")
+    assert lines[2] == "- `food`: 0% (doesn't count; from 35%)"
+    assert "Too short" in call(tree, "cia-admin tally test", "cat")
+
+
+def test_topic_commands_without_the_model(tree, store):
+    assert call(tree, "cia-admin tally test", "my cat").startswith("ERROR: The topic model is off")
+    got = call(tree, "cia-admin set", random_mode="keywords")
+    assert got.startswith("Random redaction picks: words → keywords\nThe topic model is off")
+    assert "Topic model (experimental): off" in call(tree, "cia status")
+    assert "then its key word goes" in call(tree, "cia status")

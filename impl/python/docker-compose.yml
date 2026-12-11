@@ -6,7 +6,11 @@ name: ciabot
 services:
   ciabot:
     image: ciabot-python:local
-    build: .
+    build:
+      context: .
+      args:
+        # false leaves out the topic model (experimental): a smaller image and less memory.
+        CIABOT_TOPICS: ${CIABOT_TOPICS:-true}
     restart: unless-stopped
     env_file: .env
     volumes:
@@ -19,7 +23,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
-    mem_limit: 256m
+    # The topic model needs about 220 MB on top of the bot's ~100 MB; without it, 256m is plenty.
+    mem_limit: ${CIABOT_MEM_LIMIT:-512m}
     pids_limit: 64
     logging:
       # Rotate logs so they never fill the disk (or a Raspberry Pi's SD card).

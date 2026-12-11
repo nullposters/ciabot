@@ -91,3 +91,41 @@ def test_random_never_touches_protected_text():
 def test_whitespace_and_newlines_preserved():
     out = redact("line one\nthe secret\n\nend", [Term("secret")], NO_RANDOM, STYLES, Script(ints=[0, 0]))
     assert out == "line one\nthe `[X]`\n\nend"
+
+
+# Keyword redaction (experimental): the ranking comes from the topic model; here it's given.
+def ranked(*groups):
+    return lambda text: [list(g) for g in groups]
+
+
+def test_keywords_redact_the_top_word_everywhere():
+    text = "pizza night, more pizza"  # pizza at 0-5 and 18-23; night at 6-11
+    rng = Script(ints=[0, 9999, 0, 0])  # picked; night loses its roll; a style for each pizza
+    keywords = ranked([(0, 5), (18, 23)], [(6, 11)])
+    assert redact(text, [], Chances(), STYLES, rng, keywords) == "`[X]` night, more `[X]`"
+
+
+def test_keywords_after_the_top_one_take_the_word_chance():
+    text = "pizza night, more pizza"
+    rng = Script(ints=[0, 799, 1, 0, 0])  # night wins; styles in text order: pizza, night, pizza
+    keywords = ranked([(0, 5), (18, 23)], [(6, 11)])
+    assert redact(text, [], Chances(), ["[A]", "[B]"], rng, keywords) == "`[B]` `[A]`, more `[A]`"
+
+
+def test_without_keywords_it_falls_back_to_random_words():
+    rng = Script(ints=[0, 9999, 9999, 9999, 1, 0])  # no word wins its roll, so word 1 is drawn
+    assert redact("lol ok same", [], Chances(), STYLES, rng, ranked()) == "lol `[X]` same"
+
+
+def test_trigger_words_ignore_keywords():
+    def keywords(text):
+        raise AssertionError("trigger messages never need keywords")
+
+    assert redact("bomb", [Term("bomb")], Chances(), STYLES, Script(ints=[0, 0]), keywords) == "`[X]`"
+
+
+def test_unpicked_messages_never_rank_keywords():
+    def keywords(text):
+        raise AssertionError("only picked messages need keywords")
+
+    assert redact("just a message", [], Chances(), STYLES, Script(ints=[50]), keywords) is None

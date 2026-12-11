@@ -31,21 +31,25 @@ from .reactions import ReactionRule
 from .redaction import DEFAULT_STYLES
 from .replay import MAX_MESSAGE_LENGTH
 from .store import (
+    DEFAULT_TOPIC_THRESHOLD,
     FOREVER,
     MAX_BYPASS_PREFIX,
     MAX_COOLDOWN,
     MAX_HEADER_LENGTH,
     MAX_STYLE_LENGTH,
     MAX_TERM_LENGTH,
+    MAX_TOPIC_EXAMPLES,
     TALLY_NAME_LENGTH,
     ChannelsCover,
     EmbedsMode,
     GuildSettings,
+    RandomMode,
     Store,
     Tally,
     ValidationError,
 )
 from .tallies import parse_reaction, show_reaction, spell
+from .topics import Topics
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +141,24 @@ def describe_sticker_rate(s: GuildSettings) -> str:
     return how
 
 
+def parse_topic(text: str) -> list[str]:
+    """Topic examples from a comma-separated list: trimmed, inner whitespace collapsed, repeats and
+    empty entries dropped."""
+    examples = list(dict.fromkeys(" ".join(e.split()) for e in text.split(",")))
+    examples = [e for e in examples if e]
+    if not examples:
+        raise UserError("I couldn't find any examples in that. Separate them with commas, like `cat, dog, vet`.")
+    if len(examples) > MAX_TOPIC_EXAMPLES:
+        raise UserError(f"A topic can have at most {MAX_TOPIC_EXAMPLES} examples.")
+    if any(len(e) > MAX_TERM_LENGTH for e in examples):
+        raise UserError(f"Topic examples can be at most {MAX_TERM_LENGTH} characters.")
+    return examples
+
+
+def describe_topic(t: Tally) -> str:
+    return f"topic {', '.join(t.topic)} (from {t.topic_threshold}%)"
+
+
 def check_reaction(reaction: str) -> str:
     """A reaction as stored (spec 5.5). A plain word like `bad` is taken as its letter emoji, since
     those are awkward to type."""
@@ -205,6 +227,20 @@ def describe_scope(s: GuildSettings) -> str:
     return f"Redacting {where}. Tallies, embed fixes and reactions work everywhere."
 
 
+TOPIC_STATES = {
+    "off": "off (CIABOT_TOPIC_MODEL is off)",
+    "loading": "loading",
+    "ready": "ready",
+    "failed": "not available (not installed, or it failed to load; see the logs)",
+}
+
+
+def describe_random_pick(s: GuildSettings) -> str:
+    if s.random_mode == "keywords":
+        return f"then its key word goes, and each next most important one with {pct(s.random_word_chance)}."
+    return f"then each word with {pct(s.random_word_chance)}."
+
+
 def on_off(value: bool) -> str:
     return "on" if value else "off"
 
@@ -231,7 +267,13 @@ async def reply(interaction: discord.Interaction, text: str, *, public: bool = F
         await interaction.response.send_message(text, **kwargs)
 
 
-def register_commands(tree: app_commands.CommandTree, store: Store, config: Config) -> None:
+def register_commands(
+    tree: app_commands.CommandTree,
+    store: Store,
+    config: Config,
+    topics: Callable[[], tuple[Topics | None, str]] = lambda: (None, "off"),
+) -> None:
+    """topics gives the topic model, if loaded, and its state: off, loading, ready or failed."""
     # The bot's own commands are /<name> and /<name>-admin (spec 2.1, CIABOT_COMMAND_NAME).
     user_name = config.command_name
     admin_name = f"{user_name}-admin"
@@ -304,8 +346,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             f"The agency is **{describe_state(s)}**.",
             f"Trigger words are redacted with {pct(s.base_chance)} for the first, "
             f"+{pct(s.escalation)} for each next one, up to {pct(s.max_chance)}.",
-            f"Other messages are picked {pct(s.random_chance)} of the time; "
-            f"then each word with {pct(s.random_word_chance)}.",
+            f"Other messages are picked {pct(s.random_chance)} of the time; " + describe_random_pick(s),
             f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · "
             f"Bypass prefix: {bypass_text(s.bypass_prefix)}",
             f"Tallies: {len(store.tallies(s.guild_id))}, {on_off(s.tallies_enabled)} · "
@@ -314,6 +355,9 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             f"Reactions: {len(s.reactions)}, {on_off(s.reactions_enabled)}",
             describe_scope(s),
         ]
+        state = topics()[1]
+        if state != "off" or s.random_mode == "keywords":
+            lines.append(f"Topic model (experimental): {TOPIC_STATES[state]}.")
         if not config.is_production:
             lines.append(f"Test instance: only acting in <#{config.debug_channel_id}>.")
         elif config.debug_channel_id:
@@ -407,6 +451,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         max_chance="The most any trigger word's chance can reach, in %",
         random_chance="% chance a message without trigger words is picked, like 0.5 (0 turns this off)",
         random_word_chance="% chance each word of a picked message is redacted, like 8",
+        random_mode="words: random ones; keywords: the message's key word (experimental, needs the topic model)",
     )
     async def set_command(
         interaction: discord.Interaction,
@@ -421,6 +466,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         max_chance: WholePercent | None = None,
         random_chance: Percent | None = None,
         random_word_chance: Percent | None = None,
+        random_mode: RandomMode | None = None,
     ):
         if bypass_prefix is not None:
             bypass_prefix = bypass_prefix.strip()
@@ -438,6 +484,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             "max_chance": max_chance,
             "random_chance": random_chance,
             "random_word_chance": random_word_chance,
+            "random_mode": random_mode,
         }
         changes = {k: v for k, v in changes.items() if v is not None}
         if not changes:
@@ -449,12 +496,13 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             "embeds_enabled": "Embed fixes",
             "embeds_mode": "Embed fixes by",
             "reactions_enabled": "Reactions",
+            "random_mode": "Random redaction picks",
         }
 
         def show(key, value):
             if key == "bypass_prefix":
                 return bypass_text(value)
-            if key == "embeds_mode":
+            if key in ("embeds_mode", "random_mode"):
                 return value
             if key in labels:
                 return on_off(value)
@@ -464,7 +512,9 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             lines = []
             for key, value in changes.items():
                 old = getattr(s, key)
-                if key.startswith("random_"):
+                if key == "random_mode":
+                    new = value
+                elif key.startswith("random_"):
                     new = round(value * 100) / 10000  # kept in hundredths of a percent (spec 4.6)
                 elif key.endswith("chance") or key == "escalation":
                     new = value / 100
@@ -475,7 +525,10 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 lines.append(f"{label}: {show(key, old)} → {show(key, new)}")
             return "\n".join(lines)
 
-        await reply(interaction, update(interaction, change))
+        text = update(interaction, change)
+        if random_mode == "keywords" and topics()[1] != "ready":
+            text += f"\nThe topic model is {TOPIC_STATES[topics()[1]]}, so random words are picked until it's ready."
+        await reply(interaction, text)
 
     def read_domain(parse, *args) -> str:
         try:
@@ -822,21 +875,30 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     @tally.command(name="create", description="Creates a tally")
     @app_commands.describe(
         name="Short name, e.g. dotnet",
-        words="Separated by commas, e.g. .net, dotnet",
         reaction="An emoji, a custom emoji, or a short word spelled in letters (bad)",
+        words="Separated by commas, e.g. .net, dotnet (words, a topic, or both)",
         match="word (default) or substring",
         header="Shown above the leaderboard",
+        topic="Experimental: examples of the topic, separated by commas, e.g. cat, dog, vet",
+        threshold=f"How close to the topic a message must be, in % (default {DEFAULT_TOPIC_THRESHOLD})",
     )
     async def tally_create(
         interaction: discord.Interaction,
         name: str,
-        words: str,
         reaction: str,
+        words: str | None = None,
         match: MatchMode = "word",
         header: app_commands.Range[str, 1, MAX_HEADER_LENGTH] | None = None,
+        topic: str | None = None,
+        threshold: app_commands.Range[int, 1, 100] = DEFAULT_TOPIC_THRESHOLD,
     ):
-        new = Tally(interaction.guild_id, tally_name(name), parse_terms(words, match), check_reaction(reaction))
+        if words is None and topic is None:
+            raise UserError("A tally needs `words`, a `topic`, or both.")
+        terms = parse_terms(words, match) if words is not None else []
+        new = Tally(interaction.guild_id, tally_name(name), terms, check_reaction(reaction))
         new.header = header or ""
+        new.topic = parse_topic(topic) if topic is not None else []
+        new.topic_threshold = threshold
         save_tally(new, new=True)
         await reply(interaction, f"Created the `{new.name}` tally.")
 
@@ -868,7 +930,9 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             if t.skip_links:
                 extras.append("ignores messages with links")
             suffix = f" ({', '.join(extras)})" if extras else ""
-            lines.append(f"**{t.name}** {show_reaction(t.reaction)}: {', '.join(map(str, t.terms))}{suffix}")
+            matches = [", ".join(map(str, t.terms))] if t.terms else []
+            matches += [describe_topic(t)] if t.topic else []
+            lines.append(f"**{t.name}** {show_reaction(t.reaction)}: {'; '.join(matches)}{suffix}")
         await reply(interaction, "\n".join(lines), filename="tallies.txt")
 
     @tally.command(name="words-add", description="Adds words to a tally")
@@ -891,11 +955,68 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         t = get_tally(interaction, name)
         gone = {term.key for term in parse_terms(words)}
         remaining = [term for term in t.terms if term.key not in gone]
-        if not remaining:
-            raise UserError(f"A tally needs at least one word. `/{admin_name} tally delete` removes the whole tally.")
+        if not remaining and not t.topic:
+            raise UserError(
+                f"A tally needs words or a topic. `/{admin_name} tally delete` removes the whole tally, "
+                f"and `/{admin_name} tally topic` gives it a topic."
+            )
         t.terms = remaining
         save_tally(t)
         await reply(interaction, f"`{t.name}` words: {', '.join(map(str, t.terms))}")
+
+    @tally.command(name="topic", description="Experimental: counts messages about a topic, or stops")
+    @app_commands.describe(
+        examples="Examples of the topic, separated by commas, e.g. cat, dog, vet (leave out to remove the topic)",
+        threshold="How close to the topic a message must be, in %; try /cia-admin tally test to pick one",
+    )
+    @app_commands.autocomplete(name=tally_names)
+    async def tally_topic(
+        interaction: discord.Interaction,
+        name: str,
+        examples: str | None = None,
+        threshold: app_commands.Range[int, 1, 100] | None = None,
+    ):
+        t = get_tally(interaction, name)
+        if examples is None and threshold is None:
+            if not t.terms:
+                raise UserError(f"`{t.name}` has no words, so it needs its topic. Add words first.")
+            t.topic = []
+            save_tally(t)
+            await reply(interaction, f"`{t.name}` has no topic now.")
+            return
+        if examples is not None:
+            t.topic = parse_topic(examples)
+        if threshold is not None:
+            t.topic_threshold = threshold
+        if not t.topic:
+            raise UserError(f"`{t.name}` has no topic yet: give `examples` too.")
+        save_tally(t)
+        text = f"`{t.name}`: {describe_topic(t)}."
+        if topics()[1] != "ready":
+            text += f" The topic model is {TOPIC_STATES[topics()[1]]}, so it counts only its words until it's ready."
+        await reply(interaction, text)
+
+    @tally.command(name="test", description="Experimental: shows a message's key words and how it scores on topics")
+    @app_commands.describe(text="A message to try")
+    async def tally_test(interaction: discord.Interaction, text: app_commands.Range[str, 1, 2000]):
+        model, state = topics()
+        if model is None:
+            raise UserError(f"The topic model is {TOPIC_STATES[state]}.")
+        tallies = [t for t in store.tallies(interaction.guild_id) if t.topic]
+        keywords = [text[start:end] for start, end in (spans[0] for spans in model.keywords(text))][:5]
+        lines = [f"Key words: {', '.join(keywords) if keywords else 'none'}"]
+        if not tallies:
+            lines.append(f"No tally has a topic yet: `/{admin_name} tally topic`.")
+        else:
+            scores = model.scores(text, [t.topic for t in tallies])
+            if scores is None:
+                lines.append("Too short to score on topics: messages need at least two words.")
+            else:
+                for t, score in sorted(zip(tallies, scores, strict=True), key=lambda pair: -pair[1]):
+                    percent = round(score * 100)
+                    verdict = "counts" if score * 100 >= t.topic_threshold else "doesn't count"
+                    lines.append(f"- `{t.name}`: {percent}% ({verdict}; from {t.topic_threshold}%)")
+        await reply(interaction, "\n".join(lines))
 
     @tally.command(name="reaction", description="Changes a tally's reaction")
     @app_commands.autocomplete(name=tally_names)

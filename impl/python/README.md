@@ -19,7 +19,7 @@ One running bot serves any number of servers, each with its own settings.
 ### The cover-up
 
 - **Trigger words.** Moderators choose them per server (`/cia-admin words add`). The bot rolls for each trigger word in a message, in order, and each later one is more likely to be redacted: 20% for the first, +15 points for each next one, up to 90%. With three trigger words, that's 20%, 35% and 50%. Not redacting anything is a normal outcome.
-- **Random messages.** A message with no trigger words is picked 0.5% of the time. In a picked message, each word is redacted with 8%, and at least one always is. Set the chance to 0 to turn this off.
+- **Random messages.** A message with no trigger words is picked 0.5% of the time. In a picked message, each word is redacted with 8%, and at least one always is. Set the chance to 0 to turn this off. With `/cia-admin set random_mode:keywords` (experimental, see [Topics](#topics-experimental)), the bot redacts the message's key word instead: "we're getting pizza tonight" becomes "we're getting `[REDACTED]` tonight".
 - **The replacement.** Each redacted word becomes a randomly picked style, like `` `[REDACTED BY CIA]` `` or `` `[MESSAGE SCRUBBED BY THE CCP]` ``; moderators can edit the list. The bot posts the censored copy through a channel webhook, under the author's server nickname and avatar. A reply starts with a quote line linking the message it replied to. The censored copy never pings anyone.
 - **Nothing gets lost.** The bot posts the copy first and deletes the original only once that worked; if the delete fails, it takes the copy down again. A copy that would go over Discord's 2000-character limit means the message is left alone. Without the Manage Webhooks permission, the copy is posted by the bot itself, naming the author. Without Manage Messages, the bot leaves messages alone and says so in its logs.
 - **What's never redacted:** code and code blocks, links, mentions, `@everyone`, timestamps and custom emoji. Messages that have attachments, stickers or polls, system messages, forwards, and the opening message of a forum or media post are left alone.
@@ -56,6 +56,16 @@ A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fix
 
 For people who keep pasting links with the tracking junk still on, mods can pick one of the server's stickers with `/cia-admin embeds sticker`. When a fixed link had tracking junk (something after `?` that the fix faked), the bot replies with that sticker once the fix is out: to the repost in replace mode, to the original in reply mode. To keep it a joke rather than a nag, `chance:` sends it only some of the time (`chance:25` for 1 in 4), and `cooldown:` gives each person a break after getting it (`cooldown:1d`: at most once a day each; the bot forgets these when it restarts). Run the command with no options to turn the sticker off.
 
+### Topics (experimental)
+
+A small language model, running on the bot's own server, can tell what a message is about. Messages never leave the server for it.
+
+- **Keyword redaction.** With `/cia-admin set random_mode:keywords`, a randomly picked message loses its key word: the word closest in meaning to the whole message, everywhere it appears. Each next most important word goes too with the random word chance (8%). Filler like "lol", "the" or "tonight" is never the key word. A message with nothing but filler gets random words, as usual.
+- **Topic tallies.** A tally can have a topic as well as, or instead of, words: `/cia-admin tally create name:pets reaction:🐾 topic:cat, dog, vet, hamster`. A message counts when it's close enough to one of the topic's examples. "the kitten won't stop biting me" (45%) and "my puppy ate my homework" (49%) count for pets though none of their words is listed, and "we're getting pizza tonight" (17%) doesn't. A tally that only reacts is a topic reaction: just ignore its leaderboard.
+- **Tuning.** Every topic needs its threshold tuned. Start with the default 35%, then try messages with `/cia-admin tally test text:`: it shows their key words and how each topic scores them. Raise a tally's threshold if it counts things it shouldn't (`/cia-admin tally topic name:pets threshold:45`), and lower it, or add examples, if it misses things: "my goldfish died" only scores 21% until the examples include `fish`. Messages of one word aren't scored.
+- **What to expect.** It's fuzzy: "I'm dying 💀" can score a little for health topics, and sarcasm, in-jokes and very new names ("elden ring" is fine, last month's game may not be) can be missed. It understands English only.
+- **Running it.** The Docker image includes the model (about 90 MB) and the bot needs about 220 MB more memory, so the container's limit is 512 MB. On a Raspberry Pi, set `CIABOT_TOPICS=false` and `CIABOT_MEM_LIMIT=256m` in `.env` to leave it out. While the model loads, at startup, and when it's left out, keyword redaction picks random words and topic tallies count only their words. `/cia status` shows the model's state.
+
 ### Reactions to people
 
 Mods can have the bot react to someone's messages some of the time: `/cia-admin reactions add user:@someone reaction:lib chance:20` gives that person 🇱🇮🇧 on one message in five. Each person can have several reactions, and a reaction can be typed like a tally's. Like tallies, this ignores the redaction settings but not the bypass prefix, and the reactions go on the censored copy when there is one. New servers start with none; servers the bot already knew keep the old 🇱🇮🇧 joke as an ordinary rule.
@@ -71,7 +81,7 @@ Mods can have the bot react to someone's messages some of the time: `/cia-admin 
 | `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
-| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`). The reply shows each old and new value |
+| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics-experimental)). The reply shows each old and new value |
 | `/cia-admin reactions add\|remove\|list` | Reactions to people. `add user reaction` with an optional `chance` (1 to 100%, default 100) adds one, or changes its chance; `remove user` takes off one reaction, or all of theirs when you leave the reaction out. Up to 25 |
 | `/cia-admin embeds add\|remove\|list` | Embed fixes. `add site:instagram.com host:kkinstagram.com` adds a site or changes its fixer (a pasted link works for `site`); optional `keep_query:true`. Up to 20 sites |
 | `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | The sticker for links with tracking junk (see [Embed fixes](#embed-fixes)): one of the server's stickers, by name (autocompleted) or ID; `chance` in % (default 100); `cooldown` per person, like `1h` or `1d` (`off` for none). Options left out keep their values; no options at all turns the sticker off |
@@ -79,7 +89,9 @@ Mods can have the bot react to someone's messages some of the time: `/cia-admin 
 | `/cia-admin styles add\|remove\|list\|reset` | What redacted words are replaced with. The last style can't be removed |
 | `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel |
 | `/cia-admin channels scope covers` | `redaction` (default): the list only limits redaction, and tallies, embed fixes and reactions work everywhere. `everything`: the bot does nothing at all outside the list |
-| `/cia-admin tally create name words reaction` | Words separated by commas. Optional: `match:substring`, `header` |
+| `/cia-admin tally create name reaction [words] [topic]` | Words separated by commas, a topic's examples separated by commas, or both. Optional: `match:substring`, `header`, `threshold` (for the topic, default 35%) |
+| `/cia-admin tally topic name [examples] [threshold]` | Experimental: give a tally a topic, change it or its threshold, or remove it (no options) |
+| `/cia-admin tally test text` | Experimental: a message's key words, and how every topic scores it |
 | `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown (`cooldown duration:1h`, up to `1w`; `off` for none), each person counts at most once per that long |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
 
@@ -95,7 +107,7 @@ Lists too long for one message come as an attached text file. Pausing or turning
 
 ## Running it
 
-The bot only makes outgoing connections, so the machine needs no open ports (other than SSH for you), domain name or static IP. It uses well under 100 MB of RAM. Its state is one SQLite file on a Docker volume.
+The bot only makes outgoing connections, so the machine needs no open ports (other than SSH for you), domain name or static IP. It uses about 100 MB of RAM, or about 320 MB with the [topic model](#topics-experimental). Its state is one SQLite file on a Docker volume.
 
 ### On a server: Oracle Cloud, a Raspberry Pi or any VPS
 
@@ -161,6 +173,7 @@ You need a Pi 3, 4, 5 or Zero 2 W running the **64-bit** Raspberry Pi OS (Lite i
 ```sh
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
+pip install -r requirements-topics.txt   # optional: the topic model, downloaded on first start
 python -m ciabot          # reads .env; the database goes to data/ciabot.db
 
 pytest                    # tests
@@ -190,6 +203,10 @@ Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_N
 | `COMPOSE_PROJECT_NAME` | no | `ciabot` by default; only change it for a second copy of the bot on the same machine |
 | `CIABOT_BRIDGE` | no | The Docker bridge name; only change it for a second copy of the bot on the same machine |
 | `CIABOT_DB` | no | Where the database lives; the Docker image sets `/data/ciabot.db` |
+| `CIABOT_TOPICS` | no | `true` (default) builds the [topic model](#topics-experimental) into the Docker image; `false` leaves it out |
+| `CIABOT_MEM_LIMIT` | no | The container's memory limit: `512m` by default, `256m` is enough with `CIABOT_TOPICS=false` |
+| `CIABOT_TOPIC_MODEL` | no | `off` turns the topic model off. Otherwise a [fastembed](https://github.com/qdrant/fastembed) model name; the default, `sentence-transformers/all-MiniLM-L6-v2`, is built into the image |
+| `CIABOT_MODEL_DIR` | no | Where the model's files are kept; the image sets `/app/models`, and outside Docker it's `data/models` |
 
 To copy a user, server or channel ID, turn on **Developer Mode** in Discord (User Settings, then Advanced), then right-click it and choose **Copy ID**.
 
@@ -200,6 +217,8 @@ random redaction, the replay text, tally counting and reactions, embed fixes, re
 the feature switches, the channel scope and the command layout (spec sections 2, 3, 4, 5.3, 5.5, 6,
 8 and 9) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
+
+**Not in the spec yet.** [Topics](#topics-experimental) (keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are an experiment. They go into the spec once they've settled.
 
 **On purpose.** This is a feature of this bot, and staying:
 

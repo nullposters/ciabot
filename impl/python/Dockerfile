@@ -8,8 +8,22 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY requirements.txt requirements-topics.txt ./
 RUN pip install -r requirements.txt
+
+# Topics (experimental): keyword redaction and topic tallies. The model is downloaded here, while
+# building, so the running bot never downloads anything. Build with CIABOT_TOPICS=false to leave
+# it out: the image is about 300 MB smaller and the bot needs less memory (for a Raspberry Pi).
+ARG CIABOT_TOPICS=true
+ARG CIABOT_TOPIC_MODEL=sentence-transformers/all-MiniLM-L6-v2
+ENV CIABOT_MODEL_DIR=/app/models \
+    CIABOT_TOPIC_MODEL=${CIABOT_TOPIC_MODEL}
+RUN if [ "$CIABOT_TOPICS" = "true" ]; then \
+        pip install -r requirements-topics.txt \
+        && python -c "import os; from fastembed import TextEmbedding; \
+TextEmbedding(os.environ['CIABOT_TOPIC_MODEL'], cache_dir=os.environ['CIABOT_MODEL_DIR'])"; \
+    fi
+ENV HF_HUB_OFFLINE=1
 
 # Run as an unprivileged user that owns the data folder.
 RUN useradd --system --uid 10001 --home-dir /app ciabot \

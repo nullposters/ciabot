@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -106,12 +106,18 @@ def redact_triggers(text: str, triggers: list[Term], chances: Chances, styles: S
     return Result(out.result() if redacted else text, len(matches), redacted)
 
 
+# Ranks a message's key words, most important first; each entry is every place one word appears
+# (topics.Topics.keywords).
+Keywords = Callable[[str], list[list[tuple[int, int]]]]
+
+
 def redact(
     text: str,
     triggers: list[Term],
     chances: Chances,
     styles: Sequence[str],
     rng: Rng | None = None,
+    keywords: Keywords | None = None,
 ) -> str | None:
     """Returns the censored text, or None when the message is left alone.
 
@@ -119,6 +125,10 @@ def redact(
     outcome. A message without any may be picked at random instead (spec 4.6), with the draws
     in the order the spec gives. Code, links, mentions, timestamps and custom emoji are never
     redacted.
+
+    With keywords (experimental, not in the spec yet), a picked message loses its key word instead:
+    every place the top-ranked word appears, then each next-ranked word with the random word chance,
+    in rank order. A message without a candidate word falls back to the spec's random words.
     """
     rng = rng or random.Random()
     result = redact_triggers(text, triggers, chances, styles, rng)
@@ -126,11 +136,16 @@ def redact(
         return result.text if result.changed else None
     if chances.random <= 0 or rng.randrange(10000) >= chances.random:
         return None
-    words = word_spans(text)
-    if not words:
-        return None
-    spans = [w for w in words if rng.randrange(10000) < chances.random_word]
-    spans = spans or [words[rng.randrange(len(words))]]
+    ranked = keywords(text) if keywords else []
+    if ranked:
+        picked = [ranked[0], *(word for word in ranked[1:] if rng.randrange(10000) < chances.random_word)]
+        spans = sorted(span for word in picked for span in word)
+    else:
+        words = word_spans(text)
+        if not words:
+            return None
+        spans = [w for w in words if rng.randrange(10000) < chances.random_word]
+        spans = spans or [words[rng.randrange(len(words))]]
     styles = list(styles) or list(DEFAULT_STYLES)
     out = _Builder(text)
     for start, end in spans:
