@@ -32,6 +32,12 @@ package struct EmbedRule: Equatable, Sendable {
         return site
     }
 
+    package static func normalizedHost(_ input: String) throws(ValidationError) -> String {
+        let host = cleanedDomain(input, droppingWWW: false)
+        guard isDomain(host) else { throw .invalidHost }
+        return host
+    }
+
     private static func cleanedDomain(_ input: String, droppingWWW: Bool) -> String {
         var value = input.trimmingUnicodeWhitespace().lowercased().unicodeScalars[...]
         for scheme in ["https://", "http://"] where value.starts(with: scheme.unicodeScalars) {
