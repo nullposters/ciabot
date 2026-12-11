@@ -85,7 +85,7 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 			disgobot.NewListenerFunc(func(e *events.GuildJoin) { stale.check(ctx, e.GuildID) }),
 		)
 	}
-	stopPipeline := startPipeline(client, st, log)
+	stopPipeline := startPipeline(ctx, client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log)
 	defer func() {
 		stopPipeline()
 		closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)

@@ -4,32 +4,38 @@
     {
       "site": "instagram.com",
       "host": "kkinstagram.com",
-      "keep_query": false
+      "keep_query": false,
+      "upload": true
     },
     {
       "site": "twitter.com",
       "host": "fxtwitter.com",
-      "keep_query": false
+      "keep_query": false,
+      "upload": false
     },
     {
       "site": "x.com",
       "host": "fxtwitter.com",
-      "keep_query": false
+      "keep_query": false,
+      "upload": false
     },
     {
       "site": "tiktok.com",
       "host": "tnktok.com",
-      "keep_query": false
+      "keep_query": false,
+      "upload": false
     },
     {
       "site": "reddit.com",
       "host": "rxddit.com",
-      "keep_query": false
+      "keep_query": false,
+      "upload": false
     },
     {
       "site": "bsky.app",
       "host": "bskx.app",
-      "keep_query": false
+      "keep_query": false,
+      "upload": false
     }
   ],
   "cases": [
@@ -405,6 +411,92 @@
       "text": "https://instagram.com/p/AbC",
       "want": [],
       "hide_previews": false
+    },
+    {
+      "name": "upload: a reel is fetched from its own site, without the tracking query",
+      "text": "https://www.instagram.com/reel/DgtXpWsukeY/?igsh=MzRlODBiNWFlZA==",
+      "want": [
+        "https://kkinstagram.com/reel/DgtXpWsukeY/"
+      ],
+      "hide_previews": true,
+      "upload": [
+        "https://www.instagram.com/reel/DgtXpWsukeY/"
+      ]
+    },
+    {
+      "name": "upload: only links whose rule uploads",
+      "text": "https://x.com/a/status/1 then https://instagram.com/p/AbC/",
+      "want": [
+        "https://fxtwitter.com/a/status/1",
+        "https://kkinstagram.com/p/AbC/"
+      ],
+      "hide_previews": true,
+      "upload": [
+        "https://instagram.com/p/AbC/"
+      ]
+    },
+    {
+      "name": "upload: the query is sent when the rule keeps it",
+      "rules": [
+        {
+          "site": "instagram.com",
+          "host": "kkinstagram.com",
+          "keep_query": true,
+          "upload": true
+        }
+      ],
+      "text": "https://instagram.com/p/AbC/?img_index=2",
+      "want": [
+        "https://kkinstagram.com/p/AbC/?img_index=2"
+      ],
+      "hide_previews": true,
+      "upload": [
+        "https://instagram.com/p/AbC/?img_index=2"
+      ]
+    },
+    {
+      "name": "upload: the host is lowercased, the path and the trailing punctuation as in section 8.2",
+      "text": "(see https://WWW.Instagram.com/Reel/AbC/#comments).",
+      "want": [
+        "https://kkinstagram.com/Reel/AbC/"
+      ],
+      "hide_previews": true,
+      "upload": [
+        "https://www.instagram.com/Reel/AbC/"
+      ]
+    },
+    {
+      "name": "upload: a repeat is fetched once, as first written",
+      "text": "https://instagram.com/p/A/?igsh=1 https://www.instagram.com/p/A/?igsh=2",
+      "want": [
+        "https://kkinstagram.com/p/A/"
+      ],
+      "hide_previews": true,
+      "upload": [
+        "https://instagram.com/p/A/"
+      ]
+    },
+    {
+      "name": "upload: a spoilered reel is neither fixed nor fetched",
+      "text": "||https://www.instagram.com/reel/AbC/||",
+      "want": [],
+      "hide_previews": false,
+      "upload": []
+    },
+    {
+      "name": "upload: nothing with upload off",
+      "rules": [
+        {
+          "site": "instagram.com",
+          "host": "kkinstagram.com"
+        }
+      ],
+      "text": "https://www.instagram.com/reel/AbC/",
+      "want": [
+        "https://kkinstagram.com/reel/AbC/"
+      ],
+      "hide_previews": true,
+      "upload": []
     }
   ],
   "sites": [

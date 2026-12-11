@@ -267,13 +267,14 @@ Each case builds the text of one replay (SPEC.md section 4.5) from an already ce
 ```json
 {
   "version": 1,
-  "default_rules": [{ "site": "instagram.com", "host": "kkinstagram.com", "keep_query": false }],
+  "default_rules": [{ "site": "instagram.com", "host": "kkinstagram.com", "keep_query": false, "upload": true }],
   "cases": [
     {
       "name": "a reel, as shared from the app",
       "text": "https://www.instagram.com/reel/DgtXpWsukeY/?avpt=dTh0bmJrdGt2dmFk",
       "want": ["https://kkinstagram.com/reel/DgtXpWsukeY/"],
-      "hide_previews": true
+      "hide_previews": true,
+      "upload": ["https://www.instagram.com/reel/DgtXpWsukeY/"]
     },
     {
       "name": "no rules",
@@ -296,12 +297,16 @@ Each case builds the text of one replay (SPEC.md section 4.5) from an already ce
 - `default_rules`: the `embed_fixes` rules every new server starts with (SPEC.md section 8.1), in
   order. An implementation's own defaults must equal them.
 - `cases` tests SPEC.md sections 8.2 and 8.3, steps 1 and 4:
-  - `rules`: the server's rules, in order; `keep_query` left out means `false`. `rules` left out
-    means `default_rules`.
+  - `rules`: the server's rules, in order; `keep_query` and `upload` left out mean `false`.
+    `rules` left out means `default_rules`.
   - `text`: the message.
   - `want`: the fixed links the reply would hold, in order. `[]` means no reply.
   - `hide_previews`: whether the message's previews are hidden after the reply. Always `false`
     when `want` is empty.
+  - `upload` (optional; tests SPEC.md section 8.8, steps 1 and 2): the links whose videos the bot
+    fetches, in order, as it fetches them. `[]` means none. Left out, it isn't checked. Whether a
+    fetch works isn't tested here: an uploaded link still appears in `want`, since that is its
+    fallback.
 - `sites` and `hosts` test how what a mod types is read (SPEC.md section 8.4). A `hosts` case
   names the rule's `site`. Exactly one of:
   - `want`: the value as stored.

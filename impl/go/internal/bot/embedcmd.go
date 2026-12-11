@@ -26,22 +26,27 @@ func domainError(err error) error {
 	return userErrorf("%s.", escapeMarkdown(string(unicode.ToUpper(r))+msg[size:]))
 }
 
-// fixerText is a rule's host and what happens to the query, like "`kkinstagram.com` (drops the
-// query)".
+// fixerText is a rule's host, what happens to the query and whether videos are uploaded, like
+// "`kkinstagram.com` (drops the query, uploads videos)".
 func fixerText(f store.EmbedFix) string {
 	what := "drops"
 	if f.KeepQuery {
 		what = "keeps"
 	}
-	return fmt.Sprintf("`%s` (%s the query)", f.Host, what)
+	upload := ""
+	if f.Upload {
+		upload = ", uploads videos"
+	}
+	return fmt.Sprintf("`%s` (%s the query%s)", f.Host, what, upload)
 }
 
 // embedFixText is a rule as one line, like "`instagram.com` → `kkinstagram.com` (drops the query)".
 func embedFixText(f store.EmbedFix) string { return fmt.Sprintf("`%s` → %s", f.Site, fixerText(f)) }
 
-// embedFixChange says what changed in a site's rule, naming the query only if that changed.
+// embedFixChange says what changed in a site's rule, naming the query and uploads only if one of
+// them changed.
 func embedFixChange(old, new store.EmbedFix) string {
-	if old.KeepQuery == new.KeepQuery {
+	if old.KeepQuery == new.KeepQuery && old.Upload == new.Upload {
 		if old.Host == new.Host {
 			return "no change"
 		}
@@ -58,8 +63,9 @@ func embedsOffNote(s store.Settings) string {
 	return "\nNote: embed fixes are switched off (`/cia-admin set embeds:True` turns them on)."
 }
 
-// addEmbedFix adds a rule for site, or replaces the site's rule (spec section 6.1).
-func addEmbedFix(site, host string, keepQuery bool) settingsChange {
+// addEmbedFix adds a rule for site, or replaces the site's rule (spec section 6.1). upload nil
+// keeps the site's current upload setting, or off for a new site.
+func addEmbedFix(site, host string, keepQuery bool, upload *bool) settingsChange {
 	return func(s *store.Settings) (string, error) {
 		site, err := embed.ParseSite(site)
 		if err != nil {
@@ -70,8 +76,14 @@ func addEmbedFix(site, host string, keepQuery bool) settingsChange {
 			return "", domainError(err)
 		}
 		rule := store.EmbedFix{Site: site, Host: host, KeepQuery: keepQuery}
+		if upload != nil {
+			rule.Upload = *upload
+		}
 		if i := slices.IndexFunc(s.EmbedFixes, func(f store.EmbedFix) bool { return f.Site == site }); i >= 0 {
 			old := s.EmbedFixes[i]
+			if upload == nil {
+				rule.Upload = old.Upload
+			}
 			s.EmbedFixes[i] = rule
 			return fmt.Sprintf("Embed fix for `%s`: %s.", site, embedFixChange(old, rule)) + embedsOffNote(*s), nil
 		}

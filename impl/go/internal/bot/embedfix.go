@@ -1,15 +1,19 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
+	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/nullposters/ciabot/impl/go/internal/embed"
+	"github.com/nullposters/ciabot/impl/go/internal/media"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -17,18 +21,49 @@ import (
 type embedAPI interface {
 	CreateMessage(channelID snowflake.ID, messageCreate discord.MessageCreate, opts ...rest.RequestOpt) (*discord.Message, error)
 	UpdateMessage(channelID snowflake.ID, messageID snowflake.ID, messageUpdate discord.MessageUpdate, opts ...rest.RequestOpt) (*discord.Message, error)
+	SendTyping(channelID snowflake.ID, opts ...rest.RequestOpt) error
 }
 
+// videoFetcher gets a post's video for an upload (spec section 8.8). *media.Fetcher implements it.
+type videoFetcher interface {
+	Fetch(ctx context.Context, url string, limit int64) (*media.Video, error)
+}
+
+const (
+	// fetchTimeout bounds fetching one video.
+	fetchTimeout = time.Minute
+	// uploadTimeout bounds all of a message's video replies, waiting for the upload slot included.
+	// It replaces the pipeline's shorter deadline, which a cover-up fits but a video doesn't.
+	uploadTimeout = 90 * time.Second
+	// replyTimeout bounds the fixed-link reply and hiding previews after video replies, with a
+	// deadline of their own so slow videos never cost the links.
+	replyTimeout = 30 * time.Second
+	// typingEvery re-sends the typing indicator, which Discord shows for about 10 seconds.
+	typingEvery = 8 * time.Second
+)
+
 // embedFixer replies to links that barely preview in Discord with fixed links that do, and hides
-// the original's previews (spec section 8). Its hook runs in the message pipeline after the
-// cover-up, so it sees every message from a person, whatever the redaction settings (bypass
-// prefix, pause, enabled, channel lists). Bots and webhooks, the bot's own messages included,
-// never get here.
+// the original's previews (spec section 8). For rules that upload, it posts the video itself
+// first (section 8.8). Its hook runs in the message pipeline after the cover-up, so it sees every
+// message from a person, whatever the redaction settings (bypass prefix, pause, enabled, channel
+// lists). Bots and webhooks, the bot's own messages included, never get here.
 type embedFixer struct {
 	settings settingsSource
 	channels channelSource
 	api      embedAPI
-	log      *slog.Logger
+	// videos fetches videos to upload; nil switches uploads off (no yt-dlp on this host).
+	videos videoFetcher
+	// slot lets one video at a time be fetched and posted, so at most one is in memory; nil
+	// doesn't limit them.
+	slot chan struct{}
+	// stopping is done when the bot shuts down: video fetches and replies stop, and the links
+	// still go out. nil never stops them.
+	stopping context.Context
+	// limit is a server's upload limit in bytes (uploadLimit by its boost tier).
+	limit func(guildID snowflake.ID) int64
+	log   *slog.Logger
+	// uploadFor overrides uploadTimeout, for tests.
+	uploadFor time.Duration
 }
 
 // hook is the embed fixer's messageHook. It replies to the replay when the cover-up replaced the
@@ -73,17 +108,36 @@ func (f *embedFixer) hook(ctx context.Context, in incoming, out outcome) {
 		target, flags = out.Replay.ID, out.Replay.Flags
 	}
 	guildID, channelID := in.GuildID, m.ChannelID
-	if _, err := f.api.CreateMessage(m.ChannelID, discord.MessageCreate{
-		Content:          strings.Join(fixes.Links, "\n"),
-		MessageReference: &discord.MessageReference{MessageID: &target, ChannelID: &channelID, GuildID: &guildID},
-		AllowedMentions:  noMentions(), // no pings, the replied-to author included
-	}, rest.WithCtx(ctx)); err != nil {
-		log.Error("embed fixes: reply failed",
-			slog.String("missing", permissionHint(err, "Send Messages or Embed Links")),
-			slog.Any("err", safeErr(err)))
-		return
+	ref := &discord.MessageReference{MessageID: &target, ChannelID: &channelID, GuildID: &guildID}
+
+	uploaded := make([]bool, len(fixes.Links))
+	if len(fixes.Uploads) > 0 && f.videos != nil {
+		uploaded = f.upload(log, guildID, channelID, ch, ref, fixes)
+		// The pipeline's deadline may have passed while the videos went out.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), replyTimeout)
+		defer cancel()
 	}
-	log.Info("embed fixes: replied", slog.Int("links", len(fixes.Links)), slog.Bool("hide_previews", fixes.HidePreviews))
+	var links []string
+	for i, l := range fixes.Links {
+		if !uploaded[i] {
+			links = append(links, l)
+		}
+	}
+	if len(links) > 0 {
+		if _, err := f.api.CreateMessage(m.ChannelID, discord.MessageCreate{
+			Content:          strings.Join(links, "\n"),
+			MessageReference: ref,
+			AllowedMentions:  noMentions(), // no pings, the replied-to author included
+		}, rest.WithCtx(ctx)); err != nil {
+			log.Error("embed fixes: reply failed",
+				slog.String("missing", permissionHint(err, "Send Messages or Embed Links")),
+				slog.Any("err", safeErr(err)))
+			return
+		}
+	}
+	log.Info("embed fixes: replied", slog.Int("links", len(links)), slog.Int("videos", len(fixes.Links)-len(links)),
+		slog.Bool("hide_previews", fixes.HidePreviews))
 
 	if !fixes.HidePreviews {
 		return
@@ -98,5 +152,120 @@ func (f *embedFixer) hook(ctx context.Context, in incoming, out outcome) {
 		log.Error("embed fixes: hiding previews failed, reply kept",
 			slog.String("missing", permissionHint(err, "Manage Messages")),
 			slog.Any("err", safeErr(err)))
+	}
+}
+
+// upload posts the video of each link whose rule uploads, each as its own reply (spec section
+// 8.8), and reports which of fixes.Links went out as a video. A link whose video can't be fetched,
+// doesn't fit or fails to post is left for the fixed-link reply. The video is held in memory, not
+// kept anywhere, and dropped once it's posted.
+func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, ch channelInfo, ref *discord.MessageReference, fixes embed.Fixes) []bool {
+	uploaded := make([]bool, len(fixes.Links))
+	if missing := ch.missing(discord.PermissionAttachFiles); len(missing) > 0 {
+		log.Warn("embed fixes: can't upload videos, posting links", slog.String("missing", strings.Join(missing, ", ")))
+		return uploaded
+	}
+	limit := int64(defaultUploadLimit)
+	if f.limit != nil {
+		limit = f.limit(guildID)
+	}
+	base := f.stopping
+	if base == nil {
+		base = context.Background()
+	}
+	timeout := f.uploadFor
+	if timeout <= 0 {
+		timeout = uploadTimeout
+	}
+	ctx, cancel := context.WithTimeout(base, timeout)
+	defer cancel()
+	stopTyping := f.keepTyping(ctx, channelID)
+	defer stopTyping()
+
+	for _, u := range fixes.Uploads {
+		if f.uploadOne(ctx, log.With(slog.String("source", u.Source)), channelID, ref, u.Source, limit) {
+			uploaded[u.Index] = true
+		}
+	}
+	return uploaded
+}
+
+// uploadOne fetches and posts one video while holding the upload slot, and reports whether it went
+// out.
+func (f *embedFixer) uploadOne(ctx context.Context, log *slog.Logger, channelID snowflake.ID, ref *discord.MessageReference, source string, limit int64) bool {
+	if f.slot != nil {
+		select {
+		case f.slot <- struct{}{}:
+			defer func() { <-f.slot }()
+		case <-ctx.Done():
+			log.Info("embed fixes: no time left for the video, posting the link", slog.Any("err", ctx.Err()))
+			return false
+		}
+	}
+	defer debug.FreeOSMemory() // give the video's memory back now, not at some later GC
+
+	start := time.Now()
+	fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	v, err := f.videos.Fetch(fctx, source, limit)
+	cancel()
+	if err != nil {
+		log.Info("embed fixes: no video to upload, posting the link", slog.Any("err", safeErr(err)))
+		return false
+	}
+	fetched := time.Since(start)
+	_, err = f.api.CreateMessage(channelID, discord.MessageCreate{
+		Files:            []*discord.File{discord.NewFile(v.Name, "", bytes.NewReader(v.Data))},
+		MessageReference: ref,
+		AllowedMentions:  noMentions(),
+	}, rest.WithCtx(ctx))
+	if err != nil {
+		log.Error("embed fixes: video reply failed, posting the link",
+			slog.Int("bytes", len(v.Data)),
+			slog.String("missing", permissionHint(err, "Attach Files")),
+			slog.Any("err", safeErr(err)))
+		return false
+	}
+	log.Info("embed fixes: uploaded the video", slog.Int("bytes", len(v.Data)), slog.String("how", v.How),
+		slog.Duration("fetch", fetched.Round(time.Millisecond)), slog.Duration("total", time.Since(start).Round(time.Millisecond)))
+	return true
+}
+
+// keepTyping shows the typing indicator in the channel until the returned func is called. It is
+// best effort: a failure is ignored.
+func (f *embedFixer) keepTyping(ctx context.Context, channelID snowflake.ID) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(typingEvery)
+		defer t.Stop()
+		for {
+			_ = f.api.SendTyping(channelID, rest.WithCtx(ctx))
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// defaultUploadLimit is Discord's upload limit for a server below Boost Level 2 (spec section 8.8,
+// step 3).
+const defaultUploadLimit = 20 << 20
+
+// uploadLimit is a server's upload limit by its boost tier (spec section 8.8, step 3).
+func uploadLimit(tier discord.PremiumTier) int64 {
+	switch tier {
+	case discord.PremiumTier2:
+		return 50 << 20
+	case discord.PremiumTier3:
+		return 100 << 20
+	default:
+		return defaultUploadLimit
 	}
 }
