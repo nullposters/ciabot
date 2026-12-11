@@ -1031,8 +1031,11 @@ lists and attachments don't affect them. For each rule whose user is the message
 order:
 
 1. draw `roll = IntN(100)`;
-2. when `roll < chance`, react with the rule's reaction.
+2. when `roll < chance`, react with the rule's reaction, unless it is a spelled word (section 5.5)
+   and the message already gets one, from a tally or an earlier rule: then it is left out.
 
+Two spelled words side by side would read as one word, or lose a letter they share (Discord adds
+each reaction once), so a message gets at most one from these rules, and a tally's comes first.
 No other draws happen, and these are separate from the redaction draws of section 4.3 (an
 implementation may use one random source for both, as long as each part's draws are in the order
 given). A chance of 100 still draws. Reactions are added after the message's tally reactions, and

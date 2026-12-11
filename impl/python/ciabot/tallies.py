@@ -55,6 +55,12 @@ def is_letter(c: str) -> bool:
     return REGIONAL_INDICATOR_A <= ord(c) <= REGIONAL_INDICATOR_Z
 
 
+def is_spelled(reaction: str) -> bool:
+    """Whether a reaction is a spelled word (spec 5.5): regional-indicator letters only."""
+    value = reaction.strip()
+    return bool(value) and all(is_letter(c) for c in value)
+
+
 def spell(word: str) -> str:
     """An ASCII word as regional-indicator letters: "bad" -> "🇧🇦🇩"."""
     return "".join(chr(REGIONAL_INDICATOR_A + ord(c) - ord("a")) for c in word.lower())

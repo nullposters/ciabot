@@ -325,6 +325,19 @@ def test_reactions_follow_tallies_and_ignore_redaction_settings(bot, store):
     assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "🇩", "👀"]
 
 
+def test_a_persons_word_never_runs_into_a_tallys(bot, store):
+    # The default js tally spells 🇧🇦🇩; a second word after it would read as one (spec 9.2).
+    never_redact(store)
+    give_reactions(store, ReactionRule(100, "🇱🇮🇧", 100), ReactionRule(100, "👀", 100))
+    msg = make_message("nodejs")
+    run(bot.on_message(msg))
+    assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "🇩", "👀"]
+    # Without a tally's word, the person's word goes on.
+    other = make_message("anything")
+    run(bot.on_message(other))
+    assert [c.args[0] for c in other.add_reaction.call_args_list] == ["🇱", "🇮", "🇧", "👀"]
+
+
 def test_reactions_go_on_the_replacement(bot, store):
     always_redact(store, "secret")
     give_reactions(store, ReactionRule(100, "👀", 100))
