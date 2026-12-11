@@ -15,9 +15,13 @@ Keep implementation plans and project notes in [.codex/](.codex/). Follow the st
 
 ## Agent assignments and integration
 
-- Use at most two concurrent feature workstreams. For delegated research, use `gpt-6.2-astra` with high reasoning effort. For other delegated work, use `gpt-6.2-sol` with high reasoning effort. Each lead may assign up to three direct subagents within its feature, subject to the session's agent limits.
+- Use at most four concurrent feature workstreams. Follow the [code review and security scan instructions](#code-review-and-security-scans) for those assignments. For other delegated research, use `gpt-6.2-astra` with high reasoning effort. For remaining delegated work, use `gpt-6.2-sol` with xhigh reasoning effort. Each lead may assign up to four direct subagents within its feature, subject to the session's agent limits.
 - Record the base commit, branch, worktree and exclusive paths for each writer. Give concurrent writers separate worktrees and have them work from `impl/swift/` within each one. Read-only researchers can share the same revision. Start writing assignments from a base that contains the Swift scaffold.
 - Assign one owner to shared files such as `Package.swift`, `Package.resolved`, the gateway entry point and any common fixture loader. Agree on inputs, outputs and side effects before parallel work begins.
 - Consolidate findings and assign one owner per fix. After integration run the package tests and report the base and integrated revisions, checks, outcomes and remaining gaps. For local commits use Conventional Commits, e.g. `feat(swift): handle shared matcher cases`.
 - Leave work local for the owner's review. Every push to GitHub requires the owner's express approval. Keep the [tracking PR #118](https://github.com/nullposters/ciabot/pull/118) open. Closing or merging it requires separate explicit approval from the owner. Approval to push does not authorize closing the PR.
 - Prefer existing package commands and Swift Testing. Creating any project tool, including a one-off generator or script, requires explicit owner approval **before** generation. Put every approved tool in `impl/swift/Tools/` and keep it outside test targets, test discovery and the test execution path.
+
+## Code review and security scans
+
+Use `gpt-6.2-astra` with `ultra` reasoning effort for both code reviews and security scans, including quick reviews. Match the scope to the request. For each finding, cite the affected code and explain the observable impact.
