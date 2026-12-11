@@ -220,8 +220,8 @@ def describe_state(s: GuildSettings) -> str:
 
 
 def describe_change(old: Rule, new: Rule) -> str:
-    """What changed in a site's embed fix, mentioning the query only if that changed."""
-    if old.keep_query == new.keep_query:
+    """What changed in a site's embed fix, mentioning the query and uploads only if one changed."""
+    if (old.keep_query, old.upload) == (new.keep_query, new.upload):
         return "no change" if old.host == new.host else f"{old.host} → {new.host}"
     return f"{old.fixer} → {new.fixer}"
 
@@ -1039,18 +1039,24 @@ def register_commands(
         site="The site whose links to fix, like instagram.com (a pasted link works too)",
         host="The embed fixer, like kkinstagram.com",
         keep_query="Keep what comes after ? in links (default: no, it's usually tracking, so it's faked)",
+        upload="Post the video itself when it can, the link if not (default: keep as is; off for a new site)",
     )
     async def embeds_add(
         interaction: discord.Interaction,
         site: app_commands.Range[str, 1, 300],
         host: app_commands.Range[str, 1, 300],
         keep_query: bool = False,
+        upload: bool | None = None,
     ):
         site = read_domain(parse_site, site)
-        rule = Rule(site, read_domain(parse_host, host, site), keep_query)
+        host = read_domain(parse_host, host, site)
+        rule = Rule(site, host, keep_query, bool(upload))
 
         def change(s):
+            nonlocal rule
             old = next((r for r in s.embed_fixes if r.site == site), None)
+            if old and upload is None:
+                rule = Rule(site, host, keep_query, old.upload)
             if old:
                 s.embed_fixes = [rule if r.site == site else r for r in s.embed_fixes]
             else:

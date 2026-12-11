@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import logging
 import re
@@ -400,7 +401,7 @@ def _read_embed_fixes(raw: Any, guild_id: int) -> list[Rule]:
         # servers get the current defaults, keeping their Instagram choice.
         host = raw.get("instagram")
         return [
-            Rule(r.site, str(host)) if r.site == "instagram.com" else r
+            dataclasses.replace(r, host=str(host)) if r.site == "instagram.com" else r
             for r in DEFAULT_RULES
             if r.site != "instagram.com" or host
         ]

@@ -117,7 +117,7 @@ def as_data(settings: GuildSettings, tallies: list[Tally]) -> dict[str, Any]:
         "tracking_sticker": s.tracking_sticker or 0,
         "tracking_sticker_chance": s.tracking_sticker_chance,
         "tracking_sticker_cooldown": s.tracking_sticker_cooldown,
-        "embed_fixes": [{"site": r.site, "host": r.host, "keep_query": r.keep_query} for r in s.embed_fixes],
+        "embed_fixes": [r.to_json() for r in s.embed_fixes],
         "reactions": [{"user": r.user_id, "reaction": r.reaction, "chance": r.chance} for r in s.reactions],
         "exclusions": [{e.kind: e.id, "features": [f for f in FEATURES if f in e.features]} for e in s.exclusions],
         "words": _words(s.triggers),
@@ -376,7 +376,12 @@ def _words_setting(reader: _Reader, key: str, value: Any, s: GuildSettings) -> N
 
 
 def _embed_fixes(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
-    keys = {"site": (str, "a domain"), "host": (str, "a domain"), "keep_query": (bool, "true or false")}
+    keys = {
+        "site": (str, "a domain"),
+        "host": (str, "a domain"),
+        "keep_query": (bool, "true or false"),
+        "upload": (bool, "true or false"),
+    }
     tables = reader.table_list(key, value, keys, {"site", "host"})
     if tables is None:
         return
@@ -384,7 +389,8 @@ def _embed_fixes(reader: _Reader, key: str, value: Any, s: GuildSettings) -> Non
     for i, item in enumerate(tables):
         try:
             site = parse_site(item["site"])
-            rules.append(Rule(site, parse_host(item["host"], site), item.get("keep_query", False)))
+            host = parse_host(item["host"], site)
+            rules.append(Rule(site, host, item.get("keep_query", False), item.get("upload", False)))
         except ValueError as e:
             reader.problems.append(f"`{key}[{i + 1}]`: {e}")
     s.embed_fixes = rules
