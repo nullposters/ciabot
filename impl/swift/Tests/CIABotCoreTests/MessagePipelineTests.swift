@@ -73,7 +73,8 @@ private func message(
 }
 
 private func runPipeline(
-    _ message: GatewayMessage, recorder: DeliveryRecorder, edit: (inout GuildSettings) throws -> Void = { _ in },
+    _ message: GatewayMessage, recorder: DeliveryRecorder, draw: @escaping @Sendable (Int) -> Int = { _ in 0 },
+    edit: (inout GuildSettings) throws -> Void = { _ in },
     verify: (GuildStore) async throws -> Void = { _ in }
 ) async throws {
     let database = try TemporaryGuildDatabase()
@@ -89,23 +90,44 @@ private func runPipeline(
         let tally = try TallyDefinition(name: "greeting", words: settings.words, reaction: "🇧🇦🇩")
         try await store.createTally(tally, for: 1)
         let pipeline = MessagePipeline(store: store, effects: recorder, replay: { await recorder.deliver($0, body: $1) },
-                                       diagnostic: { _ in }, draw: { _ in 0 }, fakeQuery: { _ in "?t=b" })
+                                       diagnostic: { _ in }, draw: draw, fakeQuery: { _ in "?t=b" })
         let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: pipelineTime))
         await pipeline.handle(message, settings: settings, eligibility: eligibility)
         try await verify(store)
     }
 }
 
+@Test("Fake tracking queries leave the pipeline's redaction draws intact in both embed modes",
+      arguments: [EmbedsMode.reply, .replace])
+private func pipelineDrawOrder(mode: EmbedsMode) async throws {
+    let recorder = DeliveryRecorder([.replaced(messageID: 77)])
+    await confirmation("Two redaction rolls and two style draws", expectedCount: 4) { roll in
+        do {
+            try await runPipeline(message("hello " + link + " hello"), recorder: recorder, draw: { bound in
+                roll()
+                #expect(bound == 100 || bound == 2)
+                return bound == 2 ? 1 : 0
+            }, edit: {
+                $0.styles = ["A", "B"]
+                $0.embedsMode = mode
+            })
+        } catch { Issue.record(error) }
+    }
+    let events = await recorder.events
+    #expect(events.first == .replay("`B` " + (mode == .replace ? fixedLink : link) + " `B`"))
+    #expect(events.contains(.reply(77, fixedLink)) == (mode == .reply))
+}
+
 @Test("The combined replay credits the original message, sends the tracking sticker once, and orders reactions")
 private func combinedEffects() async throws {
     let recorder = DeliveryRecorder([.replaced(messageID: 77)], failing: [.react(77, "🇦")])
-    try await runPipeline(message(), recorder: recorder) { settings in
+    try await runPipeline(message(), recorder: recorder, edit: { settings in
         settings.reactions = [try UserReactionRule(userID: 4, reaction: "🌵", chance: 100)]
-    } verify: { store in
+    }, verify: { store in
         let entries = try await store.leaderboard("greeting", for: 1).entries
         #expect(entries.map(\.userID) == [4])
         #expect(entries.map(\.count) == [1])
-    }
+    })
     #expect(await recorder.events == [
         .replay("`X` " + fixedLink), .sticker(77, 9), .react(77, "🇧"), .react(77, "🇦"), .react(77, "🌵"),
     ])
@@ -152,12 +174,12 @@ private func terminalReplayFailure() async throws {
     ]
     for outcome in outcomes {
         let recorder = DeliveryRecorder([outcome])
-        try await runPipeline(message(), recorder: recorder) { settings in
+        try await runPipeline(message(), recorder: recorder, edit: { settings in
             settings.reactions = [try UserReactionRule(userID: 4, reaction: "🌵", chance: 100)]
-        } verify: { store in
+        }, verify: { store in
             let board = try await store.leaderboard("greeting", for: 1)
             #expect(board.entries.first?.count == 1)
-        }
+        })
         #expect(await recorder.events == [.replay("`X` " + fixedLink)])
     }
 }

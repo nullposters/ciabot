@@ -1,5 +1,6 @@
 import Foundation
 
+/// Each failed Discord request logs its operation and target before throwing.
 package protocol MessageEffects: Sendable {
     func reply(channelID: UInt64, messageID: UInt64, content: String) async throws
     func suppress(channelID: UInt64, messageID: UInt64, flags: UInt64) async throws
@@ -142,9 +143,8 @@ package struct MessagePipeline: Sendable {
     private func sendReply(
         _ fix: EmbedContent.Message, stickerID: UInt64?, on target: UInt64, message: GatewayMessage
     ) async {
-        let canSend = message.parentID == nil ? message.permissions.sendMessages : message.permissions.sendMessagesInThreads
-        guard canSend, message.permissions.embedLinks else {
-            diagnostic("Missing permission to send an embed reply to message \(target).")
+        guard message.canSendReplies, message.permissions.embedLinks else {
+            diagnostic("Cannot send an embed reply to message \(target): \(message.canSendReplies ? "missing Embed Links" : "missing channel send permission").")
             return
         }
         do {
@@ -166,11 +166,16 @@ package struct MessagePipeline: Sendable {
         for fix: EmbedContent.Message, stickerID: UInt64?, on target: UInt64, message: GatewayMessage
     ) async {
         guard fix.hasTrackingJunk, let stickerID else { return }
-        let canSend = message.parentID == nil ? message.permissions.sendMessages : message.permissions.sendMessagesInThreads
-        guard canSend else {
+        guard message.canSendReplies else {
             diagnostic("Missing permission to send a tracking sticker to message \(target).")
             return
         }
         try? await effects.sticker(channelID: message.channelID, messageID: target, stickerID: stickerID)
+    }
+}
+
+private extension GatewayMessage {
+    var canSendReplies: Bool {
+        parentID == nil ? permissions.sendMessages : permissions.sendMessagesInThreads
     }
 }
