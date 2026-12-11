@@ -12,6 +12,7 @@ package actor GuildStore {
     }
 
     private let database: SQLiteConnection
+    private var isRetired = false
     private var inUse = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -77,7 +78,12 @@ package actor GuildStore {
     package func close() async throws {
         await acquireConnection()
         defer { releaseConnection() }
-        if !database.isClosed { try await database.close() }
+        try await closeConnection()
+    }
+
+    private func closeConnection() async throws {
+        isRetired = true
+        if !database.isClosed { try await database.close().get() }
     }
 
     /// Only inserting a new guild seeds tallies. An existing guild can intentionally have none.
@@ -160,16 +166,21 @@ package actor GuildStore {
     ) async throws -> Result {
         await acquireConnection()
         defer { releaseConnection() }
-        guard !database.isClosed else { throw StoreError.closed }
+        guard !isRetired else { throw StoreError.closed }
         // Acquire SQLite's write lock before reading the value a mutation will change.
         _ = try await database.query(writing ? "BEGIN IMMEDIATE" : "BEGIN")
         do {
             let result = try await operation()
             _ = try await database.query("COMMIT")
             return result
-        } catch {
-            _ = try? await database.query("ROLLBACK")
-            throw error
+        } catch let transactionError {
+            do {
+                // Await the future so caller cancellation cannot skip cleanup and leave the write lock held.
+                _ = try await database.query("ROLLBACK").get()
+            } catch {
+                try await closeConnection()
+            }
+            throw transactionError
         }
     }
 
