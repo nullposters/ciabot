@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
+from .dossiers import WINDOW_DAYS, Activity, Totals, interest_problems
 from .embeds import DEFAULT_RULES, Rule, rule_problems
 from .matching import Term
 from .reactions import ReactionRule
@@ -47,8 +48,10 @@ MAX_COOLDOWN = 7 * 86400
 MAX_TOPIC_EXAMPLES = 20
 MAX_EXCLUSIONS = 500
 # The features a user or role can be excluded from (spec 2.2, exclusions).
-Feature = Literal["redaction", "tallies", "embeds", "reactions"]
-FEATURES: tuple[Feature, ...] = ("redaction", "tallies", "embeds", "reactions")
+Feature = Literal["redaction", "tallies", "embeds", "reactions", "dossiers"]
+FEATURES: tuple[Feature, ...] = ("redaction", "tallies", "embeds", "reactions", "dossiers")
+# The features there were before dossiers: an exclusion stored with all of them meant "everything".
+OLD_FEATURES = frozenset(("redaction", "tallies", "embeds", "reactions"))
 DEFAULT_TOPIC_THRESHOLD = 35
 
 MIGRATIONS = [
@@ -87,6 +90,24 @@ MIGRATIONS = [
     """
     ALTER TABLE tallies ADD COLUMN topic TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE tallies ADD COLUMN topic_threshold INTEGER NOT NULL DEFAULT 35;
+    """,
+    # Dossiers (see dossiers.py): who enlisted, and each day's totals for them, as JSON.
+    """
+    CREATE TABLE dossier_agents (
+        guild_id    INTEGER NOT NULL,
+        user_id     INTEGER NOT NULL,
+        enlisted_at REAL NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE dossier_days (
+        guild_id INTEGER NOT NULL,
+        user_id  INTEGER NOT NULL,
+        day      INTEGER NOT NULL,
+        totals   TEXT NOT NULL,
+        PRIMARY KEY (guild_id, user_id, day),
+        FOREIGN KEY (guild_id, user_id) REFERENCES dossier_agents (guild_id, user_id) ON DELETE CASCADE
+    );
+    CREATE INDEX dossier_days_by_day ON dossier_days (day);
     """,
 ]
 
@@ -161,6 +182,10 @@ class GuildSettings:
     reactions_enabled: bool = True
     # Users and roles left out of some features, in the order they were added.
     exclusions: list[Exclusion] = field(default_factory=list)
+    # Dossiers (not in the spec yet; see dossiers.py): off until a server turns them on, plus the
+    # server's own interests on top of the built-in ones.
+    dossiers_enabled: bool = False
+    dossier_interests: list[str] = field(default_factory=list)
 
     @property
     def chances(self) -> Chances:
@@ -247,6 +272,7 @@ class GuildSettings:
         problems += rule_problems(self.embed_fixes)
         problems += reaction_problems(self.reactions)
         problems += exclusion_problems(self.exclusions)
+        problems += interest_problems(self.dossier_interests)
         if problems:
             raise ValidationError("; ".join(problems))
 
@@ -299,7 +325,13 @@ class GuildSettings:
                     value = _read_reactions(value, guild_id)
                 elif f.name == "exclusions":
                     value = _read_exclusions(value, guild_id)
-                elif f.name in ("enabled", "tallies_enabled", "embeds_enabled", "reactions_enabled"):
+                    if "dossiers_enabled" not in raw:
+                        value = [_with_dossiers(e) for e in value]
+                elif f.name == "dossier_interests":
+                    if not isinstance(value, list):
+                        raise ValueError(value)
+                    value = [str(v) for v in value]
+                elif f.name in SWITCHES:
                     value = bool(value)
                 elif f.name == "bypass_prefix":
                     value = str(value)
@@ -327,6 +359,14 @@ def _read_reactions(raw: Any, guild_id: int) -> list[ReactionRule]:
         except (TypeError, ValueError, KeyError):
             logger.warning("Ignoring an invalid reaction in server %s: %r", guild_id, item)
     return rules
+
+
+SWITCHES = ("enabled", "tallies_enabled", "embeds_enabled", "reactions_enabled", "dossiers_enabled")
+
+
+def _with_dossiers(e: Exclusion) -> Exclusion:
+    """An exclusion stored before dossiers existed that covered every feature then covers dossiers too."""
+    return Exclusion(e.kind, e.id, e.features | {"dossiers"}) if e.features >= OLD_FEATURES else e
 
 
 def _read_exclusions(raw: Any, guild_id: int) -> list[Exclusion]:
@@ -474,6 +514,8 @@ class Store:
         self._migrate()
         self._guilds: dict[int, GuildSettings] = {}
         self._tallies: dict[int, list[Tally]] = {}
+        # Each server's enlisted people and when they enlisted, loaded on first use.
+        self._agents: dict[int, dict[int, float]] = {}
 
     def close(self) -> None:
         self.db.close()
@@ -677,3 +719,90 @@ class Store:
         with self.db:
             self.db.execute("BEGIN")
             self.db.execute("DELETE FROM webhooks WHERE channel_id = ?", (channel_id,))
+
+    # Dossiers
+
+    def agents(self, guild_id: int) -> dict[int, float]:
+        """The people enlisted in a server, with when they enlisted (Unix time)."""
+        if guild_id not in self._agents:
+            rows = self.db.execute(
+                "SELECT user_id, enlisted_at FROM dossier_agents WHERE guild_id = ?", (guild_id,)
+            ).fetchall()
+            self._agents[guild_id] = {r["user_id"]: r["enlisted_at"] for r in rows}
+        return self._agents[guild_id]
+
+    def enlisted_at(self, guild_id: int, user_id: int) -> float | None:
+        return self.agents(guild_id).get(user_id)
+
+    def enlist(self, guild_id: int, user_id: int, now: float | None = None) -> bool:
+        """Opens a file on someone. False if they already have one."""
+        if self.enlisted_at(guild_id, user_id) is not None:
+            return False
+        now = time.time() if now is None else now
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute(
+                "INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?)",
+                (guild_id, user_id, now),
+            )
+        self.agents(guild_id)[user_id] = now
+        return True
+
+    def forget(self, guild_id: int, user_id: int) -> bool:
+        """Deletes someone's file and everything in it. False if they had none."""
+        with self.db:
+            self.db.execute("BEGIN")
+            deleted = self.db.execute(
+                "DELETE FROM dossier_agents WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+            ).rowcount
+        self._agents.pop(guild_id, None)
+        return bool(deleted)
+
+    def record(self, guild_id: int, user_id: int, day: int, activity: Activity) -> None:
+        """Adds a message to its author's totals for the day (days since the Unix epoch, UTC), and
+        drops their days that have left the window. Does nothing for someone without a file."""
+        if self.enlisted_at(guild_id, user_id) is None:
+            return
+        with self.db:
+            self.db.execute("BEGIN")
+            row = self.db.execute(
+                "SELECT totals FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day = ?",
+                (guild_id, user_id, day),
+            ).fetchone()
+            totals = Totals.from_json(row["totals"]) if row else Totals()
+            totals.add(activity)
+            self.db.execute(
+                "INSERT INTO dossier_days (guild_id, user_id, day, totals) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (guild_id, user_id, day) DO UPDATE SET totals = excluded.totals",
+                (guild_id, user_id, day, totals.to_json()),
+            )
+            self.db.execute(
+                "DELETE FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day <= ?",
+                (guild_id, user_id, day - WINDOW_DAYS),
+            )
+
+    def dossier(self, guild_id: int, user_id: int, today: int) -> Totals:
+        """Someone's totals over the last WINDOW_DAYS days, today included."""
+        rows = self.db.execute(
+            "SELECT totals FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day > ?",
+            (guild_id, user_id, today - WINDOW_DAYS),
+        ).fetchall()
+        totals = Totals()
+        for row in rows:
+            totals.merge(Totals.from_json(row["totals"]))
+        return totals
+
+    def prune_dossiers(self, today: int) -> int:
+        """Deletes every day that has left the window; returns how many."""
+        with self.db:
+            self.db.execute("BEGIN")
+            return self.db.execute("DELETE FROM dossier_days WHERE day <= ?", (today - WINDOW_DAYS,)).rowcount
+
+    def top_tally(self, guild_id: int, user_id: int) -> tuple[str, int] | None:
+        """Someone's highest tally count, as (tally, count)."""
+        row = self.db.execute(
+            "SELECT tally, count FROM tally_counts WHERE guild_id = ? AND user_id = ? "
+            "ORDER BY count DESC, tally ASC LIMIT 1",
+            (guild_id, user_id),
+        ).fetchone()
+        return (row["tally"], row["count"]) if row else None

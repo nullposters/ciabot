@@ -15,6 +15,7 @@ from discord.http import handle_message_parameters
 
 from .commands import register_commands
 from .config import Config
+from .dossiers import Activity, closest, interests
 from .embeds import find_fixes, fix_text, has_tracking
 from .matching import has_link
 from .reactions import drawn
@@ -142,6 +143,8 @@ class CiaBot(discord.Client):
         # The topic model (experimental): None until it's loaded, and for good when it's off or failed.
         self.topics: Topics | None = None
         self.topics_state = "loading" if config.topic_model else "off"
+        # The last day (since the Unix epoch, UTC) old dossier days were deleted.
+        self._pruned_day = 0
         register_commands(self.tree, store, config, lambda: (self.topics, self.topics_state))
 
     async def setup_hook(self) -> None:
@@ -288,6 +291,9 @@ class CiaBot(discord.Client):
         # If the message was replaced, the reactions go on the replacement.
         target = message.channel.get_partial_message(replay.id) if replay else message
         await self.react(target, reactions)
+        self.prune_dossiers(message)
+        if settings.dossiers_enabled and "dossiers" not in out:
+            await self.record_dossier(message, settings, redacted=censored is not None and replay is not None)
         if not embeds:
             return
         if replay and fixed is not None:
@@ -384,6 +390,33 @@ class CiaBot(discord.Client):
                 except discord.HTTPException:
                     logger.exception("Could not react with %s to message %s", e, message.id)
                     break
+
+    async def record_dossier(self, message: discord.Message, settings: GuildSettings, *, redacted: bool) -> None:
+        """Adds the message to its author's dossier, if they enlisted: only totals, never its text."""
+        guild_id = message_guild(message).id
+        if self.store.enlisted_at(guild_id, message.author.id) is None:
+            return
+        sent = message.created_at
+        scored, interest = False, None
+        if self.topics is not None:
+            found = interests(settings.dossier_interests)
+            scores = await asyncio.to_thread(self.topics.scores, message.content, list(found.values()))
+            if scores is not None:
+                scored, interest = True, closest(list(found), scores)
+        replied = reply_to(message)
+        replied_to = replied.author_id if replied and replied.author_id != message.author.id else None
+        # A thread counts toward its channel.
+        channel_id = getattr(message.channel, "parent_id", None) or message.channel.id
+        activity = Activity(sent.hour, channel_id, scored, interest, replied_to, redacted)
+        self.store.record(guild_id, message.author.id, int(sent.timestamp() // 86400), activity)
+
+    def prune_dossiers(self, message: discord.Message) -> None:
+        """Once a day, deletes dossier days past the window in every server, even ones with
+        dossiers off, so no file keeps anything older."""
+        day = int(message.created_at.timestamp() // 86400)
+        if day > self._pruned_day:
+            self.store.prune_dossiers(day)
+            self._pruned_day = day
 
     async def counted_tallies(self, message: discord.Message) -> list:
         """The tallies a message counts for (spec 5.3): by their words, and, with the topic model

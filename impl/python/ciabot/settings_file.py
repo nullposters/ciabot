@@ -77,6 +77,16 @@ def dump(settings: GuildSettings, tallies: list[Tally], header: str = "") -> str
     # don't report it as ignored for nothing.
     if data["random_mode"] == "words":
         del data["random_mode"]
+    # Dossiers aren't in the spec yet either: their keys are written only when set, and an
+    # exclusion from every feature leaves out its features, which every implementation reads as all
+    # of its own. Only an exclusion from some features, dossiers among them, names dossiers.
+    if not data["dossiers_enabled"]:
+        del data["dossiers_enabled"]
+    if not data["dossier_interests"]:
+        del data["dossier_interests"]
+    for e in data["exclusions"]:
+        if set(e["features"]) == set(FEATURES):
+            del e["features"]
     comments = "".join(f"# {line}".rstrip() + "\n" for line in header.splitlines())
     return comments + ("\n" if comments else "") + tomli_w.dumps(data)
 
@@ -102,6 +112,8 @@ def as_data(settings: GuildSettings, tallies: list[Tally]) -> dict[str, Any]:
         "embeds_enabled": s.embeds_enabled,
         "embeds_mode": s.embeds_mode,
         "reactions_enabled": s.reactions_enabled,
+        "dossiers_enabled": s.dossiers_enabled,
+        "dossier_interests": list(s.dossier_interests),
         "tracking_sticker": s.tracking_sticker or 0,
         "tracking_sticker_chance": s.tracking_sticker_chance,
         "tracking_sticker_cooldown": s.tracking_sticker_cooldown,
@@ -335,6 +347,12 @@ def _styles(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
         s.styles = [style.strip() for style in styles]
 
 
+def _interests(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
+    interests = reader.string_list(key, value)
+    if interests is not None:
+        s.dossier_interests = [i.strip() for i in interests]
+
+
 def _channels(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
     if not reader.check(key, value, list, "a list of channel IDs"):
         return
@@ -416,6 +434,8 @@ _SETTINGS = {
     "embeds_enabled": _bool,
     "embeds_mode": _choice(EMBEDS_MODES),
     "reactions_enabled": _bool,
+    "dossiers_enabled": _bool,
+    "dossier_interests": _interests,
     "tracking_sticker": _sticker,
     "tracking_sticker_chance": _int,
     "tracking_sticker_cooldown": _int,
