@@ -19,5 +19,9 @@ let package = Package(
             name: "CIABotCoreTests",
             dependencies: ["CIABotCore", .product(name: "SQLiteNIO", package: "sqlite-nio")]
         ),
+        .testTarget(
+            name: "CIABotAdapterTests",
+            dependencies: ["CIABot", "CIABotCore", .product(name: "DiscordBM", package: "DiscordBM")]
+        ),
     ]
 )
