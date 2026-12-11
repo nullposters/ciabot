@@ -147,6 +147,7 @@ def test_without_manage_webhooks_posts_as_bot(bot, store):
     msg = make_message("secret", channel=channel)
     run(bot.on_message(msg))
     channel.send.assert_awaited_once()
+    assert channel.send.call_args.kwargs.get("reference") is None
     assert channel.send.call_args.args[0].startswith("<@100>:\n")
     msg.delete.assert_awaited_once()
 

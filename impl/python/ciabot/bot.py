@@ -512,15 +512,16 @@ class CiaBot(discord.Client):
     async def send_as_bot(self, message: discord.Message, censored: str) -> discord.Message | None:
         """Not in the spec: without a webhook, the bot posts the copy itself, naming the author and
         replying where the original replied."""
-        reference = discord.utils.MISSING
+        text = replay_text(f"{message.author.mention}:\n{censored}")
+        if text is None:
+            logger.info("The replacement for message %s would be too long; leaving it alone", message.id)
+            return None
+        mentions = discord.AllowedMentions.none()
         if message.type == discord.MessageType.reply and message.reference and message.reference.message_id is not None:
             reference = discord.MessageReference(
                 message_id=message.reference.message_id,
                 channel_id=message.reference.channel_id,
                 fail_if_not_exists=False,
             )
-        text = replay_text(f"{message.author.mention}:\n{censored}")
-        if text is None:
-            logger.info("The replacement for message %s would be too long; leaving it alone", message.id)
-            return None
-        return await message.channel.send(text, allowed_mentions=discord.AllowedMentions.none(), reference=reference)
+            return await message.channel.send(text, allowed_mentions=mentions, reference=reference)
+        return await message.channel.send(text, allowed_mentions=mentions)
