@@ -220,8 +220,8 @@ def describe_state(s: GuildSettings) -> str:
 
 
 def describe_change(old: Rule, new: Rule) -> str:
-    """What changed in a site's embed fix, mentioning the query only if that changed."""
-    if old.keep_query == new.keep_query:
+    """What changed in a site's embed fix, mentioning the query and uploads only if one changed."""
+    if (old.keep_query, old.upload) == (new.keep_query, new.upload):
         return "no change" if old.host == new.host else f"{old.host} → {new.host}"
     return f"{old.fixer} → {new.fixer}"
 
@@ -610,7 +610,7 @@ def register_commands(
             lines.append(excluded)
         state = topics()[1]
         if state != "off" or s.random_mode == "keywords":
-            lines.append(f"Topic model (experimental): {TOPIC_STATES[state]}.")
+            lines.append(f"Topic model: {TOPIC_STATES[state]}.")
         if not config.is_production:
             lines.append(f"Test instance: only acting in <#{config.debug_channel_id}>.")
         elif config.debug_channel_id:
@@ -942,7 +942,7 @@ def register_commands(
         max_chance="The most any trigger word's chance can reach, in %",
         random_chance="% chance a message without trigger words is picked, like 0.5 (0 turns this off)",
         random_word_chance="% chance each word of a picked message is redacted, like 8",
-        random_mode="words: random ones; keywords: the message's key word (experimental, needs the topic model)",
+        random_mode="words: random ones; keywords: the message's key word (needs the topic model)",
     )
     async def set_command(
         interaction: discord.Interaction,
@@ -1039,18 +1039,24 @@ def register_commands(
         site="The site whose links to fix, like instagram.com (a pasted link works too)",
         host="The embed fixer, like kkinstagram.com",
         keep_query="Keep what comes after ? in links (default: no, it's usually tracking, so it's faked)",
+        upload="Post the video itself when it can, the link if not (default: keep as is; off for a new site)",
     )
     async def embeds_add(
         interaction: discord.Interaction,
         site: app_commands.Range[str, 1, 300],
         host: app_commands.Range[str, 1, 300],
         keep_query: bool = False,
+        upload: bool | None = None,
     ):
         site = read_domain(parse_site, site)
-        rule = Rule(site, read_domain(parse_host, host, site), keep_query)
+        host = read_domain(parse_host, host, site)
+        rule = Rule(site, host, keep_query, bool(upload))
 
         def change(s):
+            nonlocal rule
             old = next((r for r in s.embed_fixes if r.site == site), None)
+            if old and upload is None:
+                rule = Rule(site, host, keep_query, old.upload)
             if old:
                 s.embed_fixes = [rule if r.site == site else r for r in s.embed_fixes]
             else:
@@ -1504,7 +1510,7 @@ def register_commands(
         words="Separated by commas, e.g. .net, dotnet (words, a topic, or both)",
         match="word (default) or substring",
         header="Shown above the leaderboard",
-        topic="Experimental: examples of the topic, separated by commas, e.g. cat, dog, vet",
+        topic="Examples of the topic, separated by commas, e.g. cat, dog, vet",
         threshold=f"How close to the topic a message must be, in % (default {DEFAULT_TOPIC_THRESHOLD})",
     )
     async def tally_create(
@@ -1594,7 +1600,7 @@ def register_commands(
         save_tally(t)
         await reply(interaction, f"`{t.name}` words: {', '.join(map(str, t.terms))}")
 
-    @tally.command(name="topic", description="Experimental: counts messages about a topic, or stops")
+    @tally.command(name="topic", description="Counts messages about a topic, or stops")
     @app_commands.describe(
         examples="Examples of the topic, separated by commas, e.g. cat, dog, vet (leave out to remove the topic)",
         threshold="How close to the topic a message must be, in %; try /cia-admin tally test to pick one",
@@ -1626,7 +1632,7 @@ def register_commands(
             text += f" The topic model is {TOPIC_STATES[topics()[1]]}, so it counts only its words until it's ready."
         await reply(interaction, text)
 
-    @tally.command(name="test", description="Experimental: shows a message's key words and how it scores on topics")
+    @tally.command(name="test", description="Shows a message's key words and how it scores on topics")
     @app_commands.describe(text="A message to try")
     async def tally_test(interaction: discord.Interaction, text: app_commands.Range[str, 1, 2000]):
         model, state = topics()

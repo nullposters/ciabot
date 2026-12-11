@@ -70,7 +70,7 @@ def test_the_file_uses_the_spec_names_and_units():
         '[[exclusions]]\nuser = 284876500480557056\nfeatures = [\n    "tallies",\n]',
     ):
         assert line in text
-    # The experimental Python-only keys are left out at their defaults.
+    # The planned topic keys are left out at their defaults (spec 2.3).
     plain = dump(GuildSettings(1), default_tallies(1))
     assert "random_mode" not in plain and "topic" not in plain
     assert "tracking_sticker = 0" in plain
@@ -91,7 +91,7 @@ def test_keys_left_out_keep_their_values():
 def test_unknown_keys_are_ignored_and_reported():
     text = """format = 1
 colour = "blue"
-embed_fixes = [{ site = "instagram.com", host = "kkinstagram.com", upload = true }]
+embed_fixes = [{ site = "instagram.com", host = "kkinstagram.com", upload = true, mirror = 1 }]
 [words]
 word = ["nuke"]
 regex = ["n.ke"]
@@ -102,8 +102,8 @@ words = { word = ["x"] }
 emoji = "no"
 """
     loaded = roundtrip(text)
-    assert loaded.ignored == ["colour", "embed_fixes[1].upload", "words.regex", "tallies[1].emoji"]
-    assert loaded.settings.embed_fixes == [Rule("instagram.com", "kkinstagram.com")]
+    assert loaded.ignored == ["colour", "embed_fixes[1].mirror", "words.regex", "tallies[1].emoji"]
+    assert loaded.settings.embed_fixes == [Rule("instagram.com", "kkinstagram.com", upload=True)]
 
 
 @pytest.mark.parametrize(

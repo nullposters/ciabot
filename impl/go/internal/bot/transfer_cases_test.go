@@ -41,6 +41,7 @@ var plannedSettings = map[string]string{
 	"exclusions":                "#135",
 	"dossiers_enabled":          "#146",
 	"dossier_interests":         "#146",
+	"random_mode":               "#156",
 }
 
 func readCases(t *testing.T, path string, v any) {

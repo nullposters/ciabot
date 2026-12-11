@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import io
 import logging
 import random
 import re
@@ -17,8 +19,8 @@ from discord.http import handle_message_parameters
 from .commands import register_commands
 from .config import Config
 from .dossiers import Activity, closest, interests
-from .embeds import find_fixes, fix_text, has_tracking
-from .matching import has_link
+from .embeds import Fixes, find_fixes, fix_text, has_tracking
+from .media import OFF, Fetcher, MediaError, find_tools
 from .reactions import drawn
 from .redaction import redact
 from .replay import ReplyTo, replay_text
@@ -114,6 +116,38 @@ def message_permissions(message: discord.Message) -> discord.Permissions:
     return channel.permissions_for(message_guild(message).me)
 
 
+# Bounds fetching one video.
+FETCH_TIMEOUT = 60.0
+# Bounds all of a message's video replies, waiting for the upload slot included.
+UPLOAD_TIMEOUT = 90.0
+# How often the typing indicator is sent again while videos are fetched; Discord shows it for
+# about 10 seconds.
+TYPING_EVERY = 8.0
+# Discord's upload limit below Boost Level 2 (spec 8.8, step 3).
+DEFAULT_UPLOAD_LIMIT = 20 << 20
+
+
+def upload_limit(premium_tier: int) -> int:
+    """A server's upload limit by its boost tier (spec 8.8, step 3)."""
+    return {2: 50 << 20, 3: 100 << 20}.get(premium_tier, DEFAULT_UPLOAD_LIMIT)
+
+
+def video_fetcher(ytdlp: str) -> Fetcher | None:
+    """The fetcher for video uploads, or None to switch them off: CIABOT_YTDLP=off, or no yt-dlp
+    found. Links are fixed either way."""
+    if ytdlp.lower() == OFF:
+        logger.info("Video uploads off (CIABOT_YTDLP=off)")
+        return None
+    try:
+        tools = find_tools(ytdlp or None)
+    except MediaError as e:
+        logger.warning("Video uploads off, embed fixes post links only: %s", e)
+        return None
+    smaller = "on" if tools.ffmpeg else "off (no ffmpeg/ffprobe): videos whose file is too big get the link"
+    logger.info("Video uploads on with %s; smaller versions %s", tools.ytdlp, smaller)
+    return Fetcher(tools)
+
+
 def reply_to(message: discord.Message) -> ReplyTo | None:
     """The message this one replied to, for the replay's quote line."""
     ref = message.reference
@@ -127,7 +161,13 @@ def reply_to(message: discord.Message) -> ReplyTo | None:
 
 
 class CiaBot(discord.Client):
-    def __init__(self, config: Config, store: Store, rng: random.Random | None = None):
+    def __init__(
+        self,
+        config: Config,
+        store: Store,
+        rng: random.Random | None = None,
+        videos: Fetcher | None = None,
+    ):
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
@@ -143,21 +183,36 @@ class CiaBot(discord.Client):
         # When each (server, person) last got the tracking sticker (spec 8.6), by message time.
         # Memory only, as the spec allows: a restart forgets it.
         self._last_sticker: dict[tuple[int, int], float] = {}
-        # The topic model (experimental): None until it's loaded, and for good when it's off or failed.
+        # The topic model (spec 11.1): None until it's loaded, and for good when it's off or failed.
         self.topics: Topics | None = None
         self.topics_state = "loading" if config.topic_model else "off"
+        # Fetches videos to upload (spec 8.8); None switches uploads off.
+        self.videos = videos if videos is not None else video_fetcher(config.ytdlp)
+        # One video at a time is fetched and posted, so at most one is in memory.
+        self._upload_slot = asyncio.Semaphore(1)
         register_commands(self.tree, store, config, lambda: (self.topics, self.topics_state))
 
     async def setup_hook(self) -> None:
         if self.config.topic_model:
             self.in_background(self.load_topics())
         self.in_background(self.prune_dossiers_hourly())
+        if self.videos:
+            self.in_background(self.check_ytdlp())
         await self.sync_commands()
 
     def in_background(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(work)
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+
+    async def check_ytdlp(self) -> None:
+        """A yt-dlp that doesn't run shows up in the log at startup, not at the first link."""
+        assert self.videos
+        try:
+            async with asyncio.timeout(30):
+                logger.info("yt-dlp %s", await self.videos.version())
+        except (MediaError, OSError, TimeoutError) as e:
+            logger.warning("yt-dlp doesn't run, so uploads will fall back to links: %s", e)
 
     async def prune_dossiers_hourly(self) -> None:
         """Deletes dossier days past the window in every server, even ones with dossiers off: at
@@ -281,17 +336,20 @@ class CiaBot(discord.Client):
         # Tallies: independent of redaction (enabled and the pause). Counted
         # once per message, at the message's own time (spec 5.3).
         reactions: list[list[str | discord.PartialEmoji]] = []
+        tally_reactions: list[str] = []
         if settings.tallies_enabled and "tallies" not in out:
             sent_at = message.created_at.timestamp()
             for tally in await self.counted_tallies(message):
                 self.store.count(tally, message.author.id, now=sent_at)
                 try:
                     reactions.append(reaction_emoji(tally.reaction))
+                    tally_reactions.append(tally.reaction)
                 except ValueError as e:
                     logger.error("Tally %s in server %s has a bad reaction: %s", tally.name, tally.guild_id, e)
-        # Reactions to people (spec 9): after the tallies' reactions, with their own draws.
+        # Reactions to people (spec 9): after the tallies' reactions, with their own draws, and
+        # never a second spelled word.
         if settings.reactions_enabled and "reactions" not in out:
-            for reaction in drawn(settings.reactions, message.author.id, self.rng.randrange):
+            for reaction in drawn(settings.reactions, message.author.id, self.rng.randrange, tally_reactions):
                 try:
                     reactions.append(reaction_emoji(reaction))
                 except ValueError as e:
@@ -335,7 +393,9 @@ class CiaBot(discord.Client):
 
     async def fix_embeds(self, message: discord.Message, target, settings: GuildSettings) -> bool:
         """Replies to target (the message, or its replay) with fixed links, and hides its previews
-        when every link that could show one was fixed (spec 8). Returns whether the reply went out."""
+        when every link that could show one was fixed (spec 8). In reply mode, links whose rule
+        uploads get their video posted first, each as its own reply, instead of the link (spec
+        8.8). Returns whether a reply went out."""
         fixes = find_fixes(message.content, settings.embed_fixes, self.fake_rng)
         if not fixes.links:
             return False
@@ -345,15 +405,23 @@ class CiaBot(discord.Client):
         if not (can_send and perms.embed_links):
             self.warn_once(channel.id, "missing the Send Messages or Embed Links permission for embed fixes")
             return False
-        try:
-            await channel.send(
-                "\n".join(fixes.links),
-                reference=self.reference_to(message, target),
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.HTTPException:
-            logger.exception("Could not post embed fixes for message %s", target.id)
-            return False
+        uploaded: set[int] = set()
+        if fixes.uploads and self.videos and settings.embeds_mode == "reply":
+            if perms.attach_files:
+                uploaded = await self.upload_videos(message, target, fixes)
+            else:
+                self.warn_once(channel.id, "missing the Attach Files permission to upload videos, posting links")
+        links = [link for i, link in enumerate(fixes.links) if i not in uploaded]
+        if links:
+            try:
+                await channel.send(
+                    "\n".join(links),
+                    reference=self.reference_to(message, target),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                logger.exception("Could not post embed fixes for message %s", target.id)
+                return bool(uploaded)
         if not fixes.hide_previews:
             return True
         if not perms.manage_messages:
@@ -364,6 +432,70 @@ class CiaBot(discord.Client):
         except discord.HTTPException:
             logger.exception("Could not hide the previews of message %s", target.id)
         return True
+
+    async def upload_videos(self, message: discord.Message, target, fixes: Fixes) -> set[int]:
+        """Posts the video of each link whose rule uploads, each as its own reply, in order (spec
+        8.8), and returns the indexes in fixes.links of those that went out. A link whose video
+        can't be fetched, doesn't fit or fails to post is left for the link reply."""
+        assert self.videos
+        limit = upload_limit(message_guild(message).premium_tier)
+        uploaded: set[int] = set()
+        typing = asyncio.create_task(self.keep_typing(message.channel))
+        try:
+            async with asyncio.timeout(UPLOAD_TIMEOUT):
+                for upload in fixes.uploads:
+                    if await self.upload_one(message, target, upload.source, limit):
+                        uploaded.add(upload.index)
+        except TimeoutError:
+            logger.info("No time left for the videos of message %s, posting the links", target.id)
+        finally:
+            typing.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await typing
+        return uploaded
+
+    async def upload_one(self, message: discord.Message, target, source: str, limit: int) -> bool:
+        """Fetches and posts one video while holding the upload slot. Returns whether it went out."""
+        assert self.videos
+        async with self._upload_slot:
+            start = time.monotonic()
+            try:
+                async with asyncio.timeout(FETCH_TIMEOUT):
+                    video = await self.videos.fetch(source, limit)
+            except (MediaError, TimeoutError) as e:
+                logger.info("No video to upload from %s, posting the link: %s", source, str(e) or "timed out")
+                return False
+            except Exception:
+                logger.exception("Could not fetch the video at %s, posting the link", source)
+                return False
+            fetched = time.monotonic() - start
+            try:
+                await message.channel.send(
+                    file=discord.File(io.BytesIO(video.data), filename=video.name),
+                    reference=self.reference_to(message, target),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            except discord.HTTPException:
+                size = len(video.data)
+                logger.exception("Could not post the video from %s (%d bytes), posting the link", source, size)
+                return False
+            logger.info(
+                "Uploaded the video from %s: %d bytes, %s, fetched in %.1f s, posted in %.1f s",
+                source,
+                len(video.data),
+                video.how,
+                fetched,
+                time.monotonic() - start - fetched,
+            )
+            return True
+
+    @staticmethod
+    async def keep_typing(channel) -> None:
+        """Shows the typing indicator until cancelled. Best effort: failures are ignored."""
+        while True:
+            with contextlib.suppress(discord.HTTPException):
+                await channel.typing()
+            await asyncio.sleep(TYPING_EVERY)
 
     @staticmethod
     def reference_to(message: discord.Message, target) -> discord.MessageReference:
@@ -431,19 +563,12 @@ class CiaBot(discord.Client):
         self.store.record(guild_id, message.author.id, int(sent.timestamp() // 86400), activity)
 
     async def counted_tallies(self, message: discord.Message) -> list:
-        """The tallies a message counts for (spec 5.3): by their words, and, with the topic model
-        (experimental), by their topics. Scoring runs off the event loop."""
+        """The tallies a message counts for (spec 5.3): by their words, and, with the topic model,
+        by their topics (spec 11). Topic scoring runs off the event loop."""
         tallies = self.store.tallies(message_guild(message).id)
-        by_words = counted(message.content, tallies)
-        link = has_link(message.content)
-        topical = [t for t in tallies if t.topic and t not in by_words and not (t.skip_links and link)]
-        if not topical or self.topics is None:
-            return by_words
-        scores = await asyncio.to_thread(self.topics.scores, message.content, [t.topic for t in topical])
-        if scores is None:
-            return by_words
-        by_topic = {t.name for t, score in zip(topical, scores, strict=True) if score * 100 >= t.topic_threshold}
-        return [t for t in tallies if t in by_words or t.name in by_topic]
+        if self.topics is None or not any(t.topic for t in tallies):
+            return counted(message.content, tallies)
+        return await asyncio.to_thread(counted, message.content, tallies, self.topics.scores)
 
     def censor(self, message: discord.Message, settings: GuildSettings) -> str | None:
         """The censored text, if the cover-up picks the message (spec 4); None otherwise."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import logging
 import re
@@ -86,7 +87,7 @@ MIGRATIONS = [
         token      TEXT NOT NULL
     );
     """,
-    # Topic tallies (experimental): example words, as a JSON list, and the threshold in %.
+    # Topic tallies (spec 5.1): example words, as a JSON list, and the threshold in %.
     """
     ALTER TABLE tallies ADD COLUMN topic TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE tallies ADD COLUMN topic_threshold INTEGER NOT NULL DEFAULT 35;
@@ -148,7 +149,7 @@ class GuildSettings:
     random_chance: float = Chances.random / 10000
     random_word_chance: float = Chances.random_word / 10000
     # How random redaction picks what to redact: random words (spec 4.6), or the message's key
-    # words from the topic model (experimental; needs the model, else it acts like words).
+    # words from the topic model (spec 11; needs the model, else it acts like words).
     random_mode: RandomMode = "words"
     triggers: list[Term] = field(default_factory=list)
     styles: list[str] = field(default_factory=lambda: list(DEFAULT_STYLES))
@@ -400,7 +401,7 @@ def _read_embed_fixes(raw: Any, guild_id: int) -> list[Rule]:
         # servers get the current defaults, keeping their Instagram choice.
         host = raw.get("instagram")
         return [
-            Rule(r.site, str(host)) if r.site == "instagram.com" else r
+            dataclasses.replace(r, host=str(host)) if r.site == "instagram.com" else r
             for r in DEFAULT_RULES
             if r.site != "instagram.com" or host
         ]
@@ -442,7 +443,7 @@ class Tally:
     cooldown_s: int = 0
     # Ignore messages that contain a link (so links to .js files don't count as "js").
     skip_links: bool = False
-    # Experimental: example words or phrases for a topic. A message also counts when the topic model
+    # Example words or phrases for a topic (spec 5.1). A message also counts when the topic model
     # scores it at least topic_threshold % close to one of them.
     topic: list[str] = field(default_factory=list)
     topic_threshold: int = DEFAULT_TOPIC_THRESHOLD

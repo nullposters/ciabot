@@ -1,5 +1,5 @@
-"""Topics (experimental, not in the spec yet): a small local text-embedding model that finds a
-message's key words, for keyword redaction, and scores messages against tally topics.
+"""Topics (spec/SPEC.md section 11): a small local text-embedding model that finds a message's key
+words, for keyword redaction, and scores messages against tally topics and dossier interests.
 
 The model is optional (requirements-topics.txt). Everything here except load() works with any
 function that turns texts into vectors, so the tests use a fake one and need no model.
@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import logging
 import math
-import re
 from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
 
-from .matching import MASK, SPACE, is_word_char, mask, word_spans
+from .matching import is_word_char, lower, word_spans
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +27,7 @@ MIN_KEYWORD_LETTERS = 3
 MAX_CACHED = 4096
 
 # Words that are never a message's key word, whatever the model thinks: function words and chat
-# filler. Compared lowercased, with ’ read as '.
+# filler (spec 11.3). Compared with keys: lowercased, with ’ read as '.
 _STOPWORDS = """
     a about above after again against all also am an and any are aren't as at be because been before
     being below between both but by can can't cannot could couldn't did didn't do does doesn't doing don't
@@ -64,9 +63,14 @@ def _dot(a: Sequence[float], b: Sequence[float]) -> float:
 
 
 def plain_text(text: str) -> str:
-    """The text without code, links, mentions, timestamps and custom emoji (matching.mask), and
-    with whitespace collapsed: what the model reads."""
-    return " ".join(re.split(f"[{SPACE}{MASK}]+", mask(text))).strip()
+    """The message's words joined by single spaces, so without code, links, mentions, timestamps
+    and custom emoji: what the model reads (spec 11.2)."""
+    return " ".join(text[start:end] for start, end in word_spans(text))
+
+
+def scorable(text: str) -> bool:
+    """Whether a message has enough words to be scored on topics (spec 11.2)."""
+    return len(word_spans(text)) >= MIN_TOPIC_WORDS
 
 
 def _core(text: str, start: int, end: int) -> tuple[int, int]:
@@ -79,13 +83,13 @@ def _core(text: str, start: int, end: int) -> tuple[int, int]:
 
 
 def candidates(text: str) -> dict[str, list[tuple[int, int]]]:
-    """The words that could be a message's key word, lowercased, each with where it appears, in order
-    of first appearance. Masked text never counts, and neither do stopwords or words with fewer than
-    three letters."""
+    """The words that could be a message's key word (spec 11.3), by key, each with where it appears,
+    in order of first appearance. Masked text never counts, and neither do stopwords or words with
+    fewer than three letters."""
     found: dict[str, list[tuple[int, int]]] = {}
     for start, end in word_spans(text):
         start, end = _core(text, start, end)
-        word = text[start:end].lower().replace("’", "'")
+        word = lower(text[start:end]).replace("’", "'")
         if sum(c.isalpha() for c in word) < MIN_KEYWORD_LETTERS or word in STOPWORDS:
             continue
         found.setdefault(word, []).append((start, end))
@@ -126,9 +130,9 @@ class Topics:
     def scores(self, text: str, topics: Sequence[Sequence[str]]) -> list[float] | None:
         """How close the message is to each topic, from -1 to 1: its best match among the topic's
         examples. None when the message is too short to say."""
-        plain = plain_text(text)
-        if len(plain.split()) < MIN_TOPIC_WORDS:
+        if not scorable(text):
             return None
+        plain = plain_text(text)
         examples = [e for topic in topics for e in topic]
         message, *vectors = self.vectors([plain, *examples])
         by_example = dict(zip(examples, vectors, strict=True))

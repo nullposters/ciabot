@@ -19,7 +19,7 @@ One running bot serves any number of servers, each with its own settings.
 ### The cover-up
 
 - **Trigger words.** Moderators choose them per server (`/cia-admin words add`). The bot rolls for each trigger word in a message, in order, and each later one is more likely to be redacted: 20% for the first, +15 points for each next one, up to 90%. With three trigger words, that's 20%, 35% and 50%. Not redacting anything is a normal outcome.
-- **Random messages.** A message with no trigger words is picked 0.5% of the time. In a picked message, each word is redacted with 8%, and at least one always is. Set the chance to 0 to turn this off. With `/cia-admin set random_mode:keywords` (experimental, see [Topics](#topics-experimental)), the bot redacts the message's key word instead: "we're getting pizza tonight" becomes "we're getting `[REDACTED]` tonight".
+- **Random messages.** A message with no trigger words is picked 0.5% of the time. In a picked message, each word is redacted with 8%, and at least one always is. Set the chance to 0 to turn this off. With `/cia-admin set random_mode:keywords` (see [Topics](#topics)), the bot redacts the message's key word instead: "we're getting pizza tonight" becomes "we're getting `[REDACTED]` tonight".
 - **The replacement.** Each redacted word becomes a randomly picked style, like `` `[REDACTED BY CIA]` `` or `` `[MESSAGE SCRUBBED BY THE CCP]` ``; moderators can edit the list. The bot posts the censored copy through a channel webhook, under the author's server nickname and avatar. A reply starts with a quote line linking the message it replied to. The censored copy never pings anyone.
 - **Nothing gets lost.** The bot posts the copy first and deletes the original only once that worked; if the delete fails, it takes the copy down again. A copy that would go over Discord's 2000-character limit means the message is left alone. Without the Manage Webhooks permission, the copy is posted by the bot itself, naming the author. Without Manage Messages, the bot leaves messages alone and says so in its logs.
 - **What's never redacted:** code and code blocks, links, mentions, `@everyone`, timestamps and custom emoji. Messages that have attachments, stickers or polls, system messages, forwards, and the opening message of a forum or media post are left alone.
@@ -38,25 +38,39 @@ Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad
 Links to Instagram, Twitter, TikTok, Reddit and Bluesky barely preview in Discord. When a message links to one of them, the bot swaps in the same link on an embed-fixer site, which Discord previews with the picture or video, with a fake tracking token in place of the real one (see below). How depends on `/cia-admin set embeds_mode`:
 
 - **`replace`** (new servers): the bot reposts the message under the author's name and avatar, like a redaction, with the links fixed, and deletes the original, tracking links and all. If the message also gets redacted, it's one repost with both. When it can't repost (no Manage Webhooks or Manage Messages, an attachment, a forum post's opening message, or a repost over 2000 characters), it replies instead.
-- **`reply`** (servers the bot knew before replace mode existed): the bot replies with the fixed links and hides the original's broken preview. If the message also links somewhere else, its other previews stay.
+- **`reply`** (servers the bot knew before replace mode existed): the bot replies with the fixed links and hides the original's broken preview. If the message also links somewhere else, its other previews stay. For sites set to upload videos (Instagram, to start with), it posts the video itself instead of the fixed link: see [Videos](#videos).
 
 Either way, it leaves alone links in code, links in `<…>` (Discord's "no preview" syntax) and spoilered links. Like tallies, this ignores the redaction settings, but not the bypass prefix.
 
 Every server starts with these fixes, and mods can change, remove or add any site with `/cia-admin embeds`:
 
-| Site | Fixer |
-| --- | --- |
-| Instagram (`instagram.com`) | `kkinstagram.com` |
-| Twitter (`twitter.com` and `x.com`) | `fxtwitter.com` |
-| TikTok (`tiktok.com`) | `tnktok.com` |
-| Reddit (`reddit.com`) | `rxddit.com` |
-| Bluesky (`bsky.app`) | `bskx.app` |
+| Site | Fixer | Uploads videos |
+| --- | --- | --- |
+| Instagram (`instagram.com`) | `kkinstagram.com` | yes |
+| Twitter (`twitter.com` and `x.com`) | `fxtwitter.com` | no |
+| TikTok (`tiktok.com`) | `tnktok.com` | no |
+| Reddit (`reddit.com`) | `rxddit.com` | no |
+| Bluesky (`bsky.app`) | `bskx.app` | no |
 
 A fix covers the site's subdomains too (`www.`, `m.`, `old.reddit.com`). The fixed link keeps the path. What comes after `?` is tracking on these sites (`?igsh=…` ties the link to whoever shared it), so instead of dropping it, the bot makes up a fake one: every letter and digit in each value is swapped for a random one of the same kind, keeping the names and the shape, so `?igsh=MzRlODBi&utm_source=ig_web_copy_link` becomes something like `?igsh=QwTkZ9Fs&utm_source=xq_oir_bmeu_kzpf`. Each link gets its own fake, and the real token never gets posted. Add a site with `keep_query:true` if it needs its query as it is. Fixer sites come and go: if one stops working, `/cia-admin embeds add` the site again with another fixer.
 
+#### Videos
+
+Fixer previews are flaky: sometimes only a thumbnail shows, sometimes nothing. So in `reply` mode, for a site with uploads on, the bot fetches the post's video itself with [yt-dlp](https://github.com/yt-dlp/yt-dlp) and replies with the video attached, which Discord plays like any upload. Each video is its own reply, with no text, and the links it couldn't upload follow in one more reply. The link is the fallback whenever the video doesn't work out: a photo post, a post that needs a login, a site that blocks the bot or changed, a video too big to upload, or a fetch that takes over a minute. While it fetches, the channel shows the bot typing.
+
+- The bot fetches the post from the site itself (`instagram.com`), without the tracking junk, so the real token never leaves the server either.
+- The video is held in memory until it's posted, then dropped: nothing is saved. One video is fetched at a time.
+- The size limit is the server's upload limit: 20 MB, or 50 MB from Boost Level 2. This bot never goes over 50 MB, to bound its memory. When the full video is too big and `ffmpeg` is installed (the Docker image has it), the bot picks a smaller version that fits and joins its video and sound without re-encoding.
+- It needs the **Attach Files** permission; without it, the bot posts links and logs a warning. In `replace` mode nothing is uploaded: the repost's links preview as usual.
+- Turn uploads on or off for a site with `/cia-admin embeds add site:… host:… upload:true` (or `upload:false`). Without yt-dlp (`CIABOT_YTDLP=off`, or not installed), the bot posts links only.
+
+Instagram rate-limits and sometimes asks for a login from cloud servers. When it does, those links fall back to the fixer; nothing breaks. Keep yt-dlp current: the image pins a version that Dependabot updates, and rebuilding picks it up.
+
+#### The tracking sticker
+
 For people who keep pasting links with the tracking junk still on, mods can pick one of the server's stickers with `/cia-admin embeds sticker`. When a fixed link had tracking junk (something after `?` that the fix faked), the bot replies with that sticker once the fix is out: to the repost in replace mode, to the original in reply mode. To keep it a joke rather than a nag, `chance:` sends it only some of the time (`chance:25` for 1 in 4), and `cooldown:` gives each person a break after getting it (`cooldown:1d`: at most once a day each; the bot forgets these when it restarts). Run the command with no options to turn the sticker off.
 
-### Topics (experimental)
+### Topics
 
 A small language model, running on the bot's own server, can tell what a message is about. Messages never leave the server for it.
 
@@ -68,7 +82,7 @@ A small language model, running on the bot's own server, can tell what a message
 
 ### Reactions to people
 
-Mods can have the bot react to someone's messages some of the time: `/cia-admin reactions add user:@someone reaction:lib chance:20` gives that person 🇱🇮🇧 on one message in five. Each person can have several reactions, and a reaction can be typed like a tally's. Like tallies, this ignores the redaction settings but not the bypass prefix, and the reactions go on the censored copy when there is one. New servers start with none; servers the bot already knew keep the old 🇱🇮🇧 joke as an ordinary rule.
+Mods can have the bot react to someone's messages some of the time: `/cia-admin reactions add user:@someone reaction:lib chance:20` gives that person 🇱🇮🇧 on one message in five. Each person can have several reactions, and a reaction can be typed like a tally's. Like tallies, this ignores the redaction settings but not the bypass prefix, and the reactions go on the censored copy when there is one. A message gets at most one spelled-out word, so when a tally already spells one (like 🇧🇦🇩), a person's spelled reaction is left out of that message rather than run into it; their emoji reactions still go on. New servers start with none; servers the bot already knew keep the old 🇱🇮🇧 joke as an ordinary rule.
 
 ### Leaving people out
 
@@ -92,7 +106,7 @@ The agency can keep a file on each person who asks for one. It's off until a mod
   ```
 
   The file is filled in from a template, with no language model. Clearance goes from PROVISIONAL to RESTRICTED after 14 days enlisted and COMPARTMENTED after 60; the threat level comes from how many of the person's messages got redacted (none: GREEN, under 5%: YELLOW, under 15%: ORANGE, more: RED). The activity pattern needs at least 20 messages.
-- **Interests.** The [topic model](#topics-experimental) compares each message with about 30 built-in interests (gaming, music, programming, politics, pets...) and counts it toward the closest, if it's at least 35% close. Messages of one word aren't scored. Mods can add up to 20 of the server's own with `/cia-admin dossiers add-interest text:` (a game's name, the server's own in-jokes); `/cia-admin dossiers interests` lists them all. Without the model, the file says interests aren't assessed.
+- **Interests.** The [topic model](#topics) compares each message with about 30 built-in interests (gaming, music, programming, politics, pets...) and counts it toward the closest, if it's at least 35% close. Messages of one word aren't scored. Mods can add up to 20 of the server's own with `/cia-admin dossiers add-interest text:` (a game's name, the server's own in-jokes); `/cia-admin dossiers interests` lists them all. Without the model, the file says interests aren't assessed.
 - **Leaving.** `/cia dossier forget` deletes the file and everything in it, and takes the person off the list. It works even while dossiers are off. Turning dossiers off stops recording and hides the files; they're kept, and still go after 90 days.
 - **Opting out.** People [left out](#leaving-people-out) of dossiers can't enlist, and their files, if they had one, stop being recorded and shown. With a role, a server can keep dossiers away from everyone who picks it.
 
@@ -110,11 +124,11 @@ The agency can keep a file on each person who asks for one. It's off until a mod
 | `/cia-admin resume` | Ends a pause |
 | `/cia-admin export [data:] [dossiers:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with the pause and tally counts, and `dossiers:true` adds the dossiers to it (see [Moving to another bot account](#moving-to-another-bot-account)) |
 | `/cia-admin import file` | Loads a settings or data file from `export`. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
-| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions`, `dossiers` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics-experimental)). The reply shows each old and new value |
+| `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions`, `dossiers` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics)). The reply shows each old and new value |
 | `/cia-admin exclude add\|remove\|list` | Leave a user or role out of features (see [Leaving people out](#leaving-people-out)). `add who` leaves them out of everything, or of one feature with `features:`; `remove who` lets them back into everything, or into one feature. Up to 500 |
 | `/cia-admin dossiers add-interest\|remove-interest\|interests` | The server's own [dossier](#dossiers) interests, up to 20 of up to 40 characters, on top of the built-in ones (which can't be removed). `interests` lists both |
 | `/cia-admin reactions add\|remove\|list` | Reactions to people. `add user reaction` with an optional `chance` (1 to 100%, default 100) adds one, or changes its chance; `remove user` takes off one reaction, or all of theirs when you leave the reaction out. Up to 25 |
-| `/cia-admin embeds add\|remove\|list` | Embed fixes. `add site:instagram.com host:kkinstagram.com` adds a site or changes its fixer (a pasted link works for `site`); optional `keep_query:true`. Up to 20 sites |
+| `/cia-admin embeds add\|remove\|list` | Embed fixes. `add site:instagram.com host:kkinstagram.com` adds a site or changes its fixer (a pasted link works for `site`); optional `keep_query:true`, and `upload:true` or `upload:false` to post the [video](#videos) instead of the link (left out, an existing site keeps its setting and a new one is off). Up to 20 sites |
 | `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | The sticker for links with tracking junk (see [Embed fixes](#embed-fixes)): one of the server's stickers, by name (autocompleted) or ID; `chance` in % (default 100); `cooldown` per person, like `1h` or `1d` (`off` for none). Options left out keep their values; no options at all turns the sticker off |
 | `/cia-admin words add\|remove\|list` | One trigger word or phrase at a time; `match:substring` to match inside other words. Duplicates are refused whatever their case. Up to 1000 |
 | `/cia-admin words add-bulk words` | Many at once, separated by commas: `nuke, dirty bomb, black site` (up to 6000 characters), all with the same `match`. Words already listed, repeated or too long are skipped, and once the list is full the rest are cut off at a whole word. The reply counts each and names the last word added, so you know where to pick up |
@@ -122,8 +136,8 @@ The agency can keep a file on each person who asks for one. It's off until a mod
 | `/cia-admin channels allow\|deny\|clear\|list` | Redact only in the listed channels (`allow`) or everywhere but them (`deny`), one channel at a time. There's one list, so to switch between allow and deny, `clear` it first. `clear channel:` takes one off, `clear` alone empties it, and an empty list means everywhere. Threads follow their channel |
 | `/cia-admin channels scope covers` | `redaction` (default): the list only limits redaction, and tallies, embed fixes and reactions work everywhere. `everything`: the bot does nothing at all outside the list |
 | `/cia-admin tally create name reaction [words] [topic]` | Words separated by commas, a topic's examples separated by commas, or both. Optional: `match:substring`, `header`, `threshold` (for the topic, default 35%) |
-| `/cia-admin tally topic name [examples] [threshold]` | Experimental: give a tally a topic, change it or its threshold, or remove it (no options) |
-| `/cia-admin tally test text` | Experimental: a message's key words, and how every topic scores it |
+| `/cia-admin tally topic name [examples] [threshold]` | Give a tally a topic, change it or its threshold, or remove it (no options) |
+| `/cia-admin tally test text` | A message's key words, and how every topic scores it |
 | `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. `words-add` skips words the tally already has and says which. With a cooldown (`cooldown duration:1h`, up to `1w`; `off` for none), each person counts at most once per that long |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
 
@@ -144,7 +158,7 @@ channel_mode = "all"
 channels = []
 tracking_sticker = 0        # 0: none
 embed_fixes = [
-    { site = "instagram.com", host = "kkinstagram.com", keep_query = false },
+    { site = "instagram.com", host = "kkinstagram.com", keep_query = false, upload = true },
 ]
 reactions = []
 exclusions = [{ role = 123456789012345678, features = ["tallies"] }]
@@ -196,7 +210,7 @@ Like settings files, unknown keys are ignored and listed, and any mistake reject
 
 ## Running it
 
-The bot only makes outgoing connections, so the machine needs no open ports (other than SSH for you), domain name or static IP. It uses about 100 MB of RAM, or about 320 MB with the [topic model](#topics-experimental). Its state is one SQLite file on a Docker volume.
+The bot only makes outgoing connections, so the machine needs no open ports (other than SSH for you), domain name or static IP. It uses about 100 MB of RAM, or about 320 MB with the [topic model](#topics), and up to about 100 MB more for a moment while it uploads a [video](#videos). Its state is one SQLite file on a Docker volume.
 
 ### On a server: Oracle Cloud, a Raspberry Pi or any VPS
 
@@ -298,7 +312,9 @@ Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_N
 | `COMPOSE_PROJECT_NAME` | no | `ciabot` by default; only change it for a second copy of the bot on the same machine |
 | `CIABOT_BRIDGE` | no | The Docker bridge name; only change it for a second copy of the bot on the same machine |
 | `CIABOT_DB` | no | Where the database lives; the Docker image sets `/data/ciabot.db` |
-| `CIABOT_TOPICS` | no | `true` (default) builds the [topic model](#topics-experimental) into the Docker image; `false` leaves it out |
+| `CIABOT_TOPICS` | no | `true` (default) builds the [topic model](#topics) into the Docker image; `false` leaves it out |
+| `CIABOT_FFMPEG` | no | `true` (default) installs ffmpeg in the Docker image, so a [video](#videos) too big to upload whole can be uploaded smaller; `false` leaves it out for a smaller image, and those videos get the link |
+| `CIABOT_YTDLP` | no | Path to yt-dlp for [video uploads](#videos), or `off` to post links only. Default: `yt-dlp` next to Python (in a virtualenv), then on `PATH`. `requirements.txt` installs it |
 | `CIABOT_MEM_LIMIT` | no | The container's memory limit: `512m` by default, `256m` is enough with `CIABOT_TOPICS=false` |
 | `CIABOT_TOPIC_MODEL` | no | `off` turns the topic model off. Otherwise a [fastembed](https://github.com/qdrant/fastembed) model name; the default, `sentence-transformers/all-MiniLM-L6-v2`, is built into the image |
 | `CIABOT_MODEL_DIR` | no | Where the model's files are kept; the image sets `/app/models`, and outside Docker it's `data/models` |
@@ -310,10 +326,10 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 Matching, URL detection, which messages are looked at, chances, draw order, the censored text,
 random redaction, the replay text, tally counting and reactions, embed fixes, reactions to people,
 the feature switches, the channel scope, the command layout, bulk trigger words, settings files,
-exclusions and dossiers (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9 and 10) follow the spec exactly and pass every shared case. Where this bot differs from
+exclusions, dossiers and topics (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 10 and 11) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
-**Not in the spec yet.** [Topics](#topics-experimental) (keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are an experiment. They go into the spec once they've settled. In [settings files](#settings-files), their keys (`random_mode`, and a tally's `topic` and `topic_threshold`) are written only when they're set, and other implementations ignore them.
+**Ahead of the mainline.** [Topics](#topics) (spec section 11: keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are planned in the spec but not built in Go yet (#156). Until they are, [settings files](#settings-files) write `random_mode`, and a tally's `topic` and `topic_threshold`, only when they're set, so exports still load there (spec 2.3 allows this).
 
 **Ahead of the mainline.** [Dossiers](#dossiers) (spec section 10) are planned in the spec but not built in Go yet (#146). Until they are, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features` (spec 2.3 allows this), so implementations without dossiers read the file the same way. Go ignores and lists the keys it doesn't have yet, like `exclusions` and `dossiers`.
 
@@ -330,7 +346,6 @@ exclusions and dossiers (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9 and 10) f
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
 | 6: the commands in the table | Extra commands: `/cia help` and `/cia-admin styles reset`; `/cia status` also shows the embeds mode, whether the tracking sticker is on and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
-| 8.8: embed fixes can upload a post's video (`upload` on a rule) | Not built: this bot always posts the fixed link. Settings files leave `upload` out of `embed_fixes`, and an imported `upload` is ignored and listed |
 | 9.1: a server starts with no reaction rules | Servers this bot stored before reactions to people existed start with the 🇱🇮🇧 rule it used to have built in, so nothing changes for them |
 
 ## ɴᴜʟʟposting

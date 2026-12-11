@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock, MagicMock
 import discord
 import pytest
 
-from ciabot.bot import CiaBot, reaction_emoji, webhook_username
+from ciabot.bot import CiaBot, reaction_emoji, upload_limit, video_fetcher, webhook_username
+from ciabot.embeds import Rule
 from ciabot.matching import Term
+from ciabot.media import MediaError, NoVideo, TooBig, Video
 from ciabot.reactions import ReactionRule
 from ciabot.store import FEATURES, Exclusion, Tally
 from ciabot.topics import Topics
@@ -321,6 +323,19 @@ def test_reactions_follow_tallies_and_ignore_redaction_settings(bot, store):
     msg = make_message("nodejs")
     run(bot.on_message(msg))
     assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "🇩", "👀"]
+
+
+def test_a_persons_word_never_runs_into_a_tallys(bot, store):
+    # The default js tally spells 🇧🇦🇩; a second word after it would read as one (spec 9.2).
+    never_redact(store)
+    give_reactions(store, ReactionRule(100, "🇱🇮🇧", 100), ReactionRule(100, "👀", 100))
+    msg = make_message("nodejs")
+    run(bot.on_message(msg))
+    assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "🇩", "👀"]
+    # Without a tally's word, the person's word goes on.
+    other = make_message("anything")
+    run(bot.on_message(other))
+    assert [c.args[0] for c in other.add_reaction.call_args_list] == ["🇱", "🇮", "🇧", "👀"]
 
 
 def test_reactions_go_on_the_replacement(bot, store):
@@ -820,7 +835,7 @@ def test_a_failed_sticker_starts_no_cooldown(fixer, store):
     assert sticker_sends(second.channel)
 
 
-# Topics (experimental), with the fake model from conftest.
+# Topics (spec 11), with the fake model from conftest.
 
 
 @pytest.fixture
@@ -957,3 +972,191 @@ def test_excluded_roles_cover_their_members(bot, store):
     run(bot.on_message(other))
     member.add_reaction.assert_not_awaited()
     assert store.leaderboard(GUILD_ID, "js") == [(101, 1)]
+
+
+# Video uploads (spec 8.8).
+CAN_UPLOAD = discord.Permissions(
+    send_messages=True, embed_links=True, attach_files=True, manage_messages=True, manage_webhooks=True
+)
+# Where the reel's video is fetched from: its own site, without the tracking query.
+REEL_SOURCE = "https://www.instagram.com/reel/DgtXpWsukeY/"
+
+
+class FakeVideos:
+    """Answers each source with a video, or raises what it's given for it."""
+
+    def __init__(self, answers=None, delay=0.0):
+        self.answers = answers or {}
+        self.delay = delay
+        self.fetched: list[tuple[str, int]] = []
+
+    async def fetch(self, source, limit):
+        self.fetched.append((source, limit))
+        await asyncio.sleep(self.delay)
+        answer = self.answers.get(source, Video("DgtXpWsukeY.mp4", b"video", "progressive"))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+@pytest.fixture
+def uploader(fixer):
+    fixer.videos = FakeVideos()
+    return fixer
+
+
+def sends(channel):
+    """What went out in the channel: the file name of a video reply, else the text."""
+    return [c.kwargs["file"].filename if "file" in c.kwargs else c.args[0] for c in channel.send.call_args_list]
+
+
+def test_upload_posts_the_video_instead_of_the_link(uploader, store):
+    never_redact(store)
+    msg = make_message(f"look {REEL}", channel=make_channel(perms=CAN_UPLOAD))
+    run(uploader.on_message(msg))
+    assert uploader.videos.fetched == [(REEL_SOURCE, 20 << 20)]
+    (call,) = msg.channel.send.call_args_list
+    assert call.args == () and call.kwargs["file"].filename == "DgtXpWsukeY.mp4"
+    assert call.kwargs["file"].fp.read() == b"video"
+    assert call.kwargs["reference"].message_id == msg.id
+    assert call.kwargs["allowed_mentions"].replied_user is False
+    msg.channel.typing.assert_awaited()
+    # An uploaded link counts as fixed.
+    uploader.suppress_embeds.assert_awaited_once_with(msg.channel.id, msg.id)
+
+
+def test_upload_videos_first_then_the_other_links(uploader, store):
+    never_redact(store)
+    msg = make_message(
+        f"https://x.com/a/status/1 {REEL} https://instagram.com/p/AbC/", channel=make_channel(perms=CAN_UPLOAD)
+    )
+    uploader.videos.answers["https://instagram.com/p/AbC/"] = Video("AbC.mp4", b"v2", "progressive")
+    run(uploader.on_message(msg))
+    assert [s for s, _ in uploader.videos.fetched] == [REEL_SOURCE, "https://instagram.com/p/AbC/"]
+    assert sends(msg.channel) == ["DgtXpWsukeY.mp4", "AbC.mp4", "https://fxtwitter.com/a/status/1"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [NoVideo(), TooBig("too big"), MediaError("yt-dlp: login required"), RuntimeError("bug")],
+    ids=["no video", "too big", "fetch fails", "unexpected error"],
+)
+def test_upload_falls_back_to_the_link(uploader, store, failure):
+    never_redact(store)
+    uploader.videos.answers[REEL_SOURCE] = failure
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    run(uploader.on_message(msg))
+    assert sends(msg.channel) == [FIXED]
+    uploader.suppress_embeds.assert_awaited_once()
+
+
+def test_failed_video_reply_falls_back_to_the_link(uploader, store):
+    never_redact(store)
+    channel = make_channel(perms=CAN_UPLOAD)
+
+    async def send(content=None, **kwargs):
+        if "file" in kwargs:
+            raise discord.HTTPException(SimpleNamespace(status=413, reason="Payload Too Large"), "too big")
+        return sent_message(content)
+
+    channel.send = AsyncMock(side_effect=send)
+    msg = make_message(REEL, channel=channel)
+    run(uploader.on_message(msg))
+    assert channel.send.call_args.args == (FIXED,)
+
+
+def test_upload_needs_attach_files(uploader, store, caplog):
+    never_redact(store)
+    msg = make_message(REEL, channel=make_channel(perms=CAN_FIX))
+    run(uploader.on_message(msg))
+    assert uploader.videos.fetched == []
+    assert sends(msg.channel) == [FIXED]
+    assert "Attach Files" in caplog.text
+
+
+def test_upload_only_for_rules_that_upload(uploader, store):
+    never_redact(store)
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "embed_fixes", [Rule("instagram.com", "kkinstagram.com")]))
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    run(uploader.on_message(msg))
+    assert uploader.videos.fetched == [] and sends(msg.channel) == [FIXED]
+
+
+def test_no_uploads_without_yt_dlp(fixer, store):
+    never_redact(store)
+    assert fixer.videos is None  # CIABOT_YTDLP=off in tests
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    run(fixer.on_message(msg))
+    assert sends(msg.channel) == [FIXED]
+
+
+@pytest.mark.parametrize("perms", [CAN_UPLOAD, CAN_UPLOAD & ~discord.Permissions(manage_webhooks=True)])
+def test_replace_mode_never_uploads(replacer, store, perms):
+    # Replaced or, without Manage Webhooks, replied to: in replace mode the links preview as usual.
+    never_redact(store)
+    replacer.videos = FakeVideos()
+    msg = make_message(REEL, channel=make_channel(perms=perms))
+    run(replacer.on_message(msg))
+    assert replacer.videos.fetched == []
+
+
+@pytest.mark.parametrize("tier, limit", [(0, 20 << 20), (1, 20 << 20), (2, 50 << 20), (3, 100 << 20)])
+def test_upload_limit_follows_the_boost_level(uploader, store, tier, limit):
+    never_redact(store)
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    msg.guild.premium_tier = tier
+    run(uploader.on_message(msg))
+    assert uploader.videos.fetched == [(REEL_SOURCE, limit)]
+    assert upload_limit(tier) == limit
+
+
+def test_slow_uploads_fall_back_to_links(uploader, store, monkeypatch):
+    never_redact(store)
+    monkeypatch.setattr("ciabot.bot.UPLOAD_TIMEOUT", 0.05)
+    uploader.videos.delay = 1
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    run(uploader.on_message(msg))
+    assert sends(msg.channel) == [FIXED]
+
+
+def test_one_upload_at_a_time(uploader, store):
+    never_redact(store)
+    uploader.videos.delay = 0.05
+    running = 0
+    most = 0
+    fetch = uploader.videos.fetch
+
+    async def counting(source, limit):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        try:
+            return await fetch(source, limit)
+        finally:
+            running -= 1
+
+    uploader.videos.fetch = counting
+
+    async def go():
+        msgs = [make_message(REEL, channel=make_channel(perms=CAN_UPLOAD)) for _ in range(3)]
+        await asyncio.gather(*(uploader.on_message(m) for m in msgs))
+        return msgs
+
+    msgs = run(go())
+    assert most == 1
+    assert all(sends(m.channel) == ["DgtXpWsukeY.mp4"] for m in msgs)
+
+
+def test_tracking_sticker_after_an_upload(uploader, store):
+    never_redact(store)
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "tracking_sticker", 42))
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    uploader.rng = SimpleNamespace(randrange=lambda n: 0)
+    run(uploader.on_message(msg))
+    assert msg.channel.send.call_args.kwargs["stickers"][0].id == 42
+
+
+def test_video_fetcher(tmp_path, caplog):
+    assert video_fetcher("OFF") is None
+    f = video_fetcher(str(tmp_path / "yt-dlp"))
+    assert f is not None and f.tools.ytdlp == str(tmp_path / "yt-dlp")

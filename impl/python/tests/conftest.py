@@ -59,6 +59,7 @@ def make_channel(channel_id=500, *, perms=None, webhook=None):
     channel.create_webhook = AsyncMock(return_value=channel.webhook)
     channel.webhooks = AsyncMock(return_value=[])
     channel.send = AsyncMock(side_effect=lambda content=None, **kw: sent_message(content))
+    channel.typing = AsyncMock()
     channel.partials = {}
 
     def get_partial_message(message_id):
@@ -94,7 +95,7 @@ def make_message(content="hello world", *, author_id=100, channel=None, **extra)
         content=content,
         author=author,
         channel=channel,
-        guild=SimpleNamespace(id=GUILD_ID, me=channel.guild.me),
+        guild=SimpleNamespace(id=GUILD_ID, me=channel.guild.me, premium_tier=0),
         webhook_id=None,
         attachments=[],
         stickers=[],

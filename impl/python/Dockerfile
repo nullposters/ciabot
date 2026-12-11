@@ -8,6 +8,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# ffmpeg lets a video upload (embed fixes) that's too big whole go out as a smaller version, joined
+# without re-encoding. Build with CIABOT_FFMPEG=false to leave it out: those videos get the link.
+ARG CIABOT_FFMPEG=true
+RUN if [ "$CIABOT_FFMPEG" = "true" ]; then \
+        apt-get update \
+        && apt-get install --yes --no-install-recommends ffmpeg \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 COPY requirements.txt requirements-topics.txt ./
 RUN pip install -r requirements.txt
 

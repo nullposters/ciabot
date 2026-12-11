@@ -77,10 +77,13 @@ class Config:
     log_port: int
     # /<command_name> for anyone, /<command_name>-admin for mods.
     command_name: str = "cia"
-    # The topic model for keyword redaction and topic tallies (experimental), or None for off, and
+    # The topic model for keyword redaction and topic tallies (spec 11), or None for off, and
     # where its files are kept. It's only used when requirements-topics.txt is installed.
     topic_model: str | None = None
     model_dir: Path = Path("data/models")
+    # yt-dlp for video uploads (spec 8.8): a path, "" to look for it next to Python and on PATH,
+    # or "off". from_env looks for it unless CIABOT_YTDLP says otherwise.
+    ytdlp: str = "off"
 
     @classmethod
     def from_env(cls) -> Config:
@@ -108,4 +111,5 @@ class Config:
             command_name=_command_name(),
             topic_model=_topic_model(),
             model_dir=Path(os.getenv("CIABOT_MODEL_DIR") or "data/models"),
+            ytdlp=os.getenv("CIABOT_YTDLP", "").strip(),
         )
