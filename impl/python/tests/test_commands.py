@@ -216,8 +216,13 @@ def test_tallies(tree, store):
     t = store.tally(GUILD_ID, "dotnet")
     assert t.terms == [Term(".net"), Term("dotnet")] and t.header == "Kings of Microsoft"
     assert call(tree, "cia-admin tally create", "dotnet", "bad", "x").startswith("ERROR")
-    assert call(tree, "cia-admin tally words-add", "dotnet", "DOTNET").startswith("ERROR: Already in")
-    call(tree, "cia-admin tally words-add", "dotnet", "csharp")
+    assert call(tree, "cia-admin tally words-add", "dotnet", "DOTNET, .NET") == (
+        "ERROR: All of those are already in `dotnet`: DOTNET, .NET."
+    )
+    assert call(tree, "cia-admin tally words-add", "dotnet", "csharp, DotNet") == (
+        "`dotnet` words: .net, dotnet, csharp\nSkipped, already in it: DotNet."
+    )
+    assert store.tally(GUILD_ID, "dotnet").terms == [Term(".net"), Term("dotnet"), Term("csharp")]
     got = call(tree, "cia-admin tally cooldown", "dotnet", "1h 30m")
     assert got == "`dotnet` cooldown: each person counts at most once every 1h30m."
     assert store.tally(GUILD_ID, "dotnet").cooldown_s == 5400

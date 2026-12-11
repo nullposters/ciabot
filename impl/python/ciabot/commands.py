@@ -1375,12 +1375,17 @@ def register_commands(
         t = get_tally(interaction, name)
         new = parse_terms(words, match)
         listed = {term.key for term in t.terms}
+        # Words already in the tally are skipped, and the rest added (spec 6.2).
         dupes = [term.text for term in new if term.key in listed]
-        if dupes:
-            raise UserError(f"Already in `{t.name}`: {', '.join(dupes)}")
-        t.terms += new
+        added = [term for term in new if term.key not in listed]
+        if not added:
+            raise UserError(f"All of those are already in `{t.name}`: {', '.join(dupes)}.")
+        t.terms += added
         save_tally(t)
-        await reply(interaction, f"`{t.name}` words: {', '.join(map(str, t.terms))}")
+        text = f"`{t.name}` words: {', '.join(map(str, t.terms))}"
+        if dupes:
+            text += f"\nSkipped, already in it: {', '.join(dupes)}."
+        await reply(interaction, text)
 
     @tally.command(name="words-remove", description="Removes words from a tally")
     @app_commands.autocomplete(name=tally_names)

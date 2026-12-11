@@ -100,7 +100,7 @@ Mods can leave a user, or everyone with a role, out of some of the bot's feature
 | `/cia-admin tally create name reaction [words] [topic]` | Words separated by commas, a topic's examples separated by commas, or both. Optional: `match:substring`, `header`, `threshold` (for the topic, default 35%) |
 | `/cia-admin tally topic name [examples] [threshold]` | Experimental: give a tally a topic, change it or its threshold, or remove it (no options) |
 | `/cia-admin tally test text` | Experimental: a message's key words, and how every topic scores it |
-| `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. With a cooldown (`cooldown duration:1h`, up to `1w`; `off` for none), each person counts at most once per that long |
+| `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. `words-add` skips words the tally already has and says which. With a cooldown (`cooldown duration:1h`, up to `1w`; `off` for none), each person counts at most once per that long |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
 
 Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies, embed fixes or reactions; they have their own switches (`tallies`, `embeds`, `reactions`).
