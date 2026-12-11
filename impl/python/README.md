@@ -220,6 +220,9 @@ You need a Pi 3, 4, 5 or Zero 2 W running the **64-bit** Raspberry Pi OS (Lite i
 ### On your own computer, for development
 
 The same bot also runs on Elide. For the mise setup and Elide test commands, see [impl/elide](../elide/README.md).
+The Elide checks in CI are advisory: they never block a PR, and code that works on CPython but
+fails on Elide is reported to [Elide](https://github.com/elide-dev/elide/issues), not worked around
+here.
 
 ```sh
 python -m venv .venv && . .venv/bin/activate
