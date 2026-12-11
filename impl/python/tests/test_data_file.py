@@ -95,7 +95,9 @@ def test_dump_dossiers_when_asked(source):
 
 def test_moving_to_another_bot(source, target):
     target.count(target.tally(GUILD_ID, "js"), C, now=NOW)  # the new bot's own count goes
+    source.enlist(GUILD_ID, C, now=NOW - 86400)  # enlisted, nothing recorded yet: still moves
     move(source, target, dossiers=True)
+    assert target.agents(GUILD_ID) == {A: NOW - 30 * 86400, C: NOW - 86400}
     assert target.guild(GUILD_ID).paused_until == NOW + 3600
     assert target.tally_counts(GUILD_ID, "js") == source.tally_counts(GUILD_ID, "js")
     assert target.leaderboard(GUILD_ID, "js") == [(A, 2), (B, 1)]
