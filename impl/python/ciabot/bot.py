@@ -16,6 +16,7 @@ import discord
 from discord import app_commands
 from discord.http import handle_message_parameters
 
+from .assessor import Assessor
 from .commands import register_commands
 from .config import Config
 from .dossiers import Activity, closest, interests
@@ -167,6 +168,7 @@ class CiaBot(discord.Client):
         store: Store,
         rng: random.Random | None = None,
         videos: Fetcher | None = None,
+        assessor: Assessor | None = None,
     ):
         intents = discord.Intents.default()
         intents.message_content = True
@@ -190,7 +192,11 @@ class CiaBot(discord.Client):
         self.videos = videos if videos is not None else video_fetcher(config.ytdlp)
         # One video at a time is fetched and posted, so at most one is in memory.
         self._upload_slot = asyncio.Semaphore(1)
-        register_commands(self.tree, store, config, lambda: (self.topics, self.topics_state))
+        # Writes dossier assessments with the model mods pick (assessor.py, #160); None without a key.
+        if assessor is None and config.openrouter_key:
+            assessor = Assessor(config.openrouter_key, config.openrouter_models)
+        self.assessor = assessor
+        register_commands(self.tree, store, config, lambda: (self.topics, self.topics_state), assessor)
 
     async def setup_hook(self) -> None:
         if self.config.topic_model:

@@ -58,6 +58,18 @@ def _topic_model() -> str | None:
     return raw or DEFAULT_MODEL
 
 
+def _openrouter_models() -> tuple[str, ...]:
+    """CIABOT_OPENROUTER_MODELS: the OpenRouter models mods may pick for dossiers, separated by
+    commas. Empty: any."""
+    from .assessor import MODEL_ID
+
+    models = tuple(dict.fromkeys(m.strip() for m in os.getenv("CIABOT_OPENROUTER_MODELS", "").split(",") if m.strip()))
+    for m in models:
+        if not MODEL_ID.fullmatch(m):
+            raise ConfigError(f"CIABOT_OPENROUTER_MODELS: `{m}` isn't an OpenRouter model ID")
+    return models
+
+
 def _bool(name: str, default: bool) -> bool:
     raw = os.getenv(name, "").strip().lower()
     if not raw:
@@ -84,6 +96,10 @@ class Config:
     # yt-dlp for video uploads (spec 8.8): a path, "" to look for it next to Python and on PATH,
     # or "off". from_env looks for it unless CIABOT_YTDLP says otherwise.
     ytdlp: str = "off"
+    # OpenRouter, for dossier assessments written by a model the mods pick (assessor.py, #160): the
+    # operator's key ("" for off), and the models mods may pick (empty: any).
+    openrouter_key: str = field(default="", repr=False)
+    openrouter_models: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> Config:
@@ -112,4 +128,6 @@ class Config:
             topic_model=_topic_model(),
             model_dir=Path(os.getenv("CIABOT_MODEL_DIR") or "data/models"),
             ytdlp=os.getenv("CIABOT_YTDLP", "").strip(),
+            openrouter_key=os.getenv("CIABOT_OPENROUTER_KEY", "").strip(),
+            openrouter_models=_openrouter_models(),
         )

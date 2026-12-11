@@ -105,10 +105,18 @@ The agency can keep a file on each person who asks for one. It's off until a mod
   Assessment: Subject exhibits nocturnal activity and a persistent interest in gaming. Frequent contact with @Mulder noted. Threat level: YELLOW
   ```
 
-  The file is filled in from a template, with no language model. Clearance goes from PROVISIONAL to RESTRICTED after 14 days enlisted and COMPARTMENTED after 60; the threat level comes from how many of the person's messages got redacted (none: GREEN, under 5%: YELLOW, under 15%: ORANGE, more: RED). The activity pattern needs at least 20 messages.
+  The file is filled in from a template, with no language model unless the server [picks one](#written-by-a-model) for the assessment. Clearance goes from PROVISIONAL to RESTRICTED after 14 days enlisted and COMPARTMENTED after 60; the threat level comes from how many of the person's messages got redacted (none: GREEN, under 5%: YELLOW, under 15%: ORANGE, more: RED). The activity pattern needs at least 20 messages.
 - **Interests.** The [topic model](#topics) compares each message with about 30 built-in interests (gaming, music, programming, politics, pets...) and counts it toward the closest, if it's at least 35% close. Messages of one word aren't scored. Mods can add up to 20 of the server's own with `/cia-admin dossiers add-interest text:` (a game's name, the server's own in-jokes); `/cia-admin dossiers interests` lists them all. Without the model, the file says interests aren't assessed.
 - **Leaving.** `/cia dossier forget` deletes the file and everything in it, and takes the person off the list. It works even while dossiers are off. Turning dossiers off stops recording and hides the files; they're kept, and still go after 90 days.
 - **Opting out.** People [left out](#leaving-people-out) of dossiers can't enlist, and their files, if they had one, stop being recorded and shown. With a role, a server can keep dossiers away from everyone who picks it.
+
+#### Written by a model
+
+The assessment line can be written by a language model instead of the template, through [OpenRouter](https://openrouter.ai) (not in the spec yet, #160). It's off unless the bot's operator sets `CIABOT_OPENROUTER_KEY`. The operator pays OpenRouter for each assessment, and can limit which models mods may pick with `CIABOT_OPENROUTER_MODELS`.
+
+- **Picking a model.** `/cia-admin dossiers model model:` suggests OpenRouter's models as you type; leaving `model:` out goes back to the template. `/cia status` shows which writes the assessments.
+- **What the model gets.** Only the file's numbers: days enlisted, how many messages and how many a day, the shown interests with their shares, the activity pattern, how many channels and associates, how many redactions, and the top tally. Never message text, names, user IDs or channel IDs. OpenRouter and the model's provider see those numbers. The bot adds "Frequent contact with @… noted." itself, since the model never sees who.
+- **What the file shows.** Everything but the assessment is still the template's, so the numbers are always exact. If the model is slow (over 20 seconds), fails, or answers with nothing, the file shows the template's assessment. The same numbers aren't sent twice: a file is only written again when it changes or the bot restarts.
 
 ## Commands
 
@@ -126,6 +134,7 @@ The agency can keep a file on each person who asks for one. It's off until a mod
 | `/cia-admin import file` | Loads a settings or data file from `export`. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
 | `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions`, `dossiers` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics)). The reply shows each old and new value |
 | `/cia-admin exclude add\|remove\|list` | Leave a user or role out of features (see [Leaving people out](#leaving-people-out)). `add who` leaves them out of everything, or of one feature with `features:`; `remove who` lets them back into everything, or into one feature. Up to 500 |
+| `/cia-admin dossiers model [model]` | Has an OpenRouter model write files' assessments, or, with no model, goes back to the template. Needs `CIABOT_OPENROUTER_KEY`; see [Written by a model](#written-by-a-model) |
 | `/cia-admin dossiers add-interest\|remove-interest\|interests` | The server's own [dossier](#dossiers) interests, up to 20 of up to 40 characters, on top of the built-in ones (which can't be removed). `interests` lists both |
 | `/cia-admin reactions add\|remove\|list` | Reactions to people. `add user reaction` with an optional `chance` (1 to 100%, default 100) adds one, or changes its chance; `remove user` takes off one reaction, or all of theirs when you leave the reaction out. Up to 25 |
 | `/cia-admin embeds add\|remove\|list` | Embed fixes. `add site:instagram.com host:kkinstagram.com` adds a site or changes its fixer (a pasted link works for `site`); optional `keep_query:true`, and `upload:true` or `upload:false` to post the [video](#videos) instead of the link (left out, an existing site keeps its setting and a new one is off). Up to 20 sites |
@@ -317,6 +326,8 @@ Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_N
 | `CIABOT_YTDLP` | no | Path to yt-dlp for [video uploads](#videos), or `off` to post links only. Default: `yt-dlp` next to Python (in a virtualenv), then on `PATH`. `requirements.txt` installs it |
 | `CIABOT_MEM_LIMIT` | no | The container's memory limit: `512m` by default, `256m` is enough with `CIABOT_TOPICS=false` |
 | `CIABOT_TOPIC_MODEL` | no | `off` turns the topic model off. Otherwise a [fastembed](https://github.com/qdrant/fastembed) model name; the default, `sentence-transformers/all-MiniLM-L6-v2`, is built into the image |
+| `CIABOT_OPENROUTER_KEY` | no | An [OpenRouter](https://openrouter.ai) key, so mods can have a model [write dossier assessments](#written-by-a-model). Off when unset. OpenRouter bills it for every assessment written |
+| `CIABOT_OPENROUTER_MODELS` | no | The OpenRouter models mods may pick, separated by commas, like `meta-llama/llama-3.3-70b-instruct,mistralai/mistral-small-3.2-24b-instruct`. Empty: any model OpenRouter lists |
 | `CIABOT_MODEL_DIR` | no | Where the model's files are kept; the image sets `/app/models`, and outside Docker it's `data/models` |
 
 To copy a user, server or channel ID, turn on **Developer Mode** in Discord (User Settings, then Advanced), then right-click it and choose **Copy ID**.
@@ -334,6 +345,8 @@ exclusions, dossiers and topics (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 
 **Ahead of the mainline.** [Data files](#moving-to-another-bot-account) (spec section 2.5: `export data:` and `dossiers:`, and importing `cia-data.json`) are planned in the spec but not built in Go yet (#150).
 
 **Ahead of the mainline.** [Dossiers](#dossiers) (spec section 10) are planned in the spec but not built in Go yet (#146). Until they are, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features`, so exports still load there (spec 2.3 allows this). An exclusion from some features that include `dossiers` names it, and Go refuses that file until it has dossiers.
+
+**Not in the spec yet.** [Dossier assessments written by a model](#written-by-a-model) (`/cia-admin dossiers model`, `CIABOT_OPENROUTER_KEY`) are an experiment (#160). In [settings files](#settings-files), its key, `dossier_model`, is written only when a model is picked, and other implementations ignore it.
 
 **On purpose.** This is a feature of this bot, and staying:
 

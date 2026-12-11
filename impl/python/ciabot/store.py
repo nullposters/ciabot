@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
+from .assessor import model_problems
 from .dossiers import WINDOW_DAYS, Activity, Totals, interest_problems
 from .embeds import DEFAULT_RULES, Rule, rule_problems
 from .matching import Term
@@ -187,6 +188,9 @@ class GuildSettings:
     # server's own interests on top of the built-in ones.
     dossiers_enabled: bool = False
     dossier_interests: list[str] = field(default_factory=list)
+    # The OpenRouter model that writes files' assessments (assessor.py; Python only, #160), or ""
+    # for the template. Only used when the operator set up OpenRouter.
+    dossier_model: str = ""
 
     @property
     def chances(self) -> Chances:
@@ -274,6 +278,7 @@ class GuildSettings:
         problems += reaction_problems(self.reactions)
         problems += exclusion_problems(self.exclusions)
         problems += interest_problems(self.dossier_interests)
+        problems += model_problems(self.dossier_model)
         if problems:
             raise ValidationError("; ".join(problems))
 
@@ -334,7 +339,7 @@ class GuildSettings:
                     value = [str(v) for v in value]
                 elif f.name in SWITCHES:
                     value = bool(value)
-                elif f.name == "bypass_prefix":
+                elif f.name in ("bypass_prefix", "dossier_model"):
                     value = str(value)
                 elif f.name == "embed_fixes":
                     value = _read_embed_fixes(value, guild_id)

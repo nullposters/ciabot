@@ -28,8 +28,18 @@ import discord
 from discord import app_commands
 
 from . import data_file
+from .assessor import MAX_MODEL_LENGTH, Assessor
 from .config import Config
-from .dossiers import INTERESTS, MAX_INTEREST_LENGTH, WINDOW_DAYS, File, describe_interests, interests, render
+from .dossiers import (
+    INTERESTS,
+    MAX_INTEREST_LENGTH,
+    WINDOW_DAYS,
+    File,
+    describe_interests,
+    facts,
+    interests,
+    render,
+)
 from .embeds import Rule, parse_host, parse_site
 from .matching import Term
 from .reactions import ReactionRule
@@ -262,6 +272,14 @@ def describe_random_pick(s: GuildSettings) -> str:
     return f"then each word with {pct(s.random_word_chance)}."
 
 
+def describe_dossier_model(s: GuildSettings, assessor: Assessor | None) -> str:
+    if not s.dossier_model:
+        return ""
+    if assessor is None:
+        return f" · assessments by the template (`{s.dossier_model}` is picked, but OpenRouter isn't set up)"
+    return f" · assessments by `{s.dossier_model}`"
+
+
 def on_off(value: bool) -> str:
     return "on" if value else "off"
 
@@ -483,8 +501,10 @@ def register_commands(
     store: Store,
     config: Config,
     topics: Callable[[], tuple[Topics | None, str]] = lambda: (None, "off"),
+    assessor: Assessor | None = None,
 ) -> None:
-    """topics gives the topic model, if loaded, and its state: off, loading, ready or failed."""
+    """topics gives the topic model, if loaded, and its state: off, loading, ready or failed.
+    assessor writes dossier assessments with OpenRouter, when the operator set it up."""
     # The bot's own commands are /<name> and /<name>-admin (spec 2.1, CIABOT_COMMAND_NAME).
     user_name = config.command_name
     admin_name = f"{user_name}-admin"
@@ -604,7 +624,8 @@ def register_commands(
             f"tracking sticker {sticker_status(s)} · "
             f"Reactions: {len(s.reactions)}, {on_off(s.reactions_enabled)}",
             describe_scope(s),
-            f"Dossiers: {on_off(s.dossiers_enabled)}, {len(store.agents(s.guild_id))} enlisted",
+            f"Dossiers: {on_off(s.dossiers_enabled)}, {len(store.agents(s.guild_id))} enlisted"
+            + describe_dossier_model(s, assessor),
         ]
         if excluded := describe_exclusions(s):
             lines.append(excluded)
@@ -710,18 +731,21 @@ def register_commands(
         now = time.time()
         excluded = s.excluded_from(who.id, [r.id for r in getattr(who, "roles", ())])
         state = topics()[1]
-        text = render(
-            File(
-                name=discord.utils.escape_markdown(who.display_name),
-                user_id=who.id,
-                days_enlisted=int((now - enlisted) // 86400),
-                totals=store.dossier(s.guild_id, who.id, int(now // 86400)),
-                known_interests=list(interests(s.dossier_interests)),
-                topics_missing=DOSSIER_TOPICS.get(state),
-                top_tally=None if "tallies" in excluded else store.top_tally(s.guild_id, who.id),
-            )
+        file = File(
+            name=discord.utils.escape_markdown(who.display_name),
+            user_id=who.id,
+            days_enlisted=int((now - enlisted) // 86400),
+            totals=store.dossier(s.guild_id, who.id, int(now // 86400)),
+            known_interests=list(interests(s.dossier_interests)),
+            topics_missing=DOSSIER_TOPICS.get(state),
+            top_tally=None if "tallies" in excluded else store.top_tally(s.guild_id, who.id),
         )
-        await reply(interaction, text, public=share)
+        written = None
+        if assessor and s.dossier_model and file.totals.messages:
+            # The model can take a few seconds; Discord wants an answer within three.
+            await interaction.response.defer(ephemeral=not share, thinking=True)
+            written = await assessor.assess(s.dossier_model, facts(file))
+        await reply(interaction, render(file, written), public=share)
 
     tree.add_command(cia)
 
@@ -746,7 +770,7 @@ def register_commands(
         name="exclude", description="Leave people out: the bot ignores their messages for some features", parent=admin
     )
     dossiers_group = app_commands.Group(
-        name="dossiers", description="Dossiers: the interests files are sorted into", parent=admin
+        name="dossiers", description="Dossiers: the interests files are sorted into, and who writes them", parent=admin
     )
 
     @admin.command(name="pause", description="Pauses redaction in this server (tallies keep counting)")
@@ -1311,6 +1335,38 @@ def register_commands(
 
         removed = update(interaction, change)
         await reply(interaction, f"Removed the interest `{removed}`. Files stop showing it.")
+
+    async def model_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        names = await assessor.choices(current) if assessor else []
+        return [app_commands.Choice(name=n, value=n) for n in names]
+
+    @dossiers_group.command(name="model", description="Has a language model write files' assessments, or stops")
+    @app_commands.describe(model="An OpenRouter model; leave it out to go back to the template")
+    @app_commands.autocomplete(model=model_names)
+    async def dossiers_model(
+        interaction: discord.Interaction, model: app_commands.Range[str, 1, MAX_MODEL_LENGTH] | None = None
+    ):
+        model = (model or "").strip()
+        if model:
+            if assessor is None:
+                raise UserError("The bot's operator hasn't set up OpenRouter, so files use the template's assessment.")
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            if problem := await assessor.check(model):
+                raise UserError(problem)
+
+        def change(s):
+            was, s.dossier_model = s.dossier_model, model
+            return was
+
+        was = update(interaction, change)
+        if not model:
+            text = "Files use the template's assessment." if was else "Files already use the template's assessment."
+        else:
+            text = (
+                f"Files' assessments are now written by `{model}` through OpenRouter. It only gets each file's "
+                "totals: never messages, names or IDs. If it fails, a file shows the template's assessment."
+            )
+        await reply(interaction, text)
 
     @dossiers_group.command(name="interests", description="Lists the interests files are sorted into")
     async def dossiers_interests(interaction: discord.Interaction):
