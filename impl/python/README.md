@@ -232,6 +232,7 @@ python -m ciabot          # reads .env; the database goes to data/ciabot.db
 
 pytest                    # tests
 ruff check . && ruff format .
+ty check ciabot           # types
 ```
 
 You can also run `docker compose up --build`, which builds the image from your checkout. Use a separate test bot and a test server for development.
