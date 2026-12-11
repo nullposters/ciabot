@@ -1,0 +1,166 @@
+package enum TallyCommands {
+    package static func handle(_ request: CommandRequest, store: GuildStore) async throws -> CommandResponse {
+        guard request.root == .tally || request.root == .leaderboard else {
+            throw CommandInputError("Unknown tally command.")
+        }
+        let name = (request.string("tally") ?? "").trimmingUnicodeWhitespace().lowercased()
+        let guildID = request.guildID
+        if request.focused == "tally" {
+            let tallies = try await store.tallies(for: guildID)
+            let names = tallies.all.map(\.name).filter { name.isEmpty || $0.contains(name) }.sorted()
+            return .suggestions(names.map { CommandChoice(name: $0, value: $0) })
+        }
+        do {
+            if request.root == .leaderboard {
+                let board = try await store.leaderboard(name, for: guildID)
+                return .reply(board.content, for: request)
+            }
+            switch request.path {
+            case ["list"]:
+                let tallies = try await store.tallies(for: guildID)
+                let listing = tallies.all.map(summary).joined(separator: "\n")
+                return .reply(listing.isEmpty ? "No tallies yet." : listing, for: request, filename: "tallies.txt")
+            case ["create"]:
+                let created = try await create(request, store: store)
+                return .reply("Created tally \(created.name).", for: request)
+            case ["delete"]:
+                try await store.deleteTally(name, for: guildID)
+                return .reply("Deleted \(name) and its counts.", for: request)
+            case ["reset"]:
+                try await store.resetTally(name, for: guildID)
+                return .reply("Cleared the counts for \(name).", for: request)
+            default:
+                let updated = try await store.updateTally(name, for: guildID) { previous in
+                    try edit(previous, with: request)
+                }
+                return .reply(confirmation(for: updated, path: request.path), for: request)
+            }
+        } catch GuildStore.StoreError.unknownTally {
+            throw CommandInputError("That tally doesn't exist in this server. Use `/tally list` to see its tallies.")
+        }
+    }
+
+    private static func create(_ request: CommandRequest, store: GuildStore) async throws -> TallyDefinition {
+        let name = (request.string("name") ?? "").trimmingUnicodeWhitespace().lowercased()
+        let reaction = request.string("reaction") ?? ""
+        var problems: [String] = []
+        if name.wholeMatch(of: #/[a-z0-9_-]{1,32}/#.matchingSemantics(.unicodeScalar)) == nil {
+            problems.append("A tally name needs 1–32 letters a–z, digits, hyphens or underscores.")
+        }
+        let words = addingWords(from: request, to: [], problems: &problems)
+        if let problem = reactionProblem(reaction) { problems.append(problem) }
+        // Report collection limits alongside invalid fields. The insert rechecks both conditions under its write lock.
+        let existing = try await store.tallies(for: request.guildID)
+        if existing.all.contains(where: { $0.name == name }) { problems.append("A tally named \(name) already exists.") }
+        if existing.all.count >= 25 { problems.append("A server can have at most 25 tallies.") }
+        if !problems.isEmpty { throw CommandInputError(problems.joined(separator: "\n")) }
+        let tally = try TallyDefinition(name: name, words: words, reaction: reaction)
+        do {
+            try await store.createTally(tally, for: request.guildID)
+        } catch TallyDefinitions.ValidationError.duplicateName {
+            throw CommandInputError("A tally named \(name) already exists.")
+        } catch TallyDefinitions.ValidationError.tooManyTallies {
+            throw CommandInputError("A server can have at most 25 tallies.")
+        }
+        return tally
+    }
+
+    private static func edit(_ previous: TallyDefinition, with request: CommandRequest) throws -> TallyDefinition {
+        var words = previous.words
+        var reaction = previous.reaction.stored
+        var header = previous.header
+        var cooldown = previous.cooldownSeconds
+        var skipURLs = previous.skipURLs
+        var problems: [String] = []
+        switch request.path {
+        case ["words-add"]:
+            words = addingWords(from: request, to: words, problems: &problems)
+        case ["words-remove"]:
+            let removals = wordList(request)
+            if removals.isEmpty { problems.append("Give at least one word to remove.") }
+            for term in removals {
+                if let index = words.firstIndex(where: { $0.normalizedScalars == term.normalizedScalars }) {
+                    words.remove(at: index)
+                } else {
+                    problems.append("“\(term.text)” isn't a word in this tally.")
+                }
+            }
+            if words.isEmpty { problems.append("A tally needs at least one word. Use `/tally delete` to remove the tally.") }
+        case ["reaction"]:
+            reaction = request.string("reaction") ?? ""
+            if let problem = reactionProblem(reaction) { problems.append(problem) }
+        case ["header"]:
+            header = (request.string("text") ?? "").trimmingUnicodeWhitespace()
+            if header.unicodeScalars.count > 200 { problems.append("A leaderboard header can have at most 200 characters.") }
+        case ["cooldown"]:
+            do { cooldown = try CommandDuration.parseCooldown(request.string("duration") ?? "") }
+            catch { problems.append(error.description) }
+        case ["skip-urls"]:
+            guard let enabled = request.boolean("enabled") else { throw CommandInputError("Choose whether to skip URLs.") }
+            skipURLs = enabled
+        default:
+            throw CommandInputError("Unknown tally command.")
+        }
+        if !problems.isEmpty { throw CommandInputError(problems.joined(separator: "\n")) }
+        return try TallyDefinition(
+            name: previous.name, words: words, reaction: reaction, header: header,
+            cooldownSeconds: cooldown, skipURLs: skipURLs
+        )
+    }
+
+    private static func reactionProblem(_ reaction: String) -> String? {
+        do {
+            _ = try ReactionValue(reaction)
+            return nil
+        } catch {
+            return error.description
+        }
+    }
+
+    private static func wordList(_ request: CommandRequest, mode: MatchMode = .word) -> [MatchTerm] {
+        let input = request.string("words") ?? ""
+        return input.unicodeScalars.split(separator: ",").compactMap { part in
+            let text = MatchTerm.cleanedText(String(part))
+            return text.isEmpty ? nil : MatchTerm(text: text, mode: mode)
+        }
+    }
+
+    private static func addingWords(
+        from request: CommandRequest, to existing: [MatchTerm], problems: inout [String]
+    ) -> [MatchTerm] {
+        let mode: MatchMode
+        do {
+            mode = try MatchMode.parse(request.string("match"))
+        } catch {
+            problems.append("Choose word or substring for the match mode.")
+            mode = .word
+        }
+        let additions = wordList(request, mode: mode)
+        if additions.isEmpty { problems.append("Give at least one word to add.") }
+        if existing.count + additions.count > 50 { problems.append("A tally can have at most 50 words.") }
+        var seen = Set(existing.map(\.normalizedScalars))
+        for (index, term) in additions.enumerated() {
+            if term.text.unicodeScalars.count > 100 { problems.append("Word \(index + 1) exceeds 100 characters.") }
+            if !seen.insert(term.normalizedScalars).inserted { problems.append("“\(term.text)” is a duplicate word.") }
+        }
+        return existing + additions
+    }
+
+    private static func summary(_ tally: TallyDefinition) -> String {
+        let words = tally.words.map { $0.mode == .substring ? "\($0.text) (substring)" : $0.text }
+        var parts = [tally.name, tally.reaction.stored, words.joined(separator: ", ")]
+        if tally.cooldownSeconds > 0 { parts.append("cooldown \(tally.cooldownSeconds)s") }
+        if tally.skipURLs { parts.append("skips URLs") }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func confirmation(for tally: TallyDefinition, path: [String]) -> String {
+        switch path {
+        case ["reaction"]: "\(tally.name) now reacts with \(tally.reaction.stored)."
+        case ["header"]: tally.header.isEmpty ? "Cleared the leaderboard header for \(tally.name)." : "Saved the leaderboard header for \(tally.name)."
+        case ["cooldown"]: tally.cooldownSeconds == 0 ? "Turned off the cooldown for \(tally.name)." : "Set the cooldown for \(tally.name) to \(tally.cooldownSeconds)s."
+        case ["skip-urls"]: tally.skipURLs ? "\(tally.name) now skips messages with URLs." : "\(tally.name) now counts messages with URLs."
+        default: "Saved the words for \(tally.name) (\(tally.words.count) total)."
+        }
+    }
+}
