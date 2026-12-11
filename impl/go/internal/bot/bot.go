@@ -5,6 +5,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
+	"path"
+	"runtime/debug"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/disgoorg/disgo"
@@ -17,6 +23,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/nullposters/ciabot/impl/go/internal/config"
+	"github.com/nullposters/ciabot/impl/go/internal/media"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -85,7 +92,7 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 			disgobot.NewListenerFunc(func(e *events.GuildJoin) { stale.check(ctx, e.GuildID) }),
 		)
 	}
-	stopPipeline := startPipeline(client, st, log)
+	stopPipeline := startPipeline(client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log)
 	defer func() {
 		stopPipeline()
 		closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
@@ -108,6 +115,85 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 		return nil
 	case err := <-fatal:
 		return fmt.Errorf("gateway closed and will not reconnect: %w", err)
+	}
+}
+
+// newVideoFetcher sets up video uploads (spec section 8.8), or returns nil to switch them off:
+// when ytdlp is media.Off, or no yt-dlp is found. Links are fixed either way.
+func newVideoFetcher(ctx context.Context, ytdlp string, log *slog.Logger) videoFetcher {
+	if ytdlp == media.Off {
+		log.Info("video uploads off (CIABOT_YTDLP=off)")
+		return nil
+	}
+	tools, err := media.FindTools(ytdlp)
+	if err != nil {
+		log.Warn("video uploads off: embed fixes post links only", slog.Any("err", err))
+		return nil
+	}
+	remux := "on"
+	if tools.FFmpeg == "" {
+		remux = "off (no ffmpeg/ffprobe): videos whose file is too big get the link"
+	}
+	log.Info("video uploads on", slog.String("yt_dlp", tools.YtDlp), slog.String("smaller_versions", remux))
+	softMemoryLimit(log)
+	go func() { // a broken or missing yt-dlp shows up in the log at startup, not at the first link
+		vctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(vctx, tools.YtDlp, "--version").Output()
+		if err != nil {
+			log.Warn("yt-dlp doesn't run; uploads will fall back to links", slog.Any("err", err))
+			return
+		}
+		log.Info("yt-dlp", slog.String("version", strings.TrimSpace(string(out))))
+	}()
+	return media.New(tools)
+}
+
+// softMemoryLimit makes the garbage collector keep the heap under 3/4 of the service's cgroup
+// memory limit, so a video held in memory (and the request built around it) doesn't let the heap
+// grow past it before a collection. It does nothing when GOMEMLIMIT is set or there's no limit
+// to read (not Linux, or no limit set).
+func softMemoryLimit(log *slog.Logger) {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return
+	}
+	self, err := os.ReadFile("/proc/self/cgroup")
+	if err != nil {
+		return
+	}
+	limit := cgroupMemoryMax(string(self), os.ReadFile)
+	if limit <= 0 {
+		return
+	}
+	debug.SetMemoryLimit(limit / 4 * 3)
+	log.Info("soft memory limit set", slog.Int64("bytes", limit/4*3), slog.Int64("cgroup_max", limit))
+}
+
+// cgroupMemoryMax returns the lowest memory.max on the way from this process's cgroup (v2, as
+// /proc/self/cgroup gives it) up to the root, or 0 if none is set.
+func cgroupMemoryMax(procSelfCgroup string, read func(string) ([]byte, error)) int64 {
+	var dir string
+	for _, line := range strings.Split(procSelfCgroup, "\n") {
+		if p, ok := strings.CutPrefix(strings.TrimSpace(line), "0::"); ok {
+			dir = p
+		}
+	}
+	if !strings.HasPrefix(dir, "/") {
+		return 0
+	}
+	var lowest int64
+	for {
+		raw, err := read(path.Join("/sys/fs/cgroup", dir, "memory.max"))
+		if err == nil {
+			// "max" means no limit, and doesn't parse.
+			if n, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); err == nil && n > 0 && (lowest == 0 || n < lowest) {
+				lowest = n
+			}
+		}
+		if dir == "/" {
+			return lowest
+		}
+		dir = path.Dir(dir)
 	}
 }
 

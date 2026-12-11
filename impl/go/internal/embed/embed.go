@@ -29,12 +29,15 @@ type Rule struct {
 	// KeepQuery keeps the link's query string (?...). By default it's dropped, since on the
 	// sites fixers cover it's tracking.
 	KeepQuery bool
+	// Upload makes the bot post the linked post's video itself, with the fixed link as the
+	// fallback (spec section 8.8).
+	Upload bool
 }
 
 // DefaultRules returns the rules a new server starts with (spec section 8.1), in order.
 func DefaultRules() []Rule {
 	return []Rule{
-		{Site: "instagram.com", Host: "kkinstagram.com"},
+		{Site: "instagram.com", Host: "kkinstagram.com", Upload: true},
 		{Site: "twitter.com", Host: "fxtwitter.com"},
 		{Site: "x.com", Host: "fxtwitter.com"},
 		{Site: "tiktok.com", Host: "tnktok.com"},
@@ -47,38 +50,55 @@ func DefaultRules() []Rule {
 type Fixes struct {
 	// Links are the fixed links, in message order, without repeats, at most MaxLinks.
 	Links []string
+	// Uploads are the links whose rule uploads the video (spec section 8.8), in the order of
+	// Links.
+	Uploads []Upload
 	// HidePreviews: every link that can show a preview was fixed, so the message's previews can
 	// be hidden. Never true without links.
 	HidePreviews bool
 }
 
-// Find returns the fixed links for a message and whether its previews can be hidden (spec
-// sections 8.2 and 8.3).
+// Upload is a fixed link whose video the bot tries to post itself.
+type Upload struct {
+	// Index is the link's index in Fixes.Links: the fallback if the upload doesn't work.
+	Index int
+	// Source is where the video is fetched from: the post on its own site, with the query only
+	// if the rule keeps it, so a tracking query is never sent.
+	Source string
+}
+
+// Find returns the fixed links for a message, the ones to upload and whether its previews can be
+// hidden (spec sections 8.2, 8.3 and 8.8).
 func Find(text string, rules []Rule) Fixes {
 	code := match.CodeSpans(text)
 	spoilers := spoilerSpans(text, code)
-	var links []string
+	var fixes Fixes
 	allFixed := true
 	for _, u := range match.URLs(text) {
 		start := u[0]
 		if inside(start, code) || (start > 0 && text[start-1] == '<') {
 			continue // shows no preview
 		}
-		fixed, ok := "", false
+		var l fixedLink
+		ok := false
 		if !inside(start, spoilers) {
-			fixed, ok = FixLink(text[u[0]:u[1]], rules)
+			l, ok = fixLink(text[u[0]:u[1]], rules)
 		}
 		switch {
 		case !ok:
 			allFixed = false
-		case slices.Contains(links, fixed):
-		case len(links) < MaxLinks:
-			links = append(links, fixed)
+		case slices.Contains(fixes.Links, l.fixed):
+		case len(fixes.Links) < MaxLinks:
+			if l.rule.Upload {
+				fixes.Uploads = append(fixes.Uploads, Upload{Index: len(fixes.Links), Source: l.source})
+			}
+			fixes.Links = append(fixes.Links, l.fixed)
 		default:
 			allFixed = false
 		}
 	}
-	return Fixes{Links: links, HidePreviews: len(links) > 0 && allFixed}
+	fixes.HidePreviews = len(fixes.Links) > 0 && allFixed
+	return fixes
 }
 
 func inside(pos int, spans [][2]int) bool {
@@ -140,10 +160,22 @@ var schemeRe = regexp.MustCompile(`(?i)^https?://`)
 
 // FixLink returns the fixed link for a link that a rule matches (spec section 8.2), or false.
 func FixLink(link string, rules []Rule) (string, bool) {
+	l, ok := fixLink(link, rules)
+	return l.fixed, ok
+}
+
+// fixedLink is a link a rule fixes.
+type fixedLink struct {
+	fixed  string // on the fixer's host
+	source string // the same post on its own site (spec section 8.8, step 2)
+	rule   Rule
+}
+
+func fixLink(link string, rules []Rule) (fixedLink, bool) {
 	link = trim(link)
 	loc := schemeRe.FindStringIndex(link)
 	if loc == nil {
-		return "", false
+		return fixedLink{}, false
 	}
 	rest := link[loc[1]:]
 	end := len(rest)
@@ -161,7 +193,7 @@ func FixLink(link string, rules []Rule) (string, bool) {
 
 	host := strings.ToLower(authority)
 	if strings.ContainsAny(host, "@:") || path == "" || path == "/" {
-		return "", false
+		return fixedLink{}, false
 	}
 	var best *Rule
 	for i, r := range rules {
@@ -170,12 +202,16 @@ func FixLink(link string, rules []Rule) (string, bool) {
 		}
 	}
 	if best == nil {
-		return "", false
+		return fixedLink{}, false
 	}
 	if !best.KeepQuery {
 		query = ""
 	}
-	return "https://" + best.Host + path + query, true
+	return fixedLink{
+		fixed:  "https://" + best.Host + path + query,
+		source: "https://" + host + path + query,
+		rule:   *best,
+	}, true
 }
 
 var domainRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)

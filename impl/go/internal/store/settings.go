@@ -37,11 +37,38 @@ type Word struct {
 }
 
 // EmbedFix is an embed-fix rule (spec section 8.1): links to Site, or any of its subdomains,
-// are fixed by moving them to Host. KeepQuery keeps the link's query string.
+// are fixed by moving them to Host. KeepQuery keeps the link's query string. Upload makes the bot
+// post the linked video itself, with the fixed link as the fallback (spec section 8.8).
 type EmbedFix struct {
 	Site      string `json:"site"`
 	Host      string `json:"host"`
 	KeepQuery bool   `json:"keep_query"`
+	Upload    bool   `json:"upload"`
+}
+
+// UnmarshalJSON reads a stored rule. A rule stored before upload existed gets the value its site
+// has in the default rules (spec section 8.1): on for instagram.com, off for any other site.
+func (f *EmbedFix) UnmarshalJSON(data []byte) error {
+	type plain EmbedFix
+	var raw struct {
+		plain
+		Upload *bool `json:"upload"` // shadows plain.Upload, so a missing key reads as nil
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*f = EmbedFix(raw.plain)
+	if raw.Upload != nil {
+		f.Upload = *raw.Upload
+		return nil
+	}
+	f.Upload = false
+	for _, r := range embed.DefaultRules() {
+		if r.Site == f.Site {
+			f.Upload = r.Upload
+		}
+	}
+	return nil
 }
 
 // DefaultEmbedFixes returns the embed-fix rules a new server starts with.

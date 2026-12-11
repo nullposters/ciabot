@@ -495,8 +495,9 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   given; an empty list sets `channel_mode` back to `all`. **`channels list`** shows the mode and the
   channels. **`channels scope covers:`** (planned, #119) sets `channels_cover` to `redaction` or
   `everything`, and the reply says where the bot now works.
-- **`embeds add site: host: [keep_query:]`** reads `site` and `host` as in section
-  8.4; `keep_query` defaults to `false`. If the site already has a rule, the new one replaces it
+- **`embeds add site: host: [keep_query:] [upload:]`** reads `site` and `host` as in section
+  8.4; `keep_query` defaults to `false`. `upload` left out keeps the site's current value, or
+  `false` for a new site. If the site already has a rule, the new one replaces it
   and the reply shows the old and new rule; otherwise it is added. **`embeds remove site:`** removes
   the site's rule (`site` read the same way); a site without one is refused. **`embeds list`** shows
   the rules in order.
@@ -555,6 +556,7 @@ Bot permissions needed:
 | Add Reactions | tally reactions |
 | Use External Emojis | custom emoji reactions |
 | Embed Links | embed-fix replies show a preview (section 8) |
+| Attach Files | embed-fix replies carry uploaded videos (section 8.8) |
 
 Administrator also works but is not needed and not recommended: a leaked token for an Administrator
 bot hands over the whole server. Implementations MUST check for the specific permissions rather
@@ -569,7 +571,8 @@ with the message.
 Some sites' links show little or no preview in Discord. Embed-fixer services serve the same post at
 another domain, with a preview Discord can show. Mods list rules in the server's `embed_fixes`
 (section 2.2); the bot replies to messages linking to a listed site with the fixed links, and hides
-the original message's preview. Shared cases: [`cases/embed.json`](cases/embed.json).
+the original message's preview. For sites whose rule says so, it posts the post's video itself
+instead (section 8.8). Shared cases: [`cases/embed.json`](cases/embed.json).
 
 ### 8.1 Rules
 
@@ -580,18 +583,22 @@ A rule has:
 | `site` | The domain whose links are fixed, like `instagram.com`. It also covers every subdomain (`www.instagram.com`, `m.instagram.com`). |
 | `host` | The fixer's domain, like `kkinstagram.com`. |
 | `keep_query` | Whether the fixed link keeps the link's query string (`?...`). Default `false`: on the sites fixers cover, the post is in the path and the query is tracking (`?igsh=...`, `?s=20`), which the bot swaps for a fake (section 8.7). Set it for sites that need the query. |
+| `upload` | Whether the bot tries to post the linked post's video itself, with the fixed link as the fallback (section 8.8). Default `false`. |
 
 Every site is handled the same way; none is built in. A new server starts with these rules, all
 not keeping the query. They are ordinary rules that mods can change or remove:
 
-| Site | `site` | `host` |
-|---|---|---|
-| Instagram | `instagram.com` | `kkinstagram.com` |
-| Twitter | `twitter.com` | `fxtwitter.com` |
-| Twitter (its newer domain) | `x.com` | `fxtwitter.com` |
-| TikTok | `tiktok.com` | `tnktok.com` |
-| Reddit | `reddit.com` | `rxddit.com` |
-| Bluesky | `bsky.app` | `bskx.app` |
+| Site | `site` | `host` | `upload` |
+|---|---|---|---|
+| Instagram | `instagram.com` | `kkinstagram.com` | `true` |
+| Twitter | `twitter.com` | `fxtwitter.com` | `false` |
+| Twitter (its newer domain) | `x.com` | `fxtwitter.com` | `false` |
+| TikTok | `tiktok.com` | `tnktok.com` | `false` |
+| Reddit | `reddit.com` | `rxddit.com` | `false` |
+| Bluesky | `bsky.app` | `bskx.app` | `false` |
+
+A rule stored before `upload` existed gets the value its site has in this table: `true` for
+`instagram.com`, `false` for any other site.
 
 Fixer services come and go; when one stops working, mods replace its host with `embeds add`.
 
@@ -641,9 +648,11 @@ back to the steps below when it can't. With `reply`:
    the problem is logged, never shown in the channel.
 3. Reply to the message with the fixed links, one per line and nothing else, without pinging
    anyone (the author included). If the cover-up replaced the message (section 4.5), reply to the
-   replay instead, since the original is gone.
+   replay instead, since the original is gone. When some links' rules upload, section 8.8 posts
+   their videos first, and this reply holds only the links that weren't uploaded; with none left,
+   it is skipped.
 4. If every link that can show a preview was fixed, hide the previews of the message replied to
-   (suppress its embeds; needs Manage Messages). Links that can show a preview are all links
+   (suppress its embeds; needs Manage Messages). An uploaded link counts as fixed. Links that can show a preview are all links
    except those in code spans or preceded by `<`; spoilered links count. A link left out by the
    limit of 5 counts as not fixed. Suppressing removes all of a message's previews, so a message
    that also links elsewhere keeps them. If hiding fails, log it and keep the reply.
@@ -737,6 +746,33 @@ link appears twice. The draws don't come from the source of section 4.3, so they
 words are redacted; they should come from the operating system's random source, so fakes can't be
 predicted. Links whose rule keeps the query are never faked. Shared cases:
 [`cases/fake_query.json`](cases/fake_query.json).
+
+### 8.8 Uploading videos
+
+Fixer previews are flaky: sometimes only a thumbnail shows, sometimes nothing. For links whose rule
+has `upload` on, the bot posts the post's video itself, so Discord plays it like any upload. The
+fixed link is the fallback whenever that doesn't work.
+
+1. **Which links.** The fixed links of section 8.3, step 1 (so at most 5, without repeats) whose
+   rule has `upload` on. Only with `embeds_mode` `reply`: with `replace` (section 8.5) nothing is
+   uploaded, and the replay's fixed links preview as usual. Without Attach Files in the channel,
+   nothing is uploaded; that is logged, never shown in the channel.
+2. **Fetching.** For each of those links, the bot fetches the post at the link on its own site:
+   `https://` + the link's host (lowercased) + the path, + the query only if the rule keeps it,
+   built from the parts of section 8.2, step 2. So a tracking query is never sent. How the video is
+   fetched is up to the implementation, but it MUST NOT keep the video once it's posted (no cache,
+   no archive). A carousel's first video is taken. While fetching, the bot MAY show the typing
+   indicator. A link is not uploaded when its post has no video (a photo), when the fetch fails
+   (the site wants a login, limits the rate, or changed), or when the video doesn't fit the upload
+   limit.
+3. **Upload limit.** 20 MiB per file; 50 MiB in a server at Boost Level 2 and 100 MiB at Level 3.
+   An implementation MAY use a lower limit (to bound its memory), and MAY pick or make a smaller
+   version of the video to fit.
+4. **Posting.** Each fetched video, in the order of its link, goes out as its own reply to the
+   message of section 8.3, step 3 (the replay if the cover-up replaced the message), with the video
+   attached, no text and no pings. Then the reply of section 8.3, step 3 goes out with the fixed
+   links that weren't uploaded, including any whose video reply failed; with none, it is skipped.
+5. **Previews** are hidden after all the replies, as in section 8.3, step 4.
 
 ## 9. Reactions to people
 

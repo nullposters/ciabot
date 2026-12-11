@@ -31,7 +31,7 @@ func TestDefaultSettings(t *testing.T) {
 		},
 		EmbedsEnabled: true,
 		EmbedFixes: []EmbedFix{
-			{Site: "instagram.com", Host: "kkinstagram.com"},
+			{Site: "instagram.com", Host: "kkinstagram.com", Upload: true},
 			{Site: "twitter.com", Host: "fxtwitter.com"},
 			{Site: "x.com", Host: "fxtwitter.com"},
 			{Site: "tiktok.com", Host: "tnktok.com"},
@@ -281,6 +281,48 @@ func TestSettingsMissingFieldsGetDefaults(t *testing.T) {
 	want.BaseChance = 33
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("Settings() =\n%+v\nwant\n%+v", got, want)
+	}
+}
+
+func TestEmbedFixUploadStoredBeforeItExisted(t *testing.T) {
+	// Rules saved before upload existed: Instagram's gets it on (spec section 8.1), whatever its
+	// host; others get it off. A stored value, false included, is kept.
+	s := openTemp(t)
+	ctx := context.Background()
+	raw := `{"embed_fixes":[` +
+		`{"site":"instagram.com","host":"ddinstagram.com","keep_query":false},` +
+		`{"site":"x.com","host":"fxtwitter.com","keep_query":false},` +
+		`{"site":"tiktok.com","host":"tnktok.com","keep_query":false,"upload":true}]}`
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO guild_settings (guild_id, settings, updated_at) VALUES (?, ?, 0)",
+		int64(guild), raw); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Settings(ctx, guild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []EmbedFix{
+		{Site: "instagram.com", Host: "ddinstagram.com", Upload: true},
+		{Site: "x.com", Host: "fxtwitter.com"},
+		{Site: "tiktok.com", Host: "tnktok.com", Upload: true},
+	}
+	if !reflect.DeepEqual(got.EmbedFixes, want) {
+		t.Fatalf("EmbedFixes = %+v, want %+v", got.EmbedFixes, want)
+	}
+
+	// Switched off and saved: it stays off.
+	if _, err := s.UpdateSettings(ctx, guild, func(st *Settings) error {
+		st.EmbedFixes[0].Upload = false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.Settings(ctx, guild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.EmbedFixes[0].Upload {
+		t.Error("instagram.com upload came back on after being saved off")
 	}
 }
 

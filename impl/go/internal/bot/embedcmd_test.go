@@ -19,6 +19,7 @@ func TestAddEmbedFix(t *testing.T) {
 		site      string
 		host      string
 		keepQuery bool
+		upload    *bool
 		wantFixes []store.EmbedFix // nil: unchanged
 		wantMsg   string
 		wantErr   string
@@ -29,12 +30,26 @@ func TestAddEmbedFix(t *testing.T) {
 			wantMsg:   "Added the embed fix `youtube.com` → `yt.example` (keeps the query). 7 embed-fix sites",
 		},
 		{
-			name: "replace the host", site: "Instagram.com", host: "ddinstagram.com",
+			name: "new site with uploads", site: "tumblr.com", host: "tpmblr.com", upload: ptr(true),
+			wantFixes: append(slices.Clone(defaults.EmbedFixes), store.EmbedFix{Site: "tumblr.com", Host: "tpmblr.com", Upload: true}),
+			wantMsg:   "Added the embed fix `tumblr.com` → `tpmblr.com` (drops the query, uploads videos).",
+		},
+		{
+			name: "replace the host, upload kept", site: "Instagram.com", host: "ddinstagram.com",
 			wantMsg: "Embed fix for `instagram.com`: `kkinstagram.com` → `ddinstagram.com`.",
 		},
 		{
 			name: "replace the query only", site: "instagram.com", host: "kkinstagram.com", keepQuery: true,
-			wantMsg: "Embed fix for `instagram.com`: `kkinstagram.com` (drops the query) → `kkinstagram.com` (keeps the query).",
+			wantMsg: "Embed fix for `instagram.com`: `kkinstagram.com` (drops the query, uploads videos) → `kkinstagram.com` (keeps the query, uploads videos).",
+		},
+		{
+			name: "uploads off", site: "instagram.com", host: "kkinstagram.com", upload: ptr(false),
+			wantFixes: append([]store.EmbedFix{{Site: "instagram.com", Host: "kkinstagram.com"}}, defaults.EmbedFixes[1:]...),
+			wantMsg:   "Embed fix for `instagram.com`: `kkinstagram.com` (drops the query, uploads videos) → `kkinstagram.com` (drops the query).",
+		},
+		{
+			name: "uploads on, same as before", site: "instagram.com", host: "kkinstagram.com", upload: ptr(true),
+			wantMsg: "Embed fix for `instagram.com`: no change.",
 		},
 		{
 			name: "same rule again", site: "instagram.com", host: "kkinstagram.com",
@@ -46,7 +61,7 @@ func TestAddEmbedFix(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, msg, err := runChange(t, defaults, addEmbedFix(tt.site, tt.host, tt.keepQuery))
+			got, msg, err := runChange(t, defaults, addEmbedFix(tt.site, tt.host, tt.keepQuery, tt.upload))
 			if tt.wantErr != "" {
 				wantUserError(t, err, tt.wantErr)
 				return
@@ -71,7 +86,7 @@ func TestAddEmbedFix(t *testing.T) {
 }
 
 func TestAddEmbedFixReplacesInPlace(t *testing.T) {
-	got, _, err := runChange(t, store.DefaultSettings(), addEmbedFix("x.com", "vxtwitter.com", false))
+	got, _, err := runChange(t, store.DefaultSettings(), addEmbedFix("x.com", "vxtwitter.com", false, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +98,7 @@ func TestAddEmbedFixReplacesInPlace(t *testing.T) {
 func TestAddEmbedFixNotesWhenOff(t *testing.T) {
 	s := store.DefaultSettings()
 	s.EmbedsEnabled = false
-	_, msg, err := runChange(t, s, addEmbedFix("youtube.com", "yt.example", false))
+	_, msg, err := runChange(t, s, addEmbedFix("youtube.com", "yt.example", false, nil))
 	if err != nil || !strings.Contains(msg, "embed fixes are switched off") {
 		t.Errorf("msg = %q, %v; want a note that embed fixes are off", msg, err)
 	}
@@ -96,7 +111,7 @@ func TestAddEmbedFixLimit(t *testing.T) {
 		s.EmbedFixes = append(s.EmbedFixes, store.EmbedFix{Site: fmt.Sprintf("s%d.test", i), Host: "fix.example"})
 	}
 	// The change itself goes through; the store's validation refuses it (applyChange).
-	got, _, err := runChange(t, s, addEmbedFix("one-more.test", "fix.example", false))
+	got, _, err := runChange(t, s, addEmbedFix("one-more.test", "fix.example", false, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,8 +159,8 @@ func TestSetEmbeds(t *testing.T) {
 
 func TestEmbedFixesList(t *testing.T) {
 	s := store.DefaultSettings()
-	s.EmbedFixes = []store.EmbedFix{{Site: "instagram.com", Host: "kkinstagram.com"}, {Site: "youtube.com", Host: "yt.example", KeepQuery: true}}
-	want := "**2 embed-fix sites:**\n- `instagram.com` → `kkinstagram.com` (drops the query)\n- `youtube.com` → `yt.example` (keeps the query)"
+	s.EmbedFixes = []store.EmbedFix{{Site: "instagram.com", Host: "kkinstagram.com", Upload: true}, {Site: "youtube.com", Host: "yt.example", KeepQuery: true}}
+	want := "**2 embed-fix sites:**\n- `instagram.com` → `kkinstagram.com` (drops the query, uploads videos)\n- `youtube.com` → `yt.example` (keeps the query)"
 	if got := embedFixesList(s).Content; got != want {
 		t.Errorf("list =\n%s\nwant\n%s", got, want)
 	}
