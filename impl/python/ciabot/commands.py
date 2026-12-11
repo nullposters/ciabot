@@ -3,8 +3,8 @@
 - /cia: for anyone (status, help, leaderboard).
 - /cia-admin: settings and tallies, for mods (spec 6.1).
 
-The spec has tallies and the leaderboard as their own top-level commands, /tally and /leaderboard;
-here they sit under /cia-admin and /cia, so each audience has one command.
+Tallies sit under /cia-admin and the leaderboard under /cia (spec 6), so each audience has one
+command.
 
 Who counts as a mod is Discord's call: /cia-admin sets default_member_permissions to
 Manage Messages, so server admins can hand them to other roles or people in Server Settings →

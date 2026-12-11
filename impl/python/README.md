@@ -197,8 +197,8 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 
 Matching, URL detection, which messages are looked at, chances, draw order, the censored text,
 random redaction, the replay text, tally counting and reactions, embed fixes, reactions to people,
-the feature switches and the channel scope (spec sections 2.2, 3, 4, 5.3, 5.5, 8 and 9) follow the
-spec exactly and pass every shared case. Where this bot differs from
+the feature switches, the channel scope and the command layout (spec sections 2, 3, 4, 5.3, 5.5, 6,
+8 and 9) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
 **On purpose.** This is a feature of this bot, and staying:
@@ -213,7 +213,7 @@ spec exactly and pass every shared case. Where this bot differs from
 | Spec | This bot |
 | --- | --- |
 | 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
-| 6: the commands in the table | Tallies are `/cia-admin tally …` and the leaderboard is `/cia leaderboard`, instead of their own `/tally` and `/leaderboard` (`CIABOT_COMMAND_NAME` still can't be `tally` or `leaderboard`). Extra commands: `/cia help` and `/cia-admin styles reset`; `/cia status` also shows the embeds mode, whether the tracking sticker is on and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
+| 6: the commands in the table | Extra commands: `/cia help` and `/cia-admin styles reset`; `/cia status` also shows the embeds mode, whether the tracking sticker is on and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
 | 9.1: a server starts with no reaction rules | Servers this bot stored before reactions to people existed start with the 🇱🇮🇧 rule it used to have built in, so nothing changes for them |
 
 ## ɴᴜʟʟposting

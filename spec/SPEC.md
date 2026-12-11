@@ -427,13 +427,14 @@ All commands are slash commands, usable in servers only (not in DMs). **Mods** a
 Discord's Manage Messages permission: mod commands set `default_member_permissions` to Manage
 Messages, so server admins can re-assign them per role in Server Settings → Integrations. Discord
 applies permissions per top-level command, so commands for anyone and mod commands are separate
-top-level commands: `/cia` and `/leaderboard` for anyone, `/cia-admin` and `/tally` for mods. `/cia`
-and `/cia-admin` are the default names: with `CIABOT_COMMAND_NAME` (section 2.1, planned #94) they
-are `/<name>` and `/<name>-admin`, everywhere this document says `/cia` and `/cia-admin`, including
-where a reply or help text names a command. Registering the commands replaces the ones registered
-before, so a renamed command doesn't linger under its old name. Replies are ephemeral unless noted,
-never ping anyone, and on failure show a short friendly message (details go to the log, never to the
-user).
+top-level commands: `/cia` for anyone and `/cia-admin` for mods, each with subcommands. Tallies are
+`/cia-admin tally …` and the leaderboard is `/cia leaderboard` (planned, #121: they used to be the
+top-level commands `/tally` and `/leaderboard`). `/cia` and `/cia-admin` are the default names: with
+`CIABOT_COMMAND_NAME` (section 2.1, planned #94) they are `/<name>` and `/<name>-admin`, everywhere
+this document says `/cia` and `/cia-admin`, including where a reply or help text names a command.
+Registering the commands replaces the ones registered before, so a renamed command doesn't linger
+under its old name. Replies are ephemeral unless noted, never ping anyone, and on failure show a
+short friendly message (details go to the log, never to the user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|
@@ -448,16 +449,16 @@ user).
 | `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
 | `/cia-admin embeds sticker [sticker:]` | mods | planned (#114) | Pick the sticker for links with tracking junk (section 8.6), or turn it off. |
 | `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
-| `/tally create name: words: reaction: [match:]` | mods | built | Create a tally; `words` comma-separated; `match:substring` opt-in. |
-| `/tally words-add\|words-remove` | mods | built | Edit a tally's words. |
-| `/tally reaction` | mods | built | Change the reaction. |
-| `/tally header [text:]` | mods | built | Change the leaderboard header; no text clears it. |
-| `/tally cooldown duration:` | mods | built | Set the per-user cooldown, or `off`. |
-| `/tally skip-urls enabled:` | mods | built | Choose whether messages with a URL count. |
-| `/tally delete` | mods | built | Delete the tally and its counts. |
-| `/tally reset` | mods | built | Clear counts, keep configuration. |
-| `/tally list` | mods | built | List the server's tallies. |
-| `/leaderboard tally:` | anyone | built | Show the leaderboard (section 5.4), visible to the channel. |
+| `/cia-admin tally create name: words: reaction: [match:]` | mods | built, moving (#121) | Create a tally; `words` comma-separated; `match:substring` opt-in. |
+| `/cia-admin tally words-add\|words-remove` | mods | built, moving (#121) | Edit a tally's words. |
+| `/cia-admin tally reaction` | mods | built, moving (#121) | Change the reaction. |
+| `/cia-admin tally header [text:]` | mods | built, moving (#121) | Change the leaderboard header; no text clears it. |
+| `/cia-admin tally cooldown duration:` | mods | built, moving (#121) | Set the per-user cooldown, or `off`. |
+| `/cia-admin tally skip-urls enabled:` | mods | built, moving (#121) | Choose whether messages with a URL count. |
+| `/cia-admin tally delete` | mods | built, moving (#121) | Delete the tally and its counts. |
+| `/cia-admin tally reset` | mods | built, moving (#121) | Clear counts, keep configuration. |
+| `/cia-admin tally list` | mods | built, moving (#121) | List the server's tallies. |
+| `/cia leaderboard tally:` | anyone | built, moving (#121) | Show the leaderboard (section 5.4), visible to the channel. |
 
 Tally name options autocomplete from the server's tallies. Settings changes follow the rules in
 section 2.2 and section 5.1; a rejected change says what was wrong in plain words.
@@ -511,8 +512,8 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
 
 ### 6.2 Tally commands
 
-Every `/tally` change applies to the tally's latest saved state and is checked against section 5.1
-as a whole; if any rule fails, nothing is saved and the reply lists each problem.
+Every `/cia-admin tally` change applies to the tally's latest saved state and is checked against
+section 5.1 as a whole; if any rule fails, nothing is saved and the reply lists each problem.
 
 - Tally names typed in options are read with surrounding whitespace trimmed and lower-cased. A name
   that doesn't exist is refused (it doesn't create one).

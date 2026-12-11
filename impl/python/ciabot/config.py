@@ -42,8 +42,8 @@ def _command_name() -> str:
     if not COMMAND_NAME.fullmatch(name):
         raise ConfigError(f"CIABOT_COMMAND_NAME must be 1 to 26 of a-z, 0-9, - and _ (room for -admin), got {name!r}")
     if name in TAKEN_NAMES:
-        # This bot has no /tally or /leaderboard of its own, but spec 2.1 keeps the names free for
-        # implementations that do, so one .env works for both.
+        # Tallies and the leaderboard are subcommands now (spec 6), but spec 2.1 keeps these names
+        # free, so a renamed bot can't clash with one that still has /tally or /leaderboard.
         raise ConfigError(f"CIABOT_COMMAND_NAME can't be {name!r}: the spec keeps it for a /{name} command")
     return name
 
