@@ -263,11 +263,9 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 
 Matching, URL detection, which messages are looked at, chances, draw order, the censored text,
 random redaction, the replay text, tally counting and reactions, embed fixes, reactions to people,
-the feature switches, the channel scope, the command layout, bulk trigger words and settings files
-(spec sections 2, 3, 4, 5.3, 5.5, 6, 8 and 9) follow the spec exactly and pass every shared case. Where this bot differs from
+the feature switches, the channel scope, the command layout, bulk trigger words, settings files and
+exclusions (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8 and 9) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
-
-**Coming to the spec.** [Leaving people out](#leaving-people-out) (`/cia-admin exclude`, and `exclusions` in settings files) is built here first; the spec follows in its own PR.
 
 **Not in the spec yet.** [Topics](#topics-experimental) (keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are an experiment. They go into the spec once they've settled. In [settings files](#settings-files), their keys (`random_mode`, and a tally's `topic` and `topic_threshold`) are written only when they're set, and other implementations ignore them.
 

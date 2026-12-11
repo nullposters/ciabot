@@ -20,6 +20,7 @@ get censored, and what the censored message looks like).
 | [`fake_query.json`](fake_query.json) | Fake tracking tokens: which characters of a query are swapped for random ones. **planned (#116)**: Go runs it once section 8.7 is built. |
 | [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. **planned (#99)**: Go runs it once section 9 is built. |
 | [`bulk_words.json`](bulk_words.json) | Adding trigger words in bulk: what is added, skipped and cut off. **planned (#103)**: Go runs it once `words add-bulk` is built. |
+| [`exclusions.json`](exclusions.json) | Exclusions: which features a message's author is left out of, and which lists are refused. **planned (#135)**: Go runs it once section 2.4 is built. |
 | [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. **planned (#131)**: Go runs it once section 2.3 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
@@ -457,3 +458,33 @@ section 2.3 step 6 (channels and stickers the server doesn't have) doesn't apply
   - `settings`: each key given has exactly this value in the export. Keys not given aren't checked.
   - `tallies`: when given, the export's `tallies` is exactly this.
   - `ignored`: the paths of the ignored keys, sorted.
+
+## exclusions.json
+
+```json
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "a role the author has",
+      "exclusions": [{ "role": "55", "features": ["embeds"] }],
+      "author": "100",
+      "roles": ["55", "66"],
+      "want": ["embeds"]
+    }
+  ],
+  "invalid": [{ "name": "no features", "exclusions": [{ "user": "100", "features": [] }] }],
+  "valid": [
+    {
+      "name": "a user and a role with the same ID",
+      "exclusions": [{ "user": "100", "features": ["tallies"] }, { "role": "100", "features": ["embeds"] }]
+    }
+  ]
+}
+```
+
+- `cases` tests SPEC.md section 2.4: `exclusions` is the server's list, each entry with one of
+  `user` or `role`; `author` is the message's author and `roles` the roles they have. IDs are
+  strings, as in `reactions.json`. `want` is the features the author is excluded from, sorted.
+- `invalid` tests section 2.2: each `exclusions` list, as a whole, must be refused.
+- `valid`: each list must be accepted.

@@ -19,7 +19,7 @@ from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
 from ciabot.settings_file import FileError, as_data
 from ciabot.settings_file import load as load_settings
 from ciabot.settings_file import read as read_settings
-from ciabot.store import MAX_TERMS, GuildSettings, Tally, default_tallies
+from ciabot.store import MAX_TERMS, Exclusion, GuildSettings, Tally, default_tallies
 from ciabot.tallies import counted, parse_reaction
 
 CASES = Path(__file__).resolve().parents[3] / "spec" / "cases"
@@ -46,6 +46,7 @@ FAKE_QUERY = load("fake_query.json")
 RANDOM_REDACT = load("random_redact.json")
 BULK_WORDS = load("bulk_words.json")
 SETTINGS_FILE = load("settings_file.json")
+EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
 
 
 def terms(raw):
@@ -329,6 +330,29 @@ def test_settings_file(case):
     assert sorted(loaded.ignored) == want["ignored"]
 
 
+def exclusion_settings(raw):
+    s = GuildSettings(1, exclusions=[Exclusion.from_json(e) for e in raw])
+    s.validate()
+    return s
+
+
+@pytest.mark.parametrize("case", EXCLUSIONS["cases"], ids=lambda c: c["name"])
+def test_exclusions(case):
+    s = exclusion_settings(case["exclusions"])
+    assert sorted(s.excluded_from(int(case["author"]), [int(r) for r in case["roles"]])) == case["want"]
+
+
+@pytest.mark.parametrize("case", EXCLUSIONS["invalid"], ids=lambda c: c["name"])
+def test_invalid_exclusions(case):
+    with pytest.raises(ValueError):
+        exclusion_settings(case["exclusions"])
+
+
+@pytest.mark.parametrize("case", EXCLUSIONS["valid"], ids=lambda c: c["name"])
+def test_valid_exclusions(case):
+    exclusion_settings(case["exclusions"])
+
+
 def test_every_case_file_is_run():
     # A new file in spec/cases must get a runner here: the spec says to run every case.
     assert {p.name for p in CASES.glob("*.json")} == {
@@ -344,4 +368,5 @@ def test_every_case_file_is_run():
         "reactions.json",
         "bulk_words.json",
         "settings_file.json",
+        "exclusions.json",
     }
