@@ -12,21 +12,39 @@ package actor GuildStore {
     }
 
     private let database: SQLiteConnection
+    private let threadPool: NIOThreadPool
     private var isRetired = false
     private var inUse = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    private init(database: SQLiteConnection) {
+    private init(database: SQLiteConnection, threadPool: NIOThreadPool) {
         self.database = database
+        self.threadPool = threadPool
     }
 
     deinit {
-        if !database.isClosed { _ = database.close() }
+        if !database.isClosed {
+            database.close().whenComplete { [threadPool] _ in
+                threadPool.shutdownGracefully { _ in }
+            }
+        }
     }
 
     package static func open(settings: StartupSettings) async throws -> GuildStore {
-        let database = try await SQLiteConnection.open(storage: .file(path: settings.databasePath))
-        let store = GuildStore(database: database)
+        // A connection waiting on SQLite's write lock must leave the lock owner a worker to commit.
+        let threadPool = NIOThreadPool(numberOfThreads: 1)
+        threadPool.start()
+        let database: SQLiteConnection
+        do {
+            database = try await SQLiteConnection.open(
+                storage: .file(path: settings.databasePath), threadPool: threadPool,
+                on: MultiThreadedEventLoopGroup.singleton.any()
+            )
+        } catch {
+            try await threadPool.shutdownGracefully()
+            throw error
+        }
+        let store = GuildStore(database: database, threadPool: threadPool)
         do {
             _ = try await database.query("PRAGMA busy_timeout = 5000")
             _ = try await database.query("PRAGMA foreign_keys = ON")
@@ -83,7 +101,9 @@ package actor GuildStore {
 
     private func closeConnection() async throws {
         isRetired = true
-        if !database.isClosed { try await database.close().get() }
+        guard !database.isClosed else { return }
+        try await database.close().get()
+        try await threadPool.shutdownGracefully()
     }
 
     /// Only inserting a new guild seeds tallies. An existing guild can intentionally have none.
