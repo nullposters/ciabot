@@ -63,6 +63,8 @@ the `impl/go` change. Other implementations catch up in their own PRs.
 
 ## Reviews
 
+- Elide checks run on pull requests and pushes to `main` that touch the Elide project, the shared Python bot, the spec, or their Elide CI workflows. Run `mise run check` from `impl/elide` to reproduce them locally.
+- PR triage labels changed paths using `.github/labeler.yml`. To enable AI suggestions for PRs and issues, configure the Actions secret `TYPESAFE_API_KEY`. The **Label triage** run summary shows suggestions from `.github/triage-policy.yml`. Set the repository variable `TRIAGE_LABEL_MODE` to `apply` to add those labels automatically.
 - Every PR needs one human approval before it merges. Claude or other bot review comments are
   welcome, but they don't count as an approval.
 - Code owners are requested automatically and review the folders they own (see

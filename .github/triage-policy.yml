@@ -1,0 +1,10 @@
+version: 1
+labels:
+  bug:
+    ask: Does the issue describe a concrete bot malfunction or does the PR fix one?
+  enhancement:
+    ask: Does this request or implement a new capability for CIABot?
+  documentation:
+    ask: Is explaining how to configure, run or contribute to CIABot the primary purpose?
+  question:
+    ask: Is this an issue asking for help or clarification about CIABot?
