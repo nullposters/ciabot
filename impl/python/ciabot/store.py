@@ -111,6 +111,10 @@ class GuildSettings:
     embeds_mode: EmbedsMode = "replace"
     # The server sticker sent when a fixed link had tracking junk (spec 8.6); None: off.
     tracking_sticker: int | None = None
+    # How often it's sent (spec 8.6): a whole-percent chance, and how long a person who got it
+    # can't get it again, in seconds (0: no cooldown).
+    tracking_sticker_chance: int = 100
+    tracking_sticker_cooldown: int = 0
     # Embed-fix rules (spec 8), in order.
     embed_fixes: list[Rule] = field(default_factory=lambda: list(DEFAULT_RULES))
     # Reactions to people (spec 9), in order. New servers start with none; see _read_reactions
@@ -179,6 +183,10 @@ class GuildSettings:
             problems.append(f"the channel list must cover one of {', '.join(CHANNELS_COVER)}")
         if self.tracking_sticker is not None and self.tracking_sticker <= 0:
             problems.append("0 isn't a sticker ID")
+        if not 1 <= self.tracking_sticker_chance <= 100:
+            problems.append("the sticker chance must be between 1% and 100%")
+        if not 0 <= self.tracking_sticker_cooldown <= MAX_COOLDOWN:
+            problems.append("the sticker cooldown must be between 0 seconds and 7 days")
         if self.embeds_mode not in EMBEDS_MODES:
             problems.append(f"the embeds mode must be one of {', '.join(EMBEDS_MODES)}")
         if len(self.channels) > MAX_CHANNELS:
@@ -223,6 +231,8 @@ class GuildSettings:
                     value = [str(s) for s in value]
                 elif f.name == "tracking_sticker":
                     value = None if value is None else int(value)
+                elif f.name in ("tracking_sticker_chance", "tracking_sticker_cooldown"):
+                    value = int(value)
                 elif f.name == "embeds_mode":
                     if value not in EMBEDS_MODES:
                         raise ValueError(value)

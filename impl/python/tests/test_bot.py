@@ -1,6 +1,6 @@
 import asyncio
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -11,7 +11,7 @@ from ciabot.bot import CiaBot, reaction_emoji, webhook_username
 from ciabot.matching import Term
 from ciabot.reactions import ReactionRule
 
-from .conftest import GUILD_ID, make_channel, make_config, make_message, make_thread, run
+from .conftest import GUILD_ID, make_channel, make_config, make_message, make_thread, run, sent_message
 
 
 @pytest.fixture
@@ -747,3 +747,71 @@ def test_failed_tracking_sticker_is_only_logged(replacer, store, caplog):
     msg = make_message(REEL, channel=channel)
     run(replacer.on_message(msg))
     assert "Could not send the tracking sticker" in caplog.text
+
+
+def sticker_settings(store, **changes):
+    def change(s):
+        s.tracking_sticker = STICKER
+        for key, value in changes.items():
+            setattr(s, f"tracking_sticker_{key}", value)
+
+    store.update_guild(GUILD_ID, change)
+
+
+class Rolls:
+    """Hands out the given draws in order; asking for more fails the test."""
+
+    def __init__(self, *rolls):
+        self.rolls = list(rolls)
+
+    def randrange(self, stop):
+        assert self.rolls, "no draw was expected"
+        value = self.rolls.pop(0)
+        assert 0 <= value < stop
+        return value
+
+
+def tracked(minutes, author_id=100):
+    sent = datetime(2026, 12, 11, tzinfo=UTC) + timedelta(minutes=minutes)
+    return make_message(REEL, author_id=author_id, channel=make_channel(perms=CAN_FIX), created_at=sent)
+
+
+@pytest.mark.parametrize(("roll", "sent"), [(49, True), (50, False)])
+def test_tracking_sticker_chance(fixer, store, roll, sent):
+    never_redact(store)
+    sticker_settings(store, chance=50)
+    fixer.rng = Rolls(roll)
+    msg = tracked(0)
+    run(fixer.on_message(msg))
+    assert bool(sticker_sends(msg.channel)) is sent
+    assert fixer.rng.rolls == []
+
+
+def test_tracking_sticker_cooldown_is_per_person(fixer, store):
+    never_redact(store)
+    sticker_settings(store, cooldown=3600)
+    fixer.rng = Rolls(0, 0, 0)  # one draw per sticker sent: none during a cooldown
+    got = []
+    for minutes, author in [(0, 100), (30, 100), (30, 200), (59, 100), (60, 100)]:
+        msg = tracked(minutes, author)
+        run(fixer.on_message(msg))
+        got.append(bool(sticker_sends(msg.channel)))
+    assert got == [True, False, True, False, True]
+    assert fixer.rng.rolls == []
+
+
+def test_a_failed_sticker_starts_no_cooldown(fixer, store):
+    never_redact(store)
+    sticker_settings(store, cooldown=3600)
+    first = tracked(0)
+
+    async def send(content=None, **kwargs):
+        if "stickers" in kwargs:
+            raise discord.HTTPException(SimpleNamespace(status=400, reason="Unknown Sticker"), "Unknown Sticker")
+        return sent_message(content)
+
+    first.channel.send = AsyncMock(side_effect=send)
+    run(fixer.on_message(first))
+    second = tracked(1)
+    run(fixer.on_message(second))
+    assert sticker_sends(second.channel)

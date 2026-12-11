@@ -221,3 +221,19 @@ def test_tracking_sticker_setting(store):
     with pytest.raises(ValueError):
         store.update_guild(1, lambda s: setattr(s, "tracking_sticker", 0))
     assert store.guild(1).tracking_sticker == 987654321098765432
+
+
+def test_tracking_sticker_chance_and_cooldown(store):
+    s = store.ensure_guild(1)
+    assert (s.tracking_sticker_chance, s.tracking_sticker_cooldown) == (100, 0)
+
+    def change(s):
+        s.tracking_sticker_chance, s.tracking_sticker_cooldown = 25, 60
+
+    store.update_guild(1, change)
+    assert (store.guild(1).tracking_sticker_chance, store.guild(1).tracking_sticker_cooldown) == (25, 60)
+    bad = [("tracking_sticker_chance", 0), ("tracking_sticker_chance", 101), ("tracking_sticker_cooldown", 8 * 86400)]
+    for name, value in bad:
+        with pytest.raises(ValidationError):
+            store.update_guild(1, lambda s, name=name, value=value: setattr(s, name, value))
+    assert store.guild(1).tracking_sticker_chance == 25

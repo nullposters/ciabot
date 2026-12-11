@@ -112,6 +112,9 @@ class CiaBot(discord.Client):
         self._warned: dict[tuple[int, str], float] = {}
         self._commands_checked: set[int] = set()
         self._background: set[asyncio.Task] = set()
+        # When each (server, person) last got the tracking sticker (spec 8.6), by message time.
+        # Memory only, as the spec allows: a restart forgets it.
+        self._last_sticker: dict[tuple[int, int], float] = {}
         register_commands(self.tree, store, config)
 
     async def setup_hook(self) -> None:
@@ -249,8 +252,18 @@ class CiaBot(discord.Client):
             fixed_to = target  # the replay carries the fixed links
         else:
             fixed_to = target if await self.fix_embeds(message, target, settings) else None
-        if fixed_to and settings.tracking_sticker and has_tracking(message.content, settings.embed_fixes):
+        tracked = settings.tracking_sticker and has_tracking(message.content, settings.embed_fixes)
+        if fixed_to and tracked and self.sticker_due(message, settings):
             await self.send_tracking_sticker(message, fixed_to, settings.tracking_sticker)
+
+    def sticker_due(self, message: discord.Message, settings: GuildSettings) -> bool:
+        """The tracking sticker's cooldown, then its chance (spec 8.6, steps 1 and 2). In the
+        cooldown, nothing is drawn."""
+        last = self._last_sticker.get((message.guild.id, message.author.id))
+        cooldown = settings.tracking_sticker_cooldown
+        if cooldown and last is not None and message.created_at.timestamp() - last < cooldown:
+            return False
+        return self.rng.randrange(100) < settings.tracking_sticker_chance
 
     async def fix_embeds(self, message: discord.Message, target, settings: GuildSettings) -> bool:
         """Replies to target (the message, or its replay) with fixed links, and hides its previews
@@ -289,7 +302,8 @@ class CiaBot(discord.Client):
         return discord.MessageReference(message_id=target.id, channel_id=message.channel.id, guild_id=message.guild.id)
 
     async def send_tracking_sticker(self, message: discord.Message, target, sticker_id: int) -> None:
-        """Replies to target with the server's tracking sticker (spec 8.6). Failures are only logged."""
+        """Replies to target with the server's tracking sticker (spec 8.6), and starts the author's
+        cooldown when it went out. Failures are only logged."""
         try:
             await message.channel.send(
                 stickers=[discord.Object(id=sticker_id)],
@@ -298,6 +312,8 @@ class CiaBot(discord.Client):
             )
         except discord.HTTPException:
             logger.exception("Could not send the tracking sticker %s for message %s", sticker_id, target.id)
+            return
+        self._last_sticker[(message.guild.id, message.author.id)] = message.created_at.timestamp()
 
     async def suppress_embeds(self, channel_id: int, message_id: int) -> None:
         # Message.edit can't do this for a webhook's message (a replay); this endpoint can, with

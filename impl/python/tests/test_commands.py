@@ -6,7 +6,7 @@ import pytest
 from discord import app_commands
 
 from ciabot.bot import CiaBot
-from ciabot.commands import UserError, check_reaction, parse_pause, parse_terms
+from ciabot.commands import UserError, check_reaction, parse_pause, parse_terms, show_duration
 from ciabot.embeds import Rule
 from ciabot.matching import Term
 from ciabot.store import FOREVER
@@ -401,7 +401,7 @@ def test_embeds_sticker(tree, store):
     stickers = [(11, "Tracking Junk"), (22, "other")]
     assert "tracking sticker off" in call(tree, "cia status")
     got = call_sticker(tree, sticker_interaction(*stickers), "tracking junk")
-    assert got == "Links with tracking junk now get the **Tracking Junk** sticker."
+    assert got == "Links with tracking junk get the **Tracking Junk** sticker every time."
     assert store.guild(GUILD_ID).tracking_sticker == 11
     assert "tracking sticker on" in call(tree, "cia status")
     call_sticker(tree, sticker_interaction(*stickers), "22")  # by ID, as autocomplete gives it
@@ -427,3 +427,28 @@ def test_random_chances_keep_two_decimals(tree, store):
     assert store.guild(GUILD_ID).chances.random_word == 1250
     assert "Random chance: 1.23% → 0%" in call(tree, "cia-admin set", random_chance=0.004)
     assert store.guild(GUILD_ID).chances.random == 0
+
+
+def test_embeds_sticker_chance_and_cooldown(tree, store):
+    stickers = [(11, "Tracking Junk")]
+    got = call_sticker(tree, sticker_interaction(*stickers), None, 50)
+    assert got == "No tracking sticker is picked yet, so nothing is sent. Once one is, it goes out 50% of the time."
+    got = call_sticker(tree, sticker_interaction(*stickers), "11", None, "1h30m")
+    assert (
+        got
+        == "Links with tracking junk get the **Tracking Junk** sticker 50% of the time, at most every 1h30m per person."
+    )
+    s = store.guild(GUILD_ID)
+    assert (s.tracking_sticker, s.tracking_sticker_chance, s.tracking_sticker_cooldown) == (11, 50, 5400)
+    assert "tracking sticker on (50% of the time, at most every 1h30m per person)" in call(tree, "cia status")
+    assert call_sticker(tree, sticker_interaction(*stickers), None, None, "8d").startswith("ERROR: A cooldown can be")
+    assert call_sticker(tree, sticker_interaction(*stickers), None, None, "soon").startswith("ERROR: I couldn't read")
+    got = call_sticker(tree, sticker_interaction(*stickers), None, 100, "off")
+    assert got == "Links with tracking junk get the **Tracking Junk** sticker every time."
+    assert call_sticker(tree, sticker_interaction(*stickers)) == "No more tracking sticker."
+    s = store.guild(GUILD_ID)
+    assert (s.tracking_sticker, s.tracking_sticker_chance) == (None, 100)  # off; the chance stays
+
+
+def test_show_duration():
+    assert [show_duration(n) for n in (0, 59, 5400, 86400 + 60, 7 * 86400)] == ["0s", "59s", "1h30m", "1d1m", "1w"]

@@ -78,6 +78,8 @@ is re-seeded, so a deleted default tally stays deleted.
 | `embeds_enabled` | bool | `true` | Off: no embed fixes (section 8); the rules are kept. Independent of `enabled`. |
 | `embeds_mode` | `reply` / `replace` | `replace` | **planned (#110)**. How embed fixes are delivered: a reply with the fixed links (section 8.3), or a replay of the message with its links fixed (section 8.5). A server whose settings were stored before this setting existed gets `reply`. |
 | `tracking_sticker` | sticker ID | none | **planned (#114)**. One of the server's stickers, sent when a fixed link had tracking junk (section 8.6). None turns that off. |
+| `tracking_sticker_chance` | int % | `100` | **planned (#123)**. 1–100. The chance that a message with tracking junk gets the sticker (section 8.6). |
+| `tracking_sticker_cooldown` | whole seconds | `0` | **planned (#123)**. 0 (off) to 7 days. How long after getting the sticker a person can't get it again (section 8.6). |
 | `embed_fixes` | list of rules | the default rules (section 8.1) | The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
 | `reactions` | list of rules | empty | **planned (#99)**. The reaction rules of section 9.1: at most 25, no two with the same user and reaction. |
 | `reactions_enabled` | bool | `true` | **planned (#119)**. Off: no reactions to people (section 9); the rules are kept. Independent of `enabled`. |
@@ -447,7 +449,7 @@ short friendly message (details go to the log, never to the user).
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
 | `/cia-admin channels scope covers:` | mods | planned (#119) | Choose whether the channel list covers redaction only or everything. |
 | `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
-| `/cia-admin embeds sticker [sticker:]` | mods | planned (#114) | Pick the sticker for links with tracking junk (section 8.6), or turn it off. |
+| `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | planned (#114, #123) | Pick the sticker for links with tracking junk (section 8.6), how often it's sent, or turn it off. |
 | `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
 | `/cia-admin tally create name: words: reaction: [match:]` | mods | built, moving (#121) | Create a tally; `words` comma-separated; `match:substring` opt-in. |
 | `/cia-admin tally words-add\|words-remove` | mods | built, moving (#121) | Edit a tally's words. |
@@ -505,9 +507,13 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   that reaction, or all of the user's rules when no reaction is given; a user without such a rule
   is refused. **`reactions list`** shows the rules in order. Users are shown as mentions, never
   pinged.
-- **`embeds sticker [sticker:]`** (planned, #114) sets `tracking_sticker` to one of the server's
-  stickers, given by ID or by name (case-insensitive), and offers them as autocomplete. A sticker
-  the server doesn't have is refused. Leaving `sticker` out turns it off.
+- **`embeds sticker [sticker:] [chance:] [cooldown:]`** (planned, #114 and #123) sets
+  `tracking_sticker` to one of the server's stickers, given by ID or by name (case-insensitive), and
+  offers them as autocomplete. A sticker the server doesn't have is refused. `chance` (1–100) sets
+  `tracking_sticker_chance`; `cooldown` sets `tracking_sticker_cooldown`, read like a tally's
+  cooldown (section 6.2). Options left out keep their values; with no options at all, the sticker
+  is turned off (`tracking_sticker` none, the chance and cooldown kept). The reply shows the
+  sticker, its chance and its cooldown.
 - Lists too long for one message (2000 characters) are sent as an attached text file.
 
 ### 6.2 Tally commands
@@ -691,12 +697,22 @@ character after the `?`, and the rule matching it doesn't keep the query. Links 
 skips don't count.
 
 When `tracking_sticker` is set and a message has a link with tracking junk, then after its embed
-fix went out (the reply of section 8.3, or the replay of section 8.5), the bot replies with the
-sticker and nothing else, without pinging anyone. It replies to the message the fix went to: the
-replay if there is one, else the original. It sends the sticker at most once per message, and not at
-all when the fix didn't go out. If sending fails (say the sticker was deleted), the bot logs it and
-nothing is shown in the channel. Shared cases: the `tracking` section of
-[`cases/embed_replace.json`](cases/embed_replace.json).
+fix went out (the reply of section 8.3, or the replay of section 8.5):
+
+1. **Cooldown** (planned, #123). If `tracking_sticker_cooldown` isn't 0 and the message's author
+   got the sticker in this server less than that many seconds before this message's time, stop.
+   Nothing is drawn.
+2. **Chance** (planned, #123). Draw `roll = IntN(100)`; unless `roll < tracking_sticker_chance`,
+   stop. A chance of 100 still draws. Like the draws of section 9.2, this one is separate from the
+   others; it comes after the message's redaction draws.
+3. The bot replies with the sticker and nothing else, without pinging anyone. It replies to the
+   message the fix went to: the replay if there is one, else the original. If sending fails (say
+   the sticker was deleted), the bot logs it and nothing is shown in the channel. If it succeeds,
+   the author's last sticker time in this server becomes this message's time.
+
+A message gets the sticker at most once, and never when its fix didn't go out. The last sticker
+times MAY be kept in memory only: after a restart, everyone can get the sticker again. Shared
+cases: the `tracking` section of [`cases/embed_replace.json`](cases/embed_replace.json).
 
 ### 8.7 Fake tracking tokens
 

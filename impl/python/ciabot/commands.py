@@ -102,6 +102,41 @@ def parse_pause(text: str, resume: str = "/cia-admin resume") -> float | None:
     return float(seconds)
 
 
+def parse_cooldown(text: str) -> int:
+    """Seconds from "off", "0", or a duration as for pauses, at most 7 days (spec 6.2)."""
+    text = text.strip().lower()
+    if text in ("off", "0"):
+        return 0
+    parts = re.findall(r"(\d+)([smhdw])", text)
+    if not parts or re.sub(r"\d+[smhdw]| ", "", text):
+        raise UserError(
+            f"I couldn't read “{discord.utils.escape_markdown(text)}” as a cooldown. "
+            "Use something like `30m`, `2h`, `1d`, or `off`."
+        )
+    seconds = sum(int(n) * PAUSE_UNITS[unit] for n, unit in parts)
+    if seconds > MAX_COOLDOWN:
+        raise UserError("A cooldown can be at most 7 days (`1w`).")
+    return seconds
+
+
+def show_duration(seconds: int) -> str:
+    """Like "1h30m": the units parse_pause and parse_cooldown read."""
+    parts = []
+    for unit, size in sorted(PAUSE_UNITS.items(), key=lambda u: -u[1]):
+        if seconds >= size:
+            parts.append(f"{seconds // size}{unit}")
+            seconds %= size
+    return "".join(parts) or "0s"
+
+
+def describe_sticker_rate(s: GuildSettings) -> str:
+    """How often the tracking sticker goes out, like "50% of the time, at most every 1h per person"."""
+    how = "every time" if s.tracking_sticker_chance == 100 else f"{s.tracking_sticker_chance}% of the time"
+    if s.tracking_sticker_cooldown:
+        how += f", at most every {show_duration(s.tracking_sticker_cooldown)} per person"
+    return how
+
+
 def check_reaction(reaction: str) -> str:
     """A reaction as stored (spec 5.5). A plain word like `bad` is taken as its letter emoji, since
     those are awkward to type."""
@@ -172,6 +207,16 @@ def describe_scope(s: GuildSettings) -> str:
 
 def on_off(value: bool) -> str:
     return "on" if value else "off"
+
+
+def sticker_status(s: GuildSettings) -> str:
+    if s.tracking_sticker is None:
+        return "off"
+    return (
+        "on"
+        if s.tracking_sticker_chance == 100 and not s.tracking_sticker_cooldown
+        else f"on ({describe_sticker_rate(s)})"
+    )
 
 
 async def reply(interaction: discord.Interaction, text: str, *, public: bool = False, filename: str = "") -> None:
@@ -265,7 +310,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             f"Bypass prefix: {bypass_text(s.bypass_prefix)}",
             f"Tallies: {len(store.tallies(s.guild_id))}, {on_off(s.tallies_enabled)} · "
             f"Embed fixes: {len(s.embed_fixes)} sites, {on_off(s.embeds_enabled)}, by {s.embeds_mode}, "
-            f"tracking sticker {on_off(s.tracking_sticker is not None)} · "
+            f"tracking sticker {sticker_status(s)} · "
             f"Reactions: {len(s.reactions)}, {on_off(s.reactions_enabled)}",
             describe_scope(s),
         ]
@@ -508,18 +553,52 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 return t
         raise UserError(f"This server has no sticker called {discord.utils.escape_markdown(given)}.")
 
-    @embeds.command(name="sticker", description="Picks the sticker for links with tracking junk, or turns it off")
-    @app_commands.describe(sticker="One of the server's stickers; leave it out to turn the sticker off")
+    def sticker_name(interaction: discord.Interaction, sticker_id: int) -> str:
+        stickers = interaction.guild.stickers if interaction.guild else ()
+        found = next((t for t in stickers if t.id == sticker_id), None)
+        return f"**{discord.utils.escape_markdown(found.name)}**" if found else f"`{sticker_id}`"
+
+    @embeds.command(
+        name="sticker", description="Picks the sticker for links with tracking junk and how often it's sent"
+    )
+    @app_commands.describe(
+        sticker="One of the server's stickers (leave every option out to turn the sticker off)",
+        chance="% of the links with tracking junk that get it (default 100)",
+        cooldown="How long before the same person can get it again, like 1h or 1d (off: no cooldown)",
+    )
     @app_commands.autocomplete(sticker=sticker_names)
-    async def embeds_sticker(interaction: discord.Interaction, sticker: app_commands.Range[str, 1, 100] | None = None):
-        if sticker is None:
+    async def embeds_sticker(
+        interaction: discord.Interaction,
+        sticker: app_commands.Range[str, 1, 100] | None = None,
+        chance: app_commands.Range[int, 1, 100] | None = None,
+        cooldown: app_commands.Range[str, 1, 30] | None = None,
+    ):
+        if sticker is None and chance is None and cooldown is None:
             update(interaction, lambda s: setattr(s, "tracking_sticker", None))
             await reply(interaction, "No more tracking sticker.")
             return
-        found = find_sticker(interaction, sticker)
-        update(interaction, lambda s: setattr(s, "tracking_sticker", found.id))
-        name = discord.utils.escape_markdown(found.name)
-        await reply(interaction, f"Links with tracking junk now get the **{name}** sticker.")
+        found = find_sticker(interaction, sticker) if sticker is not None else None
+        seconds = parse_cooldown(cooldown) if cooldown is not None else None
+
+        def change(s):
+            if found is not None:
+                s.tracking_sticker = found.id
+            if chance is not None:
+                s.tracking_sticker_chance = chance
+            if seconds is not None:
+                s.tracking_sticker_cooldown = seconds
+            return s
+
+        s = update(interaction, change)
+        if s.tracking_sticker is None:
+            text = (
+                f"No tracking sticker is picked yet, so nothing is sent. Once one is, it goes out "
+                f"{describe_sticker_rate(s)}."
+            )
+        else:
+            name = sticker_name(interaction, s.tracking_sticker)
+            text = f"Links with tracking junk get the {name} sticker {describe_sticker_rate(s)}."
+        await reply(interaction, text)
 
     def describe_rule(r: ReactionRule) -> str:
         return f"<@{r.user_id}> gets {show_reaction(r.reaction)} {r.chance}% of the time"
