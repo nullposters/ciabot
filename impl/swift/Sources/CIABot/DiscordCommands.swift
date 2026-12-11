@@ -62,8 +62,21 @@ actor DiscordCommands {
         guard autocomplete || interaction.type == .applicationCommand else { return }
         let guildID = interaction.guild_id.flatMap { UInt64($0.rawValue) }
         let response: CommandResponse
+        var deferred = false
         do {
             let request = try request(from: interaction, guildID: guildID, autocomplete: autocomplete)
+            if !autocomplete, request.root == .admin || request.root == .tally, request.path.last != "list" {
+                // Confirm Discord accepted the interaction before applying a moderator's change.
+                do {
+                    try await client.createInteractionResponse(
+                        id: interaction.id, token: interaction.token, payload: .deferredChannelMessageWithSource(isEphemeral: true)
+                    ).guardSuccess()
+                    deferred = true
+                } catch {
+                    report("Acknowledge command change", guildID: guildID, error: error)
+                    return
+                }
+            }
             var stickers: [CommandSticker] = []
             if request.root == .admin, request.path == ["embeds", "sticker"], request.string("sticker") != nil {
                 let available = try await client.listGuildStickers(guildId: .init(String(request.guildID))).decode()
@@ -80,7 +93,7 @@ actor DiscordCommands {
             response = autocomplete ? .suggestions([]) : .failure()
         }
         do {
-            try await send(response, to: interaction)
+            try await send(response, to: interaction, deferred: deferred)
         } catch {
             // A transport failure may have occurred after Discord accepted the callback.
             report("Send interaction response", guildID: guildID, error: error)
@@ -181,7 +194,7 @@ actor DiscordCommands {
         return try dispatch.definitions.request(guildID: guildID, root: command.name, path: path, options: options, focused: focused)
     }
 
-    private func send(_ response: CommandResponse, to interaction: Interaction) async throws {
+    private func send(_ response: CommandResponse, to interaction: Interaction, deferred: Bool) async throws {
         switch response {
         case .autocomplete(let choices):
             let payload = Payloads.InteractionResponse.autocompleteResult(.init(choices: choices.map {
@@ -189,9 +202,16 @@ actor DiscordCommands {
             }))
             try await client.createInteractionResponse(id: interaction.id, token: interaction.token, payload: payload).guardSuccess()
         case .message(let message):
-            let endpoint = APIEndpoint.createInteractionResponse(interactionId: interaction.id, interactionToken: interaction.token)
-            let sent: DiscordHTTPResponse = try await client.sendMultipart(request: .init(to: endpoint), payload: MessageCallback(message))
-            try sent.guardSuccess()
+            let callback = MessageCallback(message)
+            if deferred {
+                try await client.updateOriginalInteractionResponse(
+                    appId: interaction.application_id, token: interaction.token, payload: callback.edit
+                ).guardSuccess()
+            } else {
+                let endpoint = APIEndpoint.createInteractionResponse(interactionId: interaction.id, interactionToken: interaction.token)
+                let sent: DiscordHTTPResponse = try await client.sendMultipart(request: .init(to: endpoint), payload: callback)
+                try sent.guardSuccess()
+            }
         }
     }
 }
@@ -200,7 +220,7 @@ actor DiscordCommands {
 private struct MessageCallback: MultipartEncodable, ValidatablePayload {
     private struct Body: Encodable, Sendable {
         let content: String
-        let allowed_mentions = Payloads.AllowedMentions(parse: [])
+        let allowed_mentions = Payloads.AllowedMentions(parse: [], replied_user: false)
         let flags: IntBitField<DiscordChannel.Message.Flag>?
         let attachments: [Payloads.Attachment]?
     }
@@ -214,6 +234,10 @@ private struct MessageCallback: MultipartEncodable, ValidatablePayload {
         data = Body(content: message.content, flags: message.ephemeral ? [.ephemeral] : nil,
                     attachments: message.attachment.map { [.init(index: 0, filename: $0.filename)] })
         files = message.attachment.map { [RawFile(data: .init(bytes: $0.data), filename: $0.filename)] }
+    }
+
+    var edit: Payloads.EditWebhookMessage {
+        .init(content: data.content, allowed_mentions: data.allowed_mentions, files: files, attachments: data.attachments)
     }
 
     func validate() -> [ValidationFailure] {

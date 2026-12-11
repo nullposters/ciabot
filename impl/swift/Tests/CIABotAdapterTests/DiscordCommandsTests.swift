@@ -79,10 +79,32 @@ private func verifyMessage(_ call: Call, ephemeral: Bool) throws -> JSONObject {
     let message = try verifyCallback(call, type: 4)
     let flags = message["flags"] as? Int ?? 0
     #expect((flags & 64 != 0) == ephemeral)
+    try verifyDisabledMentions(message)
+    return message
+}
+
+private func verifyDisabledMentions(_ message: JSONObject) throws {
     let mentions = try #require(message["allowed_mentions"] as? JSONObject)
     #expect((mentions["parse"] as? [String]) == [])
-    #expect(mentions["replied_user"] as? Bool != true)
+    #expect(mentions["replied_user"] as? Bool == false)
+    #expect(mentions["users"] == nil && mentions["roles"] == nil)
     #expect(message["allowedMentions"] == nil)
+}
+
+private func verifyDeferral(_ call: Call) throws {
+    let data = try verifyCallback(call, type: 5)
+    #expect(data["flags"] as? Int == 64)
+}
+
+@discardableResult
+private func verifyEdit(_ call: Call) throws -> JSONObject {
+    guard case let .api(.updateOriginalInteractionResponse(app, token)) = call.request.endpoint else {
+        Issue.record("Expected an edit of the deferred interaction response"); return [:]
+    }
+    #expect(app.rawValue == "100" && token == interactionToken)
+    let message = try call.json(as: JSONObject.self)
+    try verifyDisabledMentions(message)
+    #expect(message["flags"] == nil && message["type"] == nil)
     return message
 }
 
@@ -194,7 +216,7 @@ private func retryGuildCleanup() async throws {
 
 @Test("Production interaction decoding serves admin edits, guild-only commands, public boards and private errors")
 private func serveDiscordCommands() async throws {
-    try await withAdapter(replies: Array(repeating: .init(204), count: 5)) { commands, client, store, _ in
+    try await withAdapter(replies: Array(repeating: .init(204), count: 7)) { commands, client, store, _ in
         let settings = sub("set", [
             ["name": "base_chance", "type": 4, "value": 17], ["name": "enabled", "type": 5, "value": false],
         ])
@@ -207,14 +229,16 @@ private func serveDiscordCommands() async throws {
         let saved = try await store.settings(for: 42)
         #expect(!saved.enabled && saved.baseChance == 17 && saved.channels == [43])
         let calls = await client.calls
-        try #require(calls.count == 5)
-        try verifyMessage(calls[0], ephemeral: true)
-        try verifyMessage(calls[1], ephemeral: true)
-        let board = try verifyMessage(calls[2], ephemeral: false)
+        try #require(calls.count == 7)
+        try verifyDeferral(calls[0])
+        try verifyEdit(calls[1])
+        try verifyDeferral(calls[2])
+        try verifyEdit(calls[3])
+        let board = try verifyMessage(calls[4], ephemeral: false)
         #expect((board["content"] as? String)?.contains("Biggest JS enjoyers") == true)
-        let missing = try verifyMessage(calls[3], ephemeral: true)
+        let missing = try verifyMessage(calls[5], ephemeral: true)
         #expect((missing["content"] as? String)?.contains("/tally list") == true)
-        let dm = try verifyMessage(calls[4], ephemeral: true)
+        let dm = try verifyMessage(calls[6], ephemeral: true)
         #expect((dm["content"] as? String)?.lowercased().contains("server") == true)
     }
 }
@@ -262,17 +286,22 @@ private func discordCommandAttachment() async throws {
 @Test("Discord sticker autocomplete and selection resolve the guild's sticker response")
 private func discordStickerCommands() async throws {
     let stickers = #"[{"id":"86","name":"Cat","tags":"cat","type":2,"format_type":1,"guild_id":"42"}]"#
-    try await withAdapter(replies: [.init(json: stickers), .init(204), .init(json: stickers), .init(204)]) {
+    try await withAdapter(replies: [.init(json: stickers), .init(204), .init(204), .init(json: stickers), .init()]) {
         commands, client, store, _ in
         let field: JSONObject = ["name": "sticker", "type": 3, "value": "Ca", "focused": true]
         await commands.handle(try interaction("cia-admin", options: [group("embeds", sub("sticker", [field]))], type: 4))
         let pick: JSONObject = ["name": "sticker", "type": 3, "value": "86"]
         await commands.handle(try interaction("cia-admin", options: [group("embeds", sub("sticker", [pick]))]))
         let calls = await client.calls
-        try #require(calls.count == 4)
+        try #require(calls.count == 5)
         let data = try verifyCallback(calls[1], type: 8)
         #expect(data["choices"] as? [[String: String]] == [["name": "Cat", "value": "86"]])
-        try verifyMessage(calls[3], ephemeral: true)
+        try verifyDeferral(calls[2])
+        guard case let .api(.listGuildStickers(guild)) = calls[3].request.endpoint else {
+            Issue.record("Expected a sticker lookup after acknowledgement"); return
+        }
+        #expect(guild.rawValue == "42")
+        try verifyEdit(calls[4])
         #expect(try await store.settings(for: 42).trackingSticker == 86)
     }
 }
@@ -280,28 +309,92 @@ private func discordStickerCommands() async throws {
 @Test("Sticker lookup and callback failures suppress upstream details and interaction credentials")
 private func discordCommandFailures() async throws {
     let failed = RecordingDiscordClient.Reply(500, json: apiErrorText)
-    try await withAdapter(replies: [failed, .init(204), failed, .init(204), failed]) { commands, client, _, log in
+    try await withAdapter(replies: [.init(204), failed, .init(), failed, .init(204), failed]) { commands, client, _, log in
         let add = group("embeds", sub("sticker", [["name": "sticker", "type": 3, "value": "12"]]))
         await commands.handle(try interaction("cia-admin", options: [add]))
         let focus = group("embeds", sub("sticker", [["name": "sticker", "type": 3, "value": "", "focused": true]]))
         await commands.handle(try interaction("cia-admin", options: [focus], type: 4))
         await commands.handle(try interaction("cia", options: [sub("status")]))
         let calls = await client.calls
-        try #require(calls.count == 5)
-        for lookup in [calls[0], calls[2]] {
+        try #require(calls.count == 6)
+        try verifyDeferral(calls[0])
+        for lookup in [calls[1], calls[3]] {
             guard case let .api(.listGuildStickers(guild)) = lookup.request.endpoint else {
                 Issue.record("Expected a guild sticker lookup"); return
             }
             #expect(guild.rawValue == "42")
         }
-        let message = try verifyMessage(calls[1], ephemeral: true)
+        let message = try verifyEdit(calls[2])
         let content = try #require(message["content"] as? String)
         #expect(!content.isEmpty && content.contains("try again"))
-        let autocomplete = try verifyCallback(calls[3], type: 8)
+        let autocomplete = try verifyCallback(calls[4], type: 8)
         #expect((autocomplete["choices"] as? [JSONObject])?.isEmpty == true)
         #expect(!log.text.isEmpty)
         for secret in [interactionToken, botToken, apiErrorText] {
             #expect(!log.text.contains(secret) && !content.contains(secret))
         }
+    }
+}
+
+@Test("A rejected acknowledgement skips the sticker lookup and preserves the saved setting")
+private func rejectedMutationAcknowledgement() async throws {
+    try await withAdapter(replies: [.init(404, json: apiErrorText)]) { commands, client, store, log in
+        try await store.observe(42)
+        try await store.updateSettings(for: 42) { $0.trackingSticker = 55 }
+        let pick: JSONObject = ["name": "sticker", "type": 3, "value": "86"]
+        await commands.handle(try interaction("cia-admin", options: [group("embeds", sub("sticker", [pick]))]))
+        let calls = await client.calls
+        try #require(calls.count == 1)
+        try verifyDeferral(calls[0])
+        #expect(try await store.settings(for: 42).trackingSticker == 55)
+        #expect(log.text.contains("Acknowledge command change") && log.text.contains("HTTP 404"))
+        #expect(!log.text.contains(apiErrorText) && !log.text.contains(interactionToken))
+    }
+}
+
+@Test("A failed final edit keeps the completed tally change and a duplicate acknowledgement cannot repeat it")
+private func failedMutationEdit() async throws {
+    try await withAdapter(replies: [.init(204), .init(500, json: apiErrorText), .init(400, json: apiErrorText)]) {
+        commands, client, store, log in
+        let field: JSONObject = ["name": "tally", "type": 3, "value": "js"]
+        let deletion = try interaction("tally", options: [sub("delete", [field])])
+        await commands.handle(deletion)
+        #expect(try await store.tallies(for: 42).all.isEmpty)
+        // Another moderator restores the tally before Discord delivers the same interaction again.
+        let restored = try #require(TallyDefinitions.defaults.all.first)
+        try await store.createTally(restored, for: 42)
+        await commands.handle(deletion)
+        #expect(try await store.tallies(for: 42).all.map(\.name) == ["js"])
+        let calls = await client.calls
+        try #require(calls.count == 3)
+        try verifyDeferral(calls[0])
+        let edit = try verifyEdit(calls[1])
+        #expect((edit["content"] as? String)?.contains("Deleted js") == true)
+        try verifyDeferral(calls[2])
+        #expect(log.text.contains("HTTP 500") && log.text.contains("HTTP 400"))
+        #expect(!log.text.contains(apiErrorText) && !log.text.contains(interactionToken))
+    }
+}
+
+@Test("Long deferred validation errors upload their full text in the original ephemeral response")
+private func deferredAttachment() async throws {
+    try await withAdapter(replies: [.init(204), .init()]) { commands, client, store, _ in
+        let absent = (1...24).map { String(repeating: "é", count: 90) + String($0) }
+        let remove = sub("words-remove", [
+            ["name": "tally", "type": 3, "value": "js"],
+            ["name": "words", "type": 3, "value": absent.joined(separator: ",")],
+        ])
+        await commands.handle(try interaction("tally", options: [remove]))
+        let calls = await client.calls
+        try #require(calls.count == 2)
+        try verifyDeferral(calls[0])
+        let edit = try verifyEdit(calls[1])
+        let attachments = try #require(edit["attachments"] as? [JSONObject])
+        #expect(attachments.count == 1 && attachments.first?["filename"] as? String == "errors.txt")
+        let file = try #require(calls[1].files.first)
+        #expect(calls[1].body == .multipart && calls[1].files.count == 1 && file.filename == "errors.txt")
+        let details = absent.map { "“\($0)” isn't a word in this tally." }.joined(separator: "\n")
+        #expect(Data(file.data.readableBytesView) == Data(details.utf8))
+        #expect(try await store.tallies(for: 42).all.first?.words.count == 1)
     }
 }
