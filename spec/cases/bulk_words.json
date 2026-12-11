@@ -1,0 +1,149 @@
+{
+  "version": 1,
+  "max_words": 1000,
+  "cases": [
+    {
+      "name": "adds in order, skipping what's listed, repeated or empty",
+      "words": [
+        {
+          "text": "glow"
+        }
+      ],
+      "input": " nuke,, dirty   bomb ,GLOW, Nuke,black site,",
+      "want": {
+        "words": [
+          {
+            "text": "glow"
+          },
+          {
+            "text": "nuke"
+          },
+          {
+            "text": "dirty bomb"
+          },
+          {
+            "text": "black site"
+          }
+        ],
+        "added": 3,
+        "already_listed": 1,
+        "repeated": 1,
+        "too_long": 0,
+        "cut": 0,
+        "last": "black site"
+      }
+    },
+    {
+      "name": "every word gets the match mode",
+      "input": "js, ts",
+      "match": "substring",
+      "want": {
+        "words": [
+          {
+            "text": "js",
+            "mode": "substring"
+          },
+          {
+            "text": "ts",
+            "mode": "substring"
+          }
+        ],
+        "added": 2,
+        "already_listed": 0,
+        "repeated": 0,
+        "too_long": 0,
+        "cut": 0,
+        "last": "ts"
+      }
+    },
+    {
+      "name": "a word listed in the other mode is already listed",
+      "words": [
+        {
+          "text": "js",
+          "mode": "substring"
+        }
+      ],
+      "input": "JS",
+      "want": {
+        "words": [
+          {
+            "text": "js",
+            "mode": "substring"
+          }
+        ],
+        "added": 0,
+        "already_listed": 1,
+        "repeated": 0,
+        "too_long": 0,
+        "cut": 0,
+        "last": null
+      }
+    },
+    {
+      "name": "too long words are skipped",
+      "input": "a, xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx, yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+      "want": {
+        "words": [
+          {
+            "text": "a"
+          },
+          {
+            "text": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+          }
+        ],
+        "added": 2,
+        "already_listed": 0,
+        "repeated": 0,
+        "too_long": 1,
+        "cut": 0,
+        "last": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+      }
+    },
+    {
+      "name": "cut off at a whole word when the list is full",
+      "fill": 997,
+      "input": "a, b, c, d, e, a",
+      "want": {
+        "added": 3,
+        "already_listed": 0,
+        "repeated": 1,
+        "too_long": 0,
+        "cut": 2,
+        "last": "c",
+        "count": 1000
+      }
+    },
+    {
+      "name": "a full list takes nothing",
+      "fill": 1000,
+      "input": "w1, zz",
+      "want": {
+        "added": 0,
+        "already_listed": 1,
+        "repeated": 0,
+        "too_long": 0,
+        "cut": 1,
+        "last": null,
+        "count": 1000
+      }
+    },
+    {
+      "name": "repeats are found after whitespace is collapsed",
+      "input": "dirty bomb, dirty    bomb, Dirty Bomb",
+      "want": {
+        "words": [
+          {
+            "text": "dirty bomb"
+          }
+        ],
+        "added": 1,
+        "already_listed": 0,
+        "repeated": 2,
+        "too_long": 0,
+        "cut": 0,
+        "last": "dirty bomb"
+      }
+    }
+  ]
+}

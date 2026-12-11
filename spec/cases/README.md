@@ -19,6 +19,8 @@ get censored, and what the censored message looks like).
 | [`embed_replace.json`](embed_replace.json) | Embed fixes that replace the message: the text with its links fixed, and which links have tracking junk. **planned (#110, #114)**: Go runs it once sections 8.5 and 8.6 are built. |
 | [`fake_query.json`](fake_query.json) | Fake tracking tokens: which characters of a query are swapped for random ones. **planned (#116)**: Go runs it once section 8.7 is built. |
 | [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. **planned (#99)**: Go runs it once section 9 is built. |
+| [`bulk_words.json`](bulk_words.json) | Adding trigger words in bulk: what is added, skipped and cut off. **planned (#103)**: Go runs it once `words add-bulk` is built. |
+| [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. **planned (#131)**: Go runs it once section 2.3 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -396,3 +398,62 @@ own tests.
     left over, or one too few, fails the case.
   - `want`: the reactions added, in order, as stored. `[]` means none.
 - `invalid` tests SPEC.md section 9.1: each `rules` list, as a whole, must be refused.
+
+## bulk_words.json
+
+```json
+{
+  "version": 1,
+  "max_words": 1000,
+  "cases": [
+    {
+      "name": "adds in order, skipping what's listed, repeated or empty",
+      "words": [{ "text": "glow" }],
+      "input": " nuke,, dirty   bomb ,GLOW, Nuke,black site,",
+      "want": {
+        "words": [{ "text": "glow" }, { "text": "nuke" }, { "text": "dirty bomb" }, { "text": "black site" }],
+        "added": 3, "already_listed": 1, "repeated": 1, "too_long": 0, "cut": 0, "last": "black site"
+      }
+    }
+  ]
+}
+```
+
+Tests `/cia-admin words add-bulk` (SPEC.md section 6.1).
+
+- `max_words`: the limit on trigger words (section 2.2). An implementation's must equal it.
+- `words`: the server's trigger words before, like `terms` in `match.json`. Left out = none.
+- `fill`: that many more trigger words before, `w0`, `w1` and so on, in word mode, after `words`.
+- `input`: the `words` option as typed; `match`: the `match` option, `"word"` when left out.
+- `want`: `added`, `already_listed`, `repeated`, `too_long` and `cut` count the entries of each
+  kind, and `last` is the text of the last word added (`null` for none). `words`, when given, is
+  the whole list after, in order; `count`, when given, is its length.
+
+## settings_file.json
+
+```json
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "words replace every trigger word",
+      "file": "format = 1\n[words]\nword = [\" dirty   bomb \", \"nuke\"]\n",
+      "want": {
+        "settings": { "words": { "word": ["dirty bomb", "nuke"], "substring": [] } },
+        "ignored": []
+      }
+    },
+    { "name": "no format", "file": "enabled = true\n", "invalid": true }
+  ]
+}
+```
+
+Tests settings files (SPEC.md section 2.3). Each case imports `file` into a new server: the
+defaults of section 2.2 and the default tally of section 5.2. With no guild to check against,
+section 2.3 step 6 (channels and stickers the server doesn't have) doesn't apply.
+
+- `invalid: true`: the file MUST be refused.
+- `want`: the file is accepted. Then the server is exported (section 2.3), and:
+  - `settings`: each key given has exactly this value in the export. Keys not given aren't checked.
+  - `tallies`: when given, the export's `tallies` is exactly this.
+  - `ignored`: the paths of the ignored keys, sorted.

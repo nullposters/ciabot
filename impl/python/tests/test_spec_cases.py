@@ -9,13 +9,17 @@ from pathlib import Path
 
 import pytest
 
+from ciabot.commands import bulk_add, bulk_entries
 from ciabot.embeds import DEFAULT_RULES, Rule, fake_query, find_fixes, fix_text, has_tracking, parse_host, parse_site
 from ciabot.matching import MODES, Term, find, has_link
 from ciabot.reactions import ReactionRule, drawn
 from ciabot.reactions import rule_problems as reaction_problems
 from ciabot.redaction import DEFAULT_STYLES, Chances, redact, redact_triggers
 from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
-from ciabot.store import Tally, default_tallies
+from ciabot.settings_file import FileError, as_data
+from ciabot.settings_file import load as load_settings
+from ciabot.settings_file import read as read_settings
+from ciabot.store import MAX_TERMS, GuildSettings, Tally, default_tallies
 from ciabot.tallies import counted, parse_reaction
 
 CASES = Path(__file__).resolve().parents[3] / "spec" / "cases"
@@ -40,6 +44,8 @@ EMBED_REPLACE = load("embed_replace.json", ("cases", "tracking"))
 REACTIONS = load("reactions.json", ("cases", "invalid"))
 FAKE_QUERY = load("fake_query.json")
 RANDOM_REDACT = load("random_redact.json")
+BULK_WORDS = load("bulk_words.json")
+SETTINGS_FILE = load("settings_file.json")
 
 
 def terms(raw):
@@ -278,6 +284,51 @@ def test_invalid_reaction_rules(case):
     assert reaction_problems(reaction_rules(case["rules"]))
 
 
+def test_bulk_words_limit():
+    assert BULK_WORDS["max_words"] == MAX_TERMS
+
+
+@pytest.mark.parametrize("case", BULK_WORDS["cases"], ids=lambda c: c["name"])
+def test_bulk_words(case):
+    triggers = terms(case.get("words", [])) + [Term(f"w{i}") for i in range(case.get("fill", 0))]
+    result = bulk_add(triggers, bulk_entries(case["input"], case.get("match", "word")))
+    want = case["want"]
+    got = {
+        "added": len(result.added),
+        "already_listed": result.listed,
+        "repeated": result.repeated,
+        "too_long": result.too_long,
+        "cut": result.cut,
+        "last": result.added[-1].text if result.added else None,
+    }
+    assert got == {k: want[k] for k in got}
+    if "words" in want:
+        assert triggers == terms(want["words"])
+    if "count" in want:
+        assert len(triggers) == want["count"]
+
+
+@pytest.mark.parametrize("case", SETTINGS_FILE["cases"], ids=lambda c: c["name"])
+def test_settings_file(case):
+    assert ("want" in case) != ("invalid" in case), "need exactly one of want, invalid"
+    tallies = default_tallies(1)
+
+    def apply():
+        return load_settings(read_settings(case["file"].encode()), GuildSettings(1), tallies)
+
+    if "invalid" in case:
+        assert case["invalid"] is True
+        with pytest.raises(FileError):
+            apply()
+        return
+    loaded, want = apply(), case["want"]
+    got = as_data(loaded.settings, tallies if loaded.tallies is None else loaded.tallies)
+    assert {k: got[k] for k in want.get("settings", {})} == want.get("settings", {})
+    if "tallies" in want:
+        assert got["tallies"] == want["tallies"]
+    assert sorted(loaded.ignored) == want["ignored"]
+
+
 def test_every_case_file_is_run():
     # A new file in spec/cases must get a runner here: the spec says to run every case.
     assert {p.name for p in CASES.glob("*.json")} == {
@@ -291,4 +342,6 @@ def test_every_case_file_is_run():
         "fake_query.json",
         "random_redact.json",
         "reactions.json",
+        "bulk_words.json",
+        "settings_file.json",
     }

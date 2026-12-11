@@ -275,6 +275,12 @@ class BulkAdd:
     cut: int = 0
 
 
+def bulk_entries(text: str, mode: str = "word") -> list[Term]:
+    """The words of a comma-separated list, each read like a single word; empty entries dropped.
+    Newlines separate too, for lists pasted one per line."""
+    return [t for t in (Term.parse(part, mode) for part in re.split(r"[,\n]", text)) if t]
+
+
 def bulk_add(triggers: list[Term], entries: list[Term]) -> BulkAdd:
     """Adds entries to triggers in order, skipping words already listed, repeats within the list and
     words over the length limit, and cutting off whole words once the list is full (#103)."""
@@ -1003,7 +1009,7 @@ def register_commands(
         words: app_commands.Range[str, 1, MAX_OPTION_LENGTH],
         match: MatchMode = "word",
     ):
-        entries = [t for t in (Term.parse(part, match) for part in re.split(r"[,\n]", words)) if t]
+        entries = bulk_entries(words, match)
         if not entries:
             raise UserError("I couldn't find any words in that. Separate words or phrases with commas.")
 

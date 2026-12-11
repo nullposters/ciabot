@@ -1,0 +1,300 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "a file with only the format changes nothing",
+      "file": "format = 1\n",
+      "want": {
+        "settings": {
+          "enabled": true,
+          "base_chance": 20,
+          "random_chance": 50,
+          "bypass_prefix": ">>",
+          "words": {
+            "word": [],
+            "substring": []
+          },
+          "tracking_sticker": 0
+        },
+        "tallies": [
+          {
+            "name": "js",
+            "reaction": "🇧🇦🇩",
+            "header": "Biggest JS enjoyers",
+            "cooldown": 0,
+            "skip_urls": true,
+            "words": {
+              "word": [],
+              "substring": [
+                "js"
+              ]
+            }
+          }
+        ],
+        "ignored": []
+      }
+    },
+    {
+      "name": "words replace every trigger word",
+      "file": "format = 1\n[words]\nword = [\" dirty   bomb \", \"nuke\"]\nsubstring = [\"glow\"]\n",
+      "want": {
+        "settings": {
+          "words": {
+            "word": [
+              "dirty bomb",
+              "nuke"
+            ],
+            "substring": [
+              "glow"
+            ]
+          }
+        },
+        "tallies": [
+          {
+            "name": "js",
+            "reaction": "🇧🇦🇩",
+            "header": "Biggest JS enjoyers",
+            "cooldown": 0,
+            "skip_urls": true,
+            "words": {
+              "word": [],
+              "substring": [
+                "js"
+              ]
+            }
+          }
+        ],
+        "ignored": []
+      }
+    },
+    {
+      "name": "a words table without a mode has no words in that mode",
+      "file": "format = 1\nwords = { substring = [\"glow\"] }\n",
+      "want": {
+        "settings": {
+          "words": {
+            "word": [],
+            "substring": [
+              "glow"
+            ]
+          }
+        },
+        "ignored": []
+      }
+    },
+    {
+      "name": "chances are whole percents and hundredths of a percent",
+      "file": "format = 1\nbase_chance = 30\nmax_chance = 95\nrandom_chance = 5\nrandom_word_chance = 1200\n",
+      "want": {
+        "settings": {
+          "base_chance": 30,
+          "escalation": 15,
+          "max_chance": 95,
+          "random_chance": 5,
+          "random_word_chance": 1200
+        },
+        "ignored": []
+      }
+    },
+    {
+      "name": "durations are seconds",
+      "file": "format = 1\ntracking_sticker_cooldown = 3600\n",
+      "want": {
+        "settings": {
+          "tracking_sticker_cooldown": 3600
+        },
+        "ignored": []
+      }
+    },
+    {
+      "name": "unknown keys are ignored and listed",
+      "file": "format = 1\ncolour = \"blue\"\n[words]\nword = [\"nuke\"]\nregex = [\"n.ke\"]\n[[tallies]]\nname = \"x\"\nreaction = \"🎉\"\nemoji = \"no\"\nwords = { word = [\"x\"] }\n",
+      "want": {
+        "settings": {
+          "words": {
+            "word": [
+              "nuke"
+            ],
+            "substring": []
+          }
+        },
+        "ignored": [
+          "colour",
+          "tallies[1].emoji",
+          "words.regex"
+        ]
+      }
+    },
+    {
+      "name": "an empty tally list deletes every tally",
+      "file": "format = 1\ntallies = []\n",
+      "want": {
+        "tallies": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "a tally's left-out keys get their defaults",
+      "file": "format = 1\n[[tallies]]\nname = \" JS \"\nreaction = \"🎉\"\nwords = { substring = [\"js\"] }\n",
+      "want": {
+        "tallies": [
+          {
+            "name": "js",
+            "reaction": "🎉",
+            "header": "",
+            "cooldown": 0,
+            "skip_urls": false,
+            "words": {
+              "word": [],
+              "substring": [
+                "js"
+              ]
+            }
+          }
+        ],
+        "ignored": []
+      }
+    },
+    {
+      "name": "an empty channel list means all channels",
+      "file": "format = 1\nchannel_mode = \"deny\"\nchannels = []\n",
+      "want": {
+        "settings": {
+          "channel_mode": "all",
+          "channels": []
+        },
+        "ignored": []
+      }
+    },
+    {
+      "name": "a channel list",
+      "file": "format = 1\nchannel_mode = \"allow\"\nchannels = [30, 10]\n",
+      "want": {
+        "settings": {
+          "channel_mode": "allow",
+          "channels": [
+            10,
+            30
+          ]
+        },
+        "ignored": []
+      }
+    },
+    {
+      "name": "reactions to people",
+      "file": "format = 1\nreactions = [{ user = 200, reaction = \"👀\" }]\n",
+      "want": {
+        "settings": {
+          "reactions": [
+            {
+              "user": 200,
+              "reaction": "👀",
+              "chance": 100
+            }
+          ]
+        },
+        "ignored": []
+      }
+    },
+    {
+      "name": "no format",
+      "file": "enabled = true\n",
+      "invalid": true
+    },
+    {
+      "name": "a newer format",
+      "file": "format = 2\n",
+      "invalid": true
+    },
+    {
+      "name": "not TOML",
+      "file": "format = 1\nenabled = \n",
+      "invalid": true
+    },
+    {
+      "name": "a fractional percent",
+      "file": "format = 1\nbase_chance = 20.5\n",
+      "invalid": true
+    },
+    {
+      "name": "a number for a bool",
+      "file": "format = 1\nenabled = 1\n",
+      "invalid": true
+    },
+    {
+      "name": "channel IDs as text",
+      "file": "format = 1\nchannel_mode = \"deny\"\nchannels = [\"10\"]\n",
+      "invalid": true
+    },
+    {
+      "name": "channels with channel mode all",
+      "file": "format = 1\nchannels = [10]\n",
+      "invalid": true
+    },
+    {
+      "name": "the base chance above the max chance",
+      "file": "format = 1\nbase_chance = 95\n",
+      "invalid": true
+    },
+    {
+      "name": "a random chance over 100%",
+      "file": "format = 1\nrandom_chance = 10001\n",
+      "invalid": true
+    },
+    {
+      "name": "a word in both modes",
+      "file": "format = 1\nwords = { word = [\"Nuke\"], substring = [\"nuke\"] }\n",
+      "invalid": true
+    },
+    {
+      "name": "a blank word",
+      "file": "format = 1\nwords = { word = [\"  \"] }\n",
+      "invalid": true
+    },
+    {
+      "name": "no styles",
+      "file": "format = 1\nstyles = []\n",
+      "invalid": true
+    },
+    {
+      "name": "an unknown embeds mode",
+      "file": "format = 1\nembeds_mode = \"upload\"\n",
+      "invalid": true
+    },
+    {
+      "name": "an embed fix without a host",
+      "file": "format = 1\nembed_fixes = [{ site = \"x.com\" }]\n",
+      "invalid": true
+    },
+    {
+      "name": "a sticker chance of zero",
+      "file": "format = 1\ntracking_sticker_chance = 0\n",
+      "invalid": true
+    },
+    {
+      "name": "a tally without a name",
+      "file": "format = 1\ntallies = [{ reaction = \"🎉\", words = { word = [\"x\"] } }]\n",
+      "invalid": true
+    },
+    {
+      "name": "a tally name with a space",
+      "file": "format = 1\ntallies = [{ name = \"a b\", reaction = \"🎉\", words = { word = [\"x\"] } }]\n",
+      "invalid": true
+    },
+    {
+      "name": "a tally without words",
+      "file": "format = 1\ntallies = [{ name = \"a\", reaction = \"🎉\" }]\n",
+      "invalid": true
+    },
+    {
+      "name": "two tallies with one name",
+      "file": "format = 1\ntallies = [{ name = \"a\", reaction = \"🎉\", words = { word = [\"x\"] } }, { name = \"A\", reaction = \"🎉\", words = { word = [\"y\"] } }]\n",
+      "invalid": true
+    },
+    {
+      "name": "a tally cooldown over 7 days",
+      "file": "format = 1\ntallies = [{ name = \"a\", reaction = \"🎉\", cooldown = 604801, words = { word = [\"x\"] } }]\n",
+      "invalid": true
+    }
+  ]
+}
