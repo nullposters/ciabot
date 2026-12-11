@@ -1,5 +1,5 @@
 {
-  "originHash" : "82916fff654379505e2cb44905630b38da311827ee94b821858cd1b9044eaf0e",
+  "originHash" : "6037a5fe0e429b8eb26c09d4573879722f77d0a31e029b52d36f729bc54bc5ee",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -35,6 +35,15 @@
       "state" : {
         "revision" : "97770fa85128bec856dd1e8ab65c9feef7b9f1ac",
         "version" : "4.7.2"
+      }
+    },
+    {
+      "identity" : "sqlite-nio",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/vapor/sqlite-nio.git",
+      "state" : {
+        "revision" : "52fd69b9b2ee614d90ba277616fb6cc98ea5a64c",
+        "version" : "1.13.2"
       }
     },
     {

@@ -4,7 +4,7 @@ import Testing
 
 @testable import CIABotCore
 
-private struct TemporaryGuildDatabase {
+struct TemporaryGuildDatabase {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let settings: StartupSettings
 
@@ -85,8 +85,10 @@ private func preserveEmptyTallyList() async throws {
         _ = try await connection.query("INSERT INTO guilds (id, settings) VALUES (?, ?)", [.text("71"), .text(json)])
     }
     try await database.withStore { store in
-        #expect(try await store.observe(71).bypassPrefix == "old")
-        #expect(try await store.tallies(for: 71).all.isEmpty)
+        let existing = try await store.observe(71)
+        let tallies = try await store.tallies(for: 71)
+        #expect(existing.bypassPrefix == "old")
+        #expect(tallies.all.isEmpty)
     }
 }
 
