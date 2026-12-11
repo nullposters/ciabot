@@ -4,13 +4,12 @@ import Testing
 
 /// The production adapter calls the same DiscordClient methods in tests as it does on the gateway.
 actor RecordingDiscordClient: DiscordClient {
-    struct Reply: Sendable {
-        let status: Int
-        let json: String?
+    enum Reply: Sendable {
+        case response(status: Int, json: String?)
+        case lostResponse
 
         init(_ status: Int = 200, json: String? = nil) {
-            self.status = status
-            self.json = json
+            self = .response(status: status, json: json)
         }
     }
 
@@ -63,9 +62,10 @@ actor RecordingDiscordClient: DiscordClient {
         // Unexpected requests fail the test even if the caller handles the error.
         _ = try #require(replies.first, "Received another Discord request after exhausting the scripted replies")
         let reply = replies.removeFirst()
+        guard case let .response(status, json) = reply else { throw URLError(.networkConnectionLost) }
         return DiscordHTTPResponse(
-            host: "discord.invalid", status: .init(statusCode: reply.status), version: .http1_1,
-            body: reply.json.map { .init(string: $0) }
+            host: "discord.invalid", status: .init(statusCode: status), version: .http1_1,
+            body: json.map { .init(string: $0) }
         )
     }
 }
