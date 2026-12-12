@@ -35,8 +35,11 @@ package enum TallyCommands {
             case ["tally", "test"]:
                 guard topicModel.state == .ready else { throw CommandInputError("Topic model: \(topicModel.state).") }
                 let tallies = try await store.tallies(for: guildID)
-                let report = try diagnostic(request.string("text") ?? "", tallies: tallies, model: topicModel)
-                return .reply(report, for: request)
+                let text = request.string("text") ?? ""
+                let report = await topicModel.perform {
+                    Result { try diagnostic(text, tallies: tallies, model: topicModel) }
+                }
+                return .reply(try report.get(), for: request)
             case ["tally", "list"]:
                 let tallies = try await store.tallies(for: guildID)
                 let listing = tallies.all.map(summary).joined(separator: "\n")

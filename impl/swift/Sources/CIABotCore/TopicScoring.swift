@@ -30,6 +30,17 @@ package struct TopicScoring: Sendable {
 
     package static let off = Self(isConfigured: false, state: { .unavailable("off") }, similarities: { _, _ in nil })
 
+    /// The local encoder waits synchronously for a subprocess. Leave Swift's cooperative
+    /// workers free to finish database transactions and process changes during inference.
+    func perform<Result: Sendable>(_ work: @escaping @Sendable () -> Result) async -> Result {
+        guard isConfigured else { return work() }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
     package init(isConfigured: Bool = true, state: @escaping @Sendable () -> State,
                  similarities: @escaping @Sendable (String, [String]) -> [Double]?) {
         self.isConfigured = isConfigured

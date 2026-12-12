@@ -57,12 +57,15 @@ package struct MessagePipeline: Sendable {
         var delivery: Delivery?
         var censored: String?
         if message.isCurrent(), eligibility.canRedact {
-            let result = Redaction.apply(
-                to: message.content, using: Matcher(terms: settings.words),
-                chances: .init(base: settings.baseChance, escalation: settings.escalation, max: settings.maxChance),
-                randomChance: settings.randomChance, randomWordChance: settings.randomWordChance,
-                styles: settings.styles, topicModel: settings.randomMode == .keywords ? model : nil, draw: draw
-            )
+            let ranking = settings.randomMode == .keywords ? model : TopicScoring.off
+            let result = await ranking.perform { [draw] in
+                Redaction.apply(
+                    to: message.content, using: Matcher(terms: settings.words),
+                    chances: .init(base: settings.baseChance, escalation: settings.escalation, max: settings.maxChance),
+                    randomChance: settings.randomChance, randomWordChance: settings.randomWordChance,
+                    styles: settings.styles, topicModel: ranking.isConfigured ? ranking : nil, draw: draw
+                )
+            }
             if result.changed { censored = result.text }
         }
 
@@ -121,7 +124,9 @@ package struct MessagePipeline: Sendable {
 
     private func recordDossier(_ token: DossierEnlistment, message: GatewayMessage, settings: GuildSettings,
                                redacted: Bool, model: TopicScoring) async {
-        let result = DossierInterests.classify(TopicText(message.content), custom: settings.dossierInterests, model: model)
+        let result = await model.perform {
+            DossierInterests.classify(TopicText(message.content), custom: settings.dossierInterests, model: model)
+        }
         var replyAuthor: UInt64?
         if case .user(let id) = message.reply?.author { replyAuthor = UInt64(id) }
         do {
@@ -139,7 +144,10 @@ package struct MessagePipeline: Sendable {
         var reactions: [ReactionValue] = []
         do {
             let snapshot = try await store.tallySnapshot(for: message.guildID)
-            for tally in snapshot.definitions.matching(in: message.content, topicModel: model) {
+            let matches = await model.perform {
+                snapshot.definitions.matching(in: message.content, topicModel: model)
+            }
+            for tally in matches {
                 do {
                     let match = try await store.recordMatch(
                         tally.name, for: message.guildID, originalAuthorID: message.authorID, at: message.timestamp,
