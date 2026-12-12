@@ -7,6 +7,7 @@ package struct TallyDefinition: Sendable {
         case duplicateWord(String)
         case headerTooLong
         case invalidCooldown
+        case invalidTopic(String)
     }
 
     package let name: String
@@ -15,17 +16,24 @@ package struct TallyDefinition: Sendable {
     package let header: String
     package let cooldownSeconds: Int
     package let skipURLs: Bool
+    package static let defaultTopicThreshold = 35
+    package let topic: [String]
+    package let topicThreshold: Int
     fileprivate let matcher: Matcher
 
     package init(
         name: String, words: [MatchTerm], reaction: String,
-        header: String = "", cooldownSeconds: Int = 0, skipURLs: Bool = false
+        header: String = "", cooldownSeconds: Int = 0, skipURLs: Bool = false,
+        topic: [String] = [], topicThreshold: Int = Self.defaultTopicThreshold
     ) throws {
         guard name.wholeMatch(of: #/[a-z0-9_-]{1,32}/#.matchingSemantics(.unicodeScalar)) != nil else {
             throw ValidationError.invalidName
         }
-        guard (1 ... 50).contains(words.count) else {
+        guard words.count <= 50, !words.isEmpty || !topic.isEmpty else {
             throw ValidationError.invalidWordCount
+        }
+        if let problem = Self.topicProblems(topic, threshold: topicThreshold).first {
+            throw ValidationError.invalidTopic(problem)
         }
         var seen: Set<[Unicode.Scalar]> = []
         for word in words {
@@ -57,7 +65,25 @@ package struct TallyDefinition: Sendable {
         self.header = trimmedHeader
         self.cooldownSeconds = cooldownSeconds
         self.skipURLs = skipURLs
+        self.topic = topic
+        self.topicThreshold = topicThreshold
         matcher = Matcher(terms: words)
+    }
+
+    package static func topicProblems(_ topic: [String], threshold: Int) -> [String] {
+        var problems: [String] = []
+        if topic.count > 20 { problems.append("A topic can have at most 20 examples.") }
+        if !(1...100).contains(threshold) { problems.append("The topic threshold must be from 1 to 100.") }
+        var seen: Set<[UInt8]> = []
+        for (index, example) in topic.enumerated() {
+            let scalars = example.unicodeScalars
+            if !(1...100).contains(scalars.count) || scalars.first?.properties.isWhitespace == true
+                || scalars.last?.properties.isWhitespace == true {
+                problems.append("Topic example \(index + 1) must have 1–100 characters without surrounding whitespace.")
+            }
+            if !seen.insert(Array(example.utf8)).inserted { problems.append("Duplicate topic example “\(example)”.") }
+        }
+        return problems
     }
 }
 

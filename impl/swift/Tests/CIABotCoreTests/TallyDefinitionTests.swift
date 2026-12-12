@@ -205,3 +205,46 @@ private func tallyReactionLimits() throws {
         try TallyDefinition(name: "x", words: [MatchTerm(text: "hello")], reaction: ":smile:")
     }
 }
+
+private struct TopicTalliesFixture: Decodable {
+    struct Row: Decodable, Sendable, CustomTestStringConvertible {
+        struct Inputs: Decodable, Sendable {
+            let name: String
+            let words: [TallyFixture.Word]?
+            let topic: [String]?
+            let threshold: Int?
+        }
+        let name: String
+        let tally: Inputs
+        var testDescription: String { name }
+
+        func definition() throws -> TallyDefinition {
+            try TallyDefinition(name: tally.name, words: (tally.words ?? []).map {
+                MatchTerm(text: $0.text, mode: try MatchMode.parse($0.mode))
+            }, reaction: "🐈", topic: tally.topic ?? [], topicThreshold: tally.threshold ?? TallyDefinition.defaultTopicThreshold)
+        }
+    }
+    let default_threshold: Int
+    let valid_tallies: [Row]
+    let invalid_tallies: [Row]
+
+    static func load() throws -> Self {
+        let fixture = try SharedFixtures.load("topics.json", as: Self.self)
+        try #require(!fixture.valid_tallies.isEmpty && !fixture.invalid_tallies.isEmpty)
+        return fixture
+    }
+}
+
+@Test("Shared topic tally definitions", arguments: try TopicTalliesFixture.load().valid_tallies)
+private func validTopicTallyDefinition(_ row: TopicTalliesFixture.Row) throws {
+    let definition = try row.definition()
+    let defaultThreshold = try TopicTalliesFixture.load().default_threshold
+    #expect(TallyDefinition.defaultTopicThreshold == defaultThreshold)
+    #expect(definition.topicThreshold == row.tally.threshold ?? defaultThreshold)
+    #expect(definition.topic == row.tally.topic ?? [])
+}
+
+@Test("Shared invalid topic tally definitions", arguments: try TopicTalliesFixture.load().invalid_tallies)
+private func invalidTopicTallyDefinition(_ row: TopicTalliesFixture.Row) throws {
+    #expect(throws: TallyDefinition.ValidationError.self) { try row.definition() }
+}
