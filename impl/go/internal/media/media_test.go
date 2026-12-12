@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -104,8 +105,55 @@ func newTestFetcher(t *testing.T, tools *fakeTools, ffmpeg bool) *Fetcher {
 	f := New(tt)
 	f.run = tools.run
 	f.TempDir = t.TempDir()
+	// No test asks a real site where a link leads: one that expects the request puts a
+	// fakeRedirects here.
+	f.redirects = roundTripper(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("a request for a redirect went out, to %s", r.URL)
+		return nil, errors.New("no network in tests")
+	})
 	return f
 }
+
+// fakeRedirects answers the requests for where a share link leads, and records them.
+type fakeRedirects struct {
+	status   int    // 0: 302
+	location string // the answer's Location; "": none
+	err      error  // the request fails
+	asked    []*http.Request
+	bodies   []*unreadBody
+}
+
+func (r *fakeRedirects) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.asked = append(r.asked, req)
+	if r.err != nil {
+		return nil, r.err
+	}
+	body := &unreadBody{}
+	r.bodies = append(r.bodies, body)
+	resp := &http.Response{StatusCode: r.status, Header: http.Header{}, Body: body, Request: req}
+	if resp.StatusCode == 0 {
+		resp.StatusCode = http.StatusFound
+	}
+	if r.location != "" {
+		resp.Header.Set("Location", r.location)
+	}
+	return resp, nil
+}
+
+// addresses are the addresses asked for.
+func (r *fakeRedirects) addresses() []string {
+	out := make([]string, len(r.asked))
+	for i, req := range r.asked {
+		out[i] = req.URL.String()
+	}
+	return out
+}
+
+// unreadBody is an answer's body that counts what's done with it.
+type unreadBody struct{ reads, closes int }
+
+func (b *unreadBody) Read([]byte) (int, error) { b.reads++; return 0, io.EOF }
+func (b *unreadBody) Close() error             { b.closes++; return nil }
 
 // infoJSON is yt-dlp's answer for a post the way Instagram's comes: progressive files with no
 // video codec and acodec "none", then the DASH video ladder and an audio track.
@@ -556,6 +604,7 @@ func TestFixturesHoldNoRealAddress(t *testing.T) {
 		realSite = regexp.MustCompile(`(?i)tiktok|fbcdn|facebook\.com/[^"\s]*[0-9]`)
 		account  = regexp.MustCompile(`@[\w.-]+`)
 		madeUpID = regexp.MustCompile(`^[1-9]0{9,}[0-9]{1,3}$`)
+		number   = regexp.MustCompile(`[0-9]{10,}`)
 	)
 	entries, err := os.ReadDir("testdata")
 	if err != nil {
@@ -595,6 +644,12 @@ func TestFixturesHoldNoRealAddress(t *testing.T) {
 				for _, f := range in.Formats {
 					if want := fixtureCDN + "/" + f.ID + ".mp4"; f.URL != want {
 						t.Errorf("format %s is at %q, want %q", f.ID, f.URL, want)
+					}
+					// Facebook names a rendition after its own number there.
+					for _, n := range number.FindAllString(f.ID, -1) {
+						if !madeUpID.MatchString(n) {
+							t.Errorf("format %s is named after %s, want made-up digits like 1000000000000001", f.ID, n)
+						}
 					}
 					if f.Cookies != "" && f.Cookies != fixtureCookies {
 						t.Errorf("format %s has cookies %q, want the made-up ones", f.ID, f.Cookies)
@@ -1244,6 +1299,51 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 			t.Errorf("download error = %v, want the bad Location reported without it", err)
 		}
 	})
+	t.Run("a share link that leads off the site", func(t *testing.T) {
+		for _, location := range []string{
+			"https://evil.example/w.mp4?sig=made-up-signature",
+			"https://cdn two.test/w.mp4?sig=made-up-signature", // and doesn't parse
+			"http://www.facebook.com/w.mp4?sig=made-up-signature",
+		} {
+			tools := &fakeTools{}
+			f := newTestFetcher(t, tools, true)
+			f.redirects = &fakeRedirects{location: location}
+			_, err := f.Fetch(context.Background(), shareLink, 20<<20)
+			cleanErr(t, err)
+			if len(tools.commands) != 0 {
+				t.Errorf("%q ran for a share link that leads off the site", tools.commands)
+			}
+		}
+	})
+	t.Run("a share link whose request fails", func(t *testing.T) {
+		f := newTestFetcher(t, &fakeTools{}, true)
+		f.redirects = &fakeRedirects{err: &url.Error{Op: "Get", URL: shareAsked + "?sig=made-up-signature",
+			Err: errors.New(`proxyconnect tcp: dial "https://proxy.test/w.mp4?sig=made-up-signature": refused`)}}
+		_, err := f.Fetch(context.Background(), shareLink, 20<<20)
+		cleanErr(t, err)
+	})
+	t.Run("a share link's redirect that doesn't parse, from a server", func(t *testing.T) {
+		// A client would refuse this Location and quote it. The one request reads it as text.
+		const location = "https://cdn two.test/w.mp4?sig=made-up-signature"
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+		loc, err := New(Tools{}).location(context.Background(), srv.URL+"/share/r/MadeUpCode1/")
+		if err != nil || loc != location {
+			t.Fatalf("location = %q, %v; want the Location as it came", loc, err)
+		}
+		if target, ok := redirectTarget(shareAsked, loc); ok {
+			t.Errorf("redirectTarget = %q, want it refused", target)
+		}
+	})
+	t.Run("a share link's server that's gone", func(t *testing.T) {
+		srv := httptest.NewServer(http.NotFoundHandler())
+		srv.Close() // connection refused
+		_, err := New(Tools{}).location(context.Background(), srv.URL+"/share/r/MadeUpCode1/?sig=made-up-signature")
+		cleanErr(t, err)
+	})
 	t.Run("a tool quoting its cookies option", func(t *testing.T) {
 		// ffmpeg quotes an option's value when it can't set it, each cookie on a line of its own.
 		value := fixtureFFmpegCookies
@@ -1370,5 +1470,225 @@ func TestSizeError(t *testing.T) {
 	_, err = f.download(context.Background(), format{URL: srv.URL + "/v.mp4?chunked=1"}, 1000)
 	if errors.As(err, &size) || !errors.Is(err, ErrTooBig) || err.Error() != "the video doesn't fit the upload limit: over 1000 bytes" {
 		t.Errorf("download without a Content-Length = %v, want ErrTooBig without a size", err)
+	}
+}
+
+// facebookReel is a link to a Facebook reel, the way the bot gets it from a rule.
+const facebookReel = "https://www.facebook.com/reel/1000000000000001"
+
+// file is an MP4 in the given codec, as mp4 builds it, that ends in its format's id.
+func file(fourcc, id string) []byte { return append(mp4(fourcc), id...) }
+
+func TestFetchFacebook(t *testing.T) {
+	// A reel through its share link: one request for where the link leads, then the reel like any
+	// other. "hd" is the better of the two whole files, though yt-dlp lists it second.
+	srv, answer := serveFixture(t, "facebook_reel")
+	srv.files["/hd.mp4"], srv.files["/sd.mp4"] = file("avc1", "hd"), file("avc1", "sd")
+	tools := &fakeTools{info: answer}
+	f := newTestFetcher(t, tools, true)
+	r := &fakeRedirects{location: "https://www.facebook.com/reel/1000000000000001/?rdid=made-up&share_url=https%3A%2F%2Fwww.facebook.com%2Fshare%2Fr%2FMadeUpCode1%2F"}
+	f.redirects = r
+
+	v, err := f.Fetch(context.Background(), shareLink, 20<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(v.Data, file("avc1", "hd")) || v.How != "progressive" || v.Name != "7000000000000000007.mp4" {
+		t.Errorf("video = %d bytes, %q, %q; want the hd file", len(v.Data), v.How, v.Name)
+	}
+	if want := []string{shareAsked}; !slices.Equal(r.addresses(), want) {
+		t.Errorf("asked %v for a redirect, want %v", r.addresses(), want)
+	}
+	yt := tools.ran("yt-dlp")
+	if len(yt) != 1 || yt[0][len(yt[0])-1] != "https://www.facebook.com/reel/1000000000000001/" || !slices.Contains(yt[0], facebookOnly) {
+		t.Errorf("yt-dlp ran as %q, want the reel's page, without the tracking, and only %s", yt, facebookOnly)
+	}
+	if want := []string{"/hd.mp4"}; !slices.Equal(srv.paths, want) {
+		t.Fatalf("requests for %v, want %v", srv.paths, want)
+	}
+	if h := srv.headers[0]; h.Get("User-Agent") != "Mozilla/5.0 (made up)" || h.Get("Sec-Fetch-Mode") != "navigate" || h.Get("Cookie") != "" {
+		t.Errorf("headers sent = %v, want yt-dlp's and no cookie", h)
+	}
+	noTools(t, tools)
+}
+
+func TestFacebookPrefersHD(t *testing.T) {
+	// Facebook lists "sd" before "hd" and gives neither a size, a height or a bitrate: yt-dlp's
+	// ranking is all that tells them apart.
+	for _, name := range []string{"facebook_reel", "facebook_no_dash"} {
+		files, tooBig, refused := candidates(fixtureFormats(t, name), 20<<20)
+		if len(files) != 2 || files[0].ID != "hd" || files[1].ID != "sd" || files[0].twin != nil || files[1].twin != nil || tooBig != 0 || refused {
+			t.Errorf("%s: candidates = %+v, too big %d, refused %v; want hd then sd", name, files, tooBig, refused)
+		}
+	}
+
+	// The ranking only breaks a tie, and only between two formats that both have one.
+	ranked := func(id string, height int, tbr float64, quality ...float64) format {
+		f := format{ID: id, URL: "https://cdn.test/" + id, Protocol: "https", Height: height, TBR: tbr}
+		if len(quality) > 0 {
+			f.Quality = &quality[0]
+		}
+		return f
+	}
+	tests := []struct {
+		name string
+		fs   []format
+		want []string
+	}{
+		{"the higher rank first", []format{ranked("sd", 0, 0, -3), ranked("hd", 0, 0, -2)}, []string{"hd", "sd"}},
+		{"already in order", []format{ranked("hd", 0, 0, -2), ranked("sd", 0, 0, -3)}, []string{"hd", "sd"}},
+		{"three", []format{ranked("b", 0, 0, 2), ranked("c", 0, 0, 1), ranked("a", 0, 0, 3.5)}, []string{"a", "b", "c"}},
+		{"equal ranks keep yt-dlp's order", []format{ranked("x", 0, 0, 1), ranked("y", 0, 0, 1)}, []string{"x", "y"}},
+		{"no ranks keep yt-dlp's order", []format{ranked("0", 0, 0), ranked("1", 0, 0)}, []string{"0", "1"}},
+		{"one rank alone says nothing", []format{ranked("0", 0, 0), ranked("1", 0, 0, 9)}, []string{"0", "1"}},
+		{"nor the other way round", []format{ranked("0", 0, 0, -9), ranked("1", 0, 0)}, []string{"0", "1"}},
+		{"the height says more", []format{ranked("low", 360, 0, 9), ranked("tall", 720, 0, 1)}, []string{"tall", "low"}},
+		{"and the bitrate", []format{ranked("thin", 720, 500, 9), ranked("fat", 720, 900, 1)}, []string{"fat", "thin"}},
+	}
+	for _, tt := range tests {
+		if got := ids(progressive(tt.fs)); !slices.Equal(got, tt.want) {
+			t.Errorf("%s: progressive = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+
+	// Through Fetch: hd fits and is H.264, so it's the one request.
+	srv, answer := serveFixture(t, "facebook_reel")
+	srv.files["/hd.mp4"], srv.files["/sd.mp4"] = file("avc1", "hd"), file("avc1", "sd")
+	tools := &fakeTools{info: answer}
+	f := newTestFetcher(t, tools, true)
+	v, err := f.Fetch(context.Background(), facebookReel, 20<<20)
+	if err != nil || !bytes.Equal(v.Data, file("avc1", "hd")) || v.How != "progressive" {
+		t.Fatalf("Fetch() = %v, %v; want the hd file", v, err)
+	}
+	if want := []string{"/hd.mp4"}; !slices.Equal(srv.paths, want) {
+		t.Errorf("requests for %v, want %v", srv.paths, want)
+	}
+	noTools(t, tools)
+}
+
+func TestFacebookFallsToSD(t *testing.T) {
+	const limit = 1 << 20
+	tests := []struct {
+		name, fixture string
+		hd            []byte
+	}{
+		{"hd is too big", "facebook_reel", make([]byte, limit+1)},
+		{"hd is VP9", "facebook_reel", file("vp09", "hd")},
+		{"hd is AV1", "facebook_reel", file("av01", "hd")},
+		{"hd is VP9 and there are no renditions", "facebook_no_dash", file("vp09", "hd")},
+		{"hd is too big and there are no renditions", "facebook_no_dash", make([]byte, limit+1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, answer := serveFixture(t, tt.fixture)
+			srv.files["/hd.mp4"], srv.files["/sd.mp4"] = tt.hd, file("avc1", "sd")
+			tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: []byte("remuxed")}
+			f := newTestFetcher(t, tools, true)
+			v, err := f.Fetch(context.Background(), facebookReel, limit)
+			if err != nil || !bytes.Equal(v.Data, file("avc1", "sd")) || v.How != "progressive" {
+				t.Fatalf("Fetch() = %v, %v; want the sd file", v, err)
+			}
+			if want := []string{"/hd.mp4", "/sd.mp4"}; !slices.Equal(srv.paths, want) {
+				t.Errorf("requests for %v, want %v", srv.paths, want)
+			}
+			noTools(t, tools)
+		})
+	}
+
+	// sd doesn't fit either: nothing is posted, and none of the renditions is H.264 to join.
+	for name, hd := range map[string][]byte{"too big": make([]byte, limit+1), "VP9": file("vp09", "hd")} {
+		srv, answer := serveFixture(t, "facebook_reel")
+		srv.files["/hd.mp4"], srv.files["/sd.mp4"] = hd, make([]byte, limit+2)
+		tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: []byte("remuxed")}
+		f := newTestFetcher(t, tools, true)
+		_, err := f.Fetch(context.Background(), facebookReel, limit)
+		if !errors.Is(err, ErrTooBig) || !strings.Contains(err.Error(), fmt.Sprint(limit+2)) {
+			t.Errorf("hd %s: Fetch() = %v, want ErrTooBig with sd's size", name, err)
+		}
+		noTools(t, tools)
+	}
+}
+
+func TestFetchDropsNonH264ByHeader(t *testing.T) {
+	// Instagram and Facebook name no codec for a whole file, and it isn't always H.264: the file's
+	// own header says.
+	t.Run("the renditions are H.264", func(t *testing.T) {
+		srv := newServer(t, map[string][]byte{"/prog.mp4": mp4("hvc1")})
+		tools := &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: []byte("remuxed")}
+		f := newTestFetcher(t, tools, true)
+		v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/AbC_1-x/", 20<<20)
+		if err != nil || string(v.Data) != "remuxed" || v.How != "dash 720x1280 3000 kbps + audio" {
+			t.Fatalf("Fetch() = %+v, %v; want the best H.264 rendition joined with the audio", v, err)
+		}
+		if want := []string{"/prog.mp4", "/prog.mp4"}; !slices.Equal(srv.paths, want) {
+			t.Errorf("requests for %v, want %v", srv.paths, want)
+		}
+	})
+	t.Run("the renditions are H.264, and there's no ffmpeg", func(t *testing.T) {
+		srv := newServer(t, map[string][]byte{"/prog.mp4": mp4("hvc1")})
+		f := newTestFetcher(t, &fakeTools{info: infoJSON(srv.URL, true)}, false)
+		_, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/AbC_1-x/", 20<<20)
+		if err == nil || !strings.Contains(err.Error(), "no ffmpeg to join them") || errors.Is(err, ErrTooBig) {
+			t.Errorf("Fetch() = %v, want the error about joining, and no talk of size", err)
+		}
+	})
+	t.Run("no file is H.264", func(t *testing.T) {
+		for _, name := range []string{"facebook_no_dash", "facebook_reel"} { // the reel's renditions are AV1
+			srv, answer := serveFixture(t, name)
+			srv.files["/hd.mp4"], srv.files["/sd.mp4"] = file("vp09", "hd"), file("av01", "sd")
+			tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: []byte("remuxed")}
+			f := newTestFetcher(t, tools, true)
+			_, err := f.Fetch(context.Background(), facebookReel, 20<<20)
+			if !errors.Is(err, ErrNoH264) || errors.Is(err, ErrTooBig) || errors.Is(err, ErrNoVideo) {
+				t.Errorf("%s: Fetch() = %v, want ErrNoH264", name, err)
+			}
+			if want := []string{"/hd.mp4", "/sd.mp4"}; !slices.Equal(srv.paths, want) {
+				t.Errorf("%s: requests for %v, want %v", name, srv.paths, want)
+			}
+			noTools(t, tools)
+		}
+	})
+	t.Run("only where yt-dlp names no codec", func(t *testing.T) {
+		// A codec yt-dlp names is taken at its word, as before.
+		srv := newServer(t, map[string][]byte{"/v.mp4": mp4("hvc1")})
+		info := `{"id":"x","formats":[{"format_id":"v","url":"` + srv.URL + `/v.mp4","protocol":"https","vcodec":"h264","acodec":"aac"}]}`
+		f := newTestFetcher(t, &fakeTools{info: info}, true)
+		v, err := f.Fetch(context.Background(), "https://video.example/v/1", 20<<20)
+		if err != nil || !bytes.Equal(v.Data, mp4("hvc1")) {
+			t.Errorf("Fetch() = %v, %v; want the file yt-dlp calls H.264", v, err)
+		}
+	})
+}
+
+func TestFetchKeepsUnreadableHeader(t *testing.T) {
+	// A file whose header doesn't say is posted, as every file was before the header was read.
+	whole := mp4("hvc1")
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{"not an MP4", []byte("the whole video")},
+		{"an MP4 cut in its header", whole[:len(whole)-40]},
+		{"an MP4 with sound alone", bytes.Join([][]byte{ftyp, box("moov", track("soun", "mp4a"))}, nil)},
+		{"H.264", mp4("avc1")},
+		{"H.264 with its parameters in the stream", mp4("avc3")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if codec, ok := videoCodec(tt.data); ok && !isH264(codec) {
+				t.Fatalf("videoCodec = %q: this file's header does say", codec)
+			}
+			srv := newServer(t, map[string][]byte{"/prog.mp4": tt.data})
+			tools := &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: []byte("remuxed")}
+			f := newTestFetcher(t, tools, true)
+			v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/AbC_1-x/", 20<<20)
+			if err != nil || !bytes.Equal(v.Data, tt.data) || v.How != "progressive" {
+				t.Fatalf("Fetch() = %+v, %v; want the file as it is", v, err)
+			}
+			if len(srv.paths) != 1 {
+				t.Errorf("requests for %v, want one", srv.paths)
+			}
+			noTools(t, tools)
+		})
 	}
 }

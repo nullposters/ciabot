@@ -74,6 +74,9 @@ type Fetcher struct {
 	ytdlp, ffmpeg, ffprobe string
 	run                    Runner
 	http                   *http.Client
+	// redirects asks where a share link leads (location). A transport, not a client: nothing can
+	// follow the redirect it's answered with.
+	redirects http.RoundTripper
 	// MaxBytes caps the upload limit to bound memory (spec section 8.8, step 3, allows it).
 	MaxBytes int64
 	// TempDir is where the DASH remux writes its short-lived file; "" means os.TempDir().
@@ -120,9 +123,10 @@ func lookPath(name string) string {
 func New(t Tools) *Fetcher {
 	return &Fetcher{
 		ytdlp: t.YtDlp, ffmpeg: t.FFmpeg, ffprobe: t.FFprobe,
-		run:      execRunner,
-		http:     &http.Client{Timeout: 2 * time.Minute, CheckRedirect: httpsRedirectsOnly},
-		MaxBytes: 50 << 20,
+		run:       execRunner,
+		http:      &http.Client{Timeout: 2 * time.Minute, CheckRedirect: httpsRedirectsOnly},
+		redirects: redirectTransport(),
+		MaxBytes:  50 << 20,
 	}
 }
 
@@ -194,8 +198,8 @@ func (f *Fetcher) Version(ctx context.Context) (string, error) {
 }
 
 // Fetch gets the video of the post at url, at most limit bytes (capped at MaxBytes). The video is
-// H.264 as far as yt-dlp says, with its own sound. Errors never hold the video's CDN address (it's
-// signed) or its cookies; they may hold url.
+// H.264 as far as yt-dlp says, or its own header where yt-dlp names no codec, with its own sound.
+// Errors never hold the video's CDN address (it's signed) or its cookies; they may hold url.
 func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, error) {
 	if f.MaxBytes > 0 && limit > f.MaxBytes {
 		limit = f.MaxBytes
@@ -221,6 +225,14 @@ func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, e
 			data, err = f.download(ctx, *c.twin, limit) // the same file on another host
 		}
 		if err == nil {
+			if c.VCodec == nil {
+				// yt-dlp named no codec, so the file's own header says. One that can't be read is
+				// taken to be H.264, as every such file was before.
+				if codec, ok := videoCodec(data); ok && !isH264(codec) {
+					refused = true
+					continue
+				}
+			}
 			return &Video{Name: name, Data: data, How: "progressive"}, nil
 		}
 		if !errors.Is(err, ErrTooBig) {
@@ -293,6 +305,9 @@ type format struct {
 	// Filesize is the file's size in bytes when the site tells it; a float so an odd answer still
 	// parses. Read it through size.
 	Filesize float64 `json:"filesize"`
+	// Quality is yt-dlp's own ranking of the site's formats, higher is better; nil if it gave none.
+	// Facebook's whole files have nothing else to tell them apart: "sd" is -3 and "hd" -2.
+	Quality *float64 `json:"quality"`
 }
 
 // size is the file's size in bytes as yt-dlp gave it, 0 if it gave none.
@@ -398,8 +413,9 @@ func playable(f format) bool {
 }
 
 // progressive returns the single-file formats worth posting, best first: the taller, then the
-// higher bitrate. Instagram's come with no size information, best first, so equal ones keep yt-dlp's
-// order.
+// higher bitrate, then the one yt-dlp ranks higher when it ranks both (Facebook lists "sd" before
+// "hd" and gives neither a height or a bitrate). Instagram's come with nothing to compare, best
+// first, so equal ones keep yt-dlp's order.
 func progressive(fs []format) []format {
 	var out []format
 	for _, f := range fs {
@@ -408,10 +424,16 @@ func progressive(fs []format) []format {
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Height != out[j].Height {
-			return out[i].Height > out[j].Height
+		a, b := out[i], out[j]
+		switch {
+		case a.Height != b.Height:
+			return a.Height > b.Height
+		case a.TBR != b.TBR:
+			return a.TBR > b.TBR
+		case a.Quality != nil && b.Quality != nil:
+			return *a.Quality > *b.Quality
 		}
-		return out[i].TBR > out[j].TBR
+		return false
 	})
 	return out
 }
