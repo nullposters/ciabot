@@ -300,6 +300,7 @@ private func failedGuildStoreRollback() async throws {
     try await db.withSQL { sql in
         _ = try await sql.query("UPDATE guilds SET settings = json_remove(settings, '$.dossiers_enabled', '$.dossier_interests')")
         _ = try await sql.query("UPDATE tallies SET definition = json_remove(definition, '$.topic', '$.topic_threshold')")
+        _ = try await sql.query("ALTER TABLE tallies DROP COLUMN generation")
     }
     try await db.withStore { store in
         let old = try await store.observe(333)
@@ -307,6 +308,9 @@ private func failedGuildStoreRollback() async throws {
         let tally = try await #require(store.tallies(for: 333).all.first)
         #expect(!tally.words.isEmpty && tally.topic.isEmpty && tally.topicThreshold == 35)
         #expect(try await store.rankedCandidates("js", for: 333).entries.first?.count == 1)
+        let snapshot = try await store.tallySnapshot(for: 333)
+        let credit = try await store.recordMatch("js", for: 333, originalAuthorID: 3, at: Date(), matchedIn: snapshot)
+        #expect(credit.count?.total == 2)
         try await store.updateSettings(for: 333) { $0.dossierInterests = ["Rain"] }
         await #expect(throws: GuildSettings.ValidationError.self) {
             try await store.updateSettings(for: 333) {

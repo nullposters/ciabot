@@ -107,6 +107,51 @@ private func runPipeline(
     }
 }
 
+@Test("A match in flight survives a reorder but never credits a recreated tally")
+private func tallyRecreatedDuringInference() async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { store in
+        var settings = try await store.observe(1)
+        settings.randomChance = 0
+        let kept = try TallyDefinition(name: "kept", words: [], reaction: "🐈", topic: ["cats"])
+        let replaced = try TallyDefinition(name: "replaced", words: [], reaction: "🐾", topic: ["cats"])
+        try await store.createTally(kept, for: 1)
+        try await store.createTally(replaced, for: 1)
+        let requests = TopicRequests(), resume = DispatchSemaphore(value: 0)
+        let model = TopicScoring(state: { .ready }, similarities: { text, examples in
+            requests.append([text])
+            if resume.wait(timeout: .now() + 10) == .timedOut { Issue.record("Tally edit stalled during inference") }
+            return examples.map { _ in 1 }
+        })
+        let recorder = DeliveryRecorder()
+        let pipeline = MessagePipeline(store: store, effects: recorder, replay: { await recorder.deliver($0, body: $1) },
+                                       diagnostic: { Issue.record("\($0)") }, topicModel: model)
+        let event = message("fluffy kitten")
+        let eligibility = try #require(MessageEligibility.evaluate(event, settings: settings, now: pipelineTime))
+        let pending = Task.detached { [settings] in
+            await pipeline.handle(event, settings: settings, eligibility: eligibility)
+        }
+        defer { resume.signal() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while requests.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+        try #require(!requests.requests.isEmpty)
+        try await database.withStore { moderator in
+            try await moderator.deleteTally("replaced", for: 1)
+            // Even the same definition and a reused SQLite rowid represent a fresh tally.
+            try await moderator.createTally(replaced, for: 1)
+            try await moderator.editConfiguration(for: 1, apply: true) { _, tallies in
+                tallies = try TallyDefinitions(tallies.all.reversed())
+            }
+        }
+        resume.signal()
+        await pending.value
+        #expect(try await store.leaderboard("replaced", for: 1).entries.isEmpty)
+        #expect(try await store.leaderboard("kept", for: 1).entries.map(\.count) == [1])
+        #expect(await recorder.events == [.react(3, "🐈")])
+    }
+}
+
 @Test("Fake tracking queries leave the pipeline's redaction draws intact in both embed modes",
       arguments: [EmbedsMode.reply, .replace])
 private func pipelineDrawOrder(mode: EmbedsMode) async throws {

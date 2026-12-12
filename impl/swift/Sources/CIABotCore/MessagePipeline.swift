@@ -138,13 +138,17 @@ package struct MessagePipeline: Sendable {
     private func recordTallies(for message: GatewayMessage, model: TopicScoring) async -> [ReactionValue] {
         var reactions: [ReactionValue] = []
         do {
-            let definitions = try await store.tallies(for: message.guildID)
-            for tally in definitions.matching(in: message.content, topicModel: model) {
+            let snapshot = try await store.tallySnapshot(for: message.guildID)
+            for tally in snapshot.definitions.matching(in: message.content, topicModel: model) {
                 do {
                     let match = try await store.recordMatch(
-                        tally.name, for: message.guildID, originalAuthorID: message.authorID, at: message.timestamp
+                        tally.name, for: message.guildID, originalAuthorID: message.authorID, at: message.timestamp,
+                        matchedIn: snapshot
                     )
                     reactions.append(match.reaction)
+                } catch GuildStore.StoreError.unknownTally {
+                    // The matched tally was deleted while scoring the message.
+                    continue
                 } catch {
                     diagnostic("Could not count tally \(tally.name) for message \(message.messageID).")
                 }

@@ -71,9 +71,16 @@ package actor GuildStore {
                     guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
                     name TEXT NOT NULL,
                     definition TEXT NOT NULL,
+                    generation TEXT NOT NULL,
                     UNIQUE (guild_id, name)
                 )
                 """)
+            // Positions can be reused after deletion and reassigned by settings imports.
+            let columns = try await database.query("PRAGMA table_info(tallies)")
+            if !columns.contains(where: { $0.column("name")?.string == "generation" }) {
+                _ = try await database.query("ALTER TABLE tallies ADD COLUMN generation TEXT NOT NULL DEFAULT ''")
+                _ = try await database.query("UPDATE tallies SET generation = hex(randomblob(16))")
+            }
             _ = try await database.query("""
                 CREATE TABLE IF NOT EXISTS tally_counts (
                     guild_id TEXT NOT NULL,
@@ -143,23 +150,41 @@ package actor GuildStore {
         }
     }
 
+    package struct TallySnapshot: Sendable {
+        let definitions: TallyDefinitions
+        fileprivate let generations: [String: String]
+    }
+
+    func tallySnapshot(for guildID: UInt64) async throws -> TallySnapshot {
+        try await transaction(writing: false) { try await storedTallySnapshot(for: guildID) }
+    }
+
+    private func storedTallySnapshot(for guildID: UInt64) async throws -> TallySnapshot {
+        let rows = try await database.query(
+            "SELECT definition, generation FROM tallies WHERE guild_id = ? ORDER BY position", [.text(String(guildID))]
+        )
+        var generations = [String: String]()
+        let definitions = try TallyDefinitions(rows.map { row in
+            let tally = try Self.decode(TallyDefinition.self, from: row, column: "definition")
+            guard let generation = row.column("generation")?.string else { throw StoreError.invalidStoredValue }
+            generations[tally.name] = generation
+            return tally
+        })
+        return TallySnapshot(definitions: definitions, generations: generations)
+    }
+
     package func tallies(for guildID: UInt64) async throws -> TallyDefinitions {
-        try await transaction(writing: false) {
-            try await storedTallies(for: guildID)
-        }
+        try await tallySnapshot(for: guildID).definitions
     }
 
     func storedTallies(for guildID: UInt64) async throws -> TallyDefinitions {
-        let rows = try await database.query(
-            "SELECT definition FROM tallies WHERE guild_id = ? ORDER BY position", [.text(String(guildID))]
-        )
-        return try TallyDefinitions(rows.map { try Self.decode(TallyDefinition.self, from: $0, column: "definition") })
+        try await storedTallySnapshot(for: guildID).definitions
     }
 
     private func insert(_ tally: TallyDefinition, for guildID: UInt64) async throws {
-        _ = try await database.query("INSERT INTO tallies (guild_id, name, definition) VALUES (?, ?, ?)", [
-            .text(String(guildID)), .text(tally.name), try Self.json(tally),
-        ])
+        _ = try await database.query("""
+            INSERT INTO tallies (guild_id, name, definition, generation) VALUES (?, ?, ?, hex(randomblob(16)))
+            """, [.text(String(guildID)), .text(tally.name), try Self.json(tally)])
     }
 
     /// Run planning against one consistent snapshot, and optionally save the plan under the same lock.
@@ -188,10 +213,10 @@ package actor GuildStore {
                     _ = try await database.query("DELETE FROM tallies WHERE guild_id = ? AND name = ?",
                                                  [.text(String(guildID)), .text(removed.name)])
                 }
-                // Reassign positions in file order; an UPDATE keeps the composite foreign key for retained counts.
+                // Reorder retained tallies without replacing their generation or counts.
                 for tally in tallies.all {
                     _ = try await database.query("""
-                        INSERT INTO tallies (guild_id, name, definition) VALUES (?, ?, ?)
+                        INSERT INTO tallies (guild_id, name, definition, generation) VALUES (?, ?, ?, hex(randomblob(16)))
                         ON CONFLICT (guild_id, name) DO UPDATE
                         SET position = excluded.position, definition = excluded.definition
                         """, [.text(String(guildID)), .text(tally.name), try Self.json(tally)])
@@ -349,23 +374,29 @@ extension GuildStore {
         }
     }
 
-    private func requireTally(_ name: String, for guildID: UInt64) async throws -> TallyDefinition {
-        let rows = try await database.query("SELECT definition FROM tallies WHERE guild_id = ? AND name = ?", [
+    private func requireTally(
+        _ name: String, for guildID: UInt64, matchedIn snapshot: TallySnapshot? = nil
+    ) async throws -> TallyDefinition {
+        let rows = try await database.query("SELECT definition, generation FROM tallies WHERE guild_id = ? AND name = ?", [
             .text(String(guildID)), .text(name),
         ])
         guard let row = rows.first else { throw StoreError.unknownTally(name) }
+        if let snapshot, snapshot.generations[name] != row.column("generation")?.string {
+            throw StoreError.unknownTally(name)
+        }
         return try Self.decode(TallyDefinition.self, from: row, column: "definition")
     }
 
     /// Apply a tally matched against the original message. Cooldown suppresses only the increment.
     @discardableResult
     package func recordMatch(
-        _ name: String, for guildID: UInt64, originalAuthorID: UInt64, at timestamp: Date
+        _ name: String, for guildID: UInt64, originalAuthorID: UInt64, at timestamp: Date,
+        matchedIn snapshot: TallySnapshot? = nil
     ) async throws -> (count: TallyCount?, reaction: ReactionValue) {
         guard timestamp.timeIntervalSince1970.isFinite, timestamp.timeIntervalSince1970 >= 0 else { throw StoreError.invalidTimestamp }
         guard originalAuthorID != 0 else { throw StoreError.invalidStoredValue }
         return try await transaction {
-            let tally = try await requireTally(name, for: guildID)
+            let tally = try await requireTally(name, for: guildID, matchedIn: snapshot)
             let update = TallyCountUpdate(
                 tally: tally, guildID: guildID, originalAuthorID: originalAuthorID, messageTimestamp: timestamp
             )
@@ -402,21 +433,27 @@ extension GuildStore {
         }
     }
 
-    package func rankedCandidates(_ name: String, for guildID: UInt64) async throws
+    package func rankedCandidates(_ name: String, for guildID: UInt64, excluding users: [UInt64] = []) async throws
         -> (tally: TallyDefinition, entries: [(userID: UInt64, count: UInt64)]) {
         try await transaction(writing: false) {
             let tally = try await requireTally(name, for: guildID)
-            let counts = try await rankedCounts(name, for: guildID)
+            // Only role lookups consume the extra twenty places allowed by §5.4.
+            let counts = try await rankedCounts(name, for: guildID, excluding: users, limit: 30)
             return (tally, counts.map { ($0.userID, $0.count.total) })
         }
     }
 
-    func rankedCounts(_ name: String, for guildID: UInt64, limit: Int = -1) async throws
+    func rankedCounts(_ name: String, for guildID: UInt64, excluding users: [UInt64] = [], limit: Int = -1) async throws
         -> [(userID: UInt64, count: TallyCount)] {
+        var bindings: [SQLiteData] = [.text(String(guildID)), .text(name)]
+        let placeholders = Array(repeating: "?", count: users.count).joined(separator: ",")
+        let filter = users.isEmpty ? "" : "AND author_id NOT IN (\(placeholders))"
+        bindings += users.map { .text(String($0)) }
+        bindings.append(.integer(SQLiteInt64(limit)))
         let rows = try await database.query("""
-            SELECT author_id, total, last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ?
+            SELECT author_id, total, last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ? \(filter)
             ORDER BY length(total) DESC, total DESC, last_counted_at, length(author_id), author_id LIMIT ?
-            """, [.text(String(guildID)), .text(name), .integer(SQLiteInt64(limit))])
+            """, bindings)
         return try rows.map { row in
             guard case .text(let raw) = row.column("author_id"), let author = UInt64(raw), author > 0,
                   String(author) == raw else {

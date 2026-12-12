@@ -271,6 +271,10 @@ private func filteredLeaderboardBudget() async throws {
             $0.exclusions = (2...21).map { Exclusion(target: .user(UInt64($0)), features: [.tallies]) }
                 + [Exclusion(target: .role(99), features: [.tallies])]
         }
+        let candidates = try await bot.store.rankedCandidates("js", for: 1, excluding: Array(2...21))
+        #expect(candidates.entries.map(\.userID) == [1] + Array(22...50))
+        let export = try await bot.store.activityData(for: 1, includeDossiers: false, now: Date())
+        #expect(export.tallies?["js"]?.count == 55)
         let request = try CommandDefinitions().request(guildID: 1, root: "cia", path: ["leaderboard"], options: ["tally": .string("js")])
         let sparse = try await TallyCommands.handle(request, store: bot.store, memberRoles: { id in id < 50 ? [99] : [] })
         guard case .message(let body) = sparse else { Issue.record("Expected standings"); return }

@@ -15,14 +15,13 @@ package enum TallyCommands {
         do {
             if request.isLeaderboard {
                 let settings = try await store.settings(for: guildID)
-                let candidates = try await store.rankedCandidates(name, for: guildID)
                 let exclusions = settings.exclusions.filter { $0.features.contains(.tallies) }
-                let users = Set(exclusions.compactMap { if case .user(let id) = $0.target { id } else { nil as UInt64? } })
+                let users = exclusions.compactMap { if case .user(let id) = $0.target { id } else { nil as UInt64? } }
                 let roles = Set(exclusions.compactMap { if case .role(let id) = $0.target { id } else { nil as UInt64? } })
-                let eligible = candidates.entries.lazy.filter { !users.contains($0.userID) }.prefix(30)
+                let candidates = try await store.rankedCandidates(name, for: guildID, excluding: users)
                 var entries: [(UInt64, UInt64)] = []
-                if !roles.isEmpty && !eligible.isEmpty { try await deferBoard() }
-                for candidate in eligible {
+                if !roles.isEmpty && !candidates.entries.isEmpty { try await deferBoard() }
+                for candidate in candidates.entries {
                     if !roles.isEmpty {
                         guard let current = await memberRoles(candidate.userID), roles.isDisjoint(with: current) else { continue }
                     }
