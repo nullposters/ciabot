@@ -1307,6 +1307,73 @@ func TestInstagramChoicesUnchanged(t *testing.T) {
 	}
 }
 
+func TestInstagramVP9LadderIsReencoded(t *testing.T) {
+	// Recent reels list only VP9 below the whole file. A VP9 rendition is never stream-copied, as it
+	// was before other sites came: it doesn't play in every Discord client. A reel too big to post
+	// whole is re-encoded from the whole file, and one too long for that gets its link.
+	limit := int64(2_000_000)
+	const link = "https://www.instagram.com/reel/AbC_1-x/"
+	vp9 := func(srv *server) string {
+		answer := strings.ReplaceAll(infoJSON(srv.URL, true), `"vcodec":"avc1"`, `"vcodec":"vp09.00.31.08.00.01.01.01.00"`)
+		if strings.Count(answer, "vp09") != 3 {
+			t.Fatal("the ladder wasn't renamed")
+		}
+		return answer
+	}
+	fetch := func(t *testing.T, secs string) (*fakeTools, *server, Reencoder) {
+		srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1)})
+		tools := &fakeTools{info: vp9(srv), secs: secs}
+		tools.ffmpegFn = func(_ context.Context, args []string) error {
+			return os.WriteFile(args[len(args)-1], []byte("re-encoded"), 0o600)
+		}
+		v, err := newTestFetcher(t, tools, true).Fetch(context.Background(), link, limit)
+		if v != nil || !errors.Is(err, ErrTooBig) {
+			t.Fatalf("Fetch() = %v, %v; want ErrTooBig and the offer", v, err)
+		}
+		if ff := tools.ran("ffmpeg"); len(ff) != 0 {
+			t.Fatalf("ffmpeg ran before the offer was taken, a stream copy of a VP9 rendition: %q", ff)
+		}
+		return tools, srv, offerOf(t, err)
+	}
+
+	t.Run("short enough", func(t *testing.T) {
+		tools, srv, offer := fetch(t, "10.0\n")
+		v, err := offer.Run(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(v.Data) != "re-encoded" || v.Name != "AbC_1-x.mp4" || !strings.HasPrefix(v.How, "re-encoded 480p ") || v.Format != "0" {
+			t.Errorf("video = %q, %q, %q, %q; want the whole file re-encoded to 480p", v.Data, v.Name, v.How, v.Format)
+		}
+		ff := tools.ran("ffmpeg")
+		if len(ff) != 1 {
+			t.Fatalf("ffmpeg ran %d times, want the re-encode alone", len(ff))
+		}
+		args := strings.Join(ff[0], " ")
+		if !strings.Contains(args, " -i "+srv.URL+"/prog.mp4 ") || !strings.Contains(args, " -c:v libx264 ") {
+			t.Errorf("ffmpeg ran as %q, want the whole file encoded to H.264", args)
+		}
+		for _, rung := range []string{"/hi.mp4", "/mid.mp4", "/lo.mp4"} {
+			for _, c := range tools.commands {
+				if strings.Contains(strings.Join(c, " "), srv.URL+rung) {
+					t.Errorf("a tool was given the VP9 rendition %s: %q", rung, c)
+				}
+			}
+		}
+	})
+
+	t.Run("too long", func(t *testing.T) {
+		tools, _, offer := fetch(t, fmt.Sprintf("%.1f\n", maxEncodeSecs+1))
+		v, err := offer.Run(context.Background())
+		if v != nil || !errors.Is(err, ErrTooBig) || !strings.Contains(err.Error(), "too long to re-encode") {
+			t.Errorf("Run() = %v, %v; want ErrTooBig, too long to re-encode", v, err)
+		}
+		if ff := tools.ran("ffmpeg"); len(ff) != 0 {
+			t.Errorf("ffmpeg ran for a video too long to re-encode: %q", ff)
+		}
+	})
+}
+
 func TestDownloadSendsCookies(t *testing.T) {
 	srv := newServer(t, map[string][]byte{"/v.mp4": []byte("v")})
 	f := New(Tools{})
