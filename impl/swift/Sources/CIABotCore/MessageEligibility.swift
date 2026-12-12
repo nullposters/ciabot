@@ -37,6 +37,7 @@ package struct GatewayMessage: Sendable {
     package let authorRoles: Set<UInt64>?
     package let channelKnown: Bool
     package let boostTier: Int
+    package let videoDelivery: VideoDelivery
     package let content: String
     package let timestamp: Date
     package let editedAt: Date?
@@ -62,7 +63,7 @@ package struct GatewayMessage: Sendable {
 
     package init(
         guildID: UInt64, channelID: UInt64, messageID: UInt64, authorID: UInt64, content: String,
-        authorRoles: Set<UInt64>? = [], channelKnown: Bool = true, boostTier: Int = 0,
+        authorRoles: Set<UInt64>? = [], channelKnown: Bool = true, boostTier: Int = 0, videoDelivery: VideoDelivery = .inline,
         timestamp: Date = Date(), editedAt: Date? = nil, isReply: Bool = false, flags: UInt64 = 0, parentID: UInt64? = nil,
         permissions: MessagePermissions = .init(), canReplace: Bool = true, reply: ReplayText.Reply? = nil,
         username: String = "", nickname: String? = nil, displayName: String? = nil,
@@ -77,6 +78,7 @@ package struct GatewayMessage: Sendable {
         self.authorRoles = authorRoles
         self.channelKnown = channelKnown
         self.boostTier = boostTier
+        self.videoDelivery = videoDelivery
         self.content = content
         self.timestamp = timestamp
         self.editedAt = editedAt

@@ -28,10 +28,18 @@ actor GatewayEvents {
         // unrelated deletes, retain the original instead of evicting a potentially relevant ID.
         private var unusableReplays: Set<UInt64>? = []
         private var watchedReplay: (id: UInt64, body: String, author: ReplayAuthor)?
+        private var video: VideoDelivery.Job?
 
         init(_ original: Gateway.MessageCreate) { self.original = original }
         func isCurrent() -> Bool { lock.withLock { valid } }
         func invalidate() { lock.withLock { valid = false } }
+        func scheduleVideo(_ job: @escaping VideoDelivery.Job) { lock.withLock { video = job } }
+        func takeVideo() -> VideoDelivery.Job? {
+            lock.withLock {
+                defer { video = nil }
+                return video
+            }
+        }
         func loseSession() {
             lock.withLock {
                 valid = false
@@ -93,6 +101,7 @@ actor GatewayEvents {
 
     private var pending: [MessageSnowflake: PendingCreate] = [:]
     private var delivering: [MessageSnowflake: PendingCreate] = [:]
+    private var videoGuilds = Set<GuildSnowflake>()
     private var awaitingSession = false
     private let client: any DiscordClient
     private let botID: UserSnowflake
@@ -115,21 +124,34 @@ actor GatewayEvents {
     /// Keep message delivery and guild/channel changes ordered. An interaction has a short
     /// response deadline and can be acknowledged while a webhook or reaction is rate-limited.
     func run<Events: AsyncSequence & Sendable>(_ events: Events) async throws where Events.Element == Gateway.Event {
-        let (ordered, queue) = AsyncStream<Queued>.makeStream()
+        // At capacity the producer retries the same item when the consumer frees space.
+        // The second stream is a coalesced wakeup, never a second queue of messages.
+        let (ordered, queue) = AsyncStream<Queued>.makeStream(bufferingPolicy: .bufferingOldest(256))
+        let (space, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
-                for await work in ordered { try await self.process(work) }
+                defer { signal.finish() }
+                try await withThrowingDiscardingTaskGroup { videos in
+                    for await work in ordered {
+                        signal.yield()
+                        if let job = try await self.process(work, allowDeferredVideo: true) {
+                            videos.addTask { await job() }
+                        }
+                    }
+                }
             }
-            group.addTask { try await self.consume(events, into: queue) }
+            group.addTask { try await self.consume(events, into: queue, space: space) }
             while try await group.next() != nil {}
         }
     }
 
-    private nonisolated func consume<Events: AsyncSequence & Sendable>(_ events: Events, into queue: AsyncStream<Queued>.Continuation)
-        async throws where Events.Element == Gateway.Event {
+    private nonisolated func consume<Events: AsyncSequence & Sendable>(
+        _ events: Events, into queue: AsyncStream<Queued>.Continuation, space: AsyncStream<Void>
+    ) async throws where Events.Element == Gateway.Event {
         try await withThrowingDiscardingTaskGroup { interactions in
             // Intake can end while the delivery worker or an interaction is suspended.
             defer { queue.finish() }
+            var capacity = space.makeAsyncIterator()
             do {
                 for try await event in events {
                     if event.opcode == .reconnect || event.opcode == .invalidSession || event.opcode == .hello {
@@ -140,7 +162,12 @@ actor GatewayEvents {
                     if case .interactionCreate = payload {
                         interactions.addTask { try await self.handle(payload) }
                     } else if let work = await enqueue(payload) {
-                        queue.yield(work)
+                        while case .dropped = queue.yield(work) {
+                            guard await capacity.next() != nil else {
+                                await invalidateSession()
+                                return
+                            }
+                        }
                     }
                 }
             } catch {
@@ -152,7 +179,7 @@ actor GatewayEvents {
     }
 
     func handle(_ payload: Gateway.Event.Payload) async throws {
-        if let work = await enqueue(payload) { try await process(work) }
+        if let work = await enqueue(payload) { _ = try await process(work) }
     }
 
     /// Invalidate at intake while delivery of an unrelated message may still be suspended.
@@ -215,17 +242,37 @@ actor GatewayEvents {
         for create in pending.values { create.loseSession() }
     }
 
-    private func process(_ work: Queued) async throws {
+    private func finish(_ create: PendingCreate) {
+        let id = create.original.id
+        if pending[id] === create { pending.removeValue(forKey: id) }
+        delivering.removeValue(forKey: id)
+    }
+
+    private func finishVideo(_ create: PendingCreate, guild: GuildSnowflake) {
+        videoGuilds.remove(guild)
+        finish(create)
+    }
+
+    private func process(_ work: Queued, allowDeferredVideo: Bool = false) async throws -> VideoDelivery.Job? {
         let payload: Gateway.Event.Payload
         switch work {
         case .event(let event): payload = event
         case .create(let create, let intake):
-            let id = create.original.id
-            defer {
-                if pending[id] === create { pending.removeValue(forKey: id) }
+            // Only this ordered worker admits jobs. Never queue downloads behind another guild.
+            let mode: VideoDelivery
+            if allowDeferredVideo, let guild = create.original.guild_id {
+                mode = videoGuilds.count < 2 && !videoGuilds.contains(guild) ? .deferred(create.scheduleVideo) : .linksOnly
+            } else { mode = .inline }
+            await handleMessage(create, intake: intake, videoDelivery: mode)
+            if let job = create.takeVideo(), let guild = create.original.guild_id {
+                videoGuilds.insert(guild)
+                return {
+                    await job()
+                    await self.finishVideo(create, guild: guild)
+                }
             }
-            await handleMessage(create, intake: intake)
-            return
+            finish(create)
+            return nil
         }
         switch payload {
         case .ready(let ready):
@@ -268,6 +315,7 @@ actor GatewayEvents {
         default:
             break
         }
+        return nil
     }
 
     private func observe(_ guild: GuildSnowflake) async throws {
@@ -276,7 +324,7 @@ actor GatewayEvents {
         await commands.observeGuild(id)
     }
 
-    private func handleMessage(_ create: PendingCreate, intake: DossierIntake?) async {
+    private func handleMessage(_ create: PendingCreate, intake: DossierIntake?, videoDelivery: VideoDelivery) async {
         let raw = create.original
         guard let guild = raw.guild_id, let guildID = UInt64(guild.rawValue),
               let channelID = UInt64(raw.channel_id.rawValue), let messageID = UInt64(raw.id.rawValue),
@@ -301,7 +349,7 @@ actor GatewayEvents {
             let defaultIndex = author.discriminator == "0" ? (authorID >> 22) % 6 : (UInt64(author.discriminator) ?? 0) % 5
             let message = GatewayMessage(
                 guildID: guildID, channelID: channelID, messageID: messageID, authorID: authorID, content: raw.content,
-                authorRoles: roles, channelKnown: context.known, boostTier: guilds[guild]?.boostTier ?? 0,
+                authorRoles: roles, channelKnown: context.known, boostTier: guilds[guild]?.boostTier ?? 0, videoDelivery: videoDelivery,
                 timestamp: raw.timestamp.date, editedAt: raw.edited_timestamp?.date, isReply: raw.type == .reply,
                 flags: UInt64(raw.flags?.rawValue ?? 0), parentID: context.parent,
                 permissions: context.permissions, canReplace: context.canReplace && raw.attachments.isEmpty
@@ -319,7 +367,6 @@ actor GatewayEvents {
             if var eligibility = MessageEligibility.evaluate(message, settings: settings, now: Date()) {
                 eligibility.constrainRecording(to: intake, for: message)
                 delivering[raw.id] = create
-                defer { delivering.removeValue(forKey: raw.id) }
                 await messageHandler(message, settings, eligibility)
             }
         } catch {

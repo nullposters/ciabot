@@ -14,6 +14,125 @@ private struct UnexpectedVideoFetch: VideoFetcher {
     }
 }
 
+private actor BlockedVideos: VideoFetcher {
+    private(set) var urls: [String] = []
+    private var released = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+
+    func fetch(_ url: String, limit: Int) async throws -> Video {
+        urls.append(url)
+        if !released { await withCheckedContinuation { waiting.append($0) } }
+        return Video(bytes: Data([1, 2, 3]))
+    }
+
+    func release() {
+        released = true
+        for wait in waiting { wait.resume() }
+        waiting.removeAll()
+    }
+}
+
+@Test("Blocked video jobs leave the gateway responsive and use links at capacity")
+private func gatewayBoundedVideos() async throws {
+    let config = try StartupSettings(environment: ["DISCORD_TOKEN":"dummy", "CIABOT_DB":":memory:", "CIABOT_DEV_GUILD_ID":"42"])
+    let store = try await GuildStore.open(settings: config)
+    let client = RecordingDiscordClient(Array(repeating: .init(), count: 6))
+    let commands = DiscordCommands(client: client, settings: config, store: store)
+    let fetcher = BlockedVideos()
+    let diagnostic: @Sendable (String) -> Void = { Issue.record("\($0)") }
+    let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
+                                              fetcher: fetcher, diagnostic: diagnostic)
+    let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+    let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands, diagnostic: diagnostic) {
+        event, settings, policy in
+        await pipeline.handle(event, settings: settings, eligibility: policy)
+        if event.messageID == 5 {
+            #expect(await fetcher.urls.count == 2)
+            #expect(await client.calls.count == 4)
+            await fetcher.release()
+        }
+    }
+    do {
+        let allow = String(StringBitField<Permission>([.attachFiles, .embedLinks, .manageMessages]).rawValue)
+        for id in 42...44 {
+            let channel: JSON = ["id": String(id+10), "type": 0, "permission_overwrites": [
+                ["id": String(id), "type": 0, "allow": allow, "deny": "0"]
+            ]]
+            try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, guild(String(id), channels: [channel]))))
+            try await store.updateSettings(for: UInt64(id)) {
+                $0.embedsMode = .reply
+                $0.enabled = false
+                $0.talliesEnabled = false
+            }
+        }
+        func original(_ id: Int, _ guild: Int) throws -> Gateway.Event {
+            let content = id == 5 ? "done" : "https://instagram.com/p/\(id)"
+            return try .init(opcode: .dispatch, data: .messageCreate(decode(Gateway.MessageCreate.self,
+                message(["id": String(id), "guild_id": String(guild), "channel_id": String(guild+10), "content": content]))))
+        }
+        let first = try original(1, 42), second = try original(2, 43)
+        let rest: [Gateway.Event] = try [
+            original(3, 42), original(4, 44),
+            .init(opcode: .dispatch, data: .messageDelete(decode(Gateway.MessageDelete.self, [
+                "id":"1", "channel_id":"52", "guild_id":"42"
+            ]))),
+            original(5, 44)
+        ]
+        let driver = Task {
+            let deadline = ContinuousClock.now + .seconds(8)
+            for (offset, event) in [first, second].enumerated() {
+                input.yield(event)
+                while await fetcher.urls.count <= offset && ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(5))
+                }
+            }
+            for event in rest { input.yield(event) }
+            while await client.calls.count < 6 && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            if ContinuousClock.now >= deadline { Issue.record("Video requests blocked the gateway") }
+            await fetcher.release()
+            input.finish()
+        }
+        try await gateway.run(events)
+        await driver.value
+        let calls = await client.calls
+        try #require(calls.count == 6)
+        #expect(await fetcher.urls == ["https://instagram.com/p/1", "https://instagram.com/p/2"])
+        let payloads = try calls.map { try $0.json(as: JSON.self) }
+        #expect(payloads.compactMap { ($0["message_reference"] as? JSON)?["message_id"] as? String } == ["3", "4", "2"])
+        #expect(payloads.compactMap { $0["content"] as? String } == ["https://kkinstagram.com/p/3", "https://kkinstagram.com/p/4"])
+        #expect(calls.map { $0.files.count } == [0, 0, 0, 0, 1, 0])
+        for index in [1, 3, 5] { #expect(payloads[index]["flags"] as? Int == 4) }
+        try await store.close()
+    } catch {
+        input.finish()
+        await fetcher.release()
+        try? await store.close()
+        throw error
+    }
+}
+
+@Test("A burst larger than the gateway buffer drains every original in arrival order")
+private func gatewayBackpressure() async throws {
+    let received = ReceivedMessages()
+    try await withGateway(onMessage: { message, settings, policy in
+        if message.messageID == 1 { try? await Task.sleep(for: .milliseconds(250)) }
+        await received.receive(message, settings, policy)
+    }) { gateway, _, _, _ in
+        let server = guild(channels: [["id":"50", "type":0]])
+        try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, server)))
+        let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+        for id in 1...300 {
+            let raw = try decode(Gateway.MessageCreate.self, message(["id":String(id)]))
+            input.yield(.init(opcode: .dispatch, data: .messageCreate(raw)))
+        }
+        input.finish()
+        try await gateway.run(events)
+        #expect(await received.entries.map { $0.0.messageID } == Array(UInt64(1)...300))
+    }
+}
+
 private final class RecordedScoring: @unchecked Sendable {
     private let lock = NSLock()
     private var inputs: [String] = []

@@ -54,7 +54,7 @@ package struct MessagePipeline: Sendable {
         }
         // Tally the text as submitted, even if the author changed it while delivery was queued.
         let tallies = eligibility.canTally ? await recordTallies(for: message, model: model) : []
-        var survivor: UInt64?
+        var delivery: Delivery?
         var censored: String?
         if message.isCurrent(), eligibility.canRedact {
             let result = Redaction.apply(
@@ -68,13 +68,30 @@ package struct MessagePipeline: Sendable {
 
         if message.isCurrent() {
             let rules = eligibility.canFixEmbeds ? try? EmbedRules(settings.embedFixes) : nil
-            survivor = await deliver(message, censored: censored, rules: rules, settings: settings)
+            delivery = await deliver(message, censored: censored, rules: rules, settings: settings)
         }
         if let consent {
-            let redacted = censored != nil && survivor != nil && survivor != message.messageID
+            let redacted = censored != nil && delivery != nil && delivery?.target != message.messageID
             await recordDossier(consent, message: message, settings: settings, redacted: redacted, model: model)
         }
-        guard let survivor, message.canTarget(survivor) else { return }
+        guard let delivery, message.canTarget(delivery.target) else { return }
+        // Keep uploads, residual links, suppression, stickers and reactions ordered for this survivor.
+        if case let .deferred(schedule) = message.videoDelivery, settings.embedsMode == .reply,
+           message.canSendReplies, message.permissions.embedLinks, message.permissions.attachFiles,
+           fetcher != nil, delivery.reply?.candidates.contains(where: { $0.fetchURL != nil }) == true {
+            schedule { await finish(delivery, message: message, settings: settings, eligibility: eligibility, tallies: tallies) }
+        } else {
+            await finish(delivery, message: message, settings: settings, eligibility: eligibility, tallies: tallies)
+        }
+    }
+
+    private func finish(_ delivery: Delivery, message: GatewayMessage, settings: GuildSettings,
+                        eligibility: MessageEligibility, tallies: [ReactionValue]) async {
+        let survivor = delivery.target
+        if let fix = delivery.reply {
+            await sendReply(fix, settings: settings, on: survivor, message: message)
+        }
+        guard message.canTarget(survivor), !Task.isCancelled else { return }
         do {
             let personal = try eligibility.canReact
                 ? UserReactionRules(settings.reactions).selected(for: message.authorID, tallies: tallies, draw: draw) : []
@@ -132,10 +149,15 @@ package struct MessagePipeline: Sendable {
         return reactions
     }
 
+    private struct Delivery: Sendable {
+        let target: UInt64
+        let reply: EmbedContent.Message?
+    }
+
     /// A nil result means both the original and the replay may remain. Stop all effects that need a survivor.
     private func deliver(
         _ message: GatewayMessage, censored: String?, rules: EmbedRules?, settings: GuildSettings
-    ) async -> UInt64? {
+    ) async -> Delivery? {
         var survivor = message.messageID
         var censoredFallback = censored
         if settings.embedsMode == .replace, message.canReplace, let rules,
@@ -144,7 +166,7 @@ package struct MessagePipeline: Sendable {
             switch await post(fixed.text, for: message) {
             case let .replaced(messageID):
                 await sendSticker(for: fixed, settings: settings, on: messageID, message: message)
-                return messageID
+                return Delivery(target: messageID, reply: nil)
             case let .original(_, reason):
                 switch reason {
                 case .tooLong, .postFailed: break
@@ -169,10 +191,8 @@ package struct MessagePipeline: Sendable {
                 return nil
             }
         }
-        if let rules, let fix = EmbedContent(message.content, rules: rules).reply(fakingQuery: fakeQuery) {
-            await sendReply(fix, settings: settings, on: survivor, message: message)
-        }
-        return survivor
+        let reply = rules.flatMap { EmbedContent(message.content, rules: $0).reply(fakingQuery: fakeQuery) }
+        return Delivery(target: survivor, reply: reply)
     }
 
     private func post(_ text: String, for message: GatewayMessage) async -> ReplayOutcome {
@@ -204,6 +224,8 @@ package struct MessagePipeline: Sendable {
             if settings.embedsMode == .reply, let url = candidate.fetchURL {
                 if !message.permissions.attachFiles {
                     diagnostic("Missing Attach Files for message \(target). Using the fixed link.")
+                } else if case .linksOnly = message.videoDelivery {
+                    // Capacity is reserved by other deliveries. Keep this link in the normal reply.
                 } else if let fetcher {
                     do {
                         let video = try await fetcher.fetch(url, limit: limit)
@@ -251,32 +273,45 @@ package struct MessagePipeline: Sendable {
             diagnostic("Missing permission to send a tracking sticker to message \(target).")
             return
         }
-        guard await stickers.permits(message, cooldown: settings.trackingStickerCooldown),
-              message.canTarget(target), draw(100) < settings.trackingStickerChance else { return }
+        guard await stickers.reserve(message, cooldown: settings.trackingStickerCooldown) else { return }
+        guard message.canTarget(target), draw(100) < settings.trackingStickerChance else {
+            await stickers.complete(message, sent: false)
+            return
+        }
         do {
             try await effects.sticker(channelID: message.channelID, messageID: target, stickerID: stickerID)
-            await stickers.sent(message)
-        } catch { /* The Discord adapter logs failure. No cooldown starts. */ }
+            await stickers.complete(message, sent: true)
+        } catch { await stickers.complete(message, sent: false) }
     }
 }
 
-/// The gateway's delivery worker handles one original at a time.
+/// A slow video can finish while another message from this author is sending a sticker.
 private actor StickerHistory {
     private struct Key: Hashable { let guild, author: UInt64 }
     private var dates: [Key: Date] = [:]
     private var lastPrune: Date?
 
-    func permits(_ message: GatewayMessage, cooldown: Int) -> Bool {
-        guard cooldown > 0, let last = dates[Key(guild: message.guildID, author: message.authorID)] else { return true }
-        return message.timestamp.timeIntervalSince(last) >= Double(cooldown)
+    private var sending: [Key: Int] = [:]
+
+    func reserve(_ message: GatewayMessage, cooldown: Int) -> Bool {
+        let key = Key(guild: message.guildID, author: message.authorID)
+        if cooldown > 0 {
+            guard sending[key] == nil else { return false }
+            if let last = dates[key], message.timestamp.timeIntervalSince(last) < Double(cooldown) { return false }
+        }
+        sending[key, default: 0] += 1
+        return true
     }
 
-    func sent(_ message: GatewayMessage) {
+    func complete(_ message: GatewayMessage, sent: Bool) {
+        let key = Key(guild: message.guildID, author: message.authorID)
+        if let count = sending[key] { sending[key] = count == 1 ? nil : count - 1 }
+        guard sent else { return }
         if lastPrune.map({ message.timestamp.timeIntervalSince($0) >= 86400 }) ?? true {
             dates = dates.filter { message.timestamp.timeIntervalSince($0.value) < 7 * 86400 }
             lastPrune = message.timestamp
         }
-        dates[Key(guild: message.guildID, author: message.authorID)] = message.timestamp
+        dates[key] = max(dates[key] ?? message.timestamp, message.timestamp)
     }
 }
 
