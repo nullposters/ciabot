@@ -1,5 +1,7 @@
 package enum TallyCommands {
-    package static func handle(_ request: CommandRequest, store: GuildStore) async throws -> CommandResponse {
+    package static func handle(_ request: CommandRequest, store: GuildStore,
+                               deferBoard: @Sendable () async throws -> Void = {},
+                               memberRoles: @Sendable (UInt64) async -> Set<UInt64>? = { _ in nil }) async throws -> CommandResponse {
         guard request.isTallyManagement || request.isLeaderboard else {
             throw CommandInputError("Unknown tally command.")
         }
@@ -12,7 +14,22 @@ package enum TallyCommands {
         }
         do {
             if request.isLeaderboard {
-                let board = try await store.leaderboard(name, for: guildID)
+                let settings = try await store.settings(for: guildID)
+                let candidates = try await store.rankedCandidates(name, for: guildID)
+                let exclusions = settings.exclusions.filter { $0.features.contains(.tallies) }
+                let users = Set(exclusions.compactMap { if case .user(let id) = $0.target { id } else { nil as UInt64? } })
+                let roles = Set(exclusions.compactMap { if case .role(let id) = $0.target { id } else { nil as UInt64? } })
+                let eligible = candidates.entries.lazy.filter { !users.contains($0.userID) }.prefix(30)
+                var entries: [(UInt64, UInt64)] = []
+                if !roles.isEmpty && !eligible.isEmpty { try await deferBoard() }
+                for candidate in eligible {
+                    if !roles.isEmpty {
+                        guard let current = await memberRoles(candidate.userID), roles.isDisjoint(with: current) else { continue }
+                    }
+                    entries.append(candidate)
+                    if entries.count == 10 { break }
+                }
+                let board = TallyLeaderboard(tally: candidates.tally, entries: entries)
                 return .reply(board.content, for: request)
             }
             switch request.path {

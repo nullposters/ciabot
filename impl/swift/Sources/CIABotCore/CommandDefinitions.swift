@@ -1,7 +1,7 @@
 import Foundation
 
 package enum CommandRootKind: Sendable { case general, admin }
-package enum CommandOptionKind: Sendable { case string, integer, boolean, user, channel }
+package enum CommandOptionKind: Sendable { case string, integer, boolean, user, mentionable, channel }
 
 package struct CommandChoice: Equatable, Sendable {
     package let name: String
@@ -24,7 +24,7 @@ package struct CommandSticker: Equatable, Sendable {
 }
 
 package enum CommandValue: Equatable, Sendable {
-    case string(String), integer(Int), boolean(Bool), user(UInt64), channel(id: UInt64, type: Int)
+    case string(String), integer(Int), boolean(Bool), user(UInt64), mentionable(ExclusionTarget), channel(id: UInt64, type: Int)
 }
 
 package struct CommandOptionDefinition: Sendable {
@@ -69,6 +69,8 @@ package struct CommandOptionDefinition: Sendable {
                 return "\(name) must be between \(minValue) and \(maxValue)."
             }
         case (.boolean, .boolean): break
+        case let (.mentionable, .mentionable(target)):
+            if target.id == 0 { return "Choose a server member or role." }
         case let (.user, .user(id)):
             if id == 0 { return "Choose a valid user." }
         case let (.channel, .channel(id, type)):
@@ -114,6 +116,9 @@ package struct CommandDefinitions: Sendable {
         let user = Option("user", "Member whose messages receive the reaction", .user)
         let reaction = Option("reaction", "Unicode emoji, custom emoji, or a word in regional-indicator letters")
         let tally = Option("tally", "Tally name", autocomplete: true)
+        let who = Option("who", "Server member or role", .mentionable)
+        let features = Option("features", "Features to exclude", required: false,
+                              choices: ExclusionFeature.allCases.map(\.rawValue) + ["everything"])
         let words = Option("words", "Comma-separated words or phrases")
         // Text limits that apply after trimming or collapsing whitespace are checked by the handlers.
         // A raw-input cap on such fields would reject valid formatted input before it can be normalized.
@@ -125,6 +130,7 @@ package struct CommandDefinitions: Sendable {
             CommandRootDefinition(kind: .admin, name: commandName + "-admin", description: "Manage server settings", groupDescriptions: [
                 "words": "Manage trigger words", "styles": "Manage redaction styles", "channels": "Manage channel selection",
                 "tally": "Manage server tallies", "embeds": "Manage embed fixes", "reactions": "Manage reactions to members",
+                "exclude": "Manage feature exclusions",
             ], routes: [
                 route("pause", "Pause redaction", Option("duration", "Duration such as 1h30m, or forever")),
                 route("resume", "Resume redaction"),
@@ -142,12 +148,19 @@ package struct CommandDefinitions: Sendable {
                       Option("max_chance", "Maximum redaction chance (%)", .integer, required: false, range: 0...100),
                       Option("bypass_prefix", "Ignore messages starting with this prefix, or use off", required: false, maxLength: 10),
                       Option("enabled", "Enable redaction", .boolean, required: false),
+                      Option("tallies", "Enable tally counting and reactions", .boolean, required: false),
+                      Option("reactions", "Enable personal reactions", .boolean, required: false),
                       Option("embeds", "Enable embed fixes", .boolean, required: false),
                       Option("embeds_mode", "How to deliver fixed links", required: false, choices: ["reply", "replace"])),
                 route("channels allow", "Allow redaction in a channel", channel),
                 route("channels deny", "Deny redaction in a channel", channel),
                 route("channels clear", "Remove a channel or clear the channel list", Option("channel", "Channel to remove", .channel, required: false)),
                 route("channels list", "Show channel mode and selected channels"),
+                route("channels scope", "Choose which features follow channel selection",
+                      Option("covers", "Features covered by channel selection", choices: ["redaction", "everything"])),
+                route("exclude add", "Exclude a member or role from features", who, features),
+                route("exclude remove", "Remove feature exclusions for a member or role", who, features),
+                route("exclude list", "List excluded members and roles"),
                 route("embeds add", "Add or replace an embed fix", site, Option("host", "Domain of the embed fixer"),
                       Option("keep_query", "Keep the original query string", .boolean, required: false)),
                 route("embeds remove", "Remove an embed fix", site),

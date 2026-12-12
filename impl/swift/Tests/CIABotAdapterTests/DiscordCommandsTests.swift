@@ -462,3 +462,62 @@ private func discordBulkTriggerCommand() async throws {
         #expect((reply["content"] as? String)?.contains("Added 1 (word mode)") == true)
     }
 }
+
+@Test("Policy commands resolve mentionables, update feature subsets and refuse unresolved choices")
+private func policyCommandsInteraction() async throws {
+    try await withAdapter(replies: Array(repeating: .init(204), count: 10)) { commands, client, store, _ in
+        func run(_ id: String, _ op: String, _ resolved: JSONObject?, _ feature: String? = nil) async throws {
+            var options: [JSONObject] = [["name": "who", "type": 9, "value": id]]
+            if let feature { options.append(["name": "features", "type": 3, "value": feature]) }
+            await commands.handle(try interaction("cia-admin", options: [group("exclude", sub(op, options))], resolved: resolved))
+        }
+        let user: JSONObject = ["users": ["51": ["id": "51", "username": "Ana", "discriminator": "0"]]]
+        func role(_ id: String) -> JSONObject {
+            ["roles": [id: ["id": id, "name": "role", "color": 0, "colors": ["primary_color": 0],
+                            "position": 1, "hoist": false, "managed": false, "mentionable": true, "permissions": "0", "flags": 0]]]
+        }
+        try await run("51", "add", user)
+        try await run("57", "add", role("57"), "reactions")
+        await commands.handle(try interaction("cia-admin", options: [group("exclude", sub("list"))]))
+        try await run("51", "remove", user, "redaction")
+        try await run("42", "add", role("42"))
+        try await run("58", "add", nil)
+        let calls = await client.calls
+        try #require(calls.count == 10)
+        for i in [0,2,5,7] { try verifyDeferral(calls[i]); try verifyEdit(calls[i+1]) }
+        let list = try verifyMessage(calls[4], ephemeral: true)
+        #expect((list["content"] as? String)?.contains("<@51> excluded from everything.\n<@&57> excluded from reactions.") == true)
+        let invalid = try verifyMessage(calls[9], ephemeral: true)
+        #expect((invalid["content"] as? String)?.contains("member or role") == true)
+        let settings = try await store.settings(for: 42)
+        #expect(settings.exclusions.map(\.target) == [.user(51), .role(57)])
+        #expect(!settings.exclusions[0].features.contains(.redaction))
+    }
+}
+
+@Test("Leaderboard skips direct exclusions before lookup and distinguishes departed from unresolved members")
+private func filteredLeaderboardInteraction() async throws {
+    try await withAdapter(replies: [.init(204), .init(json: #"{"roles":["88"]}"#),
+        .init(503), .init(404, json: #"{"code":10007,"message":"Unknown Member"}"#), .init()]) { commands, client, store, log in
+        try await store.observe(42)
+        try await store.updateSettings(for: 42) {
+            $0.exclusions = [Exclusion(target: .user(1), features: [.tallies]), Exclusion(target: .role(88), features: [.tallies])]
+            $0.talliesEnabled = false
+        }
+        for id in 1...4 {
+            _ = try await store.recordMatch("js", for: 42, originalAuthorID: UInt64(id), at: Date(timeIntervalSince1970: 999))
+        }
+        await commands.handle(try interaction("cia", options: [sub("leaderboard", [["name": "tally", "type": 3, "value": "js"]])]))
+        let calls = await client.calls
+        try #require(calls.count == 5)
+        let ack = try verifyCallback(calls[0], type: 5)
+        #expect((ack["flags"] as? Int ?? 0) & 64 == 0)
+        for (call, id) in zip(calls[1...3], ["2", "3", "4"]) {
+            guard case let .api(.getGuildMember(guild, user)) = call.request.endpoint else { Issue.record("Expected role lookup"); return }
+            #expect(guild.rawValue == "42" && user.rawValue == id)
+        }
+        let board = try verifyEdit(calls[4])
+        #expect(board["content"] as? String == "Biggest JS enjoyers\n1. <@4> · 1")
+        #expect(log.text.contains("Resolve member roles"))
+    }
+}

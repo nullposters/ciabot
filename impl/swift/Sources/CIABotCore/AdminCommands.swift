@@ -44,6 +44,8 @@ package enum AdminCommands {
             Trigger words \(settings.words.count) · styles \(settings.styles.count) · tallies \(tallyCount)
             Bypass prefix \(prefixText(settings.bypassPrefix))
             Embed fixes \(onOff(settings.embedsEnabled)) · rules \(settings.embedFixes.count)
+            Tallies \(onOff(settings.talliesEnabled)) · personal reactions \(onOff(settings.reactionsEnabled))
+            Channel selection covers \(settings.channelsCover.rawValue).
             """
     }
 
@@ -69,6 +71,10 @@ package enum AdminCommands {
             guard !settings.reactions.isEmpty else { return "No member reactions. Add one with `\(admin) reactions add`." }
             title = "Member reactions"
             items = settings.reactions.map { "<@\($0.userID)> · \($0.reaction.stored) · \($0.chance)%" }
+        case "exclude":
+            guard !settings.exclusions.isEmpty else { return "No exclusions." }
+            title = "Feature exclusions"
+            items = settings.exclusions.map(describe)
         default: throw CommandInputError("Unknown list.")
         }
         return ([title] + items).joined(separator: "\n")
@@ -137,6 +143,15 @@ package enum AdminCommands {
             return "Removed style \(text)."
         case ["channels", "allow"], ["channels", "deny"], ["channels", "clear"]:
             return try channels(request, settings: &settings)
+        case ["channels", "scope"]:
+            guard let scope = request.string("covers").flatMap(ChannelsCover.init(rawValue:)) else {
+                throw CommandInputError("Choose redaction or everything.")
+            }
+            settings.channelsCover = scope
+            return scope == .redaction ? "Channel selection applies to redaction only."
+                : "Channel selection applies to redaction, tallies, embed fixes, personal reactions and dossiers."
+        case ["exclude", "add"], ["exclude", "remove"]:
+            return try exclusion(request, settings: &settings)
         case ["embeds", "add"], ["embeds", "remove"]: return try embeds(request, settings: &settings)
         case ["embeds", "sticker"]:
             guard let raw = request.string("sticker") else {
@@ -172,6 +187,8 @@ package enum AdminCommands {
         let prefix = request.string("bypass_prefix").map { $0.lowercased() == "off" ? "" : $0 }
         change(\.bypassPrefix, "Bypass prefix", prefix, format: prefixText)
         change(\.enabled, "Redaction", request.boolean("enabled"), format: onOff)
+        change(\.reactionsEnabled, "Personal reactions", request.boolean("reactions"), format: onOff)
+        change(\.talliesEnabled, "Tallies", request.boolean("tallies"), format: onOff)
         change(\.embedsEnabled, "Embed fixes", request.boolean("embeds"), format: onOff)
         change(\.embedsMode, "Embed mode", request.string("embeds_mode").flatMap(EmbedsMode.init(rawValue:))) { $0.rawValue }
         guard !changes.isEmpty else { throw CommandInputError("Choose at least one option for `/\(request.commandName)-admin set`.") }
@@ -196,6 +213,34 @@ package enum AdminCommands {
         settings.channels.append(id)
         settings.channelMode = mode
         return "Added <#\(id)> to the \(mode.rawValue) list."
+    }
+
+    private static func exclusion(_ request: CommandRequest, settings: inout GuildSettings) throws -> String {
+        guard case let .mentionable(target) = request.options["who"], target != .role(request.guildID) else {
+            throw CommandInputError("Choose a member or a role other than @everyone.")
+        }
+        let selected = request.string("features").flatMap(ExclusionFeature.init(rawValue:)).map { Set([$0]) }
+            ?? Set(ExclusionFeature.allCases)
+        let index = settings.exclusions.firstIndex { $0.target == target }
+        let previous = index.map { settings.exclusions[$0].features } ?? []
+        let adding = request.path.last == "add"
+        let updated = adding ? previous.union(selected) : previous.subtracting(selected)
+        guard updated != previous else {
+            throw CommandInputError(adding ? "Already excluded from the selected features." : "No matching feature exclusion.")
+        }
+        let entry = Exclusion(target: target, features: updated)
+        if let index {
+            if updated.isEmpty { settings.exclusions.remove(at: index) }
+            else { settings.exclusions[index] = entry }
+        } else { settings.exclusions.append(entry) }
+        return describe(entry)
+    }
+
+    private static func describe(_ entry: Exclusion) -> String {
+        let mention = switch entry.target { case .user(let id): "<@\(id)>"; case .role(let id): "<@&\(id)>" }
+        let names = ExclusionFeature.allCases.filter(entry.features.contains).map(\.rawValue)
+        let features = names.count == ExclusionFeature.allCases.count ? "everything" : names.joined(separator: ", ")
+        return "\(mention) excluded from \(features.isEmpty ? "nothing" : features)."
     }
 
     private static func embeds(_ request: CommandRequest, settings: inout GuildSettings) throws -> String {

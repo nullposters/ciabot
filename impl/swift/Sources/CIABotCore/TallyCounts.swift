@@ -58,13 +58,6 @@ package struct TallyLeaderboard: Sendable {
     package let entries: [(userID: UInt64, count: UInt64)]
 
     package init(tally: TallyDefinition, guildID: UInt64, counts: [TallyCount.Key: TallyCount]) {
-        if tally.header.isEmpty {
-            let literalName = tally.name.replacingOccurrences(of: "_", with: "\\_")
-                .replacingOccurrences(of: "-", with: "\\-")
-            header = "\(literalName) leaderboard"
-        } else {
-            header = tally.header
-        }
         let standings = counts.filter { key, count in
             key.guildID == guildID && key.tallyName == tally.name && count.total > 0
         }.sorted { first, second in
@@ -74,7 +67,13 @@ package struct TallyLeaderboard: Sendable {
             }
             return first.key.originalAuthorID < second.key.originalAuthorID
         }
-        entries = standings.prefix(10).map { ($0.key.originalAuthorID, $0.value.total) }
+        self.init(tally: tally, entries: standings.prefix(10).map { ($0.key.originalAuthorID, $0.value.total) })
+    }
+
+    package init(tally: TallyDefinition, entries: [(userID: UInt64, count: UInt64)]) {
+        let literalName = tally.name.replacingOccurrences(of: "_", with: "\\_").replacingOccurrences(of: "-", with: "\\-")
+        header = tally.header.isEmpty ? "\(literalName) leaderboard" : tally.header
+        self.entries = entries
     }
 
     /// Send as a public reply with allowed mentions disabled, including mentions in the header.

@@ -10,13 +10,15 @@ package struct CommandDispatch: Sendable {
     }
 
     package func handle(
-        _ request: CommandRequest, now: Date = Date(), stickers: [CommandSticker] = []
+        _ request: CommandRequest, now: Date = Date(), stickers: [CommandSticker] = [],
+        deferBoard: @Sendable () async throws -> Void = {},
+        memberRoles: @Sendable (UInt64) async -> Set<UInt64>? = { _ in nil }
     ) async throws -> CommandResponse {
         // An interaction can arrive while the first guild-create event is still being handled.
         try await store.observe(request.guildID)
         do {
             if request.isTallyManagement || request.isLeaderboard {
-                return try await TallyCommands.handle(request, store: store)
+                return try await TallyCommands.handle(request, store: store, deferBoard: deferBoard, memberRoles: memberRoles)
             }
             return try await AdminCommands.handle(request, store: store, now: now, stickers: stickers)
         } catch let error as CommandInputError {

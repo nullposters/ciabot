@@ -262,3 +262,21 @@ private func tallyWordSkips() async throws {
         #expect(try await bot.message("leaderboard", tally: "full").content.contains("<@21>"))
     }
 }
+
+@Test("Direct exclusions do not consume the optional thirty-candidate role budget")
+private func filteredLeaderboardBudget() async throws {
+    try await withTallyCommands { bot in
+        for id in 1...55 { _ = try await bot.store.recordMatch("js", for: 1, originalAuthorID: UInt64(id), at: Date(timeIntervalSince1970: 1000)) }
+        try await bot.store.updateSettings(for: 1) {
+            $0.exclusions = (2...21).map { Exclusion(target: .user(UInt64($0)), features: [.tallies]) }
+                + [Exclusion(target: .role(99), features: [.tallies])]
+        }
+        let request = try CommandDefinitions().request(guildID: 1, root: "cia", path: ["leaderboard"], options: ["tally": .string("js")])
+        let sparse = try await TallyCommands.handle(request, store: bot.store, memberRoles: { id in id < 50 ? [99] : [] })
+        guard case .message(let body) = sparse else { Issue.record("Expected standings"); return }
+        #expect(body.content == "Biggest JS enjoyers\n1. <@50> · 1")
+        let visible = try await TallyCommands.handle(request, store: bot.store, memberRoles: { _ in [] })
+        guard case .message(let restored) = visible else { Issue.record("Expected standings"); return }
+        #expect(restored.content.contains("1. <@1> · 1") && restored.content.contains("10. <@30> · 1"))
+    }
+}

@@ -63,6 +63,7 @@ actor DiscordCommands {
         let guildID = interaction.guild_id.flatMap { UInt64($0.rawValue) }
         let response: CommandResponse
         var deferred = false
+        let boardAcknowledgement = BoardAcknowledgement()
         do {
             let request = try request(from: interaction, guildID: guildID, autocomplete: autocomplete)
             if !autocomplete, request.root == .admin, request.path.last != "list" {
@@ -85,7 +86,13 @@ actor DiscordCommands {
                     return CommandSticker(id: id, name: sticker.name)
                 }
             }
-            response = try await dispatch.handle(request, stickers: stickers)
+            response = try await dispatch.handle(request, stickers: stickers, deferBoard: { [client] in
+                try await boardAcknowledgement.send(client: client, interaction: interaction)
+            }, memberRoles: { user in await self.roles(of: user, guild: request.guildID) })
+            if await boardAcknowledgement.sent { deferred = true }
+        } catch AdapterError.acknowledgement {
+            diagnostic("Acknowledge leaderboard failed.")
+            return
         } catch let error as CommandInputError {
             response = autocomplete ? .suggestions([]) : .failure(error.description)
         } catch {
@@ -100,7 +107,35 @@ actor DiscordCommands {
         }
     }
 
-    private enum AdapterError: Error { case invalidSticker }
+    private enum AdapterError: Error { case invalidSticker, acknowledgement, invalidMember }
+
+    private actor BoardAcknowledgement {
+        var sent = false
+        func send(client: any DiscordClient, interaction: Interaction) async throws {
+            do {
+                try await client.createInteractionResponse(id: interaction.id, token: interaction.token,
+                    payload: .deferredChannelMessageWithSource(isEphemeral: false)).guardSuccess()
+                sent = true
+            } catch { throw AdapterError.acknowledgement }
+        }
+    }
+
+    private func roles(of user: UInt64, guild: UInt64) async -> Set<UInt64>? {
+        do {
+            let response = try await client.getGuildMember(guildId: .init(String(guild)), userId: .init(String(user)))
+            if response.httpResponse.status.code == 404, (try? response.httpResponse.decodeJSONError())?.code == .unknownMember {
+                return []
+            }
+            let member = try response.decode()
+            return try Set(member.roles.map {
+                guard let id = UInt64($0.rawValue) else { throw AdapterError.invalidMember }
+                return id
+            })
+        } catch {
+            report("Resolve member roles", guildID: guild, error: error)
+            return nil
+        }
+    }
 
     private func report(_ operation: String, guildID: UInt64?, error: any Error) {
         let scope = guildID.map { " for guild \($0)" } ?? ""
@@ -139,6 +174,7 @@ actor DiscordCommands {
         case .integer: .integer
         case .boolean: .boolean
         case .user: .user
+        case .mentionable: .mentionable
         case .channel: .channel
         }
         return .init(
@@ -183,6 +219,15 @@ actor DiscordCommands {
             case (.user, .string(let raw)):
                 guard let id = UInt64(raw) else { throw malformed }
                 options[field.name] = .user(id)
+            case (.mentionable, .string(let raw)):
+                guard let id = UInt64(raw), id != 0 else { throw malformed }
+                let user = command.resolved?.users?[.init(raw)]
+                let role = command.resolved?.roles?[.init(raw)]
+                switch (user?.id.rawValue, role?.id.rawValue) {
+                case (raw, nil): options[field.name] = .mentionable(.user(id))
+                case (nil, raw): options[field.name] = .mentionable(.role(id))
+                default: throw CommandInputError("Choose a member or role from this server.")
+                }
             case (.channel, .string(let raw)):
                 guard let id = UInt64(raw), let channel = command.resolved?.channels?[ChannelSnowflake(raw)] else { throw malformed }
                 options[field.name] = .channel(id: id, type: channel.type.rawValue)

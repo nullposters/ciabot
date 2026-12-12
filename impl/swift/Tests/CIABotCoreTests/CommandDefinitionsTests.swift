@@ -14,8 +14,9 @@ private func completeCommandTree(name: String) throws {
         ["status", "leaderboard tally"],
         ["pause duration", "resume", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
          "styles add text", "styles remove text", "styles list",
-         "set base_chance? escalation? max_chance? bypass_prefix? enabled? embeds? embeds_mode?",
-         "channels allow channel", "channels deny channel", "channels clear channel?", "channels list",
+         "set base_chance? escalation? max_chance? bypass_prefix? enabled? tallies? reactions? embeds? embeds_mode?",
+         "channels allow channel", "channels deny channel", "channels clear channel?", "channels list", "channels scope covers",
+         "exclude add who features?", "exclude remove who features?", "exclude list",
          "embeds add site host keep_query?", "embeds remove site", "embeds list", "embeds sticker sticker?",
          "reactions add user reaction chance?", "reactions remove user reaction?", "reactions list",
          "tally create name words reaction match?", "tally words-add tally words match?", "tally words-remove tally words",
@@ -36,6 +37,7 @@ private func completeCommandTree(name: String) throws {
                 case .integer: options[option.name] = .integer(option.minValue ?? 1)
                 case .string: options[option.name] = .string(option.choices.first?.value ?? "value")
                 case .user: options[option.name] = .user(1)
+                case .mentionable: options[option.name] = .mentionable(.user(2))
                 case .channel: options[option.name] = .channel(id: 2, type: 0)
                 }
             }
@@ -70,15 +72,18 @@ private func commandOptionMetadata() {
                     #expect(option.kind == .integer)
                     #expect(option.minValue == (option.name == "chance" ? 1 : 0))
                     #expect(option.maxValue == 100)
-                case "enabled", "embeds", "keep_query": #expect(option.kind == .boolean)
+                case "enabled", "embeds", "keep_query", "tallies", "reactions": #expect(option.kind == .boolean)
                 case "channel":
                     #expect(option.kind == .channel)
                     #expect(Set(option.channelTypes) == [0, 2, 5, 13, 15, 16])
                 case "user": #expect(option.kind == .user)
+                case "who": #expect(option.kind == .mentionable)
                 default: #expect(option.kind == .string)
                 }
                 switch option.name {
                 case "match": #expect(option.choices.map(\.value) == ["word", "substring"])
+                case "features": #expect(option.choices.map(\.value) == ["redaction", "tallies", "embeds", "reactions", "dossiers", "everything"])
+                case "covers": #expect(option.choices.map(\.value) == ["redaction", "everything"])
                 case "embeds_mode": #expect(option.choices.map(\.value) == ["reply", "replace"])
                 default: #expect(option.choices.isEmpty)
                 }
