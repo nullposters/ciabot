@@ -112,10 +112,27 @@ package struct TallyDefinitions: Sendable {
         )
     ])
 
-    package func matching(in originalText: String) -> [TallyDefinition] {
+    package func matching(in originalText: String, topicModel: TopicScoring = .off) -> [TallyDefinition] {
         let hasURL = all.contains(where: \.skipURLs) && MessageURL.containsURL(in: originalText)
-        return all.filter { tally in
-            !(tally.skipURLs && hasURL) && !tally.matcher.matches(in: originalText).isEmpty
+        var matched: Set<String> = []
+        var pending: [TallyDefinition] = []
+        for tally in all where !(tally.skipURLs && hasURL) {
+            if !tally.matcher.matches(in: originalText).isEmpty {
+                matched.insert(tally.name)
+            } else if !tally.topic.isEmpty {
+                pending.append(tally)
+            }
         }
+        if !pending.isEmpty, topicModel.state == .ready {
+            let topics = pending.map { ScoringTopic(name: $0.name, examples: $0.topic) }
+            if let scores = topicModel.scores(for: TopicText(originalText), topics: topics) {
+                for tally in pending {
+                    if let score = scores[tally.name], score * 100 >= Double(tally.topicThreshold) {
+                        matched.insert(tally.name)
+                    }
+                }
+            }
+        }
+        return all.filter { matched.contains($0.name) }
     }
 }
