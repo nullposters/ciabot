@@ -1,0 +1,13 @@
+# Started by ciabot-restart.path. Runs as root only because restarting a system service
+# needs it; it runs nothing but systemctl and has no network.
+
+[Unit]
+Description=Restart CIABot on a new release
+
+[Service]
+Type=oneshot
+ExecStart=systemctl restart ciabot.service
+PrivateNetwork=yes
+IPAddressDeny=any
+ProtectHome=yes
+NoNewPrivileges=yes

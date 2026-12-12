@@ -1,0 +1,69 @@
+# Example systemd unit for ciabot-updater: installs the newest release the maintainer
+# has signed. Generic: adjust the paths to your machine. Setup: PULL-DEPLOY.md.
+#
+# Started by ciabot-updater.timer. Each run checks GitHub over HTTPS, verifies the
+# minisign signature (against the pinned key below) and the checksum, writes the binary
+# to /var/lib/ciabot-updater/releases/<tag>/ciabot and switches the
+# /var/lib/ciabot-updater/current link. ciabot-restart.path then restarts the bot.
+# Outbound HTTPS only; it listens on nothing.
+
+[Unit]
+Description=CIABot signed release updater
+Documentation=https://github.com/nullposters/ciabot/blob/main/impl/go/deploy/PULL-DEPLOY.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ciabot-updater -pubkey /etc/ciabot-updater/minisign.pub
+
+# A fixed system user (from ciabot-updater.sysusers.conf, no home directory, no login
+# shell) rather than DynamicUser: the bot runs the binaries this unit writes, so they need
+# an owner that stays the same and a state directory outside /var/lib/private, which
+# DynamicUser services can't see into. The bot itself can only read them.
+User=ciabot-updater
+Group=ciabot-updater
+StateDirectory=ciabot-updater
+StateDirectoryMode=0755
+UMask=0022
+TimeoutStartSec=10min
+
+# Filesystem: everything read-only except /var/lib/ciabot-updater.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+
+# Privileges
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+
+# Kernel
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# Network: outbound IPv4/IPv6 to the public internet only. Loopback, link-local,
+# private, shared (CGNAT) and multicast ranges are blocked, except the systemd-resolved
+# stub at 127.0.0.53 for DNS. If your resolver lives elsewhere (e.g. on the LAN), add
+# its address to IPAddressAllow= in a drop-in.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+IPAddressAllow=127.0.0.53
+
+# System calls
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
