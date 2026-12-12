@@ -254,7 +254,7 @@ The bot only makes outgoing connections, so the machine needs no open ports (oth
 
 - installs Docker and starts it at boot;
 - adds a swap file on machines with under 2 GB of RAM;
-- creates `.env` the first time;
+- creates `.env` the first time, and later adds to it any setting that's new in `.env.template` (empty or at its default, with its comment; nothing you set changes);
 - installs GitHub's signing key, so updates deploy only what was merged on GitHub (see below);
 - builds the image from your checkout and starts the bot;
 - limits the bot's network access (see below);

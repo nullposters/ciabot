@@ -47,6 +47,12 @@ if [ ! -f .env ]; then
     say "Created $REPO_DIR/.env. Fill it in (at least CIABOT_TOKEN), then run this script again."
     exit 0
 fi
+# Settings added to .env.template since this .env was made: appended, empty or at their defaults.
+added=$(deploy/env-merge.sh .env.template .env)
+if [ -n "$added" ]; then
+    say "Added new settings to $REPO_DIR/.env (fill them in if you want them, then run this script again):"
+    printf '%s\n' "$added" | sed 's/^/    /'
+fi
 if ! grep -Eq '^CIABOT_TOKEN=.+' .env; then
     say "CIABOT_TOKEN is empty in $REPO_DIR/.env. Fill it in, then run this script again."
     exit 1
