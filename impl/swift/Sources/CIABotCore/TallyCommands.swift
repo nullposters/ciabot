@@ -30,10 +30,10 @@ package enum TallyCommands {
                 try await store.resetTally(name, for: guildID)
                 return .reply("Cleared the counts for \(name).", for: request)
             default:
-                let updated = try await store.updateTally(name, for: guildID) { previous in
+                let confirmation: String = try await store.updateTally(name, for: guildID) { previous in
                     try edit(previous, with: request)
                 }
-                return .reply(confirmation(for: updated, path: request.path), for: request)
+                return .reply(confirmation, for: request)
             }
         } catch GuildStore.StoreError.unknownTally {
             throw CommandInputError("That tally doesn't exist in this server. Use `/\(request.commandName)-admin tally list` to see its tallies.")
@@ -47,7 +47,8 @@ package enum TallyCommands {
         if name.wholeMatch(of: #/[a-z0-9_-]{1,32}/#.matchingSemantics(.unicodeScalar)) == nil {
             problems.append("A tally name needs 1–32 letters a–z, digits, hyphens or underscores.")
         }
-        let words = addingWords(from: request, to: [], problems: &problems)
+        var skipped: [String] = []
+        let words = addingWords(from: request, to: [], skipped: &skipped, problems: &problems)
         if let problem = reactionProblem(reaction) { problems.append(problem) }
         // Report collection limits alongside invalid fields. The insert rechecks both conditions under its write lock.
         let existing = try await store.tallies(for: request.guildID)
@@ -65,16 +66,17 @@ package enum TallyCommands {
         return tally
     }
 
-    private static func edit(_ previous: TallyDefinition, with request: CommandRequest) throws -> TallyDefinition {
+    private static func edit(_ previous: TallyDefinition, with request: CommandRequest) throws -> (TallyDefinition, String) {
         var words = previous.words
         var reaction = previous.reaction.stored
         var header = previous.header
         var cooldown = previous.cooldownSeconds
         var skipURLs = previous.skipURLs
         var problems: [String] = []
+        var skipped: [String] = []
         switch request.path {
         case ["tally", "words-add"]:
-            words = addingWords(from: request, to: words, problems: &problems)
+            words = addingWords(from: request, to: words, skipped: &skipped, problems: &problems)
         case ["tally", "words-remove"]:
             let removals = wordList(request)
             if removals.isEmpty { problems.append("Give at least one word to remove.") }
@@ -102,10 +104,13 @@ package enum TallyCommands {
             throw CommandInputError("Unknown tally command.")
         }
         if !problems.isEmpty { throw CommandInputError(problems.joined(separator: "\n")) }
-        return try TallyDefinition(
+        let updated = try TallyDefinition(
             name: previous.name, words: words, reaction: reaction, header: header,
             cooldownSeconds: cooldown, skipURLs: skipURLs
         )
+        var message = confirmation(for: updated, path: request.path)
+        if !skipped.isEmpty { message += " Already listed: \(skipped.joined(separator: ", "))." }
+        return (updated, message)
     }
 
     private static func reactionProblem(_ reaction: String) -> String? {
@@ -126,7 +131,7 @@ package enum TallyCommands {
     }
 
     private static func addingWords(
-        from request: CommandRequest, to existing: [MatchTerm], problems: inout [String]
+        from request: CommandRequest, to existing: [MatchTerm], skipped: inout [String], problems: inout [String]
     ) -> [MatchTerm] {
         let mode: MatchMode
         do {
@@ -137,13 +142,24 @@ package enum TallyCommands {
         }
         let additions = wordList(request, mode: mode)
         if additions.isEmpty { problems.append("Give at least one word to add.") }
-        if existing.count + additions.count > 50 { problems.append("A tally can have at most 50 words.") }
-        var seen = Set(existing.map(\.normalizedScalars))
+        let listed = Set(existing.map(\.normalizedScalars))
+        var seen: Set<[Unicode.Scalar]> = []
+        var words = existing
         for (index, term) in additions.enumerated() {
             if term.text.unicodeScalars.count > 100 { problems.append("Word \(index + 1) exceeds 100 characters.") }
-            if !seen.insert(term.normalizedScalars).inserted { problems.append("“\(term.text)” is a duplicate word.") }
+            if listed.contains(term.normalizedScalars) {
+                skipped.append(term.text)
+            } else if seen.insert(term.normalizedScalars).inserted {
+                words.append(term)
+            } else {
+                problems.append("“\(term.text)” is a duplicate word.")
+            }
         }
-        return existing + additions
+        if words.count > 50 { problems.append("A tally can have at most 50 words.") }
+        if !skipped.isEmpty, words.count == existing.count || !problems.isEmpty {
+            problems.append("Already listed: \(skipped.joined(separator: ", ")).")
+        }
+        return words
     }
 
     private static func summary(_ tally: TallyDefinition) -> String {

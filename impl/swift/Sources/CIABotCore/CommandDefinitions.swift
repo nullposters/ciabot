@@ -129,6 +129,8 @@ package struct CommandDefinitions: Sendable {
                 route("pause", "Pause redaction", Option("duration", "Duration such as 1h30m, or forever")),
                 route("resume", "Resume redaction"),
                 route("words add", "Add a trigger word or phrase", trigger, match),
+                route("words add-bulk", "Add comma-separated trigger words or phrases",
+                      Option("words", "Comma-separated trigger words or phrases", maxLength: 6000), match),
                 route("words remove", "Remove a trigger word or phrase", trigger),
                 route("words list", "List trigger words and match modes"),
                 route("styles add", "Add a redaction style", style),

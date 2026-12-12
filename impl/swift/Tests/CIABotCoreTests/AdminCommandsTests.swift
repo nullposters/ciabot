@@ -277,3 +277,23 @@ private func concurrentAdminCommands() async throws {
         #expect(words.map(\.text).sorted() == ["first", "second"])
     }
 }
+
+@Test("Bulk and single edits apply to current capacity and report each outcome")
+private func bulkTriggerCommands() async throws {
+    try await withAdminSession { bot in
+        try await bot.store.updateSettings(for: bot.guild) { settings in
+            settings.words = (1...997).map { MatchTerm(text: "w\($0)") }
+        }
+        async let single = bot.message("words add", ["text": .string("single")])
+        async let bulk = bot.message("words add-bulk", ["words": .string("w1,Tea,tea,Bun"), "match": .string("substring")])
+        let (_, result) = try await (single, bulk)
+        #expect(result.content.contains("Added 2 (substring mode)"))
+        #expect(result.content.contains("Last added: Bun") && result.content.contains("Already listed: 1. Repeated: 1."))
+        let words = try await bot.store.settings(for: bot.guild).words
+        #expect(words.count == 1000 && words.suffix(3).filter { $0.mode == .substring }.map(\.text) == ["Tea", "Bun"])
+        let none = try await bot.message("words add-bulk", ["words": .string("w1,new,NEW")])
+        #expect(none.content.contains("Added 0 (word mode), 1000 total"))
+        #expect(none.content.contains("Already listed: 1. Repeated: 1. Too long: 0. Cut off at the 1000-word limit: 1."))
+        #expect(!none.content.contains("Last added"))
+    }
+}

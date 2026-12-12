@@ -232,3 +232,33 @@ private func tallyStandingsAndRemoval() async throws {
         #expect(try await bot.message("list").content == "No tallies yet.")
     }
 }
+
+@Test("Competing tally edits skip existing terms and enforce the cap without changing counts")
+private func tallyWordSkips() async throws {
+    try await withTallyCommands { bot in
+        try await bot.create("full", words: (1...49).map { "w\($0)" }.joined(separator: ","))
+        _ = try await bot.store.recordMatch("full", for: 1, originalAuthorID: 21, at: Date())
+        let replies = await withTaskGroup(of: String.self, returning: [String].self) { group in
+            for last in ["new", "another"] {
+                group.addTask {
+                    do {
+                        return try await bot.message("words-add", tally: "full", options: [
+                            "words": .string("W1,\(last)"), "match": .string("substring"),
+                        ]).content
+                    } catch { return String(describing: error) }
+                }
+            }
+            var all: [String] = []
+            for await answer in group { all.append(answer) }
+            return all
+        }
+        #expect(replies.filter { $0.contains("50 total") && $0.contains("Already listed: W1") }.count == 1)
+        #expect(replies.filter { $0.contains("at most 50") }.count == 1)
+        let saved = try #require(try await bot.store.tallies(for: 1).all.last)
+        #expect(saved.words.count == 50 && saved.words.last?.mode == .substring)
+        await #expect(throws: CommandInputError.self) {
+            try await bot.message("words-add", tally: "full", options: ["words": .string("W1,w2")])
+        }
+        #expect(try await bot.message("leaderboard", tally: "full").content.contains("<@21>"))
+    }
+}

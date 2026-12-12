@@ -100,6 +100,14 @@ package enum AdminCommands {
             settings.pausedForever = false
             return "The redaction pause has ended."
         case ["set"]: return try set(request, settings: &settings)
+        case ["words", "add-bulk"]:
+            let mode = try MatchMode.parse(request.string("match"))
+            let result = try BulkWords.edit(settings.words, input: request.requireText("words"), mode: mode)
+            settings.words = result.words
+            var reply = "Added \(result.added) (\(mode.rawValue) mode), \(result.words.count) total."
+            if let last = result.last { reply += " Last added: \(last)." }
+            return reply + "\nAlready listed: \(result.alreadyListed). Repeated: \(result.repeated). Too long: \(result.tooLong)."
+                + " Cut off at the \(GuildSettings.maxWords)-word limit: \(result.cut)."
         case ["words", "add"], ["words", "remove"]:
             let text = MatchTerm.cleanedText(try request.requireText("text"))
             let mode = request.string("match").flatMap(MatchMode.init(rawValue:)) ?? .word

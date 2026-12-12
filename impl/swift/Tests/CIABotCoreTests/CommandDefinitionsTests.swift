@@ -12,7 +12,7 @@ private func completeCommandTree(name: String) throws {
     #expect(definitions.roots.filter(\.requiresManageMessages).map(\.name) == ["\(name)-admin"])
     let expected: [[String]] = [
         ["status", "leaderboard tally"],
-        ["pause duration", "resume", "words add text match?", "words remove text", "words list",
+        ["pause duration", "resume", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
          "styles add text", "styles remove text", "styles list",
          "set base_chance? escalation? max_chance? bypass_prefix? enabled? embeds? embeds_mode?",
          "channels allow channel", "channels deny channel", "channels clear channel?", "channels list",

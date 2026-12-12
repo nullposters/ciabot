@@ -439,3 +439,26 @@ private func renamedInteractions(name: String) async throws {
         }
     }
 }
+
+@Test("Bulk trigger registration and nested edit use the same input limits and result")
+private func discordBulkTriggerCommand() async throws {
+    try await withAdapter(replies: [.init(json: "[]"), .init(204), .init()]) { commands, client, _, _ in
+        try await commands.register()
+        await commands.handle(try interaction("cia-admin", options: [group("words", sub("add-bulk", [
+            ["name": "words", "type": 3, "value": "tea,TEA"],
+        ]))]))
+        let calls = await client.calls
+        try #require(calls.count == 3)
+        let roots = try calls[0].json(as: [JSONObject].self)
+        let admin = try #require(roots.first { $0["name"] as? String == "cia-admin" })
+        let groups = try #require(admin["options"] as? [JSONObject])
+        let words = try #require(groups.first { $0["name"] as? String == "words" })
+        let members = try #require(words["options"] as? [JSONObject])
+        let bulk = try #require(members.first { $0["name"] as? String == "add-bulk" })
+        let fields = try #require(bulk["options"] as? [JSONObject])
+        #expect(fields.first?["max_length"] as? Int == 6000 && fields.first?["required"] as? Bool == true)
+        try verifyDeferral(calls[1])
+        let reply = try verifyEdit(calls[2])
+        #expect((reply["content"] as? String)?.contains("Added 1 (word mode)") == true)
+    }
+}
