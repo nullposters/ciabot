@@ -182,16 +182,26 @@ func TestParsePublicKeyRejectsMalformed(t *testing.T) {
 	}
 }
 
-// The committed key must be refused until the maintainer replaces it.
-func TestCommittedPlaceholderKeyIsRefused(t *testing.T) {
+// The committed key is the maintainer's: it parses, and its id is the one its own comment names.
+// A placeholder here would make every updater and sign-release refuse to run.
+func TestCommittedKeyIsARealKey(t *testing.T) {
 	text, err := os.ReadFile(filepath.Join("..", "..", "deploy", "minisign.pub"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(text), PlaceholderMarker) {
-		t.Skip("deploy/minisign.pub holds a real key")
+	pk, err := ParsePublicKey(string(text))
+	if err != nil {
+		t.Fatalf("ParsePublicKey(deploy/minisign.pub) = %v", err)
 	}
-	if _, err := ParsePublicKey(string(text)); !errors.Is(err, ErrPlaceholderKey) {
+	if id := FormatKeyID(pk.KeyID); !strings.Contains(string(text), id) {
+		t.Errorf("the key's id is %s, which its comment line doesn't name", id)
+	}
+}
+
+// A placeholder in the key's place is refused, whatever else the file holds.
+func TestPlaceholderKeyIsRefused(t *testing.T) {
+	text := "untrusted comment: " + PlaceholderMarker + " - not a key\n" + PlaceholderMarker + "-REPLACE-ME\n"
+	if _, err := ParsePublicKey(text); !errors.Is(err, ErrPlaceholderKey) {
 		t.Fatalf("ParsePublicKey(placeholder) err = %v, want ErrPlaceholderKey", err)
 	}
 }

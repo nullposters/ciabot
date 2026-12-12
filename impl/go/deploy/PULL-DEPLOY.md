@@ -22,7 +22,7 @@ a signature: only the secret key can.
 
 | File | What |
 |---|---|
-| [`minisign.pub`](minisign.pub) | The pinned public key. **A placeholder until the maintainer commits theirs**; the updater and `sign-release` refuse to run while it is. |
+| [`minisign.pub`](minisign.pub) | The pinned public key: the maintainer's. The updater and `sign-release` refuse to run on a placeholder. |
 | [`ciabot-updater.service`](ciabot-updater.service) | Runs `ciabot-updater` once: no root, read-only system except `/var/lib/ciabot-updater`, outbound to the public internet only. |
 | [`ciabot-updater.timer`](ciabot-updater.timer) | Every 10 minutes, and shortly after boot. |
 | [`ciabot-updater.sysusers.conf`](ciabot-updater.sysusers.conf) | The `ciabot-updater` system user (no home, no shell). |
