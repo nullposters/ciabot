@@ -55,7 +55,23 @@ struct CIABot {
         let gateway = GatewayEvents(client: bot.client, botID: botID, store: store, commands: commands, diagnostic: diagnostic) {
             await pipeline.handle($0, settings: $1, eligibility: $2)
         }
-        let events = await bot.events
+        let incoming = await bot.events
+        #if DEBUG
+        let events = incoming.map { event in
+            diagnostic(GatewayEventLog(event).line)
+            return event
+        }
+        // DiscordBM delivers frames it cannot decode on a separate stream.
+        let failures = await bot.eventFailures
+        let failureLog = Task {
+            for await (_, frame) in failures {
+                diagnostic(GatewayEventLog.decodeFailure(Data(frame.readableBytesView)))
+            }
+        }
+        defer { failureLog.cancel() }
+        #else
+        let events = incoming
+        #endif
         await bot.connect()
         do {
             try await gateway.run(events)
