@@ -205,7 +205,7 @@ actor SettingsTransfer {
         return reply
     }
 
-    private func inventory(_ guild: UInt64) async throws -> GuildInventory {
+    private func inventory(_ guild: UInt64, requestedChannels: Set<UInt64>) async throws -> GuildInventory {
         let id = GuildSnowflake(String(guild))
         let channels = try await client.listGuildChannels(guildId: id).decode()
         let roles = try await client.listGuildRoles(id: id).decode()
@@ -214,7 +214,24 @@ actor SettingsTransfer {
             guard let id = UInt64(raw), id != 0 else { throw TransferError("Could not verify server inventory.") }
             return id
         }
-        return try GuildInventory(channels: Set(channels.map { try parse($0.id.rawValue) }),
+        var known = try Set(channels.map { try parse($0.id.rawValue) })
+        // Guild channel listings omit threads, including archived ones. Never clear an
+        // allowlist just because the bot could not verify a missing entry.
+        for requested in requestedChannels.subtracting(known).sorted() {
+            let target = ChannelSnowflake(String(requested))
+            do {
+                let response = try await client.getChannel(id: target)
+                if response.httpResponse.status.code == 404 { continue }
+                let channel = try response.decode()
+                guard channel.id == target, let owner = channel.guild_id else {
+                    throw TransferError("Invalid channel response.")
+                }
+                if owner == id { known.insert(requested) }
+            } catch {
+                throw TransferError("Could not verify channel \(requested). Nothing was saved.")
+            }
+        }
+        return try GuildInventory(channels: known,
                                   roles: Set(roles.map { try parse($0.id.rawValue) }),
                                   stickers: Set(stickers.map { try parse($0.id.rawValue) }))
     }
@@ -234,7 +251,7 @@ actor SettingsTransfer {
         } else {
             guard bytes.count <= SettingsFile.limit else { throw TransferError("Settings files must fit in 256 KiB.") }
             let file = try SettingsImport(Data(body))
-            let current = try await inventory(guild)
+            let current = try await inventory(guild, requestedChannels: file.requestedChannels)
             try await authorize?()
             let result = try await file.process(store: store, guild: guild, inventory: current, apply: apply)
             changes = result.changes

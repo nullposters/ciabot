@@ -19,6 +19,17 @@ package struct SettingsImport: Sendable {
 
     package init(_ bytes: Data) throws { document = try SettingsFile.parse(bytes) }
 
+    /// Only look up IDs supplied by the file. Invalid arrays still get the full validation report in process.
+    package var requestedChannels: Set<UInt64> {
+        guard let values = try? document.array(forKey: "channels"), values.count <= 500 else { return [] }
+        var ids = Set<UInt64>()
+        for index in 0..<values.count {
+            guard let value = try? values.integer(atIndex: index), value > 0 else { return [] }
+            ids.insert(UInt64(value))
+        }
+        return ids
+    }
+
     package func process(store: GuildStore, guild: UInt64, inventory: GuildInventory?, apply: Bool) async throws -> Result {
         guard let inventory else { throw TransferError("Could not verify this server’s channels, roles and stickers.") }
         return try await process(store: store, guild: guild, checking: inventory, apply: apply)

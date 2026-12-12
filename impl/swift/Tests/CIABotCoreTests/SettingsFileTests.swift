@@ -38,6 +38,49 @@ private struct PortableCase: Decodable, Sendable, CustomTestStringConvertible {
 }
 
 @Suite struct SettingsFileTests {
+    @Test func wordOnlyThresholdPreviewAndRoundTrip() async throws {
+        let database = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: database.directory) }
+        try await database.withStore { store in
+            try await store.observe(1)
+            let baseline = """
+            format = 1
+            [[tallies]]
+            name = "js"
+            reaction = "🍵"
+            words = { word = ["js"] }
+            """
+            let initial = try SettingsImport(Data(baseline.utf8))
+            _ = try await initial.process(store: store, guild: 1, checking: nil, apply: true)
+            let edited = try SettingsImport(Data((baseline + "\ntopic_threshold = 65\n").utf8))
+            let preview = try await edited.process(store: store, guild: 1, checking: nil, apply: false)
+            #expect(preview.changes.count == 1 && preview.changes.first?.contains("topic_threshold = 65") == true)
+            #expect(try await store.tallies(for: 1).all.first?.topicThreshold == 35)
+            _ = try await edited.process(store: store, guild: 1, checking: nil, apply: true)
+            let file = try await SettingsFile.export(store: store, guild: 1)
+            let reset = try await initial.process(store: store, guild: 1, checking: nil, apply: true)
+            #expect(!reset.changes.isEmpty)
+            _ = try await SettingsImport(file).process(store: store, guild: 1, checking: nil, apply: true)
+            #expect(try await store.tallies(for: 1).all.first?.topicThreshold == 65)
+        }
+    }
+
+    @Test func scopedWWWAndRootRulesSurviveTransfer() async throws {
+        let database = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: database.directory) }
+        try await database.withStore { store in
+            try await store.observe(1)
+            let rules = try [EmbedRule(site: "www.www.example.com", host: "one.org"),
+                             EmbedRule(site: "example.com", host: "two.org")]
+            try await store.updateSettings(for: 1) { $0.embedFixes = rules }
+            let exported = try await SettingsFile.export(store: store, guild: 1)
+            try await store.updateSettings(for: 1) { $0.embedFixes = [] }
+            _ = try await SettingsImport(exported).process(store: store, guild: 1, checking: nil, apply: true)
+            #expect(try await store.settings(for: 1).embedFixes == rules)
+            #expect(try await SettingsFile.export(store: store, guild: 1) == exported)
+        }
+    }
+
     @Test("TOML import, validation and typed re-export", arguments: try PortableCase.cases())
     fileprivate func settingsFile(_ row: PortableCase) async throws {
         let database = try TemporaryGuildDatabase()

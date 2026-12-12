@@ -88,6 +88,42 @@ private func buttons(_ call: Call) throws -> [String] {
 }
 
 @Suite struct SettingsTransferTests {
+    @Test func importRechecksUnlistedThreadsWithoutWideningTheAllowlist() async throws {
+        let file = Data("format = 1\nchannel_mode = \"allow\"\nchannels = [81,82,83]\n".utf8)
+        let lookup: [Response] = Array(inventory.dropLast()) + [
+            .init(json: #"{"id":"81","type":11,"guild_id":"42","parent_id":"25"}"#),
+            .init(404), .init(json: #"{"id":"83","type":12,"guild_id":"99","parent_id":"26"}"#), .init()
+        ]
+        try await withTransfer(lookup + lookup, bytes: file) { commands, client, store in
+            await commands.handle(try interaction("import"))
+            let preview = try #require(await client.calls.last)
+            let summary = try #require(try preview.json(as: Object.self)["content"] as? String)
+            #expect(summary.contains("channels → [81]"))
+            #expect(summary.contains("Unknown channel 82") && summary.contains("Unknown channel 83"))
+            await commands.handle(try interaction(buttons(preview)[0]))
+            let settings = try await store.settings(for: 42)
+            #expect(settings.channelMode == .allow && settings.channels == [81])
+            let calls = await client.calls
+            #expect(calls.compactMap { call -> String? in
+                if case .api(.getChannel(let id)) = call.request.endpoint { return id.rawValue }
+                return nil
+            } == ["81","82","83","81","82","83"])
+        }
+        for status in [403, 503] {
+            try await withTransfer(lookup + Array(inventory.dropLast()) + [.init(status), .init()], bytes: file) { commands, client, store in
+                try await store.observe(42)
+                try await store.updateSettings(for: 42) { $0.channelMode = .allow; $0.channels = [90] }
+                await commands.handle(try interaction("import"))
+                let id = try buttons(try #require(await client.calls.last))[0]
+                await commands.handle(try interaction(id))
+                let settings = try await store.settings(for: 42)
+                #expect(settings.channelMode == .allow && settings.channels == [90])
+                let response = try #require(await client.calls.last)
+                #expect(try response.json(as: Object.self)["content"] as? String == "Could not verify channel 81. Nothing was saved.")
+            }
+        }
+    }
+
     @Test func confirmationChecksTheOriginalChannelAndCurrentModerator() async throws {
         let file = Data("format = 1\ntallies = []\n".utf8)
         let confirm: [Response] = [.init(204), .init(json: "[]"), .init(json: "[]"), .init(json: "[]"), access(), .init()]

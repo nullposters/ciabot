@@ -65,8 +65,10 @@ package enum SettingsFile {
             let substring = strings(terms.filter { $0.mode == .substring }.map(\.text))
             return "{ word = \(word), substring = \(substring) }"
         }
-        let rules = settings.embedFixes.map {
-            "{ site = \(quote($0.site)), host = \(quote($0.host)), keep_query = \($0.keepQuery), upload = \($0.upload) }"
+        let rules = settings.embedFixes.map { rule in
+            // The import syntax strips one leading www. Preserve an actual www-scoped rule.
+            let site = rule.site.hasPrefix("www.") ? "www." + rule.site : rule.site
+            return "{ site = \(quote(site)), host = \(quote(rule.host)), keep_query = \(rule.keepQuery), upload = \(rule.upload) }"
         }
         let reactions = settings.reactions.map {
             "{ user = \($0.userID), reaction = \(quote($0.reaction.stored)), chance = \($0.chance) }"
@@ -77,7 +79,8 @@ package enum SettingsFile {
             return "{ \(key) = \(item.target.id), features = \(strings(features.map(\.rawValue))) }"
         }
         let definitions = tallies.all.map { tally in
-            let topic = tally.topic.isEmpty ? "" : ", topic = \(strings(tally.topic)), topic_threshold = \(tally.topicThreshold)"
+            let omitTopic = tally.topic.isEmpty && tally.topicThreshold == TallyDefinition.defaultTopicThreshold
+            let topic = omitTopic ? "" : ", topic = \(strings(tally.topic)), topic_threshold = \(tally.topicThreshold)"
             return "{ name = \(quote(tally.name)), reaction = \(quote(tally.reaction.stored)), header = \(quote(tally.header)), "
                 + "cooldown = \(tally.cooldownSeconds), skip_urls = \(tally.skipURLs), words = \(words(tally.words))\(topic) }"
         }
