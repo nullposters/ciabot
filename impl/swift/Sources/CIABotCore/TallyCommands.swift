@@ -237,7 +237,8 @@ package enum TallyCommands {
 
     private static func summary(_ tally: TallyDefinition) -> String {
         let words = tally.words.map { $0.mode == .substring ? "\($0.text) (substring)" : $0.text }
-        var parts = [tally.name, tally.reaction.stored, words.joined(separator: ", ")]
+        var parts = [tally.name, tally.reaction.stored]
+        if !words.isEmpty { parts.append(words.joined(separator: ", ")) }
         if !tally.topic.isEmpty { parts.append("topic: \(tally.topic.joined(separator: ", ")) (\(tally.topicThreshold)%)") }
         if tally.cooldownSeconds > 0 { parts.append("cooldown \(tally.cooldownSeconds)s") }
         if tally.skipURLs { parts.append("skips URLs") }

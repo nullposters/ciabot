@@ -131,7 +131,8 @@ package enum AdminCommands {
                 settings.dossierInterests.append(text)
                 return "Added dossier interest \(text)."
             }
-            guard let index = settings.dossierInterests.firstIndex(where: { $0.caseInsensitiveCompare(text) == .orderedSame }) else {
+            let normalized = text.unicodeScalars.map(\.simpleLowercase)
+            guard let index = settings.dossierInterests.firstIndex(where: { $0.unicodeScalars.map(\.simpleLowercase) == normalized }) else {
                 throw CommandInputError("Choose one of this server's custom dossier interests.")
             }
             return "Removed dossier interest \(settings.dossierInterests.remove(at: index))."

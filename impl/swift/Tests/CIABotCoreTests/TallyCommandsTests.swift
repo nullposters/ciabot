@@ -292,7 +292,7 @@ private func tallyTopicCommands() async throws {
         await #expect(throws: CommandInputError.self) { try await bot.message("topic", tally: "pets", options: ["examples": .string(", ")]) }
         _ = try await bot.message("words-add", tally: "pets", options: ["words": .string("kitten")])
         _ = try await bot.message("words-remove", tally: "pets", options: ["words": .string("kitten")])
-        #expect(try await bot.message("list").content.contains("Cat, cat, dark coat (100%)"))
+        #expect(try await bot.message("list").content.contains("pets · 🐈 · topic: Cat, cat, dark coat (100%)"))
         _ = try await bot.message("words-add", tally: "pets", options: ["words": .string("dog")])
         _ = try await bot.message("topic", tally: "pets")
         let saved = try #require(try await bot.store.tallies(for: 1).all.last)

@@ -334,3 +334,15 @@ private func competingBulkTriggerCapacity() async throws {
         }
     }
 }
+
+@Test("Removing a dossier interest uses the same spelling identity as validation")
+private func dossierInterestIdentity() async throws {
+    try await withAdminSession { bot in
+        for name in ["Straße", "STRASSE"] {
+            _ = try await bot.message("dossiers add-interest", ["text": .string(name)])
+        }
+        _ = try await bot.message("dossiers remove-interest", ["text": .string("strasse")])
+        let saved = try await bot.store.settings(for: bot.guild)
+        #expect(saved.dossierInterests == ["Straße"])
+    }
+}
