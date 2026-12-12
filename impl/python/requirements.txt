@@ -2,3 +2,6 @@ discord.py==2.7.1
 python-dotenv==1.2.4
 tomli-w==1.2.0
 yt-dlp==2026.12.6
+# yt-dlp's TikTok extractor needs it to pass for a browser. Elide's GraalPy can't load it, so it goes without
+# (TikTok uploads then get the link).
+curl-cffi==0.17.0; implementation_name == "cpython"

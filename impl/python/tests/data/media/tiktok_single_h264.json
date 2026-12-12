@@ -1,0 +1,158 @@
+{
+  "id": "7000000000000000003",
+  "duration": 111,
+  "formats": [
+    {
+      "format_id": "audio",
+      "url": "https://cdn.test/audio.mp4",
+      "protocol": "https",
+      "vcodec": "none",
+      "acodec": "mp3",
+      "tbr": null,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate",
+        "Referer": "https://www.site.test/@someone/video/7000000000000000003"
+      }
+    },
+    {
+      "format_id": "download",
+      "url": "https://cdn.test/download.mp4",
+      "protocol": "https",
+      "vcodec": "h264",
+      "acodec": "aac",
+      "tbr": null,
+      "format_note": "watermarked",
+      "cookies": "sid=1%7Cabc%7Cdef; Domain=.cdn.test; Path=/; Secure; Expires=1900000000; csrf=AbCd-EfGh; Domain=.cdn.test; Path=/; Secure; chain=\"aB/cD+eF==\"; Domain=.cdn.test; Path=/; Secure; Expires=1900000000",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate",
+        "Referer": "https://www.site.test/@someone/video/7000000000000000003"
+      }
+    },
+    {
+      "format_id": "bytevc1_540p_413722-0",
+      "url": "https://cdn.test/bytevc1_540p_413722-0.mp4",
+      "protocol": "https",
+      "vcodec": "h265",
+      "acodec": "aac",
+      "width": 576,
+      "height": 1024,
+      "tbr": 413,
+      "filesize": 5756787,
+      "format_note": null,
+      "cookies": "sid=1%7Cabc%7Cdef; Domain=.cdn.test; Path=/; Secure; Expires=1900000000; csrf=AbCd-EfGh; Domain=.cdn.test; Path=/; Secure; chain=\"aB/cD+eF==\"; Domain=.cdn.test; Path=/; Secure; Expires=1900000000",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate",
+        "Referer": "https://www.site.test/@someone/video/7000000000000000003"
+      }
+    },
+    {
+      "format_id": "bytevc1_540p_413722-1",
+      "url": "https://cdn.test/bytevc1_540p_413722-1.mp4",
+      "protocol": "https",
+      "vcodec": "h265",
+      "acodec": "aac",
+      "width": 576,
+      "height": 1024,
+      "tbr": 413,
+      "filesize": 5756787,
+      "format_note": null,
+      "cookies": "sid=1%7Cabc%7Cdef; Domain=.cdn.test; Path=/; Secure; Expires=1900000000; csrf=AbCd-EfGh; Domain=.cdn.test; Path=/; Secure; chain=\"aB/cD+eF==\"; Domain=.cdn.test; Path=/; Secure; Expires=1900000000",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate",
+        "Referer": "https://www.site.test/@someone/video/7000000000000000003"
+      }
+    },
+    {
+      "format_id": "h264_720p_1055599-0",
+      "url": "https://cdn.test/h264_720p_1055599-0.mp4",
+      "protocol": "https",
+      "vcodec": "h264",
+      "acodec": "aac",
+      "width": 720,
+      "height": 1280,
+      "tbr": 1055,
+      "filesize": 14688135,
+      "format_note": null,
+      "cookies": "sid=1%7Cabc%7Cdef; Domain=.cdn.test; Path=/; Secure; Expires=1900000000; csrf=AbCd-EfGh; Domain=.cdn.test; Path=/; Secure; chain=\"aB/cD+eF==\"; Domain=.cdn.test; Path=/; Secure; Expires=1900000000",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate",
+        "Referer": "https://www.site.test/@someone/video/7000000000000000003"
+      }
+    },
+    {
+      "format_id": "h264_720p_1055599-1",
+      "url": "https://cdn.test/h264_720p_1055599-1.mp4",
+      "protocol": "https",
+      "vcodec": "h264",
+      "acodec": "aac",
+      "width": 720,
+      "height": 1280,
+      "tbr": 1055,
+      "filesize": 14688135,
+      "format_note": null,
+      "cookies": "sid=1%7Cabc%7Cdef; Domain=.cdn.test; Path=/; Secure; Expires=1900000000; csrf=AbCd-EfGh; Domain=.cdn.test; Path=/; Secure; chain=\"aB/cD+eF==\"; Domain=.cdn.test; Path=/; Secure; Expires=1900000000",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate",
+        "Referer": "https://www.site.test/@someone/video/7000000000000000003"
+      }
+    },
+    {
+      "format_id": "bytevc1_720p_513725-0",
+      "url": "https://cdn.test/bytevc1_720p_513725-0.mp4",
+      "protocol": "https",
+      "vcodec": "h265",
+      "acodec": "aac",
+      "width": 720,
+      "height": 1280,
+      "tbr": 513,
+      "filesize": 7148302,
+      "format_note": null,
+      "cookies": "sid=1%7Cabc%7Cdef; Domain=.cdn.test; Path=/; Secure; Expires=1900000000; csrf=AbCd-EfGh; Domain=.cdn.test; Path=/; Secure; chain=\"aB/cD+eF==\"; Domain=.cdn.test; Path=/; Secure; Expires=1900000000",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate",
+        "Referer": "https://www.site.test/@someone/video/7000000000000000003"
+      }
+    },
+    {
+      "format_id": "bytevc1_720p_513725-1",
+      "url": "https://cdn.test/bytevc1_720p_513725-1.mp4",
+      "protocol": "https",
+      "vcodec": "h265",
+      "acodec": "aac",
+      "width": 720,
+      "height": 1280,
+      "tbr": 513,
+      "filesize": 7148302,
+      "format_note": null,
+      "cookies": "sid=1%7Cabc%7Cdef; Domain=.cdn.test; Path=/; Secure; Expires=1900000000; csrf=AbCd-EfGh; Domain=.cdn.test; Path=/; Secure; chain=\"aB/cD+eF==\"; Domain=.cdn.test; Path=/; Secure; Expires=1900000000",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate",
+        "Referer": "https://www.site.test/@someone/video/7000000000000000003"
+      }
+    }
+  ]
+}
