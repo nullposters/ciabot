@@ -321,3 +321,17 @@ def test_unreadable_stored_exclusions_are_skipped():
     stored = [{"user": "7", "features": ["nope"]}, {"role": "8", "features": ["embeds"]}]
     s = GuildSettings.from_json(1, {"exclusions": stored})
     assert s.exclusions == [Exclusion("role", 8, frozenset({"embeds"}))]
+
+
+def test_a_tally_is_a_copy_until_saved(tmp_path):
+    # A change that's refused must not reach the tallies that count messages.
+    store = Store(tmp_path / "ciabot.db")
+    store.ensure_guild(1)
+    t = store.tally(1, "js")
+    t.terms.append(Term("node"))
+    t.reaction = "🐍"
+    assert store.tally(1, "js").terms == [Term("js", "substring")]
+    assert store.tallies(1)[0].reaction == "🇧🇦🇩"
+    store.save_tally(t)
+    assert store.tally(1, "js").reaction == "🐍"
+    store.close()

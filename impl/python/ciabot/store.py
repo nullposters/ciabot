@@ -620,7 +620,10 @@ class Store:
         return self._tallies[guild_id]
 
     def tally(self, guild_id: int, name: str) -> Tally | None:
-        return next((t for t in self.tallies(guild_id) if t.name == name), None)
+        """A copy of the tally, to change and save_tally: a change that isn't saved (because it's
+        refused, say) must not reach the tallies that count messages."""
+        found = next((t for t in self.tallies(guild_id) if t.name == name), None)
+        return copy.deepcopy(found)
 
     def save_tally(self, tally: Tally, *, new: bool = False) -> None:
         tally.validate()

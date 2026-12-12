@@ -33,7 +33,9 @@ A tally is a named counter with its own words, reaction and leaderboard. When a 
 
 Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad" running joke: anything containing "js" (nodejs, .jsx) gets 🇧🇦🇩, except messages with a link. Moderators can change or delete it, and once deleted it doesn't come back.
 
-To change a tally, `/cia-admin tally edit name:js` opens a form with its words, reaction, leaderboard header, cooldown and topic filled in. Change what you like and submit: everything is checked first and saved at once, and the reply lists what changed. A word followed by `(substring)` matches inside other words, as `tally list` shows it. Only the fields you touch are saved, so another mod's change made while the form was open stays.
+To change a tally, `/cia-admin tally edit name:js` opens a form with its words, reaction, leaderboard header, cooldown and whether messages with links count, all filled in. Change what you like and submit: everything is checked first and saved at once, and the reply lists what changed. A word followed by `(substring)` matches inside other words, as `tally list` shows it. Only the fields you touch are saved, so another mod's change made while the form was open stays.
+
+A tally's [topic](#topics) has its own form, `/cia-admin tally edit-topic name:`, with the examples, the threshold, and a message to try: fill that in and the reply also says how the message scores with the settings you just saved, so you can tune a topic in one place.
 
 ### Embed fixes
 
@@ -149,7 +151,8 @@ The assessment line can be written by a language model instead of the template, 
 | `/cia-admin tally create name reaction [words] [topic]` | Words separated by commas, a topic's examples separated by commas, or both. Optional: `match:substring`, `header`, `threshold` (for the topic, default 35%) |
 | `/cia-admin tally topic name [examples] [threshold]` | Give a tally a topic, change it or its threshold, or remove it (no options) |
 | `/cia-admin tally test text` | A message's key words, and how every topic scores it |
-| `/cia-admin tally edit name` | Opens a form with the tally's words, reaction, header, cooldown and topic, to change any of them at once (not in the spec yet, #162) |
+| `/cia-admin tally edit name` | Opens a form with the tally's words, reaction, header, cooldown and links setting, to change any of them at once (not in the spec yet, #162) |
+| `/cia-admin tally edit-topic name` | Opens a form with the tally's topic examples and threshold, plus a message to try on them (not in the spec yet, #162) |
 | `/cia-admin tally skip-urls name enabled` | Whether messages with a link count for the tally |
 | `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change one thing about a tally. `header` with no text clears it. `words-add` skips words the tally already has and says which. With a cooldown (`cooldown duration:1h`, up to `1w`; `off` for none), each person counts at most once per that long |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
@@ -350,7 +353,7 @@ exclusions, dossiers and topics (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 
 
 **Ahead of the mainline.** [Dossiers](#dossiers) (spec section 10) are planned in the spec but not built in Go yet (#146). Until they are, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features`, so exports still load there (spec 2.3 allows this). An exclusion from some features that include `dossiers` names it, and Go refuses that file until it has dossiers.
 
-**Not in the spec yet.** [`/cia-admin tally edit`](#tallies), a form for changing a tally's settings at once (#162).
+**Not in the spec yet.** [`/cia-admin tally edit` and `edit-topic`](#tallies), forms for changing a tally's settings at once (#162).
 
 **Not in the spec yet.** [Dossier assessments written by a model](#written-by-a-model) (`/cia-admin dossiers model`, `CIABOT_OPENROUTER_KEY`) are an experiment (#160). In [settings files](#settings-files), its key, `dossier_model`, is written only when a model is picked, and other implementations ignore it.
 
