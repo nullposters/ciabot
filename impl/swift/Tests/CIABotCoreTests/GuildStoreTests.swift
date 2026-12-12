@@ -238,3 +238,54 @@ private func failedGuildStoreRollback() async throws {
         }
     }
 }
+
+@Test private func guildStoreConfigurationImport() async throws {
+    let db = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: db.directory) }
+    let retained = try TallyDefinition(name: "js", words: [], reaction: "💡", topic: ["Swift language"], topicThreshold: 82)
+    let added = try TallyDefinition(name: "food", words: [], reaction: "🥨", topic: ["Pretzels"])
+    try await db.withStore { store in
+        try await store.observe(12)
+        try await store.recordMatch("js", for: 12, originalAuthorID: 2, at: Date())
+        try await store.updateSettings(for: 12) { $0.pausedForever = true }
+        let preview = try await store.editConfiguration(for: 12, apply: false) { settings, tallies in
+            settings.enabled = false
+            tallies = try TallyDefinitions([added, retained])
+            return tallies.all.count
+        }
+        #expect(preview == 2)
+        #expect(try await store.settings(for: 12).enabled)
+        #expect(try await store.tallies(for: 12).all.map(\.name) == ["js"])
+        try await store.updateSettings(for: 12) { $0.bypassPrefix = "x" }
+        try await store.editConfiguration(for: 12, apply: true) { settings, tallies in
+            settings.enabled = false
+            settings.pausedForever = false
+            tallies = try TallyDefinitions([added, retained])
+        }
+        #expect(try await store.settings(for: 12).bypassPrefix == "x")
+        #expect(try await store.settings(for: 12).pausedForever)
+        #expect(try await store.tallies(for: 12).all.map(\.name) == ["food", "js"])
+        #expect(try await store.rankedCandidates("js", for: 12).entries.first?.count == 1)
+    }
+    try await db.withStore { store in
+        let js = try await #require(store.tallies(for: 12).all.last)
+        #expect(js.topic == retained.topic && js.topicThreshold == 82)
+        try await db.withSQL { sql in
+            _ = try await sql.query("CREATE TRIGGER fail_delete BEFORE DELETE ON tallies BEGIN SELECT RAISE(ABORT, 'fail'); END")
+            await #expect(throws: (any Error).self) {
+                try await store.editConfiguration(for: 12, apply: true) { settings, tallies in
+                    settings.enabled = true
+                    tallies = try TallyDefinitions([])
+                }
+            }
+            #expect(try await !store.settings(for: 12).enabled)
+            #expect(try await store.tallies(for: 12).all.count == 2)
+            _ = try await sql.query("DROP TRIGGER fail_delete")
+        }
+        try await store.editConfiguration(for: 12, apply: true) { _, tallies in tallies = try TallyDefinitions([]) }
+    }
+    try await db.withStore { store in
+        try await store.observe(12)
+        #expect(try await store.tallies(for: 12).all.isEmpty)
+    }
+}

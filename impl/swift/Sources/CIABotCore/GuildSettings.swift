@@ -231,6 +231,7 @@ extension UserReactionRule: Codable {
 extension TallyDefinition: Codable {
     private enum CodingKeys: String, CodingKey {
         case name, words, reaction, header, cooldownSeconds = "cooldown_s", skipURLs = "skip_urls"
+        case topic, topicThreshold = "topic_threshold"
     }
 
     package init(from decoder: Decoder) throws {
@@ -241,7 +242,9 @@ extension TallyDefinition: Codable {
             reaction: fields.decode(String.self, forKey: .reaction),
             header: fields.decode(String.self, forKey: .header),
             cooldownSeconds: fields.decode(Int.self, forKey: .cooldownSeconds),
-            skipURLs: fields.decode(Bool.self, forKey: .skipURLs)
+            skipURLs: fields.decode(Bool.self, forKey: .skipURLs),
+            topic: fields.contains(.topic) ? fields.decode([String].self, forKey: .topic) : [],
+            topicThreshold: fields.contains(.topicThreshold) ? fields.decode(Int.self, forKey: .topicThreshold) : Self.defaultTopicThreshold
         )
     }
 
@@ -253,5 +256,7 @@ extension TallyDefinition: Codable {
         try fields.encode(header, forKey: .header)
         try fields.encode(cooldownSeconds, forKey: .cooldownSeconds)
         try fields.encode(skipURLs, forKey: .skipURLs)
+        try fields.encode(topic, forKey: .topic)
+        try fields.encode(topicThreshold, forKey: .topicThreshold)
     }
 }

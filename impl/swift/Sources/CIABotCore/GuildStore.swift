@@ -136,9 +136,7 @@ package actor GuildStore {
             var settings = try await requireSettings(for: guildID)
             let result = try edit(&settings)
             try settings.validate(guildID: guildID)
-            _ = try await database.query("UPDATE guilds SET settings = ? WHERE id = ?", [
-                try Self.json(settings), .text(String(guildID)),
-            ])
+            try await saveSettings(settings, for: guildID)
             return result
         }
     }
@@ -159,6 +157,49 @@ package actor GuildStore {
     private func insert(_ tally: TallyDefinition, for guildID: UInt64) async throws {
         _ = try await database.query("INSERT INTO tallies (guild_id, name, definition) VALUES (?, ?, ?)", [
             .text(String(guildID)), .text(tally.name), try Self.json(tally),
+        ])
+    }
+
+    /// Run planning against one consistent snapshot, and optionally save the plan under the same lock.
+    package func editConfiguration<Result: Sendable>(
+        for guildID: UInt64, apply: Bool,
+        _ edit: @Sendable (inout GuildSettings, inout TallyDefinitions) throws -> Result
+    ) async throws -> Result {
+        try await transaction(writing: apply) {
+            let previous = try await requireSettings(for: guildID)
+            let oldTallies = try await storedTallies(for: guildID)
+            var settings = previous
+            var tallies = oldTallies
+            let result = try edit(&settings, &tallies)
+            settings.pausedUntil = previous.pausedUntil
+            settings.pausedForever = previous.pausedForever
+            try settings.validate(guildID: guildID)
+            guard apply else { return result }
+            try await saveSettings(settings, for: guildID)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            if try encoder.encode(oldTallies.all) != encoder.encode(tallies.all) {
+                let names = Set(tallies.all.map(\.name))
+                for removed in oldTallies.all where !names.contains(removed.name) {
+                    _ = try await database.query("DELETE FROM tallies WHERE guild_id = ? AND name = ?",
+                                                 [.text(String(guildID)), .text(removed.name)])
+                }
+                // Reassign positions in file order; an UPDATE keeps the composite foreign key for retained counts.
+                for tally in tallies.all {
+                    _ = try await database.query("""
+                        INSERT INTO tallies (guild_id, name, definition) VALUES (?, ?, ?)
+                        ON CONFLICT (guild_id, name) DO UPDATE
+                        SET position = excluded.position, definition = excluded.definition
+                        """, [.text(String(guildID)), .text(tally.name), try Self.json(tally)])
+                }
+            }
+            return result
+        }
+    }
+
+    private func saveSettings(_ settings: GuildSettings, for guildID: UInt64) async throws {
+        _ = try await database.query("UPDATE guilds SET settings = ? WHERE id = ?", [
+            try Self.json(settings), .text(String(guildID)),
         ])
     }
 
