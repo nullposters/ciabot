@@ -103,7 +103,19 @@ package struct MessageEligibility: Sendable {
     package let canTally: Bool
     package let canFixEmbeds: Bool
     package let canReact: Bool
-    package let canRecord: Bool
+    package private(set) var canRecord: Bool
+    private(set) var originalConsent: DossierEnlistment?
+
+    package mutating func constrainRecording(to intake: DossierIntake?, for message: GatewayMessage) {
+        guard canRecord, let intake,
+              intake.excludedRoles.isEmpty || message.authorRoles.map(intake.excludedRoles.isDisjoint(with:)) == true,
+              Self.allowsChannel(message.channelID, parent: message.parentID, known: message.channelKnown,
+                                 mode: intake.channelMode, channels: intake.channels) else {
+            canRecord = false
+            return
+        }
+        originalConsent = intake.enlistment
+    }
 
     package static func bypasses(_ content: String, prefix: String) -> Bool {
         !prefix.isEmpty && content.utf8.starts(with: prefix.utf8)
@@ -112,11 +124,15 @@ package struct MessageEligibility: Sendable {
     package static func allowsChannel(
         _ channel: UInt64, parent: UInt64?, known: Bool, settings: GuildSettings
     ) -> Bool {
-        let listed = settings.channels.contains(channel) || parent.map(settings.channels.contains) == true
-        switch settings.channelMode {
+        allowsChannel(channel, parent: parent, known: known, mode: settings.channelMode, channels: settings.channels)
+    }
+
+    private static func allowsChannel(_ channel: UInt64, parent: UInt64?, known: Bool, mode: ChannelMode, channels: [UInt64]) -> Bool {
+        let listed = channels.contains(channel) || parent.map(channels.contains) == true
+        switch mode {
         case .all: return true
         case .allow: return listed
-        case .deny: return !listed && (known || settings.channels.isEmpty)
+        case .deny: return !listed && (known || channels.isEmpty)
         }
     }
 

@@ -380,12 +380,15 @@ private actor PendingInputs {
     private let entered: AsyncStream<Void>
     private let release: AsyncStream<Void>.Continuation
     private let drained: AsyncStream<Void>
+    private let beforeRelease: @Sendable () async -> Void
 
-    init(_ events: [Gateway.Event.Payload], entered: AsyncStream<Void>, release: AsyncStream<Void>.Continuation, drained: AsyncStream<Void>) {
+    init(_ events: [Gateway.Event.Payload], entered: AsyncStream<Void>, release: AsyncStream<Void>.Continuation,
+         drained: AsyncStream<Void>, beforeRelease: @escaping @Sendable () async -> Void = {}) {
         self.events = events.map { Gateway.Event(opcode: .dispatch, data: $0) }[...]
         self.entered = entered
         self.release = release
         self.drained = drained
+        self.beforeRelease = beforeRelease
     }
 
     func next() async -> Gateway.Event? {
@@ -396,11 +399,93 @@ private actor PendingInputs {
         for await _ in entered {}
         let event = events.popFirst()
         if event == nil {
+            await beforeRelease()
             release.finish()
             for await _ in drained {}
         }
         return event
     }
+}
+
+private enum RecordingRestriction: CaseIterable { case disabled, user, role, parent, reenlisted, allowed }
+
+@Test("Queued originals require permission at receipt and the same enlistment at delivery",
+      arguments: RecordingRestriction.allCases)
+private func queuedRecordingRestriction(_ restriction: RecordingRestriction) async throws {
+    let config = try StartupSettings(environment: ["DISCORD_TOKEN":"dummy", "CIABOT_DB":":memory:", "CIABOT_DEV_GUILD_ID":"42"])
+    let store = try await GuildStore.open(settings: config)
+    let client = RecordingDiscordClient()
+    let commands = DiscordCommands(client: client, settings: config, store: store)
+    let scores = RecordedScoring()
+    let diagnostic: @Sendable (String) -> Void = { Issue.record("\($0)") }
+    let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
+        topicModel: TopicScoring(state: { .ready }, similarities: scores.score), diagnostic: diagnostic)
+    let (entered, start) = AsyncStream<Void>.makeStream()
+    let (released, release) = AsyncStream<Void>.makeStream()
+    let (drained, drain) = AsyncStream<Void>.makeStream()
+    let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands, diagnostic: diagnostic) {
+        event, settings, policy in
+        if event.messageID == 1 {
+            start.finish()
+            for await _ in released {}
+        } else {
+            #expect(policy.canTally)
+            await pipeline.handle(event, settings: settings, eligibility: policy)
+            drain.finish()
+        }
+    }
+    let watchdog = Task {
+        do { try await Task.sleep(for: .seconds(8)) } catch { return }
+        Issue.record("Gateway did not drain queued recording test")
+        start.finish()
+        release.finish()
+        drain.finish()
+    }
+    defer { watchdog.cancel() }
+    do {
+        let server = guild(channels: [["id":"10", "type":0], ["id":"20", "type":0]], threads: [["id":"50", "type":11, "parent_id":"10"]])
+        try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, server)))
+        try await store.updateSettings(for: 42) { $0.dossiersEnabled = true; $0.randomChance = 0 }
+        let now = Date(timeIntervalSince1970: 1767323045)
+        try #require(try await store.enlist(for: 42, user: 4194304, at: now) { _ in true })
+        try await store.updateSettings(for: 42) {
+            switch restriction {
+            case .disabled: $0.dossiersEnabled = false
+            case .user: $0.exclusions = [.init(target: .user(4194304), features: [.dossiers])]
+            case .role: $0.exclusions = [.init(target: .role(77), features: [.dossiers])]
+            case .parent: $0.channelsCover = .everything; $0.channelMode = .deny; $0.channels = [10]
+            default: break
+            }
+        }
+        let burst = try [1, 2].map { id in
+            Gateway.Event.Payload.messageCreate(try decode(Gateway.MessageCreate.self, message([
+                "id": String(id), "channel_id": id == 1 ? "20" : "50",
+                "content": "kitten playing", "member": ["roles": ["77"]]
+            ])))
+        }
+        // Intake already observed both messages, but the first delivery is still suspended.
+        let inputs = PendingInputs(burst, entered: entered, release: release, drained: drained) {
+            do {
+                try await store.updateSettings(for: 42) {
+                    $0.dossiersEnabled = true
+                    $0.exclusions = []
+                    $0.channelMode = .all
+                    $0.channels = []
+                }
+                if restriction == .reenlisted {
+                    try await store.forget(for: 42, user: 4194304)
+                    try await store.enlist(for: 42, user: 4194304, at: now) { _ in true }
+                }
+            } catch { Issue.record(error) }
+        }
+        try await gateway.run(AsyncStream(unfolding: { await inputs.next() }))
+        let snapshot = try #require(try await store.dossier(for: 42, user: 4194304, now: now))
+        let expected = restriction == .allowed ? 1 : 0
+        #expect(snapshot.days.count == expected)
+        #expect(scores.texts.count == expected)
+        #expect(await client.calls.isEmpty)
+        try await store.close()
+    } catch { try? await store.close(); throw error }
 }
 
 @Test("Edited, deleted and interrupted creates still reach tallies, while embed unfurls preserve delivery",

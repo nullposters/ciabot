@@ -87,7 +87,7 @@ actor GatewayEvents {
     }
 
     private enum Queued: Sendable {
-        case create(PendingCreate)
+        case create(PendingCreate, DossierIntake?)
         case event(Gateway.Event.Payload)
     }
 
@@ -152,18 +152,28 @@ actor GatewayEvents {
     }
 
     func handle(_ payload: Gateway.Event.Payload) async throws {
-        if let work = enqueue(payload) { try await process(work) }
+        if let work = await enqueue(payload) { try await process(work) }
     }
 
     /// Invalidate at intake while delivery of an unrelated message may still be suspended.
-    private func enqueue(_ payload: Gateway.Event.Payload) -> Queued? {
+    private func enqueue(_ payload: Gateway.Event.Payload) async -> Queued? {
         switch payload {
         case .messageCreate(let raw):
-            guard pending[raw.id] == nil else { return nil }
+            guard pending[raw.id] == nil, let guild = raw.guild_id.flatMap({ UInt64($0.rawValue) }),
+                  let author = raw.author, let user = UInt64(author.id.rawValue), author.bot != true,
+                  raw.webhook_id == nil, raw.type == .default || raw.type == .reply,
+                  raw.message_reference?.type != .forward, raw.flags?.contains(.hasSnapshot) != true,
+                  raw.message_snapshots?.isEmpty != false else { return nil }
             let create = PendingCreate(raw)
             if awaitingSession { create.loseSession() }
             pending[raw.id] = create
-            return .create(create)
+            do {
+                let intake = try await store.dossierIntake(guild: guild, user: user, timestamp: raw.timestamp.date, content: raw.content)
+                return .create(create, intake)
+            } catch {
+                diagnostic("Could not check initial dossier policy for guild \(guild). Skipping recording.")
+                return .create(create, nil)
+            }
         case .messageUpdate(let update):
             pending[update.id]?.observe(update)
             for create in delivering.values where create.original.channel_id == update.channel_id {
@@ -209,12 +219,12 @@ actor GatewayEvents {
         let payload: Gateway.Event.Payload
         switch work {
         case .event(let event): payload = event
-        case .create(let create):
+        case .create(let create, let intake):
             let id = create.original.id
             defer {
                 if pending[id] === create { pending.removeValue(forKey: id) }
             }
-            await handleMessage(create)
+            await handleMessage(create, intake: intake)
             return
         }
         switch payload {
@@ -266,14 +276,11 @@ actor GatewayEvents {
         await commands.observeGuild(id)
     }
 
-    private func handleMessage(_ create: PendingCreate) async {
+    private func handleMessage(_ create: PendingCreate, intake: DossierIntake?) async {
         let raw = create.original
         guard let guild = raw.guild_id, let guildID = UInt64(guild.rawValue),
               let channelID = UInt64(raw.channel_id.rawValue), let messageID = UInt64(raw.id.rawValue),
-              let author = raw.author, let authorID = UInt64(author.id.rawValue), author.bot != true,
-              raw.webhook_id == nil, raw.type == .default || raw.type == .reply,
-              raw.message_reference?.type != .forward, raw.flags?.contains(.hasSnapshot) != true,
-              raw.message_snapshots?.isEmpty != false else { return }
+              let author = raw.author, let authorID = UInt64(author.id.rawValue) else { return }
         do {
             let settings = try await store.settings(for: guildID)
             // A bypass must not cause any Discord requests, even on a cold channel cache.
@@ -283,7 +290,7 @@ actor GatewayEvents {
                 channelID, parent: context.parent, known: context.known, settings: settings
             ) else { return }
             var roles = raw.member?.roles.map { Set($0.compactMap { UInt64($0.rawValue) }) }
-            if roles == nil, settings.exclusions.contains(where: { if case .role = $0.target { true } else { false } }) {
+            if roles == nil, intake?.needsRoles == true || settings.exclusions.contains(where: { if case .role = $0.target { true } else { false } }) {
                 do {
                     let member = try await client.getGuildMember(guildId: guild, userId: author.id).decode()
                     roles = Set(member.roles.compactMap { UInt64($0.rawValue) })
@@ -309,7 +316,8 @@ actor GatewayEvents {
                 watchReplay: { create.watchReplay($0, body: $1, author: $2) },
                 replayIsPresent: { create.replayIsPresent($0) }, isCurrent: { create.isCurrent() }
             )
-            if let eligibility = MessageEligibility.evaluate(message, settings: settings, now: Date()) {
+            if var eligibility = MessageEligibility.evaluate(message, settings: settings, now: Date()) {
+                eligibility.constrainRecording(to: intake, for: message)
                 delivering[raw.id] = create
                 defer { delivering.removeValue(forKey: raw.id) }
                 await messageHandler(message, settings, eligibility)

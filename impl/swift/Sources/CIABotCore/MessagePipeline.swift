@@ -45,6 +45,7 @@ package struct MessagePipeline: Sendable {
         if eligibility.canRecord {
             do {
                 if let token = try await store.enlistment(for: message.guildID, user: message.authorID),
+                   eligibility.originalConsent == nil || eligibility.originalConsent == token,
                    message.timestamp >= token.enlistedAt {
                     consent = token
                 }
