@@ -21,10 +21,35 @@ package struct ActivityDataFile: Sendable {
             throw Invalid(problems: ["Data file must be UTF-8 JSON."])
         }
         let raw = bytes.starts(with: [0xef, 0xbb, 0xbf]) ? Data(bytes.dropFirst(3)) : bytes
-        guard let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+        guard !hasTrailingComma(raw), let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
             throw Invalid(problems: ["Expected a JSON object."])
         }
         return try ActivityReader().read(object)
+    }
+
+    /// Foundation accepts trailing commas even with JSON5 disabled. A comma inside a quoted value is ordinary text.
+    private static func hasTrailingComma(_ bytes: Data) -> Bool {
+        var quoted = false
+        var escaped = false
+        var afterComma = false
+        for byte in bytes {
+            if quoted {
+                if escaped { escaped = false }
+                else if byte == 0x5c { escaped = true }
+                else if byte == 0x22 { quoted = false }
+                continue
+            }
+            switch byte {
+            case 9, 10, 13, 32: continue
+            case 0x2c: afterComma = true
+            case 0x5d, 0x7d:
+                if afterComma { return true }
+            default:
+                afterComma = false
+                quoted = byte == 0x22
+            }
+        }
+        return false
     }
 
     package func encode() throws -> Data {

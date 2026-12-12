@@ -55,6 +55,10 @@ enum ActivityFixtureValue: Codable {
         let error = try #require(throws: ActivityDataFile.Invalid.self) { try ActivityDataFile.decode(Data(invalid.utf8)) }
         #expect(error.problems.count == 2 && error.description.contains(".enlisted") && error.description.contains(".totals"))
         #expect(throws: ActivityDataFile.Invalid.self) { try ActivityDataFile.decode(Data([0xec, 0xe2])) }
+        #expect(throws: ActivityDataFile.Invalid.self) { try ActivityDataFile.decode(Data(#"{"ciabot_data":1,}"#.utf8)) }
+        #expect(throws: ActivityDataFile.Invalid.self) { try ActivityDataFile.decode(Data(#"{"ciabot_data":1,"anything":[1, ]}"#.utf8)) }
+        let escaped = #"{"ciabot_data":1,"string":"quote \",} and slash \\,]"}"#
+        #expect(try ActivityDataFile.decode(Data(escaped.utf8)).ignored == ["string"])
         #expect(throws: ActivityDataFile.Invalid.self) { try ActivityDataFile.decode(Data(repeating: 32, count: ActivityDataFile.maxBytes + 1)) }
         let badVersion = #"{"ciabot_data":true}"#
         #expect(throws: ActivityDataFile.Invalid.self) { try ActivityDataFile.decode(Data(badVersion.utf8)) }
