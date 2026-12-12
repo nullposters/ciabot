@@ -2,6 +2,7 @@ package struct EmbedLink: Sendable {
     package struct Fix: Sendable {
         /// The destination used for reply deduplication, before faking tracking values.
         package let fixedURL: String
+        package let fetchURL: String?
         /// Includes the leading question mark when present.
         package let originalQuery: String
         package let hasTrackingJunk: Bool
@@ -104,8 +105,10 @@ package enum EmbedLinks {
         guard path.count > 1, let rule = rules.matching(host: String(authority).lowercased()) else { return nil }
         let query = rest[path.endIndex...]
         let originalQuery = String(query)
+        let suffix = String(path) + (rule.keepQuery ? originalQuery : "")
         return EmbedLink.Fix(
-            fixedURL: "https://" + rule.host + String(path) + (rule.keepQuery ? originalQuery : ""),
+            fixedURL: "https://" + rule.host + suffix,
+            fetchURL: rule.upload ? "https://" + String(authority).lowercased() + suffix : nil,
             originalQuery: originalQuery,
             hasTrackingJunk: !rule.keepQuery && !query.dropFirst().isEmpty
         )

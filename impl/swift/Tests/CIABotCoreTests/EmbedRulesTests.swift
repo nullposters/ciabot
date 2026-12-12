@@ -6,16 +6,17 @@ struct EmbedFixtureRule: Decodable, Sendable, CustomTestStringConvertible {
     let site: String
     let host: String
     let keepQuery: Bool?
+    let upload: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case site, host
+        case site, host, upload
         case keepQuery = "keep_query"
     }
 
     var testDescription: String { site }
 
     func validated() throws -> EmbedRule {
-        try EmbedRule(site: site, host: host, keepQuery: keepQuery ?? false)
+        try EmbedRule(site: site, host: host, keepQuery: keepQuery ?? false, upload: upload ?? false)
     }
 }
 
@@ -57,6 +58,8 @@ private func defaultRules(_ fixture: EmbedFixtureRule) throws {
     #expect(rule.host == fixture.host)
     let keepQuery = try #require(fixture.keepQuery as Bool?)
     #expect(rule.keepQuery == keepQuery)
+    let upload = try #require(fixture.upload)
+    #expect(rule.upload == upload)
 }
 
 @Test("Shared embed sites", arguments: try EmbedRulesFixture.load().sites)

@@ -8,22 +8,24 @@ package struct EmbedRule: Equatable, Sendable {
     package let site: String
     package let host: String
     package let keepQuery: Bool
+    package let upload: Bool
 
-    package init(site: String, host: String, keepQuery: Bool = false) throws(ValidationError) {
+    package init(site: String, host: String, keepQuery: Bool = false, upload: Bool = false) throws(ValidationError) {
         try self.init(
             storedSite: Self.cleanedDomain(site, droppingWWW: true),
-            storedHost: Self.cleanedDomain(host, droppingWWW: false), keepQuery: keepQuery
+            storedHost: Self.cleanedDomain(host, droppingWWW: false), keepQuery: keepQuery, upload: upload
         )
     }
 
     /// Stored domains already had the moderator-input transformations applied.
-    init(storedSite site: String, storedHost host: String, keepQuery: Bool) throws(ValidationError) {
+    init(storedSite site: String, storedHost host: String, keepQuery: Bool, upload: Bool = false) throws(ValidationError) {
         guard Self.isDomain(site) else { throw .invalidSite }
         guard Self.isDomain(host) else { throw .invalidHost }
         guard !Self.covers(host, site: site) else { throw .hostUnderSite }
         self.site = site
         self.host = host
         self.keepQuery = keepQuery
+        self.upload = upload
     }
 
     package static func normalizedSite(_ input: String) throws(ValidationError) -> String {
@@ -81,7 +83,7 @@ package struct EmbedRules: Sendable {
     }
 
     package static let defaults = try! Self([
-        EmbedRule(site: "instagram.com", host: "kkinstagram.com"),
+        EmbedRule(site: "instagram.com", host: "kkinstagram.com", upload: true),
         EmbedRule(site: "twitter.com", host: "fxtwitter.com"),
         EmbedRule(site: "x.com", host: "fxtwitter.com"),
         EmbedRule(site: "tiktok.com", host: "tnktok.com"),

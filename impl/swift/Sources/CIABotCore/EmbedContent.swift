@@ -1,7 +1,13 @@
 /// Builds the Discord message body for an embed fix from the original or already-redacted text.
 package struct EmbedContent: Sendable {
+    package struct Candidate: Sendable {
+        package let fallback: String
+        package let fetchURL: String?
+    }
+
     package struct Message: Sendable {
         package let text: String
+        package let candidates: [Candidate]
         package let suppressPreviews: Bool
         /// Delivery can send the configured sticker once this fix has been posted.
         package let hasTrackingJunk: Bool
@@ -37,8 +43,11 @@ package struct EmbedContent: Sendable {
         }
 
         guard !selected.isEmpty else { return nil }
-        let body = selected.map { $0.outgoingURL(fakingQuery: fakingQuery) }.joined(separator: "\n")
-        return Message(text: body, suppressPreviews: allPreviewsCovered, hasTrackingJunk: hasTrackingJunk)
+        let candidates = selected.map {
+            Candidate(fallback: $0.outgoingURL(fakingQuery: fakingQuery), fetchURL: $0.fetchURL)
+        }
+        return Message(text: candidates.map(\.fallback).joined(separator: "\n"), candidates: candidates,
+                       suppressPreviews: allPreviewsCovered, hasTrackingJunk: hasTrackingJunk)
     }
 
     package func replacement(fakingQuery: (String) -> String = FakeQuery.apply(to:)) -> Message? {
@@ -54,7 +63,7 @@ package struct EmbedContent: Sendable {
 
         guard cursor != scalars.startIndex else { return nil }
         body.unicodeScalars.append(contentsOf: scalars[cursor...])
-        return Message(text: body, suppressPreviews: false, hasTrackingJunk: hasTrackingJunk)
+        return Message(text: body, candidates: [], suppressPreviews: false, hasTrackingJunk: hasTrackingJunk)
     }
 }
 

@@ -8,9 +8,10 @@ private struct EmbedContentCase<Expected: Decodable & Sendable>: Decodable, Send
     let rules: [EmbedFixtureRule]?
     let want: Expected
     let hidePreviews: Bool?
+    let upload: [String]?
 
     enum CodingKeys: String, CodingKey {
-        case name, text, rules, want
+        case name, text, rules, want, upload
         case hidePreviews = "hide_previews"
     }
 
@@ -37,6 +38,9 @@ private func sharedEmbedReply(_ fixture: EmbedContentCase<[String]>) throws {
     let message = try fixture.content().reply { _ in "" }
     let expected = fixture.want.isEmpty ? nil : fixture.want.joined(separator: "\n")
     #expect(message?.text == expected)
+    if let upload = fixture.upload {
+        #expect((message?.candidates.compactMap(\.fetchURL) ?? []) == upload)
+    }
     let hidePreviews = try #require(fixture.hidePreviews as Bool?)
     #expect((message?.suppressPreviews ?? false) == hidePreviews)
 }
