@@ -289,3 +289,42 @@ private func failedGuildStoreRollback() async throws {
         #expect(try await store.tallies(for: 12).all.isEmpty)
     }
 }
+
+@Test private func guildStoreLegacyTopicAndDossierRows() async throws {
+    let db = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: db.directory) }
+    try await db.withStore { store in
+        try await store.observe(333)
+        try await store.recordMatch("js", for: 333, originalAuthorID: 3, at: Date())
+    }
+    try await db.withSQL { sql in
+        _ = try await sql.query("UPDATE guilds SET settings = json_remove(settings, '$.dossiers_enabled', '$.dossier_interests')")
+        _ = try await sql.query("UPDATE tallies SET definition = json_remove(definition, '$.topic', '$.topic_threshold')")
+    }
+    try await db.withStore { store in
+        let old = try await store.observe(333)
+        #expect(!old.dossiersEnabled && old.dossierInterests.isEmpty)
+        let tally = try await #require(store.tallies(for: 333).all.first)
+        #expect(!tally.words.isEmpty && tally.topic.isEmpty && tally.topicThreshold == 35)
+        #expect(try await store.rankedCandidates("js", for: 333).entries.first?.count == 1)
+        try await store.updateSettings(for: 333) { $0.dossierInterests = ["Rain"] }
+        await #expect(throws: GuildSettings.ValidationError.self) {
+            try await store.updateSettings(for: 333) {
+                $0.dossiersEnabled = true
+                $0.dossierInterests = ["rain", "Rain"]
+            }
+        }
+    }
+    try await db.withStore { store in
+        let saved = try await store.observe(333)
+        #expect(!saved.dossiersEnabled && saved.dossierInterests == ["Rain"])
+    }
+    try await db.withSQL { sql in
+        _ = try await sql.query("""
+            UPDATE guilds SET settings = json_set(settings, '$.exclusions', json('[{"role":"333","features":["tallies"]}]'))
+            """)
+    }
+    try await db.withStore { store in
+        await #expect(throws: GuildSettings.ValidationError.self) { try await store.observe(333) }
+    }
+}
