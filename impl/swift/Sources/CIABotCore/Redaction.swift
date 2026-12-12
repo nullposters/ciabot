@@ -57,10 +57,11 @@ package enum Redaction {
         chances: Chances = Chances(),
         randomChance: Int = 0,
         randomWordChance: Int = 800,
-        styles: [String] = []
+        styles: [String] = [],
+        topicModel: TopicScoring? = nil
     ) -> Result {
         apply(to: text, using: matcher, chances: chances, randomChance: randomChance,
-              randomWordChance: randomWordChance, styles: styles) { upperBound in
+              randomWordChance: randomWordChance, styles: styles, topicModel: topicModel) { upperBound in
             Int.random(in: 0 ..< upperBound)
         }
     }
@@ -73,6 +74,7 @@ package enum Redaction {
         randomChance: Int = 0,
         randomWordChance: Int = 800,
         styles: [String] = [],
+        topicModel: TopicScoring? = nil,
         draw: (_ upperBound: Int) throws -> Int
     ) rethrows -> Result {
         let occurrences = matcher.matches(in: text)
@@ -84,9 +86,19 @@ package enum Redaction {
                 replacements.append((occurrence.span, styles[try draw(styles.count)]))
             }
         } else if randomChance > 0, try draw(10_000) < randomChance {
-            let words = MessageSpans.words(in: text)
-            var selected = try words.filter { _ in try draw(10_000) < randomWordChance }
-            if selected.isEmpty, !words.isEmpty { selected = [words[try draw(words.count)]] }
+            let selected: [ScalarSpan]
+            if let ranking = topicModel?.rankedKeywords(in: TopicText(text)), let first = ranking.first {
+                var spans = first.spans
+                for candidate in ranking.dropFirst() where try draw(10_000) < randomWordChance {
+                    spans += candidate.spans
+                }
+                selected = spans.sorted { $0.lowerBound < $1.lowerBound }
+            } else {
+                let words = MessageSpans.words(in: text)
+                var winners = try words.filter { _ in try draw(10_000) < randomWordChance }
+                if winners.isEmpty, !words.isEmpty { winners = [words[try draw(words.count)]] }
+                selected = winners
+            }
             for span in selected { replacements.append((span, styles[try draw(styles.count)])) }
         }
         guard !replacements.isEmpty else { return Result(text: text, found: occurrences.count, redacted: 0) }

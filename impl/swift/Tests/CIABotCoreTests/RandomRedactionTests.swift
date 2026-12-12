@@ -42,7 +42,8 @@ struct RedactionDraws {
     var exhausted: Bool { values.isEmpty }
 
     mutating func next(_ upperBound: Int) throws -> Int {
-        let value = try #require(values.popFirst(), "Missing draw for IntN(\(upperBound))")
+        let next = values.popFirst()
+        let value = try #require(next, "Missing draw for IntN(\(upperBound))")
         try #require((0..<upperBound).contains(value), "Draw \(value) outside IntN(\(upperBound))")
         bounds.append(upperBound)
         return value
