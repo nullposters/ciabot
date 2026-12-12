@@ -1,0 +1,437 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/disgoorg/snowflake/v2"
+
+	"github.com/nullposters/ciabot/impl/go/internal/store"
+)
+
+var transferNow = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+// customServer gives a server settings and tallies that differ from the defaults everywhere.
+func customServer(t *testing.T, st *store.Store, guild snowflake.ID) {
+	t.Helper()
+	err := st.ImportSettings(context.Background(), guild, func(s *store.Settings, ts *[]store.Tally) error {
+		s.Enabled = false
+		s.BaseChance, s.Escalation, s.MaxChance = 10, 5, 50
+		s.BypassPrefix = "!!"
+		s.Words = []store.Word{{Text: "nuke"}, {Text: "dirty bomb"}, {Text: "js", Mode: store.MatchSubstring}}
+		s.Styles = []string{"[GONE]", "█"}
+		s.ChannelMode, s.Channels = store.ChannelsDeny, []snowflake.ID{30, 10}
+		s.EmbedsEnabled = false
+		s.EmbedFixes = []store.EmbedFix{{Site: "x.com", Host: "fixupx.com", KeepQuery: true, Upload: true}}
+		*ts = []store.Tally{
+			{Name: "food", Words: []store.Word{{Text: "pizza"}}, Reaction: "🍕", Header: "Hungry", Cooldown: time.Hour},
+			{Name: "js", Words: []store.Word{{Text: "js", Mode: store.MatchSubstring}}, Reaction: "🇧🇦🇩", SkipURLs: true},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func exportFiles(t *testing.T, st *store.Store, guild snowflake.ID, data bool) map[string][]byte {
+	t.Helper()
+	m, err := exportMessage(context.Background(), st, guild, "Test server", data, transferNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{}
+	for _, f := range m.Files {
+		raw, err := io.ReadAll(f.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[f.Name] = raw
+	}
+	return files
+}
+
+func importNow(t *testing.T, st *store.Store, guild snowflake.ID, content []byte) (done, notes []string) {
+	t.Helper()
+	im := importer{st: st, guildID: guild, name: "file", content: content}
+	done, notes, err := im.apply(context.Background(), transferNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return done, notes
+}
+
+func serverState(t *testing.T, st *store.Store, guild snowflake.ID) (store.Settings, []store.Tally) {
+	t.Helper()
+	s, err := st.Settings(context.Background(), guild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, err := st.Tallies(context.Background(), guild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, ts
+}
+
+func TestSettingsFileRoundTrip(t *testing.T) {
+	st := openTestStore(t)
+	customServer(t, st, 1)
+	if _, err := st.EnsureGuild(context.Background(), 2); err != nil {
+		t.Fatal(err)
+	}
+	files := exportFiles(t, st, 1, false)
+	if len(files) != 1 || files[settingsFileName] == nil {
+		t.Fatalf("files = %v, want only %s", slices.Collect(mapKeys(files)), settingsFileName)
+	}
+	file := files[settingsFileName]
+	if !strings.HasPrefix(string(file), "# CIABot settings for Test server, exported 2026-12-01 12:00 UTC.\n") {
+		t.Errorf("file doesn't start with its header:\n%s", file)
+	}
+
+	done, notes := importNow(t, st, 2, file)
+	if len(notes) != 0 {
+		t.Errorf("notes = %q, want none", notes)
+	}
+	if len(done) == 0 {
+		t.Error("importing into a default server changed nothing")
+	}
+	wantS, wantT := serverState(t, st, 1)
+	gotS, gotT := serverState(t, st, 2)
+	slices.Sort(wantS.Channels)
+	if !reflect.DeepEqual(gotS, wantS) {
+		t.Errorf("settings = %+v, want %+v", gotS, wantS)
+	}
+	if !reflect.DeepEqual(gotT, wantT) {
+		t.Errorf("tallies = %+v, want %+v", gotT, wantT)
+	}
+
+	// The same file again changes nothing.
+	im := importer{st: st, guildID: 2, content: file}
+	if changes, _, err := im.preview(context.Background(), transferNow); err != nil || len(changes) != 0 {
+		t.Errorf("preview again = %q, %v; want no changes", changes, err)
+	}
+}
+
+func TestSettingsImportKeepsAndDeletesCounts(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	customServer(t, st, 1)
+	for _, name := range []string{"food", "js"} {
+		if _, _, err := st.Increment(ctx, 1, name, 100, transferNow); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := `format = 1
+[[tallies]]
+name = "js"
+reaction = "🎉"
+words = { word = ["javascript"] }
+[[tallies]]
+name = "cats"
+reaction = "🐈"
+words = { word = ["cat"] }
+`
+	im := importer{st: st, guildID: 1, content: []byte(file)}
+	changes, _, err := im.preview(ctx, transferNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Changed tally **js** (its counts stay)", "New tally **cats**", "Deleted tally **food**, with its counts"}
+	if !slices.Equal(changes, want) {
+		t.Errorf("changes = %q, want %q", changes, want)
+	}
+	importNow(t, st, 1, []byte(file))
+	if counts, err := st.TallyCounts(ctx, 1, "js"); err != nil || len(counts) != 1 || counts[0].Count != 1 {
+		t.Errorf("js counts = %v, %v; want the one count kept", counts, err)
+	}
+	if _, err := st.TallyCounts(ctx, 1, "food"); err == nil {
+		t.Error("food still exists")
+	}
+	_, ts := serverState(t, st, 1)
+	if len(ts) != 2 || ts[0].Name != "cats" || ts[1].Reaction != "🎉" {
+		t.Errorf("tallies = %+v", ts)
+	}
+}
+
+// Stored words keep the order they were added in, across modes, while a file lists them by mode:
+// importing a server's own export still changes nothing.
+func TestReimportingAnExportChangesNothing(t *testing.T) {
+	st := openTestStore(t)
+	mixed := []store.Word{{Text: "nuke"}, {Text: "js", Mode: store.MatchSubstring}, {Text: "bomb"}}
+	err := st.ImportSettings(context.Background(), 1, func(s *store.Settings, ts *[]store.Tally) error {
+		s.Words = mixed
+		*ts = []store.Tally{{Name: "mixed", Words: mixed, Reaction: "👀"}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := exportFiles(t, st, 1, false)[settingsFileName]
+	im := importer{st: st, guildID: 1, content: file}
+	if changes, _, err := im.preview(context.Background(), transferNow); err != nil || len(changes) != 0 {
+		t.Errorf("preview = %q, %v; want no changes", changes, err)
+	}
+
+	// A word that moves within its mode is still a change.
+	moved := strings.ReplaceAll(string(file), `"nuke", "bomb"`, `"bomb", "nuke"`)
+	if moved == string(file) {
+		t.Fatalf("the file doesn't list the words as expected:\n%s", file)
+	}
+	im.content = []byte(moved)
+	changes, _, err := im.preview(context.Background(), transferNow)
+	want := []string{"Trigger words: same ones, new order or spelling", "Changed tally **mixed** (its counts stay)"}
+	if err != nil || !slices.Equal(changes, want) {
+		t.Errorf("preview = %q, %v; want %q", changes, err, want)
+	}
+}
+
+func TestSettingsImportDescribesChanges(t *testing.T) {
+	st := openTestStore(t)
+	if _, err := st.EnsureGuild(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	file := `format = 1
+enabled = false
+base_chance = 30
+bypass_prefix = ""
+styles = ["[GONE]"]
+channel_mode = "allow"
+channels = [10, 20, 30]
+embed_fixes = [{ site = "x.com", host = "fixupx.com" }, { site = "example.com", host = "fixexample.com" }]
+colour = "blue"
+[words]
+word = ["nuke"]
+`
+	im := importer{st: st, guildID: 1, content: []byte(file), hasChannel: func(id snowflake.ID) bool { return id != 20 }}
+	changes, notes, err := im.preview(context.Background(), transferNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"`enabled`: on → off",
+		"`base_chance`: 20 → 30",
+		"`bypass_prefix`: `>>` → empty",
+		"Styles: 15 → 1 (1 added, 15 removed)",
+		"Channel list: every channel → only 2 channels",
+		"Embed fix for `x.com`: `fxtwitter.com` → `fixupx.com`",
+		"New embed fix `example.com` → `fixexample.com` (drops the query)",
+		"No more embed fix for `instagram.com`",
+	}
+	if len(changes) < len(want) || !slices.Equal(changes[:len(want)], want) {
+		t.Errorf("changes = %q, want them to start with %q", changes, want)
+	}
+	if !slices.ContainsFunc(changes, func(c string) bool { return strings.HasPrefix(c, "No more embed fix for `") }) {
+		t.Errorf("changes = %q, want removed embed fixes listed", changes)
+	}
+	if last := changes[len(changes)-1]; last != "Trigger words: 0 → 1 (1 added)" {
+		t.Errorf("last change = %q", last)
+	}
+	wantNotes := []string{
+		"Ignored, as this bot doesn't know them: `colour`.",
+		"Left out 1 channel this server doesn't have.",
+	}
+	if !slices.Equal(notes, wantNotes) {
+		t.Errorf("notes = %q, want %q", notes, wantNotes)
+	}
+}
+
+func TestSettingsImportDropsEveryMissingChannel(t *testing.T) {
+	st := openTestStore(t)
+	im := importer{
+		st: st, guildID: 1,
+		content:    []byte("format = 1\nchannel_mode = \"deny\"\nchannels = [10]\n"),
+		hasChannel: func(snowflake.ID) bool { return false },
+	}
+	_, notes, err := im.apply(context.Background(), transferNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "Left out 1 channel this server doesn't have, which empties the channel list: the agency works everywhere."; !slices.Contains(notes, want) {
+		t.Errorf("notes = %q, want %q", notes, want)
+	}
+	if s, _ := serverState(t, st, 1); s.ChannelMode != store.ChannelsAll || len(s.Channels) != 0 {
+		t.Errorf("channels = %q %v, want all", s.ChannelMode, s.Channels)
+	}
+}
+
+func TestSettingsImportRefusesBadFiles(t *testing.T) {
+	st := openTestStore(t)
+	customServer(t, st, 1)
+	for name, file := range map[string]string{
+		"two problems": "format = 1\nenabled = 1\nmax_chance = 101\n",
+		"26 tallies":   "format = 1\n" + strings.Repeat("[[tallies]]\nname = \"t\"\nreaction = \"🎉\"\nwords = { word = [\"x\"] }\n", 26),
+		"bad reaction": "format = 1\n[[tallies]]\nname = \"a\"\nreaction = \"no\"\nwords = { word = [\"x\"] }\n",
+		"bad host":     "format = 1\nembed_fixes = [{ site = \"x.com\", host = \"not a host\" }]\n",
+		"too big":      "format = 1\n#" + strings.Repeat("x", maxSettingsFile),
+		"not UTF-8":    "format = 1\nbypass_prefix = \"\xff\"\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			before, beforeT := serverState(t, st, 1)
+			_, _, err := importer{st: st, guildID: 1, content: []byte(file)}.apply(context.Background(), transferNow)
+			if err == nil {
+				t.Fatal("the file was accepted")
+			}
+			msg := importFailure(slog.New(slog.DiscardHandler), 1, err)
+			if !strings.HasPrefix(msg, "Not imported, nothing changed:\n- ") {
+				t.Errorf("reply = %q", msg)
+			}
+			after, afterT := serverState(t, st, 1)
+			if !reflect.DeepEqual(before, after) || !reflect.DeepEqual(beforeT, afterT) {
+				t.Error("a refused file changed the server")
+			}
+		})
+	}
+	_, _, err := importer{st: st, guildID: 1, content: []byte("format = 1\nenabled = 1\nmax_chance = 101\n")}.preview(context.Background(), transferNow)
+	if problems, ok := err.(fileProblems); !ok || len(problems) != 1 {
+		// Type problems come first; the settings rules are checked once the types are right.
+		t.Errorf("err = %v, want one problem", err)
+	}
+}
+
+func TestDataFileSizeLimit(t *testing.T) {
+	smallest := `{"ciabot_data": 1, "pause": null, "tallies": []}`
+	atLimit := smallest + strings.Repeat(" ", maxDataFile-len(smallest))
+	if _, err := loadDataFile([]byte(atLimit)); err != nil {
+		t.Errorf("a file of exactly %d bytes was refused: %v", maxDataFile, err)
+	}
+	_, err := loadDataFile([]byte(atLimit + " "))
+	if problems, ok := err.(fileProblems); !ok || !slices.Equal(problems, fileProblems{"the file is over 8 MB"}) {
+		t.Errorf("a file one byte over: err = %v, want it refused as over 8 MB", err)
+	}
+}
+
+func TestDataFileRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	customServer(t, st, 1)
+	customServer(t, st, 2)
+	for _, user := range []snowflake.ID{300, 100} {
+		if _, _, err := st.Increment(ctx, 1, "js", user, transferNow); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := st.UpdateSettings(ctx, 1, func(s *store.Settings) error {
+		s.PausedForever = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	files := exportFiles(t, st, 1, true)
+	data := files[dataFileName]
+	want := `{
+  "ciabot_data": 1,
+  "pause": "forever",
+  "tallies": [
+    {"name":"food","counts":[]},
+    {"name":"js","counts":[{"user":"100","count":1,"last":1796126400},{"user":"300","count":1,"last":1796126400}]}
+  ]
+}
+`
+	if string(data) != want {
+		t.Errorf("data file =\n%s\nwant\n%s", data, want)
+	}
+	if !isDataFile(data) || isDataFile(files[settingsFileName]) {
+		t.Error("isDataFile can't tell the files apart")
+	}
+
+	im := importer{st: st, guildID: 2, content: data}
+	changes, notes, err := im.preview(ctx, transferNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantChanges := []string{"Pause: none → until resumed", "Tally `js`: counts for 2 people replace the counts for 0 people"}
+	if !slices.Equal(changes, wantChanges) || len(notes) != 0 {
+		t.Errorf("preview = %q, %q; want %q", changes, notes, wantChanges)
+	}
+	importNow(t, st, 2, data)
+	if got := exportFiles(t, st, 2, true)[dataFileName]; string(got) != want {
+		t.Errorf("after import, data file =\n%s\nwant\n%s", got, want)
+	}
+	if changes, _, err := im.preview(ctx, transferNow); err != nil || len(changes) != 0 {
+		t.Errorf("preview again = %q, %v; want no changes", changes, err)
+	}
+}
+
+func TestDataImportNotes(t *testing.T) {
+	st := openTestStore(t)
+	customServer(t, st, 1)
+	file := "\xef\xbb\xbf \n" + `{"ciabot_data": 1, "tallies": [{"name": "cats", "counts": []}], "dossiers": [], "colour": 1}`
+	changes, notes, err := importer{st: st, guildID: 1, content: []byte(file)}.preview(context.Background(), transferNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantNotes := []string{
+		"Skipped tally `cats`: this server has none by that name. Import the settings file first.",
+		"Ignored, as this bot doesn't know them: `colour`, `dossiers`.",
+	}
+	if len(changes) != 0 || !slices.Equal(notes, wantNotes) {
+		t.Errorf("preview = %q, %q; want no changes and %q", changes, notes, wantNotes)
+	}
+}
+
+func TestExportWithDataSays(t *testing.T) {
+	st := openTestStore(t)
+	m, err := exportMessage(context.Background(), st, 1, "x", true, transferNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(m.Content, "import the settings file there first, then the data file") {
+		t.Errorf("content = %q", m.Content)
+	}
+	var raw map[string]any
+	data, _ := io.ReadAll(m.Files[1].Reader)
+	if err := json.Unmarshal(data, &raw); err != nil || raw["pause"] != nil {
+		t.Errorf("data file = %s (%v), want no pause", data, err)
+	}
+}
+
+func TestPendingImports(t *testing.T) {
+	var p pendingImports
+	id := p.add(pendingImport{userID: 1, expires: transferNow.Add(time.Minute)}, transferNow)
+	if _, ok := p.take(id, 2, transferNow); ok {
+		t.Error("someone else took the import")
+	}
+	if _, ok := p.take(id, 1, transferNow); !ok {
+		t.Error("its user couldn't take the import")
+	}
+	if _, ok := p.take(id, 1, transferNow); ok {
+		t.Error("the import was taken twice")
+	}
+	id = p.add(pendingImport{userID: 1, expires: transferNow.Add(time.Minute)}, transferNow)
+	if _, ok := p.take(id, 1, transferNow.Add(2*time.Minute)); ok {
+		t.Error("an expired import was taken")
+	}
+}
+
+func TestFitLines(t *testing.T) {
+	lines := []string{strings.Repeat("a", 50), strings.Repeat("b", 50), strings.Repeat("c", 50)}
+	if got := fitLines(lines, 1000); !slices.Equal(got, lines) {
+		t.Errorf("fitLines = %q, want all", got)
+	}
+	got := fitLines(lines, 100)
+	if len(got) != 2 || got[1] != "…and 2 more" {
+		t.Errorf("fitLines = %q", got)
+	}
+	preview := importPreview("f", slices.Repeat([]string{strings.Repeat("x", 100)}, 50), nil)
+	if n := len([]rune(preview)); n > maxReplyLen || !strings.HasSuffix(preview, "**Cancel**.") {
+		t.Errorf("preview is %d characters, or lost its last line", n)
+	}
+}
+
+func mapKeys[V any](m map[string]V) func(func(string) bool) {
+	return func(yield func(string) bool) {
+		for k := range m {
+			if !yield(k) {
+				return
+			}
+		}
+	}
+}

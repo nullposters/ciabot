@@ -1,0 +1,149 @@
+# Signed pull deploy
+
+How a merged change reaches a running bot without GitHub holding any deploy secret or reaching
+into the host. The reasoning is in "Contributing and deploys" in
+[docs/REWRITE-PLAN.md](../../../docs/REWRITE-PLAN.md).
+
+1. **CI** builds every push to `main` and publishes an *unsigned* pre-release `r<N>` with
+   `ciabot-linux-amd64`, its `.sha256` and a build provenance attestation
+   ([release.yml](../../../.github/workflows/release.yml)).
+2. **The maintainer** approves a release by running [`scripts/sign-release`](../scripts/sign-release)
+   `r<N>` on their own machine. It checks the checksum and the attestation, signs the binary with a
+   minisign key that never leaves that machine, and uploads `ciabot-linux-amd64.minisig`.
+3. **The host** runs `ciabot-updater` on a timer. It lists the releases over HTTPS, takes the newest
+   signed one newer than what it runs, and installs it only if the signature verifies against the
+   pinned public key, the signature's trusted comment names that exact release and checksum, and the
+   `.sha256` matches. It then switches a `current` link, and a `.path` unit restarts the bot.
+
+Nothing connects in to the host, and changing GitHub settings, workflows or releases can't produce
+a signature: only the secret key can.
+
+## Files
+
+| File | What |
+|---|---|
+| [`minisign.pub`](minisign.pub) | The pinned public key. **A placeholder until the maintainer commits theirs**; the updater and `sign-release` refuse to run while it is. |
+| [`ciabot-updater.service`](ciabot-updater.service) | Runs `ciabot-updater` once: no root, read-only system except `/var/lib/ciabot-updater`, outbound to the public internet only. |
+| [`ciabot-updater.timer`](ciabot-updater.timer) | Every 10 minutes, and shortly after boot. |
+| [`ciabot-updater.sysusers.conf`](ciabot-updater.sysusers.conf) | The `ciabot-updater` system user (no home, no shell). |
+| [`ciabot-restart.path`](ciabot-restart.path) + [`ciabot-restart.service`](ciabot-restart.service) | Restart `ciabot.service` when `current` changes. |
+| [`ciabot.service.d/pull-deploy.conf`](ciabot.service.d/pull-deploy.conf) | Drop-in: run `/var/lib/ciabot-updater/current/ciabot` instead of `/usr/local/bin/ciabot`. |
+| [`ciabot.service.d/egress.conf`](ciabot.service.d/egress.conf) | Drop-in: block loopback, link-local and private ranges for the bot (DNS via the local resolver only). Useful with or without pull deploy. |
+
+The bot's own unit is `ciabot.service.example` with the paths and hardening described in
+"Run under systemd" in [impl/go/README.md](../README.md). Pull deploy doesn't replace it; the two
+drop-ins above adjust it.
+
+On the host:
+
+```
+/usr/local/bin/ciabot-updater               installed once by hand (below)
+/etc/ciabot-updater/minisign.pub            the pinned key, root-owned, world-readable
+/var/lib/ciabot-updater/releases/<tag>/ciabot
+/var/lib/ciabot-updater/current  -> releases/<tag>    what the bot runs
+/var/lib/ciabot-updater/previous -> releases/<tag>    kept for rollback
+```
+
+Only `current` and `previous` are kept; older releases are deleted.
+
+## One-time: the maintainer's key
+
+Install [minisign](https://jedisct1.github.io/minisign/) from your OS's package manager, then:
+
+```sh
+minisign -G            # writes ~/.minisign/minisign.key (secret) and ./minisign.pub
+```
+
+- Keep `minisign.key` on your machine only, with a strong password and an offline backup. Never
+  commit it, upload it or put it in GitHub secrets. If it's lost, generate a new pair and repin.
+- Replace `impl/go/deploy/minisign.pub` with the new `minisign.pub` (the whole file) and merge that.
+- To sign from a key stored elsewhere, set `MINISIGN_SECRET_KEY` to its path.
+
+Rotating the key: commit the new public key, put it on each host (below), then sign releases with
+the new key. Releases signed with the old key stop being accepted as soon as a host has the new one.
+
+## Signing a release
+
+Needs `gh` (signed in, with write access to the repo) and `minisign`.
+
+```sh
+impl/go/scripts/sign-release r123                  # Linux, macOS, WSL, Git Bash
+```
+
+```powershell
+impl/go/scripts/sign-release.ps1 r123              # PowerShell
+```
+
+It refuses if the checksum is wrong, the attestation doesn't verify as built by this repo's release
+workflow from `main`, the workflow run behind the attestation isn't run number `<N>` of tag `r<N>`
+(so an old binary can't be re-released under a newer tag), the release is already signed, or the
+signature doesn't verify against the committed `minisign.pub`. It shows the source commit and asks
+before signing. The signature's trusted comment is
+`ciabot-release tag=<tag> file=ciabot-linux-amd64 sha256=<hex>`; the updater accepts nothing else,
+so a signed binary can't be replayed under another release.
+
+## Host setup
+
+Linux with systemd. The paths are examples; if you change them, change them in the units too.
+
+```sh
+# From a checkout of main that has the real minisign.pub, on any machine:
+cd impl/go && make updater                          # bin/ciabot-updater (linux/amd64)
+
+# On the host:
+sudo install -m 0755 bin/ciabot-updater /usr/local/bin/ciabot-updater
+sudo install -D -m 0644 deploy/minisign.pub /etc/ciabot-updater/minisign.pub
+sudo install -m 0644 deploy/ciabot-updater.sysusers.conf /etc/sysusers.d/ciabot-updater.conf
+sudo systemd-sysusers
+sudo install -m 0644 deploy/ciabot-updater.service deploy/ciabot-updater.timer \
+    deploy/ciabot-restart.path deploy/ciabot-restart.service /etc/systemd/system/
+sudo install -D -m 0644 deploy/ciabot.service.d/pull-deploy.conf \
+    /etc/systemd/system/ciabot.service.d/pull-deploy.conf
+sudo install -D -m 0644 deploy/ciabot.service.d/egress.conf \
+    /etc/systemd/system/ciabot.service.d/egress.conf
+sudo systemctl daemon-reload
+
+# First install (needs at least one signed release), then turn everything on:
+sudo systemctl start ciabot-updater.service
+journalctl -u ciabot-updater -n 20 --no-pager
+sudo systemctl enable --now ciabot-updater.timer ciabot-restart.path ciabot.service
+```
+
+`ciabot.service` itself and its env file are set up as in "Run under systemd" in the README; with
+pull deploy you skip installing `/usr/local/bin/ciabot`.
+
+`make updater` needs `make`; elsewhere run the same build by hand:
+`CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/ciabot-updater ./cmd/ciabot-updater`.
+The updater doesn't update itself: rebuild and reinstall it by hand when it changes.
+
+**DNS.** Both units block loopback except `127.0.0.53`, the systemd-resolved stub. If the host
+resolves names some other way (e.g. a resolver on the local network), add that address to
+`IPAddressAllow=` with a drop-in for each unit, e.g. `systemctl edit ciabot-updater.service`.
+
+## Day to day
+
+```sh
+systemctl list-timers ciabot-updater.timer          # when it runs next
+journalctl -u ciabot-updater -n 50 --no-pager       # what it did
+readlink /var/lib/ciabot-updater/current            # what the bot runs
+```
+
+`skipping unsigned release` is normal: CI publishes releases that nobody has signed yet.
+`refusing release` means a release carried a signature that didn't check out (wrong key, edited
+binary, checksum or trusted comment mismatch). That release is never installed. The updater still
+installs an older, valid signed release if there is one newer than what runs, but the run exits with
+an error, so the unit shows as failed and keeps failing while that release exists. Find out who
+uploaded that signature and delete it or the release.
+
+The updater never installs a release older than the current one, and needs no root.
+
+## Rollback
+
+```sh
+sudo -u ciabot-updater /usr/local/bin/ciabot-updater -rollback -state-dir /var/lib/ciabot-updater
+```
+
+This points `current` back at `previous` (and `previous` at the release you left); the `.path` unit
+restarts the bot. It also writes the release you left to `/var/lib/ciabot-updater/hold`: later runs
+won't reinstall it or anything older. The next signed release newer than that is installed as usual
+and clears the hold. To reinstall the held release after all, delete `hold`.

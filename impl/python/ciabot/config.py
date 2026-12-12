@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -19,6 +20,54 @@ def _optional_int(name: str) -> int | None:
         return int(raw)
     except ValueError as e:
         raise ConfigError(f"{name} must be a number, got {raw!r}") from e
+
+
+def _guild_id() -> int | None:
+    for name in ("CIABOT_GUILD_ID", "CIABOT_DEV_GUILD_ID"):
+        value = _optional_int(name)
+        if value is not None:
+            if value <= 0:
+                raise ConfigError(f"{name} must be a server ID, got {value}")
+            return value
+    return None
+
+
+COMMAND_NAME = re.compile(r"[a-z0-9_-]{1,26}")
+TAKEN_NAMES = {"tally", "leaderboard"}
+
+
+def _command_name() -> str:
+    """The name of the bot's own commands: /<name> and /<name>-admin (spec 2.1)."""
+    name = os.getenv("CIABOT_COMMAND_NAME", "").strip().lower() or "cia"
+    if not COMMAND_NAME.fullmatch(name):
+        raise ConfigError(f"CIABOT_COMMAND_NAME must be 1 to 26 of a-z, 0-9, - and _ (room for -admin), got {name!r}")
+    if name in TAKEN_NAMES:
+        # Tallies and the leaderboard are subcommands now (spec 6), but spec 2.1 keeps these names
+        # free, so a renamed bot can't clash with one that still has /tally or /leaderboard.
+        raise ConfigError(f"CIABOT_COMMAND_NAME can't be {name!r}: the spec keeps it for a /{name} command")
+    return name
+
+
+def _topic_model() -> str | None:
+    """CIABOT_TOPIC_MODEL: a fastembed model name, or off. Default: a small English model."""
+    from .topics import DEFAULT_MODEL
+
+    raw = os.getenv("CIABOT_TOPIC_MODEL", "").strip()
+    if raw.lower() in {"off", "none", "false", "0"}:
+        return None
+    return raw or DEFAULT_MODEL
+
+
+def _openrouter_models() -> tuple[str, ...]:
+    """CIABOT_OPENROUTER_MODELS: the OpenRouter models mods may pick for dossiers, separated by
+    commas. Empty: any."""
+    from .assessor import MODEL_ID
+
+    models = tuple(dict.fromkeys(m.strip() for m in os.getenv("CIABOT_OPENROUTER_MODELS", "").split(",") if m.strip()))
+    for m in models:
+        if not MODEL_ID.fullmatch(m):
+            raise ConfigError(f"CIABOT_OPENROUTER_MODELS: `{m}` isn't an OpenRouter model ID")
+    return models
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -38,6 +87,19 @@ class Config:
     db_path: Path
     log_destination: str | None
     log_port: int
+    # /<command_name> for anyone, /<command_name>-admin for mods.
+    command_name: str = "cia"
+    # The topic model for keyword redaction and topic tallies (spec 11), or None for off, and
+    # where its files are kept. It's only used when requirements-topics.txt is installed.
+    topic_model: str | None = None
+    model_dir: Path = Path("data/models")
+    # yt-dlp for video uploads (spec 8.8): a path, "" to look for it next to Python and on PATH,
+    # or "off". from_env looks for it unless CIABOT_YTDLP says otherwise.
+    ytdlp: str = "off"
+    # OpenRouter, for dossier assessments written by a model the mods pick (assessor.py, #160): the
+    # operator's key ("" for off), and the models mods may pick (empty: any).
+    openrouter_key: str = field(default="", repr=False)
+    openrouter_models: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls) -> Config:
@@ -56,10 +118,16 @@ class Config:
 
         return cls(
             token=token.strip(),
-            guild_id=_optional_int("CIABOT_GUILD_ID") or _optional_int("CIABOT_DEV_GUILD_ID"),
+            guild_id=_guild_id(),
             is_production=is_production,
             debug_channel_id=debug_channel_id,
             db_path=Path(os.getenv("CIABOT_DB") or "data/ciabot.db"),
             log_destination=os.getenv("LOG_DESTINATION") or None,
             log_port=_optional_int("LOG_PORT") or 514,
+            command_name=_command_name(),
+            topic_model=_topic_model(),
+            model_dir=Path(os.getenv("CIABOT_MODEL_DIR") or "data/models"),
+            ytdlp=os.getenv("CIABOT_YTDLP", "").strip(),
+            openrouter_key=os.getenv("CIABOT_OPENROUTER_KEY", "").strip(),
+            openrouter_models=_openrouter_models(),
         )

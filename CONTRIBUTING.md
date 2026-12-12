@@ -81,6 +81,10 @@ the `impl/go` change. Other implementations catch up in their own PRs.
 
 ## Reviews
 
+- Elide checks run on pull requests and pushes to `main` that touch the Elide project, the shared Python bot, the spec, or their Elide CI workflows. Run `mise run check` from `impl/elide` to reproduce them locally.
+  They're advisory: a failure shows as a warning and never blocks a merge. Code that passes CI python but
+  fails on Elide is an Elide bug: report it at https://github.com/elide-dev/elide/issues instead of
+  working around it in the bot.
 - Every PR needs one human approval before it merges. Claude or other bot review comments are
   welcome, but they don't count as an approval.
 - Code owners are requested automatically and review the folders they own (see

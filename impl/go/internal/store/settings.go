@@ -11,6 +11,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/disgoorg/snowflake/v2"
+
+	"github.com/nullposters/ciabot/impl/go/internal/embed"
 )
 
 // MatchMode says how a trigger or tally word matches message text.
@@ -32,6 +34,60 @@ func (m MatchMode) Valid() bool { return m == "" || m == MatchWord || m == Match
 type Word struct {
 	Text string    `json:"text"`
 	Mode MatchMode `json:"mode,omitempty"`
+}
+
+// EmbedFix is an embed-fix rule (spec section 8.1): links to Site, or any of its subdomains,
+// are fixed by moving them to Host. KeepQuery keeps the link's query string. Upload makes the bot
+// post the linked video itself, with the fixed link as the fallback (spec section 8.8).
+type EmbedFix struct {
+	Site      string `json:"site"`
+	Host      string `json:"host"`
+	KeepQuery bool   `json:"keep_query"`
+	Upload    bool   `json:"upload"`
+}
+
+// UnmarshalJSON reads a stored rule. A rule stored before upload existed gets the value its site
+// has in the default rules (spec section 8.1): on for instagram.com, off for any other site.
+func (f *EmbedFix) UnmarshalJSON(data []byte) error {
+	type plain EmbedFix
+	var raw struct {
+		plain
+		Upload *bool `json:"upload"` // shadows plain.Upload, so a missing key reads as nil
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*f = EmbedFix(raw.plain)
+	if raw.Upload != nil {
+		f.Upload = *raw.Upload
+		return nil
+	}
+	f.Upload = false
+	for _, r := range embed.DefaultRules() {
+		if r.Site == f.Site {
+			f.Upload = r.Upload
+		}
+	}
+	return nil
+}
+
+// DefaultEmbedFixes returns the embed-fix rules a new server starts with.
+func DefaultEmbedFixes() []EmbedFix {
+	rules := embed.DefaultRules()
+	out := make([]EmbedFix, len(rules))
+	for i, r := range rules {
+		out[i] = EmbedFix(r)
+	}
+	return out
+}
+
+// EmbedRules converts stored embed-fix rules to the embed package's.
+func EmbedRules(fixes []EmbedFix) []embed.Rule {
+	out := make([]embed.Rule, len(fixes))
+	for i, f := range fixes {
+		out[i] = embed.Rule(f)
+	}
+	return out
 }
 
 // ChannelMode says how Settings.Channels is applied.
@@ -113,6 +169,11 @@ type Settings struct {
 	// PausedForever pauses it until resumed.
 	PausedUntil   time.Time `json:"paused_until,omitzero"`
 	PausedForever bool      `json:"paused_forever,omitempty"`
+	// EmbedsEnabled turns embed fixes on or off; off keeps the rules.
+	EmbedsEnabled bool `json:"embeds_enabled"`
+	// EmbedFixes are the embed-fix rules, in order. A server stored before they existed gets
+	// the defaults (decodeSettings decodes over them).
+	EmbedFixes []EmbedFix `json:"embed_fixes"`
 }
 
 // DefaultSettings returns the settings of a server that hasn't changed anything.
@@ -126,6 +187,9 @@ func DefaultSettings() Settings {
 		BypassPrefix: DefaultBypassPrefix,
 		Words:        []Word{},
 		Styles:       DefaultStyles(),
+		// Embed fixes are independent of redaction and on by default.
+		EmbedsEnabled: true,
+		EmbedFixes:    DefaultEmbedFixes(),
 	}
 }
 
@@ -195,6 +259,7 @@ func (s Settings) Validate() error {
 		}
 		seenCh[id] = true
 	}
+	errs = append(errs, embed.Problems(EmbedRules(s.EmbedFixes))...)
 	return errors.Join(errs...)
 }
 
@@ -249,6 +314,9 @@ func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 	if st.Words == nil {
 		st.Words = []Word{}
 	}
+	if st.EmbedFixes == nil {
+		st.EmbedFixes = []EmbedFix{}
+	}
 	return st, nil
 }
 
@@ -259,17 +327,9 @@ func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 func (s *Store) UpdateSettings(ctx context.Context, guildID snowflake.ID, fn func(*Settings) error) (Settings, error) {
 	var st Settings
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		var raw string
-		err := tx.QueryRowContext(ctx, "SELECT settings FROM guild_settings WHERE guild_id = ?", int64(guildID)).Scan(&raw)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			st = DefaultSettings()
-		case err != nil:
-			return fmt.Errorf("load settings for guild %s: %w", guildID, err)
-		default:
-			if st, err = decodeSettings(raw, guildID); err != nil {
-				return err
-			}
+		var err error
+		if st, err = loadSettings(ctx, tx, guildID); err != nil {
+			return err
 		}
 		if err := fn(&st); err != nil {
 			return err
@@ -280,6 +340,19 @@ func (s *Store) UpdateSettings(ctx context.Context, guildID snowflake.ID, fn fun
 		return Settings{}, err
 	}
 	return st, nil
+}
+
+// loadSettings returns the server's settings in tx, or the defaults if it has none stored.
+func loadSettings(ctx context.Context, tx *sql.Tx, guildID snowflake.ID) (Settings, error) {
+	var raw string
+	err := tx.QueryRowContext(ctx, "SELECT settings FROM guild_settings WHERE guild_id = ?", int64(guildID)).Scan(&raw)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return DefaultSettings(), nil
+	case err != nil:
+		return Settings{}, fmt.Errorf("load settings for guild %s: %w", guildID, err)
+	}
+	return decodeSettings(raw, guildID)
 }
 
 // SaveSettings validates st and stores it as the server's settings.
@@ -298,6 +371,9 @@ func saveSettings(ctx context.Context, db execer, guildID snowflake.ID, st Setti
 	}
 	if st.Words == nil {
 		st.Words = []Word{}
+	}
+	if st.EmbedFixes == nil {
+		st.EmbedFixes = []EmbedFix{} // stored as [], so it never decodes back to the defaults
 	}
 	raw, err := json.Marshal(st)
 	if err != nil {

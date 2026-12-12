@@ -55,6 +55,16 @@ func TestLoad(t *testing.T) {
 			vars: map[string]string{EnvToken: testToken, EnvDevGuildID: "123456789012345678"},
 			want: Config{Token: testToken, DBPath: "./ciabot.db", DevGuildID: snowflake.ID(123456789012345678)},
 		},
+		{
+			name: "yt-dlp path is trimmed",
+			vars: map[string]string{EnvToken: testToken, EnvYtDlp: " /opt/side/ciabot/yt-dlp\n"},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", YtDlp: "/opt/side/ciabot/yt-dlp"},
+		},
+		{
+			name: "yt-dlp off",
+			vars: map[string]string{EnvToken: testToken, EnvYtDlp: "off"},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", YtDlp: "off"},
+		},
 	}
 
 	for _, tt := range tests {

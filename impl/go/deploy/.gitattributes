@@ -1,0 +1,2 @@
+# Installed onto Linux hosts as-is: keep LF line endings even in a Windows checkout.
+* text eol=lf

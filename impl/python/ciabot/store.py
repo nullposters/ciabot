@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import logging
+import re
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
+from .assessor import model_problems
+from .dossiers import WINDOW_DAYS, Activity, Totals, interest_problems
+from .embeds import DEFAULT_RULES, Rule, rule_problems
 from .matching import Term
+from .reactions import ReactionRule
+from .reactions import rule_problems as reaction_problems
 from .redaction import DEFAULT_STYLES, Chances
+from .tallies import parse_reaction, spell
 
 logger = logging.getLogger(__name__)
 
@@ -23,16 +31,30 @@ MAX_TALLIES = 25
 MAX_CHANNELS = 500
 ChannelMode = Literal["all", "allow", "deny"]
 CHANNEL_MODES: tuple[ChannelMode, ...] = ("all", "allow", "deny")
-MAX_TERMS = 200
+EmbedsMode = Literal["reply", "replace"]
+EMBEDS_MODES: tuple[EmbedsMode, ...] = ("reply", "replace")
+RandomMode = Literal["words", "keywords"]
+RANDOM_MODES: tuple[RandomMode, ...] = ("words", "keywords")
+ChannelsCover = Literal["redaction", "everything"]
+CHANNELS_COVER: tuple[ChannelsCover, ...] = ("redaction", "everything")
+MAX_TERMS = 1000
 MAX_STYLES = 50
 MAX_TERM_LENGTH = 100
 MAX_STYLE_LENGTH = 100
 MAX_BYPASS_PREFIX = 10
 TALLY_NAME_LENGTH = 32
+TALLY_NAME = re.compile(rf"[a-z0-9_-]{{1,{TALLY_NAME_LENGTH}}}")
 MAX_TALLY_WORDS = 50
 MAX_HEADER_LENGTH = 200
-MAX_REACTION_LENGTH = 100
 MAX_COOLDOWN = 7 * 86400
+MAX_TOPIC_EXAMPLES = 20
+MAX_EXCLUSIONS = 500
+# The features a user or role can be excluded from (spec 2.2, exclusions).
+Feature = Literal["redaction", "tallies", "embeds", "reactions", "dossiers"]
+FEATURES: tuple[Feature, ...] = ("redaction", "tallies", "embeds", "reactions", "dossiers")
+# The features there were before dossiers: an exclusion stored with all of them meant "everything".
+OLD_FEATURES = frozenset(("redaction", "tallies", "embeds", "reactions"))
+DEFAULT_TOPIC_THRESHOLD = 35
 
 MIGRATIONS = [
     """
@@ -66,7 +88,50 @@ MIGRATIONS = [
         token      TEXT NOT NULL
     );
     """,
+    # Topic tallies (spec 5.1): example words, as a JSON list, and the threshold in %.
+    """
+    ALTER TABLE tallies ADD COLUMN topic TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE tallies ADD COLUMN topic_threshold INTEGER NOT NULL DEFAULT 35;
+    """,
+    # Dossiers (see dossiers.py): who enlisted, and each day's totals for them, as JSON.
+    """
+    CREATE TABLE dossier_agents (
+        guild_id    INTEGER NOT NULL,
+        user_id     INTEGER NOT NULL,
+        enlisted_at REAL NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    );
+    CREATE TABLE dossier_days (
+        guild_id INTEGER NOT NULL,
+        user_id  INTEGER NOT NULL,
+        day      INTEGER NOT NULL,
+        totals   TEXT NOT NULL,
+        PRIMARY KEY (guild_id, user_id, day),
+        FOREIGN KEY (guild_id, user_id) REFERENCES dossier_agents (guild_id, user_id) ON DELETE CASCADE
+    );
+    CREATE INDEX dossier_days_by_day ON dossier_days (day);
+    """,
 ]
+
+
+@dataclass(frozen=True)
+class Exclusion:
+    """A user or a role whose messages the bot leaves out of some features."""
+
+    kind: Literal["user", "role"]
+    id: int
+    features: frozenset[str]
+
+    def to_json(self) -> dict[str, Any]:
+        return {self.kind: str(self.id), "features": [f for f in FEATURES if f in self.features]}
+
+    @classmethod
+    def from_json(cls, raw: dict[str, Any]) -> Exclusion:
+        kind = "user" if "user" in raw else "role"
+        features = frozenset(str(f) for f in raw["features"])
+        if not features or not features <= set(FEATURES):
+            raise ValueError(f"bad features: {raw['features']!r}")
+        return cls(kind, int(raw[kind]), features)
 
 
 class ValidationError(ValueError):
@@ -77,21 +142,55 @@ class ValidationError(ValueError):
 class GuildSettings:
     guild_id: int
     enabled: bool = True
-    # Stored as fractions; trigger chances are used as whole percentages (see Chances).
+    # Stored as fractions; trigger chances are used as whole percentages, and random chances in
+    # hundredths of a percent (see Chances).
     base_chance: float = Chances.base / 100
     escalation: float = Chances.escalation / 100
     max_chance: float = Chances.max / 100
-    random_chance: float = Chances.random
-    random_word_chance: float = Chances.random_word
+    random_chance: float = Chances.random / 10000
+    random_word_chance: float = Chances.random_word / 10000
+    # How random redaction picks what to redact: random words (spec 4.6), or the message's key
+    # words from the topic model (spec 11; needs the model, else it acts like words).
+    random_mode: RandomMode = "words"
     triggers: list[Term] = field(default_factory=list)
     styles: list[str] = field(default_factory=lambda: list(DEFAULT_STYLES))
     bypass_prefix: str = ">>"
     # Where redaction happens: "all" ignores the list, "allow" only in the listed channels,
-    # "deny" everywhere but them. A listed channel covers its threads. Tallies ignore this.
+    # "deny" everywhere but them. A listed channel covers its threads. With channels_cover
+    # "everything", the list also decides where tallies count, embeds get fixed and people get
+    # reactions; with "redaction", those happen everywhere.
     channel_mode: ChannelMode = "all"
     channels: set[int] = field(default_factory=set)
+    channels_cover: ChannelsCover = "redaction"
+    # Switches for the features other than redaction (enabled is redaction's switch).
+    tallies_enabled: bool = True
+    embeds_enabled: bool = True
     # Unix time until which the bot is paused in this server; FOREVER until resumed.
     paused_until: float = 0
+    # How embed fixes are delivered (spec 8.3 and 8.5): a reply with the fixed links, or a replay of
+    # the message with them. Servers stored before this existed keep replying (see from_json).
+    embeds_mode: EmbedsMode = "replace"
+    # The server sticker sent when a fixed link had tracking junk (spec 8.6); None: off.
+    tracking_sticker: int | None = None
+    # How often it's sent (spec 8.6): a whole-percent chance, and how long a person who got it
+    # can't get it again, in seconds (0: no cooldown).
+    tracking_sticker_chance: int = 100
+    tracking_sticker_cooldown: int = 0
+    # Embed-fix rules (spec 8), in order.
+    embed_fixes: list[Rule] = field(default_factory=lambda: list(DEFAULT_RULES))
+    # Reactions to people (spec 9), in order. New servers start with none; see _read_reactions
+    # for servers stored before this existed.
+    reactions: list[ReactionRule] = field(default_factory=list)
+    reactions_enabled: bool = True
+    # Users and roles left out of some features, in the order they were added.
+    exclusions: list[Exclusion] = field(default_factory=list)
+    # Dossiers (spec 10; see dossiers.py): off until a server turns them on, plus the
+    # server's own interests on top of the built-in ones.
+    dossiers_enabled: bool = False
+    dossier_interests: list[str] = field(default_factory=list)
+    # The OpenRouter model that writes files' assessments (assessor.py; Python only, #160), or ""
+    # for the template. Only used when the operator set up OpenRouter.
+    dossier_model: str = ""
 
     @property
     def chances(self) -> Chances:
@@ -99,8 +198,8 @@ class GuildSettings:
             round(self.base_chance * 100),
             round(self.escalation * 100),
             round(self.max_chance * 100),
-            self.random_chance,
-            self.random_word_chance,
+            round(self.random_chance * 10000),
+            round(self.random_word_chance * 10000),
         )
 
     def is_paused(self, now: float | None = None) -> bool:
@@ -113,6 +212,23 @@ class GuildSettings:
         if self.channel_mode == "deny":
             return not channel_ids & self.channels
         return True
+
+    def bypassed(self, content: str) -> bool:
+        """Whether a message starts with the bypass prefix, which makes the bot ignore it entirely."""
+        return bool(self.bypass_prefix) and content.startswith(self.bypass_prefix)
+
+    def works_in(self, channel_ids: set[int]) -> bool:
+        """Whether the bot does anything at all in a channel (given with its parent)."""
+        return self.channels_cover == "redaction" or self.redacts_in(channel_ids)
+
+    def excluded_from(self, user_id: int, role_ids: Iterable[int] = ()) -> frozenset[str]:
+        """The features a user, with these roles, is left out of: by their own entry or a role's."""
+        roles = set(role_ids)
+        out: set[str] = set()
+        for e in self.exclusions:
+            if (e.kind == "user" and e.id == user_id) or (e.kind == "role" and e.id in roles):
+                out |= e.features
+        return frozenset(out)
 
     def validate(self) -> None:
         problems = []
@@ -142,10 +258,27 @@ class GuildSettings:
         problems += term_problems(self.triggers, "trigger words")
         if self.channel_mode not in CHANNEL_MODES:
             problems.append(f"the channel mode must be one of {', '.join(CHANNEL_MODES)}")
+        if self.channels_cover not in CHANNELS_COVER:
+            problems.append(f"the channel list must cover one of {', '.join(CHANNELS_COVER)}")
+        if self.tracking_sticker is not None and self.tracking_sticker <= 0:
+            problems.append("0 isn't a sticker ID")
+        if not 1 <= self.tracking_sticker_chance <= 100:
+            problems.append("the sticker chance must be between 1% and 100%")
+        if not 0 <= self.tracking_sticker_cooldown <= MAX_COOLDOWN:
+            problems.append("the sticker cooldown must be between 0 seconds and 7 days")
+        if self.random_mode not in RANDOM_MODES:
+            problems.append(f"the random mode must be one of {', '.join(RANDOM_MODES)}")
+        if self.embeds_mode not in EMBEDS_MODES:
+            problems.append(f"the embeds mode must be one of {', '.join(EMBEDS_MODES)}")
         if len(self.channels) > MAX_CHANNELS:
             problems.append(f"there can be at most {MAX_CHANNELS} channels in the list")
         if 0 in self.channels:
             problems.append("0 isn't a channel ID")
+        problems += rule_problems(self.embed_fixes)
+        problems += reaction_problems(self.reactions)
+        problems += exclusion_problems(self.exclusions)
+        problems += interest_problems(self.dossier_interests)
+        problems += model_problems(self.dossier_model)
         if problems:
             raise ValidationError("; ".join(problems))
 
@@ -153,6 +286,9 @@ class GuildSettings:
         data = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "guild_id"}
         data["triggers"] = [t.to_json() for t in self.triggers]
         data["channels"] = sorted(self.channels)
+        data["embed_fixes"] = [r.to_json() for r in self.embed_fixes]
+        data["reactions"] = [r.to_json() for r in self.reactions]
+        data["exclusions"] = [e.to_json() for e in self.exclusions]
         return data
 
     @classmethod
@@ -160,6 +296,10 @@ class GuildSettings:
         """Decodes over the defaults, so fields added later start at their default."""
         settings = cls(guild_id)
         raw = _upgrade_channel_lists(raw)
+        if "reactions" not in raw:
+            settings.reactions = list(OLD_REACTIONS)
+        if "embeds_mode" not in raw:
+            settings.embeds_mode = "reply"
         for f in fields(cls):
             if f.name == "guild_id" or f.name not in raw:
                 continue
@@ -174,10 +314,35 @@ class GuildSettings:
                         raise ValueError(value)
                 elif f.name == "styles":
                     value = [str(s) for s in value]
-                elif f.name == "enabled":
+                elif f.name == "tracking_sticker":
+                    value = None if value is None else int(value)
+                elif f.name in ("tracking_sticker_chance", "tracking_sticker_cooldown"):
+                    value = int(value)
+                elif f.name == "embeds_mode":
+                    if value not in EMBEDS_MODES:
+                        raise ValueError(value)
+                elif f.name == "random_mode":
+                    if value not in RANDOM_MODES:
+                        raise ValueError(value)
+                elif f.name == "channels_cover":
+                    if value not in CHANNELS_COVER:
+                        raise ValueError(value)
+                elif f.name == "reactions":
+                    value = _read_reactions(value, guild_id)
+                elif f.name == "exclusions":
+                    value = _read_exclusions(value, guild_id)
+                    if "dossiers_enabled" not in raw:
+                        value = [_with_dossiers(e) for e in value]
+                elif f.name == "dossier_interests":
+                    if not isinstance(value, list):
+                        raise ValueError(value)
+                    value = [str(v) for v in value]
+                elif f.name in SWITCHES:
                     value = bool(value)
-                elif f.name == "bypass_prefix":
+                elif f.name in ("bypass_prefix", "dossier_model"):
                     value = str(value)
+                elif f.name == "embed_fixes":
+                    value = _read_embed_fixes(value, guild_id)
                 else:
                     value = float(value)
             except (TypeError, ValueError, KeyError):
@@ -185,6 +350,73 @@ class GuildSettings:
                 continue
             setattr(settings, f.name, value)
         return settings
+
+
+# Before reactions were settings, one member got a 🇱🇮🇧 reaction 20% of the time in every server, a
+# long-standing joke. Servers stored before then keep it, as an ordinary rule mods can change.
+OLD_REACTIONS = (ReactionRule(284876500480557056, "🇱🇮🇧", 20),)
+
+
+def _read_reactions(raw: Any, guild_id: int) -> list[ReactionRule]:
+    rules = []
+    for item in raw:
+        try:
+            rules.append(ReactionRule.from_json(item))
+        except (TypeError, ValueError, KeyError):
+            logger.warning("Ignoring an invalid reaction in server %s: %r", guild_id, item)
+    return rules
+
+
+SWITCHES = ("enabled", "tallies_enabled", "embeds_enabled", "reactions_enabled", "dossiers_enabled")
+
+
+def _with_dossiers(e: Exclusion) -> Exclusion:
+    """An exclusion stored before dossiers existed that covered every feature then covers dossiers too."""
+    return Exclusion(e.kind, e.id, e.features | {"dossiers"}) if e.features >= OLD_FEATURES else e
+
+
+def _read_exclusions(raw: Any, guild_id: int) -> list[Exclusion]:
+    exclusions = []
+    for item in raw:
+        try:
+            exclusions.append(Exclusion.from_json(item))
+        except (TypeError, ValueError, KeyError):
+            logger.warning("Ignoring an invalid exclusion in server %s: %r", guild_id, item)
+    return exclusions
+
+
+def exclusion_problems(exclusions: list[Exclusion]) -> list[str]:
+    problems = []
+    if len(exclusions) > MAX_EXCLUSIONS:
+        problems.append(f"there can be at most {MAX_EXCLUSIONS} excluded users and roles")
+    if any(e.id <= 0 for e in exclusions):
+        problems.append("0 isn't a user or role ID")
+    if any(e.kind not in ("user", "role") for e in exclusions):
+        problems.append("an exclusion must be for a user or a role")
+    if any(not e.features or not e.features <= set(FEATURES) for e in exclusions):
+        problems.append(f"an exclusion's features must be some of {', '.join(FEATURES)}")
+    if len({(e.kind, e.id) for e in exclusions}) != len(exclusions):
+        problems.append("a user or role is excluded twice")
+    return problems
+
+
+def _read_embed_fixes(raw: Any, guild_id: int) -> list[Rule]:
+    if isinstance(raw, dict):
+        # The first version stored {"instagram": host}, with a missing key meaning off. Those
+        # servers get the current defaults, keeping their Instagram choice.
+        host = raw.get("instagram")
+        return [
+            dataclasses.replace(r, host=str(host)) if r.site == "instagram.com" else r
+            for r in DEFAULT_RULES
+            if r.site != "instagram.com" or host
+        ]
+    rules = []
+    for item in raw:
+        try:
+            rules.append(Rule.from_json(item))
+        except (TypeError, ValueError, KeyError):
+            logger.warning("Ignoring an invalid embed fix in server %s: %r", guild_id, item)
+    return rules
 
 
 def _upgrade_channel_lists(raw: dict[str, Any]) -> dict[str, Any]:
@@ -216,20 +448,40 @@ class Tally:
     cooldown_s: int = 0
     # Ignore messages that contain a link (so links to .js files don't count as "js").
     skip_links: bool = False
+    # Example words or phrases for a topic (spec 5.1). A message also counts when the topic model
+    # scores it at least topic_threshold % close to one of them.
+    topic: list[str] = field(default_factory=list)
+    topic_threshold: int = DEFAULT_TOPIC_THRESHOLD
 
     def validate(self) -> None:
         problems = []
-        if not 1 <= len(self.terms) <= MAX_TALLY_WORDS:
-            problems.append(f"a tally needs 1 to {MAX_TALLY_WORDS} words")
+        if len(self.terms) > MAX_TALLY_WORDS:
+            problems.append(f"a tally can have at most {MAX_TALLY_WORDS} words")
+        if not self.terms and not self.topic:
+            problems.append("a tally needs words or a topic")
+        if len(self.topic) > MAX_TOPIC_EXAMPLES:
+            problems.append(f"a topic can have at most {MAX_TOPIC_EXAMPLES} examples")
+        if any(not e.strip() or len(e) > MAX_TERM_LENGTH for e in self.topic):
+            problems.append(f"topic examples must be 1 to {MAX_TERM_LENGTH} characters")
+        if not 1 <= self.topic_threshold <= 100:
+            problems.append("the topic threshold must be between 1% and 100%")
         problems += term_problems(self.terms, "tally words")
-        if not self.reaction.strip() or len(self.reaction) > MAX_REACTION_LENGTH:
-            problems.append(f"the reaction must be 1 to {MAX_REACTION_LENGTH} characters")
+        try:
+            parse_reaction(self.reaction)
+        except ValueError as e:
+            problems.append(str(e))
         if len(self.header) > MAX_HEADER_LENGTH:
             problems.append(f"the header can be at most {MAX_HEADER_LENGTH} characters")
         if not 0 <= self.cooldown_s <= MAX_COOLDOWN:
             problems.append("the cooldown must be between 0 seconds and 7 days")
         if problems:
             raise ValidationError("; ".join(problems))
+
+
+def _upgrade_reaction(reaction: str) -> str:
+    """Earlier versions stored spelled-out reactions as plain words ("bad"); now they're the letter
+    emoji themselves (spec 5.5)."""
+    return spell(reaction) if reaction.isascii() and reaction.isalpha() else reaction
 
 
 def term_problems(terms: list[Term], what: str) -> list[str]:
@@ -252,7 +504,7 @@ class CachedWebhook:
 
 def default_tallies(guild_id: int) -> list[Tally]:
     """The Programmer ɴᴜʟʟposting "js bad" running joke: any mention of JS gets 🇧🇦🇩."""
-    return [Tally(guild_id, "js", [Term("js", "substring")], "bad", header="Biggest JS enjoyers", skip_links=True)]
+    return [Tally(guild_id, "js", [Term("js", "substring")], "🇧🇦🇩", header="Biggest JS enjoyers", skip_links=True)]
 
 
 class Store:
@@ -268,6 +520,8 @@ class Store:
         self._migrate()
         self._guilds: dict[int, GuildSettings] = {}
         self._tallies: dict[int, list[Tally]] = {}
+        # Each server's enlisted people and when they enlisted, loaded on first use.
+        self._agents: dict[int, dict[int, float]] = {}
 
     def close(self) -> None:
         self.db.close()
@@ -324,6 +578,39 @@ class Store:
             (settings.guild_id, json.dumps(settings.to_json()), time.time()),
         )
 
+    def import_settings(self, settings: GuildSettings, tallies: list[Tally] | None) -> None:
+        """Saves a server's settings and, unless tallies is None, makes its tallies exactly these, all
+        at once. A tally that keeps its name keeps its counts; one left out is deleted with its counts.
+        On any error nothing changes."""
+        settings.validate()
+        if tallies is not None:
+            problems = []
+            for tally in tallies:
+                try:
+                    tally.validate()
+                except ValidationError as e:
+                    problems.append(f"tally {tally.name}: {e}")
+            if len({t.name for t in tallies}) != len(tallies):
+                problems.append("two tallies have the same name")
+            if len(tallies) > MAX_TALLIES:
+                problems.append(f"a server can have at most {MAX_TALLIES} tallies")
+            if problems:
+                raise ValidationError("; ".join(problems))
+        with self.db:
+            self.db.execute("BEGIN")
+            self._write_guild(settings)
+            if tallies is not None:
+                names = {t.name for t in tallies}
+                for old in self.tallies(settings.guild_id):
+                    if old.name not in names:
+                        self.db.execute(
+                            "DELETE FROM tallies WHERE guild_id = ? AND name = ?", (settings.guild_id, old.name)
+                        )
+                for tally in tallies:
+                    self._write_tally(tally)
+        self._guilds[settings.guild_id] = settings
+        self._tallies.pop(settings.guild_id, None)
+
     # Tallies
 
     def tallies(self, guild_id: int) -> list[Tally]:
@@ -333,7 +620,10 @@ class Store:
         return self._tallies[guild_id]
 
     def tally(self, guild_id: int, name: str) -> Tally | None:
-        return next((t for t in self.tallies(guild_id) if t.name == name), None)
+        """A copy of the tally, to change and save_tally: a change that isn't saved (because it's
+        refused, say) must not reach the tallies that count messages."""
+        found = next((t for t in self.tallies(guild_id) if t.name == name), None)
+        return copy.deepcopy(found)
 
     def save_tally(self, tally: Tally, *, new: bool = False) -> None:
         tally.validate()
@@ -387,10 +677,11 @@ class Store:
 
     def _write_tally(self, t: Tally) -> None:
         self.db.execute(
-            "INSERT INTO tallies (guild_id, name, words, reaction, header, cooldown_s, skip_links) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (guild_id, name) DO UPDATE SET "
+            "INSERT INTO tallies (guild_id, name, words, reaction, header, cooldown_s, skip_links, topic, "
+            "topic_threshold) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (guild_id, name) DO UPDATE SET "
             "words = excluded.words, reaction = excluded.reaction, header = excluded.header, "
-            "cooldown_s = excluded.cooldown_s, skip_links = excluded.skip_links",
+            "cooldown_s = excluded.cooldown_s, skip_links = excluded.skip_links, topic = excluded.topic, "
+            "topic_threshold = excluded.topic_threshold",
             (
                 t.guild_id,
                 t.name,
@@ -399,6 +690,8 @@ class Store:
                 t.header,
                 t.cooldown_s,
                 int(t.skip_links),
+                json.dumps(t.topic),
+                t.topic_threshold,
             ),
         )
 
@@ -408,10 +701,12 @@ class Store:
             guild_id=row["guild_id"],
             name=row["name"],
             terms=[Term.from_json(t) for t in json.loads(row["words"])],
-            reaction=row["reaction"],
+            reaction=_upgrade_reaction(row["reaction"]),
             header=row["header"],
             cooldown_s=row["cooldown_s"],
             skip_links=bool(row["skip_links"]),
+            topic=[str(e) for e in json.loads(row["topic"])],
+            topic_threshold=row["topic_threshold"],
         )
 
     # Webhook cache
@@ -433,3 +728,148 @@ class Store:
         with self.db:
             self.db.execute("BEGIN")
             self.db.execute("DELETE FROM webhooks WHERE channel_id = ?", (channel_id,))
+
+    # Dossiers
+
+    def agents(self, guild_id: int) -> dict[int, float]:
+        """The people enlisted in a server, with when they enlisted (Unix time)."""
+        if guild_id not in self._agents:
+            rows = self.db.execute(
+                "SELECT user_id, enlisted_at FROM dossier_agents WHERE guild_id = ?", (guild_id,)
+            ).fetchall()
+            self._agents[guild_id] = {r["user_id"]: r["enlisted_at"] for r in rows}
+        return self._agents[guild_id]
+
+    def enlisted_at(self, guild_id: int, user_id: int) -> float | None:
+        return self.agents(guild_id).get(user_id)
+
+    def enlist(self, guild_id: int, user_id: int, now: float | None = None) -> bool:
+        """Opens a file on someone. False if they already have one."""
+        if self.enlisted_at(guild_id, user_id) is not None:
+            return False
+        now = time.time() if now is None else now
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute(
+                "INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?)",
+                (guild_id, user_id, now),
+            )
+        self.agents(guild_id)[user_id] = now
+        return True
+
+    def forget(self, guild_id: int, user_id: int) -> bool:
+        """Deletes someone's file and everything in it. False if they had none."""
+        with self.db:
+            self.db.execute("BEGIN")
+            deleted = self.db.execute(
+                "DELETE FROM dossier_agents WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+            ).rowcount
+        self._agents.pop(guild_id, None)
+        return bool(deleted)
+
+    def record(self, guild_id: int, user_id: int, day: int, activity: Activity) -> None:
+        """Adds a message to its author's totals for the day (days since the Unix epoch, UTC), and
+        drops their days that have left the window. Does nothing for someone without a file."""
+        if self.enlisted_at(guild_id, user_id) is None:
+            return
+        with self.db:
+            self.db.execute("BEGIN")
+            row = self.db.execute(
+                "SELECT totals FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day = ?",
+                (guild_id, user_id, day),
+            ).fetchone()
+            totals = Totals.from_json(row["totals"]) if row else Totals()
+            totals.add(activity)
+            self.db.execute(
+                "INSERT INTO dossier_days (guild_id, user_id, day, totals) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (guild_id, user_id, day) DO UPDATE SET totals = excluded.totals",
+                (guild_id, user_id, day, totals.to_json()),
+            )
+            self.db.execute(
+                "DELETE FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day <= ?",
+                (guild_id, user_id, day - WINDOW_DAYS),
+            )
+
+    def dossier(self, guild_id: int, user_id: int, today: int) -> Totals:
+        """Someone's totals over the last WINDOW_DAYS days, today included."""
+        rows = self.db.execute(
+            "SELECT totals FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day > ?",
+            (guild_id, user_id, today - WINDOW_DAYS),
+        ).fetchall()
+        totals = Totals()
+        for row in rows:
+            totals.merge(Totals.from_json(row["totals"]))
+        return totals
+
+    def prune_dossiers(self, today: int) -> int:
+        """Deletes every day that has left the window; returns how many."""
+        with self.db:
+            self.db.execute("BEGIN")
+            return self.db.execute("DELETE FROM dossier_days WHERE day <= ?", (today - WINDOW_DAYS,)).rowcount
+
+    def dossier_files(self, guild_id: int) -> list[tuple[int, float, dict[int, Totals]]]:
+        """Every file in a server: (user ID, when they enlisted, their totals by day), by user ID."""
+        days: dict[int, dict[int, Totals]] = {}
+        rows = self.db.execute(
+            "SELECT user_id, day, totals FROM dossier_days WHERE guild_id = ? ORDER BY user_id, day", (guild_id,)
+        ).fetchall()
+        for row in rows:
+            days.setdefault(row["user_id"], {})[row["day"]] = Totals.from_json(row["totals"])
+        return [(user, at, days.get(user, {})) for user, at in sorted(self.agents(guild_id).items())]
+
+    def tally_counts(self, guild_id: int, name: str) -> list[tuple[int, int, float]]:
+        """A tally's counts: (user ID, count, when they were last counted), by user ID."""
+        rows = self.db.execute(
+            "SELECT user_id, count, last_at FROM tally_counts WHERE guild_id = ? AND tally = ? ORDER BY user_id",
+            (guild_id, name),
+        ).fetchall()
+        return [(r["user_id"], r["count"], r["last_at"]) for r in rows]
+
+    def import_data(
+        self,
+        guild_id: int,
+        *,
+        paused_until: float | None = None,
+        counts: dict[str, list[tuple[int, int, float]]] | None = None,
+        files: list[tuple[int, float, dict[int, Totals]]] | None = None,
+    ) -> None:
+        """Moves in a data file, all at once: the pause (None keeps it), each named tally's counts,
+        made exactly these, and each person's file, made exactly this. Tallies the server doesn't
+        have and people left out are untouched."""
+        settings = self.ensure_guild(guild_id)
+        if paused_until is not None:
+            settings = copy.deepcopy(settings)
+            settings.paused_until = paused_until
+        with self.db:
+            self.db.execute("BEGIN")
+            if paused_until is not None:
+                self._write_guild(settings)
+            for name, rows in (counts or {}).items():
+                if self.tally(guild_id, name) is None:
+                    continue
+                self.db.execute("DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", (guild_id, name))
+                self.db.executemany(
+                    "INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, ?, ?)",
+                    [(guild_id, name, user, count, last) for user, count, last in rows],
+                )
+            for user, enlisted_at, days in files or []:
+                self.db.execute("DELETE FROM dossier_agents WHERE guild_id = ? AND user_id = ?", (guild_id, user))
+                self.db.execute(
+                    "INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?)",
+                    (guild_id, user, enlisted_at),
+                )
+                self.db.executemany(
+                    "INSERT INTO dossier_days (guild_id, user_id, day, totals) VALUES (?, ?, ?, ?)",
+                    [(guild_id, user, day, totals.to_json()) for day, totals in days.items()],
+                )
+        self._guilds[guild_id] = settings
+        self._agents.pop(guild_id, None)
+
+    def top_tally(self, guild_id: int, user_id: int) -> tuple[str, int] | None:
+        """Someone's highest tally count, as (tally, count)."""
+        row = self.db.execute(
+            "SELECT tally, count FROM tally_counts WHERE guild_id = ? AND user_id = ? "
+            "ORDER BY count DESC, tally ASC LIMIT 1",
+            (guild_id, user_id),
+        ).fetchone()
+        return (row["tally"], row["count"]) if row else None

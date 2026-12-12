@@ -1,0 +1,24 @@
+name: CI Elide
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'impl/elide/**'
+      - 'impl/python/**'
+      - 'spec/**'
+      - '.github/workflows/job.check-elide.yml'
+      - '.github/workflows/on.pr.yml'
+      - '.github/workflows/on.push.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: push-elide-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    uses: ./.github/workflows/job.check-elide.yml

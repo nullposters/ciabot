@@ -1,0 +1,17 @@
+{
+  "id": "7000000000000000006",
+  "is_live": true,
+  "live_status": "is_live",
+  "formats": [
+    {
+      "format_id": "flv-hd",
+      "url": "https://cdn.test/flv-hd.mp4",
+      "protocol": "https",
+      "vcodec": "h264",
+      "acodec": "aac",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)"
+      }
+    }
+  ]
+}

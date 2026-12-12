@@ -1,0 +1,132 @@
+# Elide checks are advisory: they never fail the job or block a PR. Every Elide step has
+# continue-on-error, and the last step turns its failures into a warning. Code that passes the
+# CPython checks (CI python) but fails here is an Elide bug, to report at
+# https://github.com/elide-dev/elide/issues, not something to work around in the bot.
+name: Elide checks
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Elide Python checks
+    runs-on: ubuntu-24.04
+    # Each Elide step has its own limit, so a hung step fails only that step, not the job.
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: impl/elide
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          disable-sudo: true
+          egress-policy: audit
+
+      - name: Check out sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the Elide version from mise.toml
+        id: toolchain
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          with open("mise.toml", "rb") as config:
+              version = tomllib.load(config)["tools"]["github:elide-dev/elide"]["version"]
+          print(f"version={version}")
+          PY
+
+      - name: Set up mise
+        id: mise
+        continue-on-error: true
+        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        with:
+          working_directory: impl/elide
+          install: false
+          cache: false
+
+      - name: Set up Elide
+        id: elide
+        if: steps.mise.outcome == 'success'
+        continue-on-error: true
+        uses: elide-dev/setup-elide@10fbf30cebffd3538c428369950dc2094137f02b # v4.2.0
+        with:
+          version: ${{ steps.toolchain.outputs.version }}
+          channel: nightly
+          no_cache: true
+
+      - name: Register the installed Elide runtime with mise
+        id: link
+        if: steps.elide.outcome == 'success'
+        continue-on-error: true
+        env:
+          ELIDE_VERSION: ${{ steps.toolchain.outputs.version }}
+          ELIDE_BIN: ${{ steps.elide.outputs.path }}
+        run: mise link "github:elide-dev/elide@$ELIDE_VERSION" "$(dirname "$(dirname "$ELIDE_BIN")")"
+
+      - name: Install Python support and dependencies
+        id: setup
+        timeout-minutes: 10
+        if: steps.link.outcome == 'success'
+        continue-on-error: true
+        run: mise run setup
+
+      # The three checks run separately, so the report names the ones that failed.
+      - name: Lint with Ruff
+        id: lint
+        timeout-minutes: 3
+        if: steps.setup.outcome == 'success'
+        continue-on-error: true
+        run: mise run lint
+
+      - name: Type-check with ty
+        id: types
+        timeout-minutes: 3
+        if: steps.setup.outcome == 'success'
+        continue-on-error: true
+        run: mise run types
+
+      - name: Run the shared tests on Elide
+        id: test
+        timeout-minutes: 8
+        if: steps.setup.outcome == 'success'
+        continue-on-error: true
+        run: mise run test
+
+      - name: Report Elide failures (they don't fail this job)
+        if: always()
+        env:
+          MISE: ${{ steps.mise.outcome }}
+          ELIDE: ${{ steps.elide.outcome }}
+          LINK: ${{ steps.link.outcome }}
+          SETUP: ${{ steps.setup.outcome }}
+          LINT: ${{ steps.lint.outcome }}
+          TYPES: ${{ steps.types.outcome }}
+          TEST: ${{ steps.test.outcome }}
+        run: |
+          failed=""
+          for step in "Set up mise=$MISE" "Set up Elide=$ELIDE" "Register Elide with mise=$LINK" \
+            "Install Python support=$SETUP" "Ruff=$LINT" "ty=$TYPES" "Tests on Elide=$TEST"; do
+            if [ "${step#*=}" = failure ]; then
+              failed="${failed:+$failed, }${step%%=*}"
+            fi
+          done
+          if [ -z "$failed" ]; then
+            echo "Elide checks passed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::warning title=Elide checks failed (not blocking)::Failed: $failed. If CI python passes, report this to Elide: https://github.com/elide-dev/elide/issues"
+          {
+            echo "## Elide checks failed (not blocking)"
+            echo
+            echo "Failed: $failed. These checks are advisory and don't block the PR."
+            echo
+            echo "If the same code passes the CPython checks (CI python), it's an Elide bug: report it at"
+            echo "https://github.com/elide-dev/elide/issues with this job's log, and don't change the bot to"
+            echo "work around it. If CI python fails too, fix the code first."
+          } >> "$GITHUB_STEP_SUMMARY"
