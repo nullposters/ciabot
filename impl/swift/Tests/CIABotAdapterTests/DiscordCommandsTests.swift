@@ -626,3 +626,83 @@ private func adminDossierCommands() async throws {
         #expect((try verifyMessage(calls[7], ephemeral: true)["content"] as? String)?.contains("0 enlisted") == true)
     }
 }
+
+@Test("Registered topic and policy options reach the renamed Discord tree")
+private func policyCommandsRegistrationAndDiagnostics() async throws {
+    try await withAdapter(replies: [.init(json: "[]"), .init(204), .init(), .init(204), .init()]) { _, client, store, log in
+        let commands = DiscordCommands(client: client, settings: try StartupSettings(environment: [
+            "DISCORD_TOKEN": botToken, "CIABOT_COMMAND_NAME": "fbi",
+        ]), store: store, topicModel: TopicScoring(state: { .ready }) { _, examples in examples.map { _ in 0.346 } }, diagnostic: log.add)
+        try await commands.register()
+        let create = sub("create", [
+            ["name": "name", "type": 3, "value": "pets"], ["name": "reaction", "type": 3, "value": "🐈"],
+            ["name": "topic", "type": 3, "value": "cat,dog"],
+        ])
+        await commands.handle(try interaction("fbi-admin", options: [group("tally", create)]))
+        await commands.handle(try interaction("fbi-admin", options: [group("tally", sub("test", [
+            ["name": "text", "type": 3, "value": "Happy cats"],
+        ]))]))
+        let calls = await client.calls
+        try #require(calls.count == 5)
+        let roots = try calls[0].json(as: [JSONObject].self)
+        let admin = try #require(roots.first { $0["name"] as? String == "fbi-admin" })
+        func field(_ path: [String]) throws -> JSONObject {
+            var parent = admin
+            for segment in path {
+                let options = try #require(parent["options"] as? [JSONObject])
+                parent = try #require(options.first { $0["name"] as? String == segment })
+            }
+            return parent
+        }
+        #expect(try field(["tally", "create", "words"])["required"] as? Bool == false)
+        #expect(try field(["tally", "topic", "tally"])["autocomplete"] as? Bool == true)
+        #expect(try field(["tally", "test", "text"])["required"] as? Bool == true)
+        #expect(try field(["exclude", "add", "who"])["type"] as? Int == 9)
+        #expect(try field(["set", "tallies"])["type"] as? Int == 5)
+        #expect(try field(["set", "reactions"])["type"] as? Int == 5)
+        #expect(try field(["embeds", "add", "upload"])["type"] as? Int == 5)
+        #expect(try field(["embeds", "sticker", "chance"])["min_value"] as? Int == 1)
+        #expect(try field(["import", "file"])["type"] as? Int == 11)
+        #expect(try field(["export", "data"])["type"] as? Int == 5)
+        #expect(try field(["dossiers", "remove-interest", "text"])["autocomplete"] as? Bool == true)
+        try verifyDeferral(calls[1])
+        try verifyEdit(calls[2])
+        try verifyDeferral(calls[3])
+        let report = try verifyEdit(calls[4])
+        #expect(report["content"] as? String == "Keywords: Happy, cats\npets: 35% (threshold 35%) · below threshold")
+        #expect(try await store.leaderboard("pets", for: 42).entries.isEmpty)
+    }
+}
+
+@Test("Channel scope, feature switches and concurrent exclusions preserve each other's edits")
+private func policyCommandsLatestSettings() async throws {
+    let location = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: location, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: location) }
+    let store = try await GuildStore.open(settings: try StartupSettings(environment: [
+        "DISCORD_TOKEN": botToken, "STATE_DIRECTORY": location.path,
+    ]))
+    do {
+        let dispatch = CommandDispatch(commandName: "fbi", store: store)
+        func request(_ path: [String], _ fields: [String: CommandValue]) throws -> CommandRequest {
+            try dispatch.definitions.request(guildID: 42, root: "fbi-admin", path: path, options: fields)
+        }
+        let scope = try request(["channels","scope"], ["covers": .string("everything")])
+        let switches = try request(["set"], ["tallies": .boolean(false), "reactions": .boolean(false)])
+        let add = try request(["exclude","add"], ["who": .mentionable(.user(55)), "features": .string("tallies")])
+        let second = try request(["exclude","add"], ["who": .mentionable(.user(55)), "features": .string("reactions")])
+        async let a = dispatch.handle(scope)
+        async let b = dispatch.handle(switches)
+        async let c = dispatch.handle(add)
+        async let d = dispatch.handle(second)
+        let (_, changed, _, _) = try await (a, b, c, d)
+        guard case .message(let result) = changed else { Issue.record("Expected switch confirmation"); return }
+        #expect(result.content.contains("Tallies on → off") && result.content.contains("Personal reactions on → off"))
+        let state = try await store.settings(for: 42)
+        #expect(state.channelsCover == .everything && !state.talliesEnabled && !state.reactionsEnabled)
+        #expect(state.exclusions == [Exclusion(target: .user(55), features: [.tallies,.reactions])])
+        guard case .message(let noop) = try await dispatch.handle(add) else { Issue.record("Expected rejection"); return }
+        #expect(noop.content.contains("Already excluded"))
+        try await store.close()
+    } catch { try? await store.close(); throw error }
+}
