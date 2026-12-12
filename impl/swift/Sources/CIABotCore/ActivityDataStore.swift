@@ -25,8 +25,10 @@ extension GuildStore {
                 let rows = try await database.query("SELECT user_id,enlisted FROM dossier_people WHERE guild_id = ?", [.text(String(guild))])
                 var people = [UInt64: DossierSnapshot]()
                 for row in rows {
-                    guard let user = row.column("user_id")?.string.flatMap(UInt64.init),
-                          let enlisted = row.column("enlisted")?.double, enlisted.isFinite else { throw StoreError.invalidStoredValue }
+                    guard case .text(let raw) = row.column("user_id"), let user = UInt64(raw), user > 0, String(user) == raw,
+                          let enlisted = row.column("enlisted")?.double, enlisted.isFinite, enlisted >= 0 else {
+                        throw StoreError.invalidStoredValue
+                    }
                     let recorded = try await days(guild: guild, user: user, from: today - 89, through: today)
                     people[user] = .init(enlistedAt: Date(timeIntervalSince1970: enlisted), days: recorded)
                 }
@@ -95,7 +97,12 @@ extension GuildStore {
 
     private func countMap(_ name: String, guild: UInt64) async throws -> [UInt64: TallyCount] {
         let rows = try await rankedCounts(name, for: guild)
-        return Dictionary(uniqueKeysWithValues: rows.map { ($0.userID, $0.count) })
+        var counts = [UInt64: TallyCount]()
+        for (userID, count) in rows {
+            guard count.lastCountedAt.timeIntervalSince1970 >= 0,
+                  counts.updateValue(count, forKey: userID) == nil else { throw StoreError.invalidStoredValue }
+        }
+        return counts
     }
 
     private func replaceCounts(_ counts: [UInt64: TallyCount], name: String, guild: UInt64) async throws {

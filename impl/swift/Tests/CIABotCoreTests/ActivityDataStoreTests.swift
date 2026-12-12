@@ -124,3 +124,38 @@ extension ActivityDataStoreTests {
         }
     }
 }
+
+extension ActivityDataStoreTests {
+    @Test func malformedStoredRowsAndCounterOverflow() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let now = Date(timeIntervalSince1970: 86_400)
+        try await db.withStore { store in
+            try await store.observe(2)
+            try await store.updateSettings(for: 2) { $0.dossiersEnabled = true }
+            let file = try ActivityDataFile.decode(Data(#"""
+                {"ciabot_data":1,"dossiers":[{"user":"9","enlisted":100,"days":[{"day":1,
+                "totals":{"messages":9223372036854775807}}]}]}
+                """#.utf8))
+            _ = try await store.importActivity(file, for: 2, now: now, apply: true)
+            let token = try await #require(store.enlistment(for: 2, user: 9))
+            await #expect(throws: GuildStore.StoreError.invalidStoredValue) {
+                try await store.recordDossier(token, at: now, channel: 88, replyAuthor: nil, redacted: false,
+                                              scored: false, interest: nil, eligible: { _ in true })
+            }
+            let saved = try await #require(store.dossier(for: 2, user: 9, now: now))
+            #expect(saved.days[1]?.messages == Int.max && saved.days[1]?.channels.isEmpty == true)
+            try await store.recordMatch("js", for: 2, originalAuthorID: 9, at: now)
+            try await db.withSQL { sql in
+                _ = try await sql.query("""
+                    INSERT INTO tally_counts SELECT guild_id,tally_name,'009',total,last_counted_at FROM tally_counts
+                    """)
+                await #expect(throws: GuildStore.StoreError.invalidStoredValue) {
+                    try await store.activityData(for: 2, includeDossiers: false, now: now)
+                }
+                _ = try await sql.query("UPDATE dossier_days SET totals = json_set(totals, '$.hours', json('[]'))")
+                await #expect(throws: GuildStore.StoreError.invalidStoredValue) { try await store.dossier(for: 2, user: 9, now: now) }
+            }
+        }
+    }
+}

@@ -336,7 +336,8 @@ extension GuildStore {
     package func recordMatch(
         _ name: String, for guildID: UInt64, originalAuthorID: UInt64, at timestamp: Date
     ) async throws -> (count: TallyCount?, reaction: ReactionValue) {
-        guard timestamp.timeIntervalSinceReferenceDate.isFinite else { throw StoreError.invalidTimestamp }
+        guard timestamp.timeIntervalSince1970.isFinite, timestamp.timeIntervalSince1970 >= 0 else { throw StoreError.invalidTimestamp }
+        guard originalAuthorID != 0 else { throw StoreError.invalidStoredValue }
         return try await transaction {
             let tally = try await requireTally(name, for: guildID)
             let update = TallyCountUpdate(
@@ -391,7 +392,8 @@ extension GuildStore {
             ORDER BY length(total) DESC, total DESC, last_counted_at, length(author_id), author_id LIMIT ?
             """, [.text(String(guildID)), .text(name), .integer(SQLiteInt64(limit))])
         return try rows.map { row in
-            guard let author = row.column("author_id")?.string.flatMap(UInt64.init) else {
+            guard case .text(let raw) = row.column("author_id"), let author = UInt64(raw), author > 0,
+                  String(author) == raw else {
                 throw StoreError.invalidStoredValue
             }
             return (author, try Self.count(from: row))

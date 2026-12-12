@@ -17,6 +17,18 @@ package struct DossierTotals: Codable, Equatable, Sendable {
         self.channels = channels
         self.replies = replies
     }
+
+    func validate() throws {
+        guard messages >= 0, scored >= 0, redactions >= 0, hours.count == 24, hours.allSatisfy({ $0 >= 0 }),
+              interests.values.allSatisfy({ $0 > 0 }) else { throw GuildStore.StoreError.invalidStoredValue }
+        for map in [channels, replies] {
+            for (key, value) in map {
+                guard value > 0, let id = UInt64(key), id > 0, String(id) == key else {
+                    throw GuildStore.StoreError.invalidStoredValue
+                }
+            }
+        }
+    }
 }
 
 package struct DossierSnapshot: Equatable, Sendable {
@@ -73,7 +85,7 @@ extension GuildStore {
 
     @discardableResult
     func insertPerson(guild: UInt64, user: UInt64, at now: Date) async throws -> Bool {
-        guard now.timeIntervalSince1970.isFinite, user != 0 else { throw StoreError.invalidStoredValue }
+        guard now.timeIntervalSince1970.isFinite, now.timeIntervalSince1970 >= 0, user != 0 else { throw StoreError.invalidStoredValue }
         let rows = try await database.query("""
             INSERT INTO dossier_people (guild_id,user_id,enlisted,generation) VALUES (?,?,?,?)
             ON CONFLICT (guild_id,user_id) DO NOTHING RETURNING user_id
@@ -101,7 +113,7 @@ extension GuildStore {
         let rows = try await database.query("SELECT enlisted,generation FROM dossier_people WHERE guild_id = ? AND user_id = ?",
                                             [.text(String(guild)), .text(String(user))])
         guard let row = rows.first else { return nil }
-        guard let time = row.column("enlisted")?.double, time.isFinite, let generation = row.column("generation")?.string
+        guard let time = row.column("enlisted")?.double, time.isFinite, time >= 0, let generation = row.column("generation")?.string
         else { throw StoreError.invalidStoredValue }
         return .init(guild: guild, user: user, generation: generation, enlistedAt: Date(timeIntervalSince1970: time))
     }
@@ -112,8 +124,10 @@ extension GuildStore {
             """, [.text(String(guild)), .text(String(user)), .integer(SQLiteInt64(from)), .integer(SQLiteInt64(through))])
         var result = [Int: DossierTotals]()
         for row in rows {
-            guard let day = row.column("day")?.integer else { throw StoreError.invalidStoredValue }
-            result[Int(day)] = try Self.decode(DossierTotals.self, from: row, column: "totals")
+            guard case .integer(let day) = row.column("day"), day >= 0 else { throw StoreError.invalidStoredValue }
+            let totals = try Self.decode(DossierTotals.self, from: row, column: "totals")
+            try totals.validate()
+            result[Int(day)] = totals
         }
         return result
     }
@@ -140,6 +154,8 @@ extension GuildStore {
     }
 
     func saveDay(guild: UInt64, user: UInt64, day: Int, totals: DossierTotals) async throws {
+        guard day >= 0 else { throw StoreError.invalidTimestamp }
+        try totals.validate()
         _ = try await database.query("""
             INSERT INTO dossier_days (guild_id,user_id,day,totals) VALUES (?,?,?,?)
             ON CONFLICT (guild_id,user_id,day) DO UPDATE SET totals = excluded.totals
