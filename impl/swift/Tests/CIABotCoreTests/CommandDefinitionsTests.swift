@@ -14,7 +14,7 @@ private func completeCommandTree(name: String) throws {
         ["status", "leaderboard tally", "dossier enlist", "dossier forget", "dossier view agent? share?"],
         ["pause duration", "resume", "export data? dossiers?", "import file", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
          "styles add text", "styles remove text", "styles list",
-         "set base_chance? escalation? max_chance? random_chance? random_word_chance? random_mode? bypass_prefix? enabled? tallies? dossiers? reactions? embeds? embeds_mode?",
+         "set base_chance? escalation? max_chance? random_chance? random_word_chance? random_mode? bypass_prefix? enabled? tallies? dossiers? reactions? embeds? embeds_mode? tracking_mode?",
          "channels allow channel", "channels deny channel", "channels clear channel?", "channels list", "channels scope covers",
          "exclude add who features?", "exclude remove who features?", "exclude list",
          "dossiers add-interest text", "dossiers remove-interest text", "dossiers interests",
@@ -93,6 +93,7 @@ private func commandOptionMetadata() {
                 case "features": #expect(option.choices.map(\.value) == ["redaction", "tallies", "embeds", "reactions", "dossiers", "everything"])
                 case "covers": #expect(option.choices.map(\.value) == ["redaction", "everything"])
                 case "embeds_mode": #expect(option.choices.map(\.value) == ["reply", "replace"])
+                case "tracking_mode": #expect(option.choices.map(\.value) == ["clean", "fake"])
                 default: #expect(option.choices.isEmpty)
                 }
                 if option.name == "bypass_prefix" { #expect(option.maxLength == 10) }
@@ -114,10 +115,11 @@ private func rejectInvalidRequests() throws {
     let error = try #require(throws: CommandInputError.self) {
         try definitions.request(guildID: 1, root: "agency-admin", path: ["set"], options: [
             "base_chance": .integer(-1), "max_chance": .integer(101), "enabled": .string("yes"),
-            "embeds_mode": .string("both"), "extra": .boolean(false), "bypass_prefix": .string(String(repeating: "e\u{301}", count: 6)),
+            "embeds_mode": .string("both"), "tracking_mode": .string("unknown"), "extra": .boolean(false),
+            "bypass_prefix": .string(String(repeating: "e\u{301}", count: 6)),
         ])
     }
-    for field in ["base_chance", "max_chance", "enabled", "embeds_mode", "extra", "bypass_prefix"] {
+    for field in ["base_chance", "max_chance", "enabled", "embeds_mode", "tracking_mode", "extra", "bypass_prefix"] {
         #expect(error.description.contains(field))
     }
     let missing = try #require(throws: CommandInputError.self) {

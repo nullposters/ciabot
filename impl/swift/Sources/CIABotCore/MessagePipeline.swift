@@ -67,7 +67,7 @@ package struct MessagePipeline: Sendable {
         }
 
         if message.isCurrent() {
-            let rules = eligibility.canFixEmbeds ? try? EmbedRules(settings.embedFixes) : nil
+            let rules = eligibility.canFixEmbeds ? try? EmbedRules(settings.embedFixes, trackingMode: settings.trackingMode) : nil
             delivery = await deliver(message, censored: censored, rules: rules, settings: settings)
         }
         if let consent {
@@ -251,7 +251,11 @@ package struct MessagePipeline: Sendable {
                     }
                 }
             }
-            let link = candidate.fallback
+            // An unchanged short link has no useful text fallback. Leave its original preview alone.
+            guard let link = candidate.fallback else {
+                complete = false
+                continue
+            }
             let length = link.unicodeScalars.count
             guard length <= ReplayText.maxLength else {
                 diagnostic("Fixed link for message \(target) exceeded the character limit.")

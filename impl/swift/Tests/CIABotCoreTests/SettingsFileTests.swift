@@ -38,6 +38,27 @@ private struct PortableCase: Decodable, Sendable, CustomTestStringConvertible {
 }
 
 @Suite struct SettingsFileTests {
+    @Test func trackingModeTransfer() async throws {
+        let database = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: database.directory) }
+        try await database.withStore { store in
+            try await store.observe(1)
+            let clean = try await SettingsFile.export(store: store, guild: 1)
+            #expect(try TOMLTable(source: clean).string(forKey: "tracking_mode") == "clean")
+            let edit = try SettingsImport(Data("format = 1\ntracking_mode = \"fake\"".utf8))
+            let preview = try await edit.process(store: store, guild: 1, checking: nil, apply: false)
+            #expect(preview.changes == ["tracking_mode → \"fake\""])
+            #expect(try await store.settings(for: 1).trackingMode == .clean)
+            _ = try await edit.process(store: store, guild: 1, checking: nil, apply: true)
+            let oldFile = try SettingsImport(Data("format = 1".utf8))
+            _ = try await oldFile.process(store: store, guild: 1, checking: nil, apply: true)
+            let fake = try await SettingsFile.export(store: store, guild: 1)
+            #expect(try TOMLTable(source: fake).string(forKey: "tracking_mode") == "fake")
+            _ = try await SettingsImport(clean).process(store: store, guild: 1, checking: nil, apply: true)
+            #expect(try await store.settings(for: 1).trackingMode == .clean)
+        }
+    }
+
     @Test func wordOnlyThresholdPreviewAndRoundTrip() async throws {
         let database = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: database.directory) }
@@ -140,6 +161,7 @@ private struct PortableCase: Decodable, Sendable, CustomTestStringConvertible {
         format = 1
         enabled = "false"
         base_chance = 99
+        tracking_mode = "unknown"
         reactions = [{user = 0, reaction = "none", chance = 110}]
         embed_fixes = [{site = "bad", host = "invalid"}]
         tallies = [{name = "bad name", reaction = "none", cooldown = -1}]
@@ -149,7 +171,7 @@ private struct PortableCase: Decodable, Sendable, CustomTestStringConvertible {
             let failure = try await #require(throws: TransferError.self) {
                 try await file.process(store: store, guild: 1, checking: nil, apply: true)
             }
-            for path in ["enabled", "base chance", "reactions[1].user", "reactions[1].reaction",
+            for path in ["enabled", "base chance", "tracking_mode", "reactions[1].user", "reactions[1].reaction",
                          "reactions[1].chance", "embed_fixes[1].site", "embed_fixes[1].host",
                          "tallies[1].name", "tallies[1].cooldown", "tallies[1].reaction"] {
                 #expect(failure.description.lowercased().contains(path), "Missing diagnostic for \(path)")

@@ -10,6 +10,10 @@ package struct EmbedRule: Equatable, Sendable {
     package let keepQuery: Bool
     package let upload: Bool
 
+    var usesFacebookFixer: Bool {
+        site == EmbedRules.facebook.site && host == EmbedRules.facebook.host
+    }
+
     package init(site: String, host: String, keepQuery: Bool = false, upload: Bool = false) throws(ValidationError) {
         try self.init(
             storedSite: Self.cleanedDomain(site, droppingWWW: true),
@@ -72,27 +76,39 @@ package struct EmbedRules: Sendable {
     }
 
     package let all: [EmbedRule]
+    let trackingMode: TrackingMode
 
-    package init(_ rules: [EmbedRule]) throws(ValidationError) {
+    package init(_ rules: [EmbedRule], trackingMode: TrackingMode = .clean) throws(ValidationError) {
         guard rules.count <= 20 else { throw .tooManyRules }
         var sites: Set<String> = []
         for rule in rules {
             guard sites.insert(rule.site).inserted else { throw .duplicateSite(rule.site) }
         }
         all = rules
+        self.trackingMode = trackingMode
     }
 
-    package static let defaults = try! Self([
+    // Only upgrade an old guild when its saved rules still exactly match this list.
+    static let previousDefaults = try! Self([
         EmbedRule(site: "instagram.com", host: "kkinstagram.com", upload: true),
         EmbedRule(site: "twitter.com", host: "fxtwitter.com"),
         EmbedRule(site: "x.com", host: "fxtwitter.com"),
         EmbedRule(site: "tiktok.com", host: "tnktok.com"),
         EmbedRule(site: "reddit.com", host: "rxddit.com"),
         EmbedRule(site: "bsky.app", host: "bskx.app"),
-    ])
+    ], trackingMode: .fake)
 
-    func matching(host: String) -> EmbedRule? {
-        all.lazy.filter { EmbedRule.covers(host, site: $0.site) }
+    static let facebook = try! EmbedRule(site: "facebook.com", host: "facecot.com", upload: true)
+    package static let defaults = try! Self(previousDefaults.all + [facebook])
+
+    func matching(host: String, path: String, query: String) -> EmbedRule? {
+        guard !path.isEmpty, path != "/" else { return nil }
+        let rule = all.lazy.filter { EmbedRule.covers(host, site: $0.site) }
             .max { $0.site.utf8.count < $1.site.utf8.count }
+        // A custom rule wins, even for fb.watch. Only the built-in fixer is path-restricted.
+        if let rule, !rule.usesFacebookFixer { return rule }
+        guard rule != nil || FacebookLink.isShortHost(host),
+              FacebookLink.matches(host: host, path: path, query: query) else { return nil }
+        return rule ?? all.first(where: \.usesFacebookFixer)
     }
 }

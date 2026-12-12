@@ -20,6 +20,7 @@ private func freshGuildSettings() throws {
     #expect(!settings.pausedForever)
     #expect(settings.embedsEnabled)
     #expect(settings.embedsMode == .replace)
+    #expect(settings.trackingMode == .clean)
     #expect(settings.trackingSticker == nil)
     #expect(settings.embedFixes == EmbedRules.defaults.all)
     #expect(settings.reactions.isEmpty)
@@ -94,6 +95,32 @@ private func olderGuildSettings() throws {
     #expect(saved.embedFixes.isEmpty)
     #expect(saved.reactions.isEmpty)
     #expect(saved.embedsMode == .reply)
+}
+
+@Test("Only untouched legacy rules gain Facebook, and a subsequent removal persists")
+private func facebookRuleUpgrade() throws {
+    let oldDefaults = EmbedRules.previousDefaults.all
+    func decodeOld(_ rules: [EmbedRule]) throws -> GuildSettings {
+        var row = GuildSettings.defaults
+        row.embedFixes = rules
+        let data = try JSONEncoder().encode(row)
+        var fields = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        fields.removeValue(forKey: "tracking_mode")
+        return try JSONDecoder().decode(GuildSettings.self, from: JSONSerialization.data(withJSONObject: fields))
+    }
+    var upgraded = try decodeOld(oldDefaults)
+    #expect(upgraded.trackingMode == .clean)
+    let facebook = try EmbedRule(site: "facebook.com", host: "facecot.com", upload: true)
+    #expect(upgraded.embedFixes == oldDefaults + [facebook])
+    upgraded.embedFixes.removeLast()
+    let saved = try JSONDecoder().decode(GuildSettings.self, from: JSONEncoder().encode(upgraded))
+    #expect(saved.embedFixes == oldDefaults)
+    let custom = try EmbedRule(site: "facebook.com", host: "custom.example", keepQuery: true)
+    let legacy = Data(#"{"site":"facebook.com","host":"custom.example","keep_query":true}"#.utf8)
+    #expect(try JSONDecoder().decode(EmbedRule.self, from: legacy) == custom)
+    for rules in [[], [custom], oldDefaults + [custom], Array(oldDefaults.dropFirst())] {
+        #expect(try decodeOld(rules).embedFixes == rules)
+    }
 }
 
 @Test("Redaction pause expires exactly at the deadline and an indefinite pause takes precedence")

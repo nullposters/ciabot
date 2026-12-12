@@ -54,7 +54,7 @@ private func adminStatusAndPause() async throws {
     try await withAdminSession { session in
         let initial = try await session.message("status").content
         for field in ["watching", "20%", "15%", "90%", "Trigger words 0", "styles 15", "tallies 1",
-                      "Bypass prefix >>", "Embed fixes on", "rules 6"] {
+                      "Bypass prefix >>", "Embed fixes on", "rules \(EmbedRules.defaults.all.count)", "tracking mode clean"] {
             #expect(initial.contains(field))
         }
         try await session.store.deleteTally("js", for: session.guild)
@@ -72,7 +72,8 @@ private func adminStatusAndPause() async throws {
 
         try await session.message("set", ["enabled": .boolean(false), "bypass_prefix": .string("OFF"), "embeds": .boolean(false)])
         let off = try await session.message("status").content
-        for field in ["Redaction is off.", "Trigger words 1", "styles 16", "tallies 0", "Bypass prefix off", "Embed fixes off", "rules 5"] {
+        for field in ["Redaction is off.", "Trigger words 1", "styles 16", "tallies 0", "Bypass prefix off",
+                      "Embed fixes off", "rules \(EmbedRules.defaults.all.count - 1)"] {
             #expect(off.contains(field))
         }
         let forever = try await session.message("pause", ["duration": .string(" FoReVeR ")]).content
@@ -103,9 +104,11 @@ private func adminSetValidation() async throws {
         let reply = try await session.message("set", [
             "base_chance": .integer(5), "escalation": .integer(0), "max_chance": .integer(10),
             "bypass_prefix": .string("oFf"), "enabled": .boolean(false), "embeds": .boolean(false), "embeds_mode": .string("reply"),
+            "tracking_mode": .string("fake"),
         ]).content
         let expected = ["Base chance 20% → 5%", "Escalation 15% → 0%", "Max chance 90% → 10%",
-                        "Bypass prefix >> → off", "Redaction on → off", "Embed fixes on → off", "Embed mode replace → reply"]
+                        "Bypass prefix >> → off", "Redaction on → off", "Embed fixes on → off", "Embed mode replace → reply",
+                        "Tracking mode clean → fake"]
         #expect(reply.components(separatedBy: "\n") == expected)
         let invalid = try await session.rejection("set", [
             "base_chance": .integer(30), "bypass_prefix": .string(" !"), "embeds": .boolean(true),
@@ -120,6 +123,9 @@ private func adminSetValidation() async throws {
         #expect(!saved.enabled)
         #expect(!saved.embedsEnabled)
         #expect(saved.embedsMode == .reply)
+        #expect(saved.trackingMode == .fake)
+        #expect(try await session.message("status").content.contains("tracking mode fake"))
+        #expect(try await session.message("set", ["tracking_mode": .string("clean")]).content == "Tracking mode fake → clean")
         #expect(saved.embedFixes == EmbedRules.defaults.all)
     }
 }

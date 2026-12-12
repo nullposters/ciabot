@@ -67,7 +67,7 @@ private let permissions = MessagePermissions(
     sendMessagesInThreads: true, embedLinks: true, addReactions: true
 )
 private let link = "https://x.com/a?t=z"
-private let fixedLink = "https://fxtwitter.com/a?t=b"
+private let fixedLink = "https://fxtwitter.com/a"
 private let pipelineTime = Date(timeIntervalSince1970: 12345)
 
 private func message(
@@ -165,12 +165,14 @@ private func pipelineDrawOrder(mode: EmbedsMode) async throws {
             }, edit: {
                 $0.styles = ["A", "B"]
                 $0.embedsMode = mode
+                $0.trackingMode = .fake
             })
         } catch { Issue.record(error) }
     }
     let events = await recorder.events
-    #expect(events.first == .replay("`B` " + (mode == .replace ? fixedLink : link) + " `B`"))
-    #expect(events.contains(.reply(77, fixedLink)) == (mode == .reply))
+    let disguised = fixedLink + "?t=b"
+    #expect(events.first == .replay("`B` " + (mode == .replace ? disguised : link) + " `B`"))
+    #expect(events.contains(.reply(77, disguised)) == (mode == .reply))
 }
 
 @Test("The combined replay credits the original message, sends the tracking sticker once, and orders reactions")
@@ -236,6 +238,22 @@ private func splitFixedReplies(failFirst: Bool) async throws {
     #expect(await recorder.events == (failFirst ? replies : replies + [.suppress(3, 16)]))
 }
 
+@Test("An unavailable short-link upload never echoes an unchanged link or hides an uncovered preview")
+private func shortLinkFallback() async throws {
+    let clean = "https://fb.watch/AbC/"
+    let tracked = clean + "?fbclid=token"
+    let noChange = DeliveryRecorder()
+    try await runPipeline(message(clean), recorder: noChange, edit: { $0.embedsMode = .reply })
+    #expect(await noChange.events.isEmpty)
+    let repeated = DeliveryRecorder()
+    try await runPipeline(message(clean + " " + tracked), recorder: repeated, edit: { $0.embedsMode = .reply })
+    #expect(await repeated.events == [.reply(3, clean), .suppress(3, 16), .sticker(3, 9)])
+    let mixed = DeliveryRecorder()
+    try await runPipeline(message(clean + " https://example.org/?fbclid=a"), recorder: mixed,
+                          edit: { $0.embedsMode = .reply })
+    #expect(await mixed.events == [.reply(3, "https://example.org/"), .sticker(3, 9)])
+}
+
 @Test("One oversized fixed link does not hide previews or prevent delivering other links")
 private func oversizedSingleLink() async throws {
     let original = "https://x.com/" + String(repeating: "a", count: 1967) + " https://x.com/c"
@@ -270,7 +288,7 @@ private func deferredStickerCooldown(neighbors: [Int]) async throws {
         for offset in (neighbors + [0, 10]).sorted() {
             let message = GatewayMessage(
                 guildID: 1, channelID: 2, messageID: UInt64(100 + offset), authorID: 4,
-                content: "https://instagram.com/p/1?t=a",
+                content: "https://instagram.com/p/1?igsh=a",
                 videoDelivery: offset == 0 ? .deferred { input.yield($0) } : .inline,
                 timestamp: pipelineTime.addingTimeInterval(Double(offset)),
                 permissions: .init(manageMessages: true, sendMessages: true, embedLinks: true, attachFiles: true)

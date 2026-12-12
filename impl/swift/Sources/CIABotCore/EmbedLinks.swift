@@ -1,11 +1,18 @@
+import Foundation
+
 package struct EmbedLink: Sendable {
     package struct Fix: Sendable {
+        enum Tracking: Equatable, Sendable {
+            case none, removed, fake(String)
+        }
+
         /// The destination used for reply deduplication, before faking tracking values.
         package let fixedURL: String
         package let fetchURL: String?
-        /// Includes the leading question mark when present.
-        package let originalQuery: String
-        package let hasTrackingJunk: Bool
+        let tracking: Tracking
+        /// A clean fb.watch link can supply a video, but has no replacement text.
+        let uploadOnly: Bool
+        package var hasTrackingJunk: Bool { tracking != .none }
     }
 
     /// Source indices after trailing punctuation has been removed.
@@ -85,7 +92,17 @@ package enum EmbedLinks {
             switch scalars[last] {
             case ")" where extraParens > 0: extraParens -= 1
             case "]" where extraBrackets > 0: extraBrackets -= 1
-            case ".", ",", ":", ";", "!", "?", "'", "\"", "*", "_", "~", ">": break
+            case "_", "~":
+                // A lone trailing URL-safe character can belong to a share token. Leaving
+                // it behind after removing the query would append it to the destination.
+                guard last > raw.lowerBound else { return raw.lowerBound ..< last }
+                let previous = scalars.index(before: last)
+                if scalars[previous] == scalars[last] {
+                    end = previous
+                    continue
+                }
+                if CharacterSet.alphanumerics.contains(scalars[previous]) { return raw.lowerBound ..< end }
+            case ".", ",", ":", ";", "!", "?", "'", "\"", "*", ">": break
             default: return raw.lowerBound ..< end
             }
             end = last
@@ -99,18 +116,45 @@ package enum EmbedLinks {
         let afterScheme = url.drop(while: { $0 != ":" }).dropFirst(3)
         let resource = afterScheme.prefix { $0 != "#" }
         let authority = resource.prefix { $0 != "/" && $0 != "?" }
-        guard !authority.contains(where: { $0 == "@" || $0 == ":" }) else { return nil }
+        guard !authority.isEmpty, !authority.contains(where: { $0 == "@" || $0 == "\\" }) else { return nil }
+        let host: String
+        let simpleHost = !authority.contains(":")
+        if simpleHost {
+            host = String(authority).lowercased()
+        } else {
+            // Explicit ports and IPv6 literals allow text cleanup only.
+            guard let name = URLComponents(string: "https://" + String(authority))?.host, !name.isEmpty else { return nil }
+            host = name.lowercased()
+        }
         let rest = resource[authority.endIndex...]
         let path = rest.prefix { $0 != "?" }
-        guard path.count > 1, let rule = rules.matching(host: String(authority).lowercased()) else { return nil }
-        let query = rest[path.endIndex...]
-        let originalQuery = String(query)
-        let suffix = String(path) + (rule.keepQuery ? originalQuery : "")
-        return EmbedLink.Fix(
-            fixedURL: "https://" + rule.host + suffix,
-            fetchURL: rule.upload ? "https://" + String(authority).lowercased() + suffix : nil,
-            originalQuery: originalQuery,
-            hasTrackingJunk: !rule.keepQuery && !query.dropFirst().isEmpty
-        )
+        let query = String(rest[path.endIndex...])
+        let rule = simpleHost ? rules.matching(host: host, path: String(path), query: query) : nil
+
+        var retained = query
+        var tracking = EmbedLink.Fix.Tracking.none
+        if rule?.keepQuery != true {
+            // Facebook watch and post IDs can be query parameters even in legacy mode.
+            if rules.trackingMode == .clean || rule?.usesFacebookFixer == true {
+                retained = TrackingQuery.cleaned(query, host: host)
+                if retained.utf8.count != query.utf8.count { tracking = .removed }
+            } else if rule != nil {
+                retained = ""
+                if query.utf8.count > 1 { tracking = .fake(query) }
+            }
+        }
+
+        let suffix = String(path) + retained
+        let fetchURL = rule?.upload == true ? "https://" + host + suffix : nil
+        if let rule, !(FacebookLink.isShortHost(host) && rule.usesFacebookFixer) {
+            return .init(fixedURL: "https://" + rule.host + suffix, fetchURL: fetchURL,
+                         tracking: tracking, uploadOnly: false)
+        }
+
+        // A short token cannot be transplanted onto a facebook.com fixer. Like any
+        // URL without a fixer, retain its scheme, authority, path and fragment exactly.
+        guard tracking == .removed || fetchURL != nil else { return nil }
+        let cleaned = String(url[..<path.endIndex]) + retained + String(url[resource.endIndex...])
+        return .init(fixedURL: cleaned, fetchURL: fetchURL, tracking: tracking, uploadOnly: tracking == .none)
     }
 }

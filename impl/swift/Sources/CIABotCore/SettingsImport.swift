@@ -266,6 +266,7 @@ private final class Fields {
         settings.talliesEnabled = boolean("tallies_enabled") ?? settings.talliesEnabled
         settings.embedsEnabled = boolean("embeds_enabled") ?? settings.embedsEnabled
         settings.embedsMode = choice("embeds_mode", settings.embedsMode)
+        settings.trackingMode = choice("tracking_mode", settings.trackingMode)
         if let sticker = id("tracking_sticker") { settings.trackingSticker = sticker == 0 ? nil : sticker }
         settings.trackingStickerChance = integer("tracking_sticker_chance") ?? settings.trackingStickerChance
         settings.trackingStickerCooldown = integer("tracking_sticker_cooldown") ?? settings.trackingStickerCooldown

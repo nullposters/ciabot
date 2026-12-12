@@ -10,19 +10,31 @@ import Darwin
 struct LocalVideoFetcher: VideoFetcher {
     enum Failure: Error { case unavailable, timeout, tooLarge, failed, noVideo }
     typealias Run = @Sendable ([String], Int, ContinuousClock.Instant) async throws -> Data
-    private let run: Run
+    private let run: Run?
+    private let resolver: FacebookResolver
 
-    init(executable: String? = ProcessInfo.processInfo.environment["CIABOT_YTDLP"]) {
+    init(executable: String? = ProcessInfo.processInfo.environment["CIABOT_YTDLP"],
+         resolver: FacebookResolver = .init()) {
+        self.resolver = resolver
         let search = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":")
-        let binary = executable ?? search.filter { $0.hasPrefix("/") }.map { $0 + "/yt-dlp" }
-            .first { FileManager.default.isExecutableFile(atPath: $0) }
+        let candidates = executable.map { [$0] } ?? search.map { $0 + "/yt-dlp" }
+        guard let binary = candidates.first(where: { path in
+            guard path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: path) else { return false }
+            let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            return (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }) else {
+            self.run = nil
+            return
+        }
         self.run = { arguments, limit, deadline in
-            guard let binary, binary.hasPrefix("/") else { throw Failure.unavailable }
-            return try await Self.output(binary, arguments: arguments, limit: limit, deadline: deadline)
+            try await Self.output(binary, arguments: arguments, limit: limit, deadline: deadline)
         }
     }
 
-    init(run: @escaping Run) { self.run = run }
+    init(resolver: FacebookResolver = .init(), run: @escaping Run) {
+        self.resolver = resolver
+        self.run = run
+    }
 
     private struct Info: Decodable {
         struct Format: Decodable {
@@ -38,8 +50,10 @@ struct LocalVideoFetcher: VideoFetcher {
         let playlist_index: Int?
     }
 
-    func fetch(_ url: String, limit: Int) async throws -> Video {
+    func fetch(_ address: String, limit: Int) async throws -> Video {
+        guard let run else { throw Failure.unavailable }
         let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        let url = try await resolver.resolve(address, until: deadline)
         let common = ["--ignore-config", "--no-cache-dir", "--no-warnings", "--no-progress",
                       "--socket-timeout", "10", "--retries", "0", "--use-extractors", "default,-generic"]
         let metadata = try await run(common + ["-J", "--playlist-end", "20", "--", url], 16 << 20, deadline)

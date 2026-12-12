@@ -8,6 +8,10 @@ package enum EmbedsMode: String, Codable, Sendable {
     case reply, replace
 }
 
+package enum TrackingMode: String, Codable, Sendable {
+    case clean, fake
+}
+
 package enum RandomMode: String, Codable, Sendable {
     case words, keywords
 }
@@ -43,6 +47,7 @@ package struct GuildSettings: Codable, Sendable {
     package var pausedForever = false
     package var embedsEnabled = true
     package var embedsMode = EmbedsMode.replace
+    package var trackingMode = TrackingMode.clean
     package var trackingSticker: UInt64?
     package var trackingStickerChance = 100
     package var trackingStickerCooldown = 0
@@ -130,6 +135,7 @@ package struct GuildSettings: Codable, Sendable {
         case exclusions
         case dossiersEnabled = "dossiers_enabled", dossierInterests = "dossier_interests"
         case embedsEnabled = "embeds_enabled", embedsMode = "embeds_mode", trackingSticker = "tracking_sticker"
+        case trackingMode = "tracking_mode"
         case trackingStickerChance = "tracking_sticker_chance", trackingStickerCooldown = "tracking_sticker_cooldown"
         case embedFixes = "embed_fixes"
     }
@@ -159,10 +165,17 @@ package struct GuildSettings: Codable, Sendable {
         embedsEnabled = try fields.decode(Bool.self, forKey: .embedsEnabled)
         // Existing rows predate replace mode. Only a newly observed guild starts in replace mode.
         embedsMode = fields.contains(.embedsMode) ? try fields.decode(EmbedsMode.self, forKey: .embedsMode) : .reply
+        if fields.contains(.trackingMode) { trackingMode = try fields.decode(TrackingMode.self, forKey: .trackingMode) }
         trackingSticker = try fields.decodeIfPresent(UInt64.self, forKey: .trackingSticker)
         if fields.contains(.trackingStickerChance) { trackingStickerChance = try fields.decode(Int.self, forKey: .trackingStickerChance) }
         if fields.contains(.trackingStickerCooldown) { trackingStickerCooldown = try fields.decode(Int.self, forKey: .trackingStickerCooldown) }
-        if fields.contains(.embedFixes) { embedFixes = try fields.decode([EmbedRule].self, forKey: .embedFixes) }
+        if fields.contains(.embedFixes) {
+            embedFixes = try fields.decode([EmbedRule].self, forKey: .embedFixes)
+            // Adopt the new defaults only for older rows with the exact original rule list.
+            if !fields.contains(.trackingMode), embedFixes == EmbedRules.previousDefaults.all {
+                embedFixes = EmbedRules.defaults.all
+            }
+        }
         if fields.contains(.reactions) { reactions = try fields.decode([UserReactionRule].self, forKey: .reactions) }
         try validate()
     }
@@ -198,8 +211,9 @@ extension EmbedRule: Codable {
     package init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         let site = try fields.decode(String.self, forKey: .site)
+        // Rules predating the upload flag enabled it only for Instagram.
         let upload = fields.contains(.upload) ? try fields.decode(Bool.self, forKey: .upload)
-            : EmbedRules.defaults.all.first(where: { $0.site == site })?.upload ?? false
+            : EmbedRules.previousDefaults.all.first(where: { $0.site == site })?.upload ?? false
         try self.init(
             storedSite: site,
             storedHost: fields.decode(String.self, forKey: .host),

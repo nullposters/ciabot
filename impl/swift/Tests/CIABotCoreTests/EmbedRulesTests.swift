@@ -53,7 +53,8 @@ private struct EmbedRulesFixture: Decodable {
 private func defaultRules(_ fixture: EmbedFixtureRule) throws {
     let defaults = EmbedRules.defaults.all
     let expectedSites = try EmbedRulesFixture.load().defaultRules.map(\.site)
-    #expect(defaults.map(\.site) == expectedSites)
+    #expect(EmbedRules.previousDefaults.all.map(\.site) == expectedSites)
+    #expect(defaults.map(\.site) == expectedSites + ["facebook.com"])
     let rule = try #require(defaults.first { $0.site == fixture.site })
     #expect(rule.host == fixture.host)
     let keepQuery = try #require(fixture.keepQuery as Bool?)
@@ -112,7 +113,7 @@ private func domainLimits() throws {
 @Test("Every URL reports preview eligibility even in spoilers or without a matching rule")
 private func previewEligibility() {
     let text = "`https://x.com/code` <https://x.com/angle> ||a `||` https://x.com/spoiler|| "
-        + "https://other.test/a https://x.com/?root=1 || https://x.com/open?ref=a"
+        + "https://other.test/a https://x.com/?root=1 || https://x.com/open?s=20"
     let links = EmbedLinks.scan(in: text)
     #expect(links.map(\.canShowPreview) == [false, false, true, true, true, true])
     #expect(links.map { $0.fix?.fixedURL } == [nil, nil, nil, nil, nil, "https://fxtwitter.com/open"])
@@ -133,7 +134,7 @@ private func trimmedSpans() {
 private func originalURLParts() throws {
     let specific = try EmbedRule(site: "m.x.com", host: "specific.test", keepQuery: true)
     let shorter = try EmbedRule(site: "x.com", host: "short.test")
-    let rules = try EmbedRules([specific, shorter])
+    let rules = try EmbedRules([specific, shorter], trackingMode: .fake)
     let path = "/\u{301}e\u{301}/%2f"
     let query = "?\u{301}v=Ab%3f?next"
     let raw = "HTTP://A.M.X.COM" + path + query + "#\u{301}frag"
@@ -145,10 +146,10 @@ private func originalURLParts() throws {
     try #require(fixes.count == 3)
     #expect(String(text.unicodeScalars[links[0].span]).utf8.elementsEqual(raw.utf8))
     #expect(fixes[0].fixedURL.utf8.elementsEqual(("https://specific.test" + path + query).utf8))
-    #expect(fixes[0].originalQuery.utf8.elementsEqual(query.utf8))
+    #expect(fixes[0].tracking == .none)
     #expect(fixes[1].fixedURL == "https://short.test/post")
-    #expect(fixes[1].originalQuery.utf8.elementsEqual(query.utf8))
-    #expect(fixes[2].originalQuery == "?")
+    #expect(fixes[1].tracking == .fake(query))
+    #expect(fixes[2].tracking == .none)
     #expect(fixes.map(\.hasTrackingJunk) == [false, true, false])
 }
 

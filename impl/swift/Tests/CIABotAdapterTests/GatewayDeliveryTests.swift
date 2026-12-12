@@ -51,8 +51,7 @@ private func gatewayDelivery(rollbackFails: Bool, inThread: Bool) async throws {
         let settings = try await store.settings(for: 10)
         let webhookChannel = inThread ? "20" : "22"
         let listed = #"[{"id":"55","type":1,"channel_id":"\#(webhookChannel)","name":"CIABot","token":"dummy","user":{"id":"100","username":"test","discriminator":"0"}}]"#
-        // Percent escapes are preserved by the fake-query rule, so Discord's readback can match exactly.
-        let originalText = "js https://x.com/p?q=%30"
+        let originalText = "js https://x.com/p?q=%30&s=20"
         let replayText = "`X` https://fxtwitter.com/p?q=%30"
         let originalRecord = try messageResponse(id: "33", content: originalText)
         let replayRecord = try messageResponse(id: "88", content: replayText, webhookID: "55")
@@ -157,7 +156,7 @@ private func gatewayMediaDelivery(residualFails: Bool) async throws {
         let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
                                                   fetcher: fetcher, draw: draws.roll, diagnostic: { _ in })
         let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44,
-            content: "https://instagram.com/a?t=%30 https://instagram.com/b https://instagram.com/photo", boostTier: 2,
+            content: "https://instagram.com/a?igsh=%30 https://instagram.com/b https://instagram.com/photo", boostTier: 2,
             permissions: .init(manageMessages: true, sendMessages: true, embedLinks: true, attachFiles: true))
         let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
         await pipeline.handle(message, settings: settings, eligibility: eligibility)
@@ -289,7 +288,7 @@ private func gatewayInvalidatedVideo(replaced: Bool) async throws {
             return .replaced(messageID: 88)
         }, diagnostic: { _ in }, fetcher: fetcher, draw: { _ in 0 })
         let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44,
-            content: "hello https://instagram.com/a?t=z", boostTier: 2,
+            content: "hello https://instagram.com/a?igsh=z", boostTier: 2,
             permissions: .init(manageMessages: true, sendMessages: true, embedLinks: true, addReactions: true, attachFiles: true),
             replayIsPresent: { $0 == 88 && version.valid() }, isCurrent: { replaced || version.valid() })
         let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
@@ -310,7 +309,7 @@ private func gatewayVideoOnly() async throws {
         let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
                                                   fetcher: Fetches(), draw: { _ in 0 }, diagnostic: { _ in })
         let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44,
-            content: "https://instagram.com/a?junk", boostTier: 2,
+            content: "https://instagram.com/a?igsh", boostTier: 2,
             permissions: .init(manageMessages: true, sendMessages: true, embedLinks: true, attachFiles: true))
         let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
         await pipeline.handle(message, settings: settings, eligibility: eligibility)
@@ -319,5 +318,152 @@ private func gatewayVideoOnly() async throws {
         #expect(calls[0].files.count == 1)
         #expect(try calls[1].json(as: [String: Int].self)["flags"] == 4)
         #expect(try calls[2].json(as: [String: Any].self)["sticker_ids"] as? [String] == ["99"])
+    }
+}
+
+@Test("A replacement cleans arbitrary and Facebook links in place and stickers the verified replay")
+private func gatewayTrackingReplacement() async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.enabled = false
+        settings.trackingSticker = 99
+        let source = """
+            Read (https://news.example/story?edition=CA&utm_source=chat&tag=a%2Fb#notes).
+            Then https://www.facebook.com/reel/12345?fbclid=abc or https://www.facebook.com/share/r/AbCd/?mibextid=def
+            Watch https://www.facebook.com/watch/?fbclid=abc&v=24680 at lunch.
+            """
+        let expected = """
+            Read (https://news.example/story?edition=CA&tag=a%2Fb#notes).
+            Then https://facecot.com/reel/12345 or https://facecot.com/share/r/AbCd/
+            Watch https://facecot.com/watch/?v=24680 at lunch.
+            """
+        let posted = try messageResponse(id: "88", content: expected, webhookID: "55")
+        let listed = #"[{"id":"55","type":1,"channel_id":"22","name":"CIABot","token":"dummy","user":{"id":"100","username":"test","discriminator":"0"}}]"#
+        let client = try RecordingDiscordClient([.init(json: listed), posted, messageResponse(id: "33", content: source),
+                                                 posted, .init(204), .init()])
+        let fetcher = Fetches()
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
+                                                  fetcher: fetcher, draw: { _ in 0 }, diagnostic: { _ in })
+        let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44, content: source, boostTier: 2,
+            permissions: .init(viewChannel: true, manageMessages: true, manageWebhooks: true, sendMessages: true,
+                               embedLinks: true, attachFiles: true),
+            username: "author", defaultAvatarURL: "https://cdn.discordapp.com/embed/avatars/0.png")
+        let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
+        await pipeline.handle(message, settings: settings, eligibility: eligibility)
+
+        #expect(await fetcher.urls.isEmpty)
+        let calls = await client.calls
+        try #require(calls.count == 6)
+        #expect(try calls[1].json(as: [String: Any].self)["content"] as? String == expected)
+        guard case let .api(.deleteMessage(_, id)) = calls[4].request.endpoint else {
+            Issue.record("Expected deletion of the verified original before sending the sticker")
+            return
+        }
+        #expect(id.rawValue == "33")
+        let sticker = try calls[5].json(as: [String: Any].self)
+        #expect(sticker["sticker_ids"] as? [String] == ["99"])
+        #expect((sticker["message_reference"] as? [String: Any])?["message_id"] as? String == "88")
+    }
+}
+
+@Test("Reply mode uploads Facebook media from cleaned source URLs and sends remaining links in order",
+      arguments: [false, true])
+private func gatewayFacebookMediaReply(hasUnfixedPreview: Bool) async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.embedsMode = .reply
+        settings.enabled = false
+        settings.trackingSticker = 99
+        let fetcher = Fetches()
+        // The watch upload is refused, so its link belongs in the reply alongside the article.
+        var replies: [RecordingDiscordClient.Reply] = [.init(), .init(), .init(403), .init()]
+        if !hasUnfixedPreview { replies.append(.init()) }
+        replies.append(.init())
+        let client = RecordingDiscordClient(replies)
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
+                                                  fetcher: fetcher, draw: { _ in 0 }, diagnostic: { _ in })
+        let source = """
+            http://www.facebook.com/reel/12345?fbclid=a
+            https://news.example/story?utm_medium=chat&page=2#notes
+            https://www.facebook.com/share/r/AbCd/?mibextid=b
+            http://m.facebook.com/watch/?fbclid=c&v=24680
+            """ + (hasUnfixedPreview ? "\nhttps://news.example/untouched?page=3" : "")
+        let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44, content: source, boostTier: 2,
+            permissions: .init(manageMessages: true, sendMessages: true, embedLinks: true, attachFiles: true))
+        let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
+        await pipeline.handle(message, settings: settings, eligibility: eligibility)
+
+        let sources = ["https://www.facebook.com/reel/12345", "https://www.facebook.com/share/r/AbCd/",
+                       "https://m.facebook.com/watch/?v=24680"]
+        #expect(await fetcher.urls == sources)
+        let calls = await client.calls
+        try #require(calls.count == replies.count)
+        for (call, url) in zip(calls.prefix(3), sources) {
+            let file = try #require(call.files.first)
+            #expect(String(decoding: file.data.readableBytesView, as: UTF8.self) == url)
+            let body = try call.json(as: [String: Any].self)
+            #expect(body["content"] == nil)
+            #expect((body["message_reference"] as? [String: Any])?["message_id"] as? String == "33")
+        }
+        let links = try calls[3].json(as: [String: Any].self)
+        #expect(links["content"] as? String == "https://news.example/story?page=2#notes\nhttps://facecot.com/watch/?v=24680")
+        if !hasUnfixedPreview {
+            #expect(try calls[4].json(as: [String: Int].self)["flags"] == 4)
+        }
+        let sticker = try calls[calls.count - 1].json(as: [String: Any].self)
+        #expect(sticker["sticker_ids"] as? [String] == ["99"])
+        #expect((sticker["message_reference"] as? [String: Any])?["message_id"] as? String == "33")
+    }
+}
+
+@Test("Disabling embeds skips universal cleanup and Facebook delivery", arguments: [EmbedsMode.reply, .replace])
+private func gatewayTrackingEmbedsDisabled(mode: EmbedsMode) async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.enabled = false
+        settings.embedsEnabled = false
+        settings.embedsMode = mode
+        settings.trackingSticker = 99
+        let fetcher = Fetches()
+        let client = RecordingDiscordClient()
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
+                                                  fetcher: fetcher, draw: { _ in 0 }, diagnostic: { _ in })
+        let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44,
+            content: "https://news.example/story?utm_source=chat https://www.facebook.com/reel/12345?fbclid=abc",
+            boostTier: 2, permissions: .init(viewChannel: true, manageMessages: true, manageWebhooks: true,
+                                             sendMessages: true, embedLinks: true, attachFiles: true))
+        let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
+        await pipeline.handle(message, settings: settings, eligibility: eligibility)
+        #expect(await fetcher.urls.isEmpty)
+        #expect(await client.calls.isEmpty)
+    }
+}
+
+@Test("A cleanup-only link earns a sticker and suppresses previews after its reply succeeds", arguments: [false, true])
+private func gatewayCleanupOnlyReply(delivered: Bool) async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.enabled = false
+        settings.embedsMode = .reply
+        settings.trackingSticker = 99
+        let replies: [RecordingDiscordClient.Reply] = delivered ? [.init(), .init(), .init()] : [.init(403)]
+        let client = RecordingDiscordClient(replies)
+        let fetcher = Fetches()
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
+                                                  fetcher: fetcher, draw: { _ in 0 }, diagnostic: { _ in })
+        let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44,
+            content: "https://news.example/story?utm_source=friend&fbclid=abc#notes", boostTier: 2,
+            permissions: .init(manageMessages: true, sendMessages: true, embedLinks: true, attachFiles: true))
+        let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
+        await pipeline.handle(message, settings: settings, eligibility: eligibility)
+
+        #expect(await fetcher.urls.isEmpty)
+        let calls = await client.calls
+        try #require(calls.count == replies.count)
+        #expect(try calls[0].json(as: [String: Any].self)["content"] as? String == "https://news.example/story#notes")
+        if delivered {
+            #expect(try calls[1].json(as: [String: Int].self)["flags"] == 4)
+            #expect(try calls[2].json(as: [String: Any].self)["sticker_ids"] as? [String] == ["99"])
+        }
     }
 }

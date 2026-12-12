@@ -62,7 +62,7 @@ package enum AdminCommands {
             Random chance \(percent(settings.randomChance)) · additional word chance \(percent(settings.randomWordChance)) · mode \(settings.randomMode.rawValue)
             Trigger words \(settings.words.count) · styles \(settings.styles.count) · tallies \(tallyCount)
             Bypass prefix \(prefixText(settings.bypassPrefix))
-            Embed fixes \(onOff(settings.embedsEnabled)) · rules \(settings.embedFixes.count)
+            Embed fixes \(onOff(settings.embedsEnabled)) · rules \(settings.embedFixes.count) · tracking mode \(settings.trackingMode.rawValue)
             Tallies \(onOff(settings.talliesEnabled)) · personal reactions \(onOff(settings.reactionsEnabled))
             Channel selection covers \(settings.channelsCover.rawValue).
             """
@@ -229,6 +229,7 @@ package enum AdminCommands {
         change(\.dossiersEnabled, "Dossiers", request.boolean("dossiers"), format: onOff)
         change(\.embedsEnabled, "Embed fixes", request.boolean("embeds"), format: onOff)
         change(\.embedsMode, "Embed mode", request.string("embeds_mode").flatMap(EmbedsMode.init(rawValue:))) { $0.rawValue }
+        change(\.trackingMode, "Tracking mode", request.string("tracking_mode").flatMap(TrackingMode.init(rawValue:))) { $0.rawValue }
         guard !changes.isEmpty else { throw CommandInputError("Choose at least one option for `/\(request.commandName)-admin set`.") }
         return changes.joined(separator: "\n")
     }

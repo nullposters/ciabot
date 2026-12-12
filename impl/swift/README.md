@@ -49,10 +49,26 @@ Set `CIABOT_DB` to choose the SQLite path. Otherwise the bot uses the first `STA
 
 - Add comma-separated triggers with `/fbi-admin words add-bulk`. The limit is 1,000 triggers. By default, messages without a trigger also have a 0.5% chance of a random cover-up. Set `/fbi-admin set random_chance:0` to turn this off.
 - Use `/fbi-admin channels scope covers:everything` to extend a channel allow or deny list to all effects. The default scope covers only redaction. Use `/fbi-admin exclude add` to exclude a user or role from individual features. A missing role lookup withholds affected features until membership can be determined.
-- For video replies, install [yt-dlp](https://github.com/yt-dlp/yt-dlp) on the bot host's `PATH` or set `CIABOT_YTDLP` to its absolute path. Use `off` to disable it. Set `/fbi-admin set embeds_mode:reply` and enable `upload` on the desired embed rule. Only Instagram starts with upload enabled. The default replace mode never fetches videos, even if replacement fails.
+- Above 256 pending messages, the bot logs a warning and skips outgoing effects on the oldest waiting messages while processing eligible tallies and dossier totals in order. At 4,096 pending messages it logs and skips new messages, including their counts, until space opens. Commands, edits and deletions still reach the gateway handler.
+
+## Link cleanup and Facebook previews
+
+Swift defaults to `tracking_mode:clean`. With embed fixes enabled, it removes recognized tracking parameters from eligible HTTP and HTTPS links, even when the domain has no fixer. For example, `https://example.org/story?id=42&utm_source=chat#notes` becomes `https://example.org/story?id=42#notes`. Links without a fixer keep their original host, path and fragment. A link with no changes gets no cleanup reply.
+
+- The [parameter list](Sources/CIABotCore/TrackingQuery.swift) includes `utm_*`, `fbclid`, `mibextid`, `igsh` and common advertising IDs. Short names are site-specific. For example, the bot removes `t` on X and keeps it on YouTube. It preserves the order, spelling and encoding of remaining fields. Opaque identifiers in paths and unrecognized query fields can still identify a share.
+- An explicit `keep_query:true` rule preserves the original query. Code, spoilers, angle-bracket links, bypassed messages and embed exclusions retain their existing behavior. Use `/fbi-admin set embeds:false` to turn off both cleanup and preview fixes.
+- To restore the previous behavior, use `/fbi-admin set tracking_mode:fake`. This limits processing to fixed links and randomizes their query values. The built-in Facebook fixer always uses selective cleanup so video and post IDs survive. Switch back with `/fbi-admin set tracking_mode:clean`.
+
+The Swift default rule for Facebook sends public Reel, share, video and post links to [Facecot](https://facecot.com/), an independent preview service. For example, `https://www.facebook.com/watch/?v=123&mibextid=abc` becomes `https://facecot.com/watch/?v=123`. Other Facebook pages only receive tracking cleanup. Short `fb.watch` links keep their host.
+
+Existing guilds with the original six default rules gain Facebook on load. Custom and empty lists stay as configured. To add the same rule manually, use `/fbi-admin embeds add site:facebook.com host:facecot.com upload:true`. Removing it also disables video fetching for short links unless a separate `fb.watch` rule exists.
+
+### Video replies
+
+- For video replies, install [yt-dlp](https://github.com/yt-dlp/yt-dlp) on the bot host's `PATH` or set `CIABOT_YTDLP` to its absolute path. Use `off` to disable it. Set `/fbi-admin set embeds_mode:reply` and enable `upload` on the desired embed rule. Instagram and Facebook start with upload enabled. Reply mode leaves the original URL visible. The default replace mode never fetches videos, even if replacement fails.
+- The bot follows up to three HTTPS redirects for Facebook shares and `fb.watch` links using recognized Facebook routes only. If a video is unavailable, the bot can still post the preview link or a cleaned short link. It skips echoing an unchanged short link.
 - The fetcher streams the first video's single-file HTTPS MP4 into memory, with 30 seconds per post and a 20, 50 or 100 MiB cap at boost levels 0–1, 2 or 3. It keeps no video archive. A missing executable, unavailable video, unsupported format, missing Attach Files permission or failed upload leaves the fixed link in the reply. Tracking sticker cooldowns reset when the bot restarts.
 - Video replies run separately from message processing. The bot handles up to two video replies at a time across servers, with one per server. While either limit is reached, further posts get fixed links immediately.
-- Above 256 pending messages, the bot logs a warning and skips outgoing effects on the oldest waiting messages while processing eligible tallies and dossier totals in order. At 4,096 pending messages it logs and skips new messages, including their counts, until space opens. Commands, edits and deletions still reach the gateway handler.
 
 ## Optional local topics
 

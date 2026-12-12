@@ -1,7 +1,7 @@
 /// Builds the Discord message body for an embed fix from the original or already-redacted text.
 package struct EmbedContent: Sendable {
     package struct Candidate: Sendable {
-        package let fallback: String
+        package let fallback: String?
         package let fetchURL: String?
     }
 
@@ -34,7 +34,11 @@ package struct EmbedContent: Sendable {
                 continue
             }
             // URL paths and kept queries are byte-sensitive, including their Unicode spelling.
-            if selected.contains(where: { $0.fixedURL.utf8.elementsEqual(fix.fixedURL.utf8) }) { continue }
+            if let index = selected.firstIndex(where: { $0.fixedURL.utf8.elementsEqual(fix.fixedURL.utf8) }) {
+                // A tracked repeat of a clean short link adds a useful fallback if the upload fails.
+                if selected[index].uploadOnly && !fix.uploadOnly { selected[index] = fix }
+                continue
+            }
             guard selected.count < 5 else {
                 allPreviewsCovered = false
                 continue
@@ -46,7 +50,7 @@ package struct EmbedContent: Sendable {
         let candidates = selected.map {
             Candidate(fallback: $0.outgoingURL(fakingQuery: fakingQuery), fetchURL: $0.fetchURL)
         }
-        return Message(text: candidates.map(\.fallback).joined(separator: "\n"), candidates: candidates,
+        return Message(text: candidates.compactMap(\.fallback).joined(separator: "\n"), candidates: candidates,
                        suppressPreviews: allPreviewsCovered, hasTrackingJunk: hasTrackingJunk)
     }
 
@@ -55,9 +59,9 @@ package struct EmbedContent: Sendable {
         var cursor = scalars.startIndex
         var body = ""
         for link in links {
-            guard let fix = link.fix else { continue }
+            guard let url = link.fix?.outgoingURL(fakingQuery: fakingQuery) else { continue }
             body.unicodeScalars.append(contentsOf: scalars[cursor ..< link.span.lowerBound])
-            body += fix.outgoingURL(fakingQuery: fakingQuery)
+            body += url
             cursor = link.span.upperBound
         }
 
@@ -68,7 +72,9 @@ package struct EmbedContent: Sendable {
 }
 
 private extension EmbedLink.Fix {
-    func outgoingURL(fakingQuery: (String) -> String) -> String {
-        hasTrackingJunk ? fixedURL + fakingQuery(originalQuery) : fixedURL
+    func outgoingURL(fakingQuery: (String) -> String) -> String? {
+        guard !uploadOnly else { return nil }
+        if case let .fake(query) = tracking { return fixedURL + fakingQuery(query) }
+        return fixedURL
     }
 }

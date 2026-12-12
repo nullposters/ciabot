@@ -17,9 +17,10 @@ private struct EmbedContentCase<Expected: Decodable & Sendable>: Decodable, Send
 
     var testDescription: String { name }
 
-    func content() throws -> EmbedContent {
-        guard let rules else { return EmbedContent(text) }
-        return try EmbedContent(text, rules: EmbedRules(rules.map { try $0.validated() }))
+    // The cross-language fixtures describe the original whole-query behavior.
+    func content(mode: TrackingMode = .fake) throws -> EmbedContent {
+        let list = try rules?.map { try $0.validated() } ?? EmbedRules.defaults.all
+        return try EmbedContent(text, rules: EmbedRules(list, trackingMode: mode))
     }
 }
 
@@ -33,9 +34,10 @@ private struct TrackingFixture: Decodable {
     }
 }
 
-@Test("Shared embed reply", arguments: try SharedFixtures.cases("embed.json", as: EmbedContentCase<[String]>.self))
-private func sharedEmbedReply(_ fixture: EmbedContentCase<[String]>) throws {
-    let message = try fixture.content().reply { _ in "" }
+@Test("Shared embed reply", arguments: try SharedFixtures.cases("embed.json", as: EmbedContentCase<[String]>.self),
+      [TrackingMode.fake, .clean])
+private func sharedEmbedReply(_ fixture: EmbedContentCase<[String]>, mode: TrackingMode) throws {
+    let message = try fixture.content(mode: mode).reply { _ in "" }
     let expected = fixture.want.isEmpty ? nil : fixture.want.joined(separator: "\n")
     #expect(message?.text == expected)
     if let upload = fixture.upload {
@@ -66,7 +68,7 @@ private func deduplicatingReply() throws {
         "https://x.com/c?q=5", "https://x.com/d?q=4", "https://x.com/e?q=3", "https://x.com/f?q=2",
     ]
     var queries: [String] = []
-    let message = try #require(EmbedContent(original.joined(separator: " ")).reply { query in
+    let message = try #require(EmbedContent(original.joined(separator: " "), rules: .previousDefaults).reply { query in
         queries.append(query)
         return FakeQuery.apply(to: query) { _ in queries.count }
     })
@@ -82,7 +84,7 @@ private func deduplicatingReply() throws {
 private func trackingAfterLimit(_ lastPath: String) throws {
     let firstFive = (1...5).map { "https://x.com/\($0)" }
     let links = firstFive + ["https://x.com/\(lastPath)?tracking=1"]
-    let content = EmbedContent(links.joined(separator: " "))
+    let content = EmbedContent(links.joined(separator: " "), rules: .previousDefaults)
     let reply = try #require(content.reply { query in
         Issue.record("No selected reply URL has a query to fake: \(query)")
         return ""
@@ -99,7 +101,7 @@ private func fakingReplacements() throws {
     let rules = try EmbedRules([
         EmbedRule(site: "x.com", host: "fix.test"),
         EmbedRule(site: "keep.test", host: "other.test", keepQuery: true),
-    ])
+    ], trackingMode: .fake)
     let text = "https://x.com/p?q=a <https://x.com/skip?q=z> https://keep.test/v?q=z "
         + "https://x.com/clean https://x.com/p?q=a"
     var queries: [String] = []
@@ -121,14 +123,14 @@ private func scalarReplacement() throws {
     let path = "/\u{301}e\u{301}/%2f(a)[b]"
     let suffix = "]).,!\u{00A0}尾\u{301}"
     let source = prefix + "https://x.com" + path + "?q=z#fragment" + suffix
-    let message = try #require(EmbedContent(source).replacement { _ in "?q=a" })
+    let message = try #require(EmbedContent(source, rules: .previousDefaults).replacement { _ in "?q=a" })
     let expected = prefix + "https://fxtwitter.com" + path + "?q=a" + suffix
     #expect(message.text.utf8.elementsEqual(expected.utf8))
 }
 
-@Test("Both modes use the production query faker by default")
+@Test("Both delivery modes use the production query faker in fake mode")
 private func productionFakeQuery() throws {
-    let content = EmbedContent("https://x.com/p?key=aA0_%2F&flag#remove")
+    let content = EmbedContent("https://x.com/p?key=aA0_%2F&flag#remove", rules: .previousDefaults)
     let reply = try #require(content.reply())
     let replacement = try #require(content.replacement())
     for message in [reply, replacement] {
@@ -152,7 +154,7 @@ private func independentRedactionDraws(replace: Bool) throws {
 
     let censored = try redact("word https://x.com/p?q=aA0 word")
     #expect(censored == "`B` https://x.com/p?q=aA0 word")
-    let content = EmbedContent(censored)
+    let content = EmbedContent(censored, rules: .previousDefaults)
     func fake(_ query: String) -> String {
         FakeQuery.apply(to: query) { _ in 2 }
     }
