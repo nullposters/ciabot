@@ -118,3 +118,147 @@ private func gatewayDelivery(rollbackFails: Bool, inThread: Bool) async throws {
         }
     }
 }
+
+private actor Fetches: VideoFetcher {
+    private(set) var urls: [String] = []
+    private let action: @Sendable () -> Void
+    init(action: @escaping @Sendable () -> Void = {}) { self.action = action }
+    func fetch(_ url: String, limit: Int) async throws -> Video {
+        urls.append(url)
+        action()
+        #expect(limit == 50 << 20)
+        if url.hasSuffix("/photo") { throw URLError(.cannotDecodeContentData) }
+        return Video(bytes: Data(url.utf8))
+    }
+}
+
+private final class GatewayDraws: @unchecked Sendable {
+    private let lock = NSLock()
+    private var draws = [Int]()
+    var bounds: [Int] { lock.withLock { draws } }
+    func roll(_ bound: Int) -> Int { lock.withLock { draws.append(bound) }; return 0 }
+}
+
+@Test("One video succeeds, one upload fails, one photo falls back and suppression requires full coverage",
+      arguments: [false, true])
+private func gatewayMediaDelivery(residualFails: Bool) async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.embedsMode = .reply
+        settings.talliesEnabled = false
+        settings.enabled = false
+        settings.trackingSticker = 99
+        let fetcher = Fetches()
+        var replies: [RecordingDiscordClient.Reply] = [.init(), .init(403), .init(residualFails ? 403 : 200)]
+        if !residualFails { replies.append(.init()) }
+        replies.append(.init())
+        let client = RecordingDiscordClient(replies)
+        let draws = GatewayDraws()
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
+                                                  fetcher: fetcher, draw: draws.roll, diagnostic: { _ in })
+        let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44,
+            content: "https://instagram.com/a?t=%30 https://instagram.com/b https://instagram.com/photo", boostTier: 2,
+            permissions: .init(manageMessages: true, sendMessages: true, embedLinks: true, attachFiles: true))
+        let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
+        await pipeline.handle(message, settings: settings, eligibility: eligibility)
+        #expect(await fetcher.urls == ["a", "b", "photo"].map { "https://instagram.com/" + $0 })
+        let calls = await client.calls
+        try #require(calls.count == replies.count)
+        for call in calls.prefix(2) {
+            let body = try call.json(as: [String: Any].self)
+            #expect(body["content"] == nil && call.files.count == 1)
+            #expect((body["message_reference"] as? [String: Any])?["message_id"] as? String == "33")
+            #expect((body["allowed_mentions"] as? [String: Any])?["parse"] as? [String] == [])
+        }
+        let body = try calls[2].json(as: [String: Any].self)
+        #expect(body["content"] as? String == "https://kkinstagram.com/b\nhttps://kkinstagram.com/photo")
+        if !residualFails { #expect(try calls[3].json(as: [String: Int].self)["flags"] == 4) }
+        #expect(try calls[calls.count - 1].json(as: [String: Any].self)["sticker_ids"] as? [String] == ["99"])
+        #expect(draws.bounds == [100])
+    }
+}
+
+@Test("Missing Attach Files and replace fallback never fetch, even if the embed rule uploads", arguments: [false, true])
+private func gatewayNoFetch(replace: Bool) async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.embedsMode = replace ? .replace : .reply
+        settings.enabled = false
+        let fetcher = Fetches()
+        let client = RecordingDiscordClient([.init()])
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store,
+            botUserID: 100, fetcher: fetcher, diagnostic: { _ in })
+        let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44, content: "https://instagram.com/a",
+            permissions: .init(sendMessages: true, embedLinks: true, attachFiles: replace))
+        try await pipeline.handle(message, settings: settings, eligibility: #require(MessageEligibility.evaluate(message, settings: settings, now: Date())))
+        #expect(await fetcher.urls.isEmpty)
+        let calls = await client.calls
+        try #require(calls.count == 1)
+        #expect(try calls[0].json(as: [String: Any].self)["content"] as? String == "https://kkinstagram.com/a")
+    }
+}
+
+@Test("A lost sticker response starts no cooldown and the exact cooldown boundary rolls again")
+private func gatewayStickerCooldown() async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.embedsMode = .reply
+        settings.enabled = false
+        settings.talliesEnabled = false
+        settings.trackingSticker = 99
+        settings.trackingStickerCooldown = 60
+        let draws = GatewayDraws()
+        let client = RecordingDiscordClient([.init(), .lostResponse] + Array(repeating: .init(), count: 9))
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
+            draw: draws.roll, diagnostic: { _ in })
+        for (guild, author, time) in [(10,44,0), (10,44,1), (10,44,60), (10,45,60), (11,44,60), (10,44,61)] {
+            let message = GatewayMessage(guildID: UInt64(guild), channelID: 22, messageID: 33, authorID: UInt64(author),
+                content: "https://x.com/a?t=z", timestamp: Date(timeIntervalSince1970: Double(time)),
+                permissions: .init(sendMessages: true, embedLinks: true))
+            let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
+            await pipeline.handle(message, settings: settings, eligibility: eligibility)
+        }
+        #expect(draws.bounds == Array(repeating: 100, count: 5))
+        #expect(await client.calls.count == 11)
+    }
+}
+
+@Test("A keyword cover-up shares one replay with link fixes and tally-first reaction arbitration")
+private func gatewayRandomRedactionDelivery() async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.randomMode = .keywords
+        settings.randomChance = 10_000
+        settings.randomWordChance = 0
+        settings.styles = ["X"]
+        settings.reactions = [try .init(userID: 44, reaction: "🇬", chance: 100), try .init(userID: 44, reaction: "👀", chance: 100)]
+        try await store.createTally(TallyDefinition(name: "pets", words: [], reaction: "🇰🇸", topic: ["kitten"]), for: 10)
+        let model = TopicScoring(state: { .ready }, similarities: { _, terms in terms.map { $0 == "kitten" ? 1 : 0 } })
+        let source = "kitten sleeps https://x.com/p"
+        let output = "\u{60}X\u{60} sleeps https://fxtwitter.com/p"
+        let posted = try messageResponse(id: "88", content: output, webhookID: "55")
+        let listed = #"[{"id":"55","type":1,"channel_id":"22","name":"CIABot","token":"dummy","user":{"id":"100","username":"test","discriminator":"0"}}]"#
+        let client = try RecordingDiscordClient([.init(json: listed), posted, messageResponse(id: "33", content: source), posted,
+                                                  .init(204), .init(204), .init(204), .init(204)])
+        let draws = GatewayDraws()
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
+            topicModel: model, draw: draws.roll, diagnostic: { _ in })
+        let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44, content: source,
+            permissions: .init(viewChannel: true, manageMessages: true, manageWebhooks: true, sendMessages: true,
+                               embedLinks: true, addReactions: true),
+            username: "author", defaultAvatarURL: "https://cdn.discordapp.com/embed/avatars/0.png")
+        let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
+        await pipeline.handle(message, settings: settings, eligibility: eligibility)
+        let calls = await client.calls
+        try #require(calls.count == 8)
+        #expect(try calls[1].json(as: [String: Any].self)["content"] as? String == output)
+        for (call, expected) in zip(calls.suffix(3), ["🇰", "🇸", "👀"]) {
+            guard case let .api(.addMessageReaction(_, id, emoji)) = call.request.endpoint else {
+                Issue.record("Expected reaction on the survivor"); return
+            }
+            #expect(id.rawValue == "88" && emoji == expected)
+        }
+        #expect(try await store.leaderboard("pets", for: 10).entries.first?.userID == 44)
+        #expect(draws.bounds == [10_000, 10_000, 1, 100, 100])
+    }
+}

@@ -445,6 +445,8 @@ extension GatewayEvents {
     static func makePipeline(
         client: any DiscordClient, replayWrites: any DiscordClient, store: GuildStore, botUserID: UInt64,
         topicModel: TopicScoring = .off,
+        fetcher: any VideoFetcher = LocalVideoFetcher(),
+        draw: @escaping @Sendable (Int) -> Int = { Int.random(in: 0..<$0) },
         diagnostic: @escaping @Sendable (String) -> Void
     ) -> MessagePipeline {
         let replays = DiscordReplay(client: client, botUserID: botUserID, writeClient: replayWrites, log: diagnostic)
@@ -459,6 +461,6 @@ extension GatewayEvents {
                                       watchReplay: { message.watchReplay($0, $1, author) },
                                       replayIsPresent: message.replayIsPresent, isCurrent: message.isCurrent)
             return await replays.deliver(source, body: body)
-        }, diagnostic: diagnostic, fetcher: LocalVideoFetcher(), topicModel: topicModel)
+        }, diagnostic: diagnostic, fetcher: fetcher, topicModel: topicModel, draw: draw)
     }
 }
