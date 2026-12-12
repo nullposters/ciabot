@@ -217,3 +217,52 @@ private func storedTallyDefinition() throws {
         try JSONDecoder().decode(TallyDefinition.self, from: invalid)
     }
 }
+
+@Test private func randomRedactionSettings() async throws {
+    struct Fixture: Decodable { let default_chances: [String: Int] }
+    let defaults = try SharedFixtures.load("random_redact.json", as: Fixture.self).default_chances
+    let db = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: db.directory) }
+    try await db.withStore { store in
+        let initial = try await store.observe(673)
+        #expect(initial.randomChance == defaults["random"] && initial.randomWordChance == defaults["random_word"])
+        try await store.recordMatch("js", for: 673, originalAuthorID: 4, at: Date())
+    }
+    try await db.withSQL { connection in
+        _ = try await connection.query("""
+            UPDATE guilds SET settings = json_set(json_remove(settings, '$.random_mode', '$.random_chance',
+            '$.random_word_chance', '$.tracking_sticker_chance', '$.tracking_sticker_cooldown'), '$.embed_fixes',
+            json('[{"site":"instagram.com","host":"modified.test"},{"site":"else.test","host":"fixed.test"}]'))
+            """)
+    }
+    try await db.withStore { store in
+        let old = try await store.observe(673)
+        #expect(old.randomChance == defaults["random"] && old.randomWordChance == defaults["random_word"])
+        #expect(old.randomMode == .words && old.trackingStickerChance == 100 && old.trackingStickerCooldown == 0)
+        #expect(old.embedFixes.map(\.upload) == [true, false])
+        let rule = try EmbedRule(site: "instagram.com", host: "modified.test", upload: false)
+        try await store.updateSettings(for: 673) {
+            $0.randomChance = 0
+            $0.randomWordChance = 10_000
+            $0.randomMode = .keywords
+            $0.trackingStickerChance = 1
+            $0.trackingStickerCooldown = 604_800
+            $0.embedFixes = [rule]
+        }
+        await #expect(throws: GuildSettings.ValidationError.self) {
+            try await store.updateSettings(for: 673) {
+                $0.randomChance = -1
+                $0.randomWordChance = 10_001
+                $0.trackingStickerChance = 101
+                $0.trackingStickerCooldown = -1
+            }
+        }
+    }
+    try await db.withStore { store in
+        let saved = try await store.observe(673)
+        #expect(saved.randomChance == 0 && saved.randomWordChance == 10_000 && saved.randomMode == .keywords)
+        #expect(saved.trackingStickerChance == 1 && saved.trackingStickerCooldown == 604_800)
+        #expect(saved.embedFixes.map(\.upload) == [false])
+        #expect(try await store.rankedCandidates("js", for: 673).entries.first?.count == 1)
+    }
+}

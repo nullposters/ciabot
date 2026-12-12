@@ -8,6 +8,10 @@ package enum EmbedsMode: String, Codable, Sendable {
     case reply, replace
 }
 
+package enum RandomMode: String, Codable, Sendable {
+    case words, keywords
+}
+
 /// The JSON payload of a guild row. Tally definitions and counts live in separate rows.
 package struct GuildSettings: Codable, Sendable {
     package struct ValidationError: Error, CustomStringConvertible {
@@ -21,6 +25,9 @@ package struct GuildSettings: Codable, Sendable {
     package var baseChance = Redaction.Chances().base
     package var escalation = Redaction.Chances().escalation
     package var maxChance = Redaction.Chances().max
+    package var randomChance = 50
+    package var randomWordChance = 800
+    package var randomMode = RandomMode.words
     package var bypassPrefix = ">>"
     package var words: [MatchTerm] = []
     package var styles = Redaction.defaultStyles
@@ -35,6 +42,8 @@ package struct GuildSettings: Codable, Sendable {
     package var embedsEnabled = true
     package var embedsMode = EmbedsMode.replace
     package var trackingSticker: UInt64?
+    package var trackingStickerChance = 100
+    package var trackingStickerCooldown = 0
     package var embedFixes = EmbedRules.defaults.all
     package var reactions = UserReactionRules.defaults.all
 
@@ -53,6 +62,9 @@ package struct GuildSettings: Codable, Sendable {
             }
         }
         if maxChance < baseChance { problems.append("Max chance must be at least the base chance.") }
+        for (name, value) in [("Random chance", randomChance), ("Random word chance", randomWordChance)] {
+            if !(0...10_000).contains(value) { problems.append("\(name) must be between 0 and 10000 hundredths of a percent.") }
+        }
         if bypassPrefix.unicodeScalars.count > 10 { problems.append("Bypass prefix exceeds 10 characters.") }
         if bypassPrefix.hasEdgeWhitespace { problems.append("Bypass prefix starts or ends with whitespace.") }
 
@@ -84,6 +96,8 @@ package struct GuildSettings: Codable, Sendable {
             if !seenChannels.insert(id).inserted { problems.append("Channel \(id) is a duplicate.") }
         }
         if trackingSticker == 0 { problems.append("Tracking sticker ID must be nonzero.") }
+        if !(1...100).contains(trackingStickerChance) { problems.append("Sticker chance must be between 1 and 100.") }
+        if !(0...604_800).contains(trackingStickerCooldown) { problems.append("Sticker cooldown must be between 0 and 604800 seconds.") }
 
         // Individual rules are validated by their initializers. Report every collection violation here.
         if embedFixes.count > 20 { problems.append("At most 20 embed rules are allowed.") }
@@ -105,10 +119,12 @@ package struct GuildSettings: Codable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case enabled, escalation, words, styles, channels, reactions
         case baseChance = "base_chance", maxChance = "max_chance", bypassPrefix = "bypass_prefix"
+        case randomChance = "random_chance", randomWordChance = "random_word_chance", randomMode = "random_mode"
         case channelMode = "channel_mode", pausedUntil = "paused_until", pausedForever = "paused_forever"
         case channelsCover = "channels_cover", reactionsEnabled = "reactions_enabled", talliesEnabled = "tallies_enabled"
         case exclusions
         case embedsEnabled = "embeds_enabled", embedsMode = "embeds_mode", trackingSticker = "tracking_sticker"
+        case trackingStickerChance = "tracking_sticker_chance", trackingStickerCooldown = "tracking_sticker_cooldown"
         case embedFixes = "embed_fixes"
     }
 
@@ -118,6 +134,9 @@ package struct GuildSettings: Codable, Sendable {
         baseChance = try fields.decode(Int.self, forKey: .baseChance)
         escalation = try fields.decode(Int.self, forKey: .escalation)
         maxChance = try fields.decode(Int.self, forKey: .maxChance)
+        if fields.contains(.randomChance) { randomChance = try fields.decode(Int.self, forKey: .randomChance) }
+        if fields.contains(.randomWordChance) { randomWordChance = try fields.decode(Int.self, forKey: .randomWordChance) }
+        if fields.contains(.randomMode) { randomMode = try fields.decode(RandomMode.self, forKey: .randomMode) }
         bypassPrefix = try fields.decode(String.self, forKey: .bypassPrefix)
         words = try fields.decode([MatchTerm].self, forKey: .words)
         styles = try fields.decode([String].self, forKey: .styles)
@@ -133,6 +152,8 @@ package struct GuildSettings: Codable, Sendable {
         // Existing rows predate replace mode. Only a newly observed guild starts in replace mode.
         embedsMode = fields.contains(.embedsMode) ? try fields.decode(EmbedsMode.self, forKey: .embedsMode) : .reply
         trackingSticker = try fields.decodeIfPresent(UInt64.self, forKey: .trackingSticker)
+        if fields.contains(.trackingStickerChance) { trackingStickerChance = try fields.decode(Int.self, forKey: .trackingStickerChance) }
+        if fields.contains(.trackingStickerCooldown) { trackingStickerCooldown = try fields.decode(Int.self, forKey: .trackingStickerCooldown) }
         if fields.contains(.embedFixes) { embedFixes = try fields.decode([EmbedRule].self, forKey: .embedFixes) }
         if fields.contains(.reactions) { reactions = try fields.decode([UserReactionRule].self, forKey: .reactions) }
         try validate()
@@ -164,14 +185,17 @@ extension MatchTerm: Codable {
 }
 
 extension EmbedRule: Codable {
-    private enum CodingKeys: String, CodingKey { case site, host, keepQuery = "keep_query" }
+    private enum CodingKeys: String, CodingKey { case site, host, keepQuery = "keep_query", upload }
 
     package init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let site = try fields.decode(String.self, forKey: .site)
+        let upload = fields.contains(.upload) ? try fields.decode(Bool.self, forKey: .upload)
+            : EmbedRules.defaults.all.first(where: { $0.site == site })?.upload ?? false
         try self.init(
-            storedSite: fields.decode(String.self, forKey: .site),
+            storedSite: site,
             storedHost: fields.decode(String.self, forKey: .host),
-            keepQuery: fields.decodeIfPresent(Bool.self, forKey: .keepQuery) ?? false
+            keepQuery: fields.decodeIfPresent(Bool.self, forKey: .keepQuery) ?? false, upload: upload
         )
     }
 
@@ -180,6 +204,7 @@ extension EmbedRule: Codable {
         try fields.encode(site, forKey: .site)
         try fields.encode(host, forKey: .host)
         try fields.encode(keepQuery, forKey: .keepQuery)
+        try fields.encode(upload, forKey: .upload)
     }
 }
 
