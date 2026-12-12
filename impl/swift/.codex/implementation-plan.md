@@ -1,12 +1,10 @@
 # Swift implementation plan
 
-The [CIABot spec](../../../spec/SPEC.md) defines the behavior to implement, including sections marked **planned**. The [fixture catalog](../../../spec/cases/README.md) defines nine shared JSON files. Completion requires every named case and the observable behaviors the fixtures do not exercise, such as concurrent settings edits and recovery from a failed Discord delete.
+Stages 1–8 implemented the base spec and its original nine fixture files at `6aced6c`. The merge at `301642c` brought in seven more fixture files and changes to two existing ones. Continue with the [gap analysis and implementation plan for stages 9–18](implementation-plan-extensions.md). The [shared spec](../../../spec/SPEC.md) and [fixture catalog](../../../spec/cases/README.md) define current behavior.
 
-The Swift starter connects through DiscordBM with the three required intents and receives events. Its event loop has no handlers. The starter tests cover token loading and the nine cases in `url.json`. All stages below describe work to do.
+## Base implementation order (stages 1–8)
 
-## Execution order
-
-The [Swift rewrite assignments](prompts/README.md) provide a dispatch prompt for each substage, proposed file ownership and offline acceptance checks. Start with [1a](prompts/stage-1/1.1.md) and [2a](prompts/stage-2/2.1.md) on the local revision containing the scaffold and reviewed prompts.
+The [base assignments](prompts/README.md) record the dispatch prompts, file ownership and offline acceptance checks used for stages 1–8. The schedule and command paths below describe that revision.
 
 | Stage | Spec | Implemented prerequisites | Scheduling |
 | --- | --- | --- | --- |
@@ -95,6 +93,6 @@ Run `swift test --force-resolved-versions` from `impl/swift/` at each stage exit
 swift test --force-resolved-versions -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing
 ```
 
-No product decision blocks stages 1 or 2. Later stages are blocked by the prerequisites in the schedule. Stage 6b introduces bundled SQLite via SQLiteNIO. Stage 6a tests the Codable settings representation in memory. Stages 6b and 6c exercise the real database on disk. If a spec clause and named fixture disagree, bring the precise conflict and its effect to the owner and hold the affected substage. Changes to shared behavior follow §10 in a separately scoped change.
+Stage 6b introduced bundled SQLite via SQLiteNIO. Stage 6a tested the Codable settings representation in memory. Stages 6b and 6c exercised the database on disk. If a spec clause and named fixture disagree, bring the precise conflict and its effect to the owner and hold the affected substage. Changes to shared behavior follow §12 of the current spec in a separately scoped change.
 
 Use the existing package and test commands. Any proposed tool needs explicit owner approval **before generation**, belongs under `impl/swift/Tools/`, and stays outside test targets, discovery and execution. Keep all work local until the owner expressly approves a GitHub push. Closing or merging the tracking PR requires its own explicit owner approval. [Tracking PR #118](https://github.com/nullposters/ciabot/pull/118)
