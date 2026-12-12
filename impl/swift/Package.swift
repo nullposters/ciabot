@@ -8,9 +8,13 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/DiscordBM/DiscordBM", exact: "1.16.2"),
         .package(url: "https://github.com/vapor/sqlite-nio.git", exact: "1.13.2"),
+        .package(url: "https://github.com/dduan/TOMLDecoder.git", exact: "0.4.5"),
     ],
     targets: [
-        .target(name: "CIABotCore", dependencies: [.product(name: "SQLiteNIO", package: "sqlite-nio")]),
+        .target(name: "CIABotCore", dependencies: [
+            .product(name: "SQLiteNIO", package: "sqlite-nio"),
+            .product(name: "TOMLDecoder", package: "TOMLDecoder"),
+        ]),
         .executableTarget(
             name: "CIABot",
             dependencies: ["CIABotCore", .product(name: "DiscordBM", package: "DiscordBM")]
