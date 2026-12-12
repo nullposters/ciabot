@@ -19,3 +19,13 @@ coverage.*
 .idea/
 .vs/
 .DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+/impl/python/data/
+/impl/elide/.dev
+/impl/elide/data/

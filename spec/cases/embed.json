@@ -1,0 +1,647 @@
+{
+  "version": 1,
+  "default_rules": [
+    {
+      "site": "instagram.com",
+      "host": "kkinstagram.com",
+      "keep_query": false,
+      "upload": true
+    },
+    {
+      "site": "twitter.com",
+      "host": "fxtwitter.com",
+      "keep_query": false,
+      "upload": false
+    },
+    {
+      "site": "x.com",
+      "host": "fxtwitter.com",
+      "keep_query": false,
+      "upload": false
+    },
+    {
+      "site": "tiktok.com",
+      "host": "tnktok.com",
+      "keep_query": false,
+      "upload": false
+    },
+    {
+      "site": "reddit.com",
+      "host": "rxddit.com",
+      "keep_query": false,
+      "upload": false
+    },
+    {
+      "site": "bsky.app",
+      "host": "bskx.app",
+      "keep_query": false,
+      "upload": false
+    }
+  ],
+  "cases": [
+    {
+      "name": "a reel, as shared from the app",
+      "text": "https://www.instagram.com/reel/DgtXpWsukeY/?avpt=dTh0bmJrdGt2dmFk",
+      "want": [
+        "https://kkinstagram.com/reel/DgtXpWsukeY/"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "a post inside other text",
+      "text": "look https://instagram.com/p/C1a2B3c4D5e/ lol",
+      "want": [
+        "https://kkinstagram.com/p/C1a2B3c4D5e/"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "default: a Twitter link",
+      "text": "https://twitter.com/jack/status/20?s=20&t=abc",
+      "want": [
+        "https://fxtwitter.com/jack/status/20"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "default: a Twitter link on x.com",
+      "text": "https://x.com/jack/status/20",
+      "want": [
+        "https://fxtwitter.com/jack/status/20"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "default: a TikTok video",
+      "text": "https://www.tiktok.com/@user/video/7300000000000000000?is_from_webapp=1",
+      "want": [
+        "https://tnktok.com/@user/video/7300000000000000000"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "default: a Reddit post on old.reddit.com",
+      "text": "https://old.reddit.com/r/ProgrammerHumor/comments/abc123/title/",
+      "want": [
+        "https://rxddit.com/r/ProgrammerHumor/comments/abc123/title/"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "default: a Bluesky post",
+      "text": "https://bsky.app/profile/someone.bsky.social/post/3kabc",
+      "want": [
+        "https://bskx.app/profile/someone.bsky.social/post/3kabc"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "default: different sites in one message",
+      "text": "https://instagram.com/p/AbC vs https://x.com/a/status/1",
+      "want": [
+        "https://kkinstagram.com/p/AbC",
+        "https://fxtwitter.com/a/status/1"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "the path is kept exactly",
+      "text": "https://www.instagram.com/reels/AbC_-123/",
+      "want": [
+        "https://kkinstagram.com/reels/AbC_-123/"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "any subdomain of the site",
+      "text": "https://m.instagram.com/p/AbC",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "scheme and host in any case, path case kept",
+      "text": "HTTP://WWW.INSTAGRAM.COM/p/AbC",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "a profile is fixed too",
+      "text": "https://www.instagram.com/natgeo/",
+      "want": [
+        "https://kkinstagram.com/natgeo/"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "the front page isn't fixed",
+      "text": "https://www.instagram.com/",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "no path isn't fixed",
+      "text": "https://instagram.com",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "a query alone isn't a path",
+      "text": "https://instagram.com?x=1",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "closing parenthesis and period are dropped",
+      "text": "(see https://www.instagram.com/p/AbC).",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "balanced parentheses stay",
+      "text": "https://instagram.com/p/A(b)C",
+      "want": [
+        "https://kkinstagram.com/p/A(b)C"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "bold markers are dropped",
+      "text": "**https://instagram.com/p/AbC**",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "a question mark at the end is dropped",
+      "text": "seen this? https://instagram.com/p/AbC?",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "a fragment is dropped",
+      "text": "https://instagram.com/p/AbC#comments",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "the query is dropped by default",
+      "text": "https://instagram.com/p/AbC?igsh=abc&utm_source=x",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "the query is kept when the rule says so",
+      "rules": [
+        {
+          "site": "youtube.com",
+          "host": "yt.example",
+          "keep_query": true
+        }
+      ],
+      "text": "https://www.youtube.com/watch?v=dQw4w9WgXcQ#t=10",
+      "want": [
+        "https://yt.example/watch?v=dQw4w9WgXcQ"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "a lookalike host",
+      "text": "https://notinstagram.com/p/AbC",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "the site as a subdomain of another domain",
+      "text": "https://instagram.com.evil.test/p/AbC",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "a port matches no rule",
+      "text": "https://instagram.com:443/p/AbC",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "user info matches no rule",
+      "text": "https://me@instagram.com/p/AbC",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "the longest site wins",
+      "rules": [
+        {
+          "site": "tiktok.com",
+          "host": "vxtiktok.com",
+          "keep_query": false
+        },
+        {
+          "site": "vm.tiktok.com",
+          "host": "vm.vxtiktok.com",
+          "keep_query": false
+        }
+      ],
+      "text": "https://vm.tiktok.com/ZMabc/ and https://www.tiktok.com/@user/video/123",
+      "want": [
+        "https://vm.vxtiktok.com/ZMabc/",
+        "https://vxtiktok.com/@user/video/123"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "a site with no rule",
+      "rules": [
+        {
+          "site": "tiktok.com",
+          "host": "tnktok.com",
+          "keep_query": false
+        }
+      ],
+      "text": "https://instagram.com/p/AbC",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "a custom rule replaces the defaults",
+      "rules": [
+        {
+          "site": "twitter.com",
+          "host": "vxtwitter.com",
+          "keep_query": false
+        }
+      ],
+      "text": "https://twitter.com/user/status/123?s=20 https://instagram.com/p/AbC",
+      "want": [
+        "https://vxtwitter.com/user/status/123"
+      ],
+      "hide_previews": false
+    },
+    {
+      "name": "a URL rule match needs no letter before it",
+      "text": "xhttps://instagram.com/p/AbC",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "punctuation before the link is fine",
+      "text": "see:https://instagram.com/p/AbC",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "inline code",
+      "text": "`https://instagram.com/p/AbC`",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "a code block",
+      "text": "```\nhttps://instagram.com/p/AbC\n```",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "angle brackets mean no preview",
+      "text": "<https://instagram.com/p/AbC>",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "a spoilered link",
+      "text": "||https://instagram.com/p/AbC||",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "a link after a closed spoiler",
+      "text": "||big news|| https://instagram.com/p/AbC",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "an unclosed spoiler is plain text",
+      "text": "|| https://instagram.com/p/AbC",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "bars inside code don't open a spoiler",
+      "text": "`||` https://instagram.com/p/AbC `||`",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "repeats once",
+      "text": "https://instagram.com/p/AbC https://www.instagram.com/p/AbC?igsh=x",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "several links in message order",
+      "text": "https://instagram.com/reel/Two and https://instagram.com/p/One",
+      "want": [
+        "https://kkinstagram.com/reel/Two",
+        "https://kkinstagram.com/p/One"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "at most five",
+      "text": "https://instagram.com/p/N1 https://instagram.com/p/N2 https://instagram.com/p/N3 https://instagram.com/p/N4 https://instagram.com/p/N5 https://instagram.com/p/N6",
+      "want": [
+        "https://kkinstagram.com/p/N1",
+        "https://kkinstagram.com/p/N2",
+        "https://kkinstagram.com/p/N3",
+        "https://kkinstagram.com/p/N4",
+        "https://kkinstagram.com/p/N5"
+      ],
+      "hide_previews": false
+    },
+    {
+      "name": "another site's preview is kept",
+      "text": "https://instagram.com/p/AbC https://youtu.be/xyz",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": false
+    },
+    {
+      "name": "a link without a preview doesn't stop the hiding",
+      "text": "https://instagram.com/p/AbC <https://youtu.be/xyz>",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": true
+    },
+    {
+      "name": "a spoilered link keeps its preview",
+      "text": "https://instagram.com/p/AbC ||https://instagram.com/p/XyZ||",
+      "want": [
+        "https://kkinstagram.com/p/AbC"
+      ],
+      "hide_previews": false
+    },
+    {
+      "name": "no rules",
+      "rules": [],
+      "text": "https://instagram.com/p/AbC",
+      "want": [],
+      "hide_previews": false
+    },
+    {
+      "name": "upload: a reel is fetched from its own site, without the tracking query",
+      "text": "https://www.instagram.com/reel/DgtXpWsukeY/?igsh=MzRlODBiNWFlZA==",
+      "want": [
+        "https://kkinstagram.com/reel/DgtXpWsukeY/"
+      ],
+      "hide_previews": true,
+      "upload": [
+        "https://www.instagram.com/reel/DgtXpWsukeY/"
+      ]
+    },
+    {
+      "name": "upload: only links whose rule uploads",
+      "text": "https://x.com/a/status/1 then https://instagram.com/p/AbC/",
+      "want": [
+        "https://fxtwitter.com/a/status/1",
+        "https://kkinstagram.com/p/AbC/"
+      ],
+      "hide_previews": true,
+      "upload": [
+        "https://instagram.com/p/AbC/"
+      ]
+    },
+    {
+      "name": "upload: the query is sent when the rule keeps it",
+      "rules": [
+        {
+          "site": "instagram.com",
+          "host": "kkinstagram.com",
+          "keep_query": true,
+          "upload": true
+        }
+      ],
+      "text": "https://instagram.com/p/AbC/?img_index=2",
+      "want": [
+        "https://kkinstagram.com/p/AbC/?img_index=2"
+      ],
+      "hide_previews": true,
+      "upload": [
+        "https://instagram.com/p/AbC/?img_index=2"
+      ]
+    },
+    {
+      "name": "upload: the host is lowercased, the path and the trailing punctuation as in section 8.2",
+      "text": "(see https://WWW.Instagram.com/Reel/AbC/#comments).",
+      "want": [
+        "https://kkinstagram.com/Reel/AbC/"
+      ],
+      "hide_previews": true,
+      "upload": [
+        "https://www.instagram.com/Reel/AbC/"
+      ]
+    },
+    {
+      "name": "upload: a repeat is fetched once, as first written",
+      "text": "https://instagram.com/p/A/?igsh=1 https://www.instagram.com/p/A/?igsh=2",
+      "want": [
+        "https://kkinstagram.com/p/A/"
+      ],
+      "hide_previews": true,
+      "upload": [
+        "https://instagram.com/p/A/"
+      ]
+    },
+    {
+      "name": "upload: a spoilered reel is neither fixed nor fetched",
+      "text": "||https://www.instagram.com/reel/AbC/||",
+      "want": [],
+      "hide_previews": false,
+      "upload": []
+    },
+    {
+      "name": "upload: nothing with upload off",
+      "rules": [
+        {
+          "site": "instagram.com",
+          "host": "kkinstagram.com"
+        }
+      ],
+      "text": "https://www.instagram.com/reel/AbC/",
+      "want": [
+        "https://kkinstagram.com/reel/AbC/"
+      ],
+      "hide_previews": true,
+      "upload": []
+    }
+  ],
+  "sites": [
+    {
+      "name": "a domain",
+      "value": "instagram.com",
+      "want": "instagram.com"
+    },
+    {
+      "name": "trimmed and lowercased",
+      "value": "  Instagram.COM ",
+      "want": "instagram.com"
+    },
+    {
+      "name": "www is dropped",
+      "value": "www.instagram.com",
+      "want": "instagram.com"
+    },
+    {
+      "name": "a pasted URL",
+      "value": "https://www.instagram.com/reel/DgtXpWsukeY/?avpt=x",
+      "want": "instagram.com"
+    },
+    {
+      "name": "other subdomains stay",
+      "value": "vm.tiktok.com",
+      "want": "vm.tiktok.com"
+    },
+    {
+      "name": "empty",
+      "value": "  ",
+      "invalid": true
+    },
+    {
+      "name": "one label",
+      "value": "localhost",
+      "invalid": true
+    },
+    {
+      "name": "www of a single label",
+      "value": "www.com",
+      "invalid": true
+    },
+    {
+      "name": "a space",
+      "value": "insta gram.com",
+      "invalid": true
+    },
+    {
+      "name": "label starts with a hyphen",
+      "value": "-bad.com",
+      "invalid": true
+    },
+    {
+      "name": "empty label",
+      "value": "a..com",
+      "invalid": true
+    },
+    {
+      "name": "a port",
+      "value": "instagram.com:443",
+      "invalid": true
+    },
+    {
+      "name": "an underscore",
+      "value": "my_site.com",
+      "invalid": true
+    },
+    {
+      "name": "non-ASCII",
+      "value": "café.com",
+      "invalid": true
+    },
+    {
+      "name": "longer than 253",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "invalid": true
+    }
+  ],
+  "hosts": [
+    {
+      "name": "a domain",
+      "site": "instagram.com",
+      "value": "kkinstagram.com",
+      "want": "kkinstagram.com"
+    },
+    {
+      "name": "https and a trailing slash are dropped",
+      "site": "instagram.com",
+      "value": "https://instagramfix.com/",
+      "want": "instagramfix.com"
+    },
+    {
+      "name": "a path is dropped",
+      "site": "instagram.com",
+      "value": "kkinstagram.com/reel",
+      "want": "kkinstagram.com"
+    },
+    {
+      "name": "www is kept for a host",
+      "site": "instagram.com",
+      "value": "www.kkinstagram.com",
+      "want": "www.kkinstagram.com"
+    },
+    {
+      "name": "a subdomain",
+      "site": "instagram.com",
+      "value": "d.ddinstagram.com",
+      "want": "d.ddinstagram.com"
+    },
+    {
+      "name": "a 63-character label",
+      "site": "instagram.com",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com",
+      "want": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com"
+    },
+    {
+      "name": "a 64-character label",
+      "site": "instagram.com",
+      "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com",
+      "invalid": true
+    },
+    {
+      "name": "the site itself",
+      "site": "instagram.com",
+      "value": "instagram.com",
+      "invalid": true
+    },
+    {
+      "name": "under the site",
+      "site": "instagram.com",
+      "value": "https://WWW.Instagram.com/",
+      "invalid": true
+    },
+    {
+      "name": "a port",
+      "site": "instagram.com",
+      "value": "kkinstagram.com:8080",
+      "invalid": true
+    },
+    {
+      "name": "empty",
+      "site": "instagram.com",
+      "value": "",
+      "invalid": true
+    }
+  ]
+}

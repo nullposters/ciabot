@@ -1,0 +1,107 @@
+#!/bin/sh
+# Sets up a Linux server (an Oracle Cloud VM, a Raspberry Pi, any VPS) to run CIABot:
+# Docker, the bot's container (built here), network limits for it, and a cron job that keeps it updated.
+# Safe to run again. Run it as your normal
+# user (it uses sudo where needed) from the cloned repository:
+#
+#   git clone https://github.com/nullposters/ciabot.git ~/ciabot
+#   ~/ciabot/impl/python/deploy/setup-server.sh
+#
+# The first run creates .env and stops so you can fill it in; run the script again afterwards.
+set -eu
+cd "$(dirname "$0")/.."
+REPO_DIR=$(pwd)
+ME=$(id -un)
+
+say() { printf '\n==> %s\n' "$*"; }
+
+# 1. Docker, started at boot so the bot comes back after a reboot.
+if ! command -v docker > /dev/null 2>&1; then
+    say "Installing Docker"
+    curl -fsSL https://get.docker.com | sudo sh
+fi
+sudo systemctl enable --now docker > /dev/null 2>&1 || true
+if ! id -nG "$ME" | grep -qw docker; then
+    sudo usermod -aG docker "$ME"
+fi
+# The docker group applies from the next login; until then, use sudo.
+DOCKER=docker
+docker info > /dev/null 2>&1 || DOCKER="sudo docker"
+
+# 2. Swap, on machines with under 2 GB of RAM (such as Oracle's 1 GB E2.1.Micro),
+#    so building the image there can't run out of memory.
+mem_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+if [ "$mem_kb" -lt 2000000 ] && [ -z "$(swapon --show --noheadings)" ]; then
+    say "Adding a 1 GB swap file"
+    sudo fallocate -l 1G /swapfile
+    sudo chmod 600 /swapfile
+    sudo mkswap /swapfile > /dev/null
+    sudo swapon /swapfile
+    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab > /dev/null
+fi
+
+# 3. Settings.
+if [ ! -f .env ]; then
+    cp .env.template .env
+    chmod 600 .env
+    say "Created $REPO_DIR/.env. Fill it in (at least CIABOT_TOKEN), then run this script again."
+    exit 0
+fi
+if ! grep -Eq '^CIABOT_TOKEN=.+' .env; then
+    say "CIABOT_TOKEN is empty in $REPO_DIR/.env. Fill it in, then run this script again."
+    exit 1
+fi
+
+# 4. Build the image from this checkout and start the bot.
+say "Building and starting the bot"
+$DOCKER compose up --detach --build --remove-orphans
+
+# 5. Limit where the bot's container can connect (see deploy/egress-rules.sh).
+#    Set CIABOT_SKIP_EGRESS=1 to leave this out.
+if [ "${CIABOT_SKIP_EGRESS:-0}" != 1 ]; then
+    say "Limiting the bot's network access to the public internet"
+    sudo install -m 0755 deploy/egress-rules.sh /usr/local/sbin/ciabot-egress
+    sudo tee /etc/systemd/system/ciabot-egress.service > /dev/null << 'UNIT'
+[Unit]
+Description=Limit where CIABot's containers can connect
+After=docker.service
+Requires=docker.service
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/ciabot-egress apply
+ExecStop=/usr/local/sbin/ciabot-egress remove
+
+[Install]
+WantedBy=multi-user.target docker.service
+UNIT
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now ciabot-egress.service > /dev/null
+    sudo systemctl restart ciabot-egress.service
+
+    # From inside the bot's container: Discord must work, the metadata service must not.
+    check='
+import urllib.request
+urllib.request.urlopen("https://discord.com/api/v10/gateway", timeout=15)
+try:
+    urllib.request.urlopen("http://169.254.169.254/", timeout=5)
+    raise SystemExit("metadata reachable")
+except OSError:
+    pass
+'
+    if $DOCKER compose run --rm --no-deps --entrypoint python ciabot -c "$check"; then
+        say "Network check passed: Discord reachable, private networks and the metadata service blocked."
+    else
+        sudo systemctl disable --now ciabot-egress.service > /dev/null 2>&1 || true
+        say "WARNING: the network check failed, so the egress rules are turned OFF again."
+        say "The bot still runs. Look at 'sudo /usr/local/sbin/ciabot-egress status' and the output above."
+    fi
+fi
+
+# 6. Updates: every 10 minutes, pull new commits and rebuild if impl/python changed.
+cron_line="*/10 * * * * $REPO_DIR/deploy/update.sh >> $HOME/ciabot-update.log 2>&1"
+(crontab -l 2> /dev/null | grep -vF "$REPO_DIR/deploy/update.sh" || true; echo "$cron_line") | crontab -
+
+say "CIABot is running. Logs: cd $REPO_DIR && docker compose logs -f"

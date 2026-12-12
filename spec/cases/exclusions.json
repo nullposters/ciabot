@@ -1,0 +1,255 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "nobody is excluded",
+      "exclusions": [],
+      "author": "100",
+      "roles": [],
+      "want": []
+    },
+    {
+      "name": "a user's own entry",
+      "exclusions": [
+        {
+          "user": "100",
+          "features": [
+            "tallies",
+            "redaction"
+          ]
+        }
+      ],
+      "author": "100",
+      "roles": [],
+      "want": [
+        "redaction",
+        "tallies"
+      ]
+    },
+    {
+      "name": "another user's entry doesn't count",
+      "exclusions": [
+        {
+          "user": "101",
+          "features": [
+            "redaction"
+          ]
+        }
+      ],
+      "author": "100",
+      "roles": [],
+      "want": []
+    },
+    {
+      "name": "a role the author has",
+      "exclusions": [
+        {
+          "role": "55",
+          "features": [
+            "embeds"
+          ]
+        }
+      ],
+      "author": "100",
+      "roles": [
+        "55",
+        "66"
+      ],
+      "want": [
+        "embeds"
+      ]
+    },
+    {
+      "name": "a role the author doesn't have",
+      "exclusions": [
+        {
+          "role": "55",
+          "features": [
+            "embeds"
+          ]
+        }
+      ],
+      "author": "100",
+      "roles": [
+        "66"
+      ],
+      "want": []
+    },
+    {
+      "name": "a role ID equal to the author's ID is still a role",
+      "exclusions": [
+        {
+          "role": "100",
+          "features": [
+            "embeds"
+          ]
+        }
+      ],
+      "author": "100",
+      "roles": [],
+      "want": []
+    },
+    {
+      "name": "entries add up",
+      "exclusions": [
+        {
+          "user": "100",
+          "features": [
+            "redaction"
+          ]
+        },
+        {
+          "role": "55",
+          "features": [
+            "reactions"
+          ]
+        },
+        {
+          "role": "66",
+          "features": [
+            "tallies",
+            "reactions"
+          ]
+        }
+      ],
+      "author": "100",
+      "roles": [
+        "55",
+        "66"
+      ],
+      "want": [
+        "reactions",
+        "redaction",
+        "tallies"
+      ]
+    },
+    {
+      "name": "everything",
+      "exclusions": [
+        {
+          "role": "55",
+          "features": [
+            "redaction",
+            "tallies",
+            "embeds",
+            "reactions",
+            "dossiers"
+          ]
+        }
+      ],
+      "author": "100",
+      "roles": [
+        "55"
+      ],
+      "want": [
+        "dossiers",
+        "embeds",
+        "reactions",
+        "redaction",
+        "tallies"
+      ]
+    },
+    {
+      "name": "dossiers alone",
+      "exclusions": [
+        {
+          "user": "100",
+          "features": [
+            "dossiers"
+          ]
+        }
+      ],
+      "author": "100",
+      "roles": [],
+      "want": [
+        "dossiers"
+      ]
+    }
+  ],
+  "invalid": [
+    {
+      "name": "no features",
+      "exclusions": [
+        {
+          "user": "100",
+          "features": []
+        }
+      ]
+    },
+    {
+      "name": "an unknown feature",
+      "exclusions": [
+        {
+          "user": "100",
+          "features": [
+            "dancing"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a zero ID",
+      "exclusions": [
+        {
+          "role": "0",
+          "features": [
+            "tallies"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a user twice",
+      "exclusions": [
+        {
+          "user": "100",
+          "features": [
+            "tallies"
+          ]
+        },
+        {
+          "user": "100",
+          "features": [
+            "embeds"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "a role twice",
+      "exclusions": [
+        {
+          "role": "55",
+          "features": [
+            "tallies"
+          ]
+        },
+        {
+          "role": "55",
+          "features": [
+            "embeds"
+          ]
+        }
+      ]
+    }
+  ],
+  "valid": [
+    {
+      "name": "a user and a role with the same ID",
+      "exclusions": [
+        {
+          "user": "100",
+          "features": [
+            "tallies"
+          ]
+        },
+        {
+          "role": "100",
+          "features": [
+            "embeds"
+          ]
+        }
+      ]
+    }
+  ]
+}

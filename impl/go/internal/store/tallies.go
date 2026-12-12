@@ -211,7 +211,16 @@ func (s *Store) Tally(ctx context.Context, guildID snowflake.ID, name string) (T
 
 // Tallies returns all of the server's tallies, ordered by name.
 func (s *Store) Tallies(ctx context.Context, guildID snowflake.ID) ([]Tally, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return listTallies(ctx, s.db, guildID)
+}
+
+// querier is satisfied by *sql.DB and *sql.Tx.
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+func listTallies(ctx context.Context, db querier, guildID snowflake.ID) ([]Tally, error) {
+	rows, err := db.QueryContext(ctx, `
 		SELECT name, words, reaction, header, cooldown_s, skip_urls
 		FROM tallies WHERE guild_id = ? ORDER BY name`, int64(guildID))
 	if err != nil {

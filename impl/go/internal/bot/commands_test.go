@@ -65,6 +65,8 @@ func TestStatusMessage(t *testing.T) {
 	withWords := store.DefaultSettings()
 	withWords.Words = []store.Word{{Text: "bomb"}, {Text: "js", Mode: store.MatchSubstring}}
 	withWords.BypassPrefix = ""
+	withWords.EmbedsEnabled = false
+	withWords.EmbedFixes = withWords.EmbedFixes[:1]
 
 	off := store.DefaultSettings()
 	off.Enabled = false
@@ -89,11 +91,13 @@ func TestStatusMessage(t *testing.T) {
 		{name: "defaults", s: store.DefaultSettings(), tallies: 1, want: "**Redaction:** watching\n" +
 			"**Chances:** 20% for the first trigger word, +15 per extra word, at most 90%\n" +
 			"**Trigger words:** 0 · **Styles:** 15 · **Tallies:** 1\n" +
-			`**Bypass:** messages starting with ">>"`},
+			"**Bypass:** messages starting with \">>\"\n" +
+			"**Embed fixes:** 6 sites, on"},
 		{name: "words and no bypass", s: withWords, tallies: 3, want: "**Redaction:** watching\n" +
 			"**Chances:** 20% for the first trigger word, +15 per extra word, at most 90%\n" +
 			"**Trigger words:** 2 · **Styles:** 15 · **Tallies:** 3\n" +
-			"**Bypass:** off"},
+			"**Bypass:** off\n" +
+			"**Embed fixes:** 1 site, off"},
 		{name: "disabled", s: off, want: "**Redaction:** off\n", prefix: true},
 		{name: "paused forever", s: pausedForever, want: "**Redaction:** paused until resumed\n", prefix: true},
 		{name: "paused until", s: pausedUntil, want: fmt.Sprintf("**Redaction:** paused until <t:%d:f>\n", now.Add(2*time.Hour).Unix()), prefix: true},

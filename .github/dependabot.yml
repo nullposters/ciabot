@@ -11,3 +11,11 @@ updates:
     directory: /impl/go
     schedule:
       interval: weekly
+  - package-ecosystem: pip
+    directory: /impl/python
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /impl/python
+    schedule:
+      interval: weekly

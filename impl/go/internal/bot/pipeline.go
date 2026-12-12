@@ -75,6 +75,9 @@ type outcome struct {
 // Tallies plug in here (tallyCounter.hook): they count from in.Message (author and original
 // content), and react on out.Replay when it is set (the original is gone then), else on the
 // original.
+//
+// Embed fixes plug in here too (embedFixer.hook), after the tallies: they read links from
+// in.Message and reply to out.Replay when it is set, else to the original.
 type messageHook func(ctx context.Context, in incoming, out outcome)
 
 // pipeline handles new server messages: the cover-up first, then the hooks.
@@ -311,11 +314,22 @@ func safeErr(err error) error {
 
 // startPipeline sends every new server message through a pipeline, each in its own goroutine
 // so slow REST calls don't hold up the gateway. The returned stop function stops taking new
-// messages and waits for the ones in flight; call it before closing the client.
-func startPipeline(client *disgobot.Client, st *store.Store, log *slog.Logger) (stop func()) {
+// messages and waits for the ones in flight; call it before closing the client. When ctx is done,
+// video uploads in flight stop and fall back to links, so the wait stays short.
+func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store, videos videoFetcher, log *slog.Logger) (stop func()) {
 	p := newPipeline(st, client.Rest, newCacheChannels(client.Caches, client.Rest), redactSecrets(log))
 	tallies := &tallyCounter{tallies: st, api: client.Rest, now: time.Now, log: p.log}
-	p.hooks = append(p.hooks, tallies.hook)
+	fixer := &embedFixer{
+		settings: st, channels: p.channels, api: client.Rest, log: p.log,
+		videos: videos, slot: make(chan struct{}, 1), stopping: ctx,
+		limit: func(guildID snowflake.ID) int64 {
+			if g, ok := client.Caches.Guild(guildID); ok {
+				return uploadLimit(g.PremiumTier)
+			}
+			return defaultUploadLimit
+		},
+	}
+	p.hooks = append(p.hooks, tallies.hook, fixer.hook)
 	var (
 		mu      sync.Mutex
 		stopped bool

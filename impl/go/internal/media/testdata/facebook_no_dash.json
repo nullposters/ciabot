@@ -1,0 +1,32 @@
+{
+  "id": "7000000000000000008",
+  "duration": 5.933,
+  "formats": [
+    {
+      "format_id": "sd",
+      "url": "https://cdn.test/sd.mp4",
+      "protocol": "https",
+      "tbr": null,
+      "quality": -3,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "hd",
+      "url": "https://cdn.test/hd.mp4",
+      "protocol": "https",
+      "tbr": null,
+      "quality": -2,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    }
+  ]
+}

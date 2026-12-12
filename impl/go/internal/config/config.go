@@ -16,6 +16,8 @@ const (
 	EnvToken      = "DISCORD_TOKEN"
 	EnvDB         = "CIABOT_DB"
 	EnvDevGuildID = "CIABOT_DEV_GUILD_ID"
+	// EnvYtDlp is yt-dlp's path for video uploads, or "off". Unset: next to the binary, then PATH.
+	EnvYtDlp = "CIABOT_YTDLP"
 	// EnvStateDirectory is set by systemd when the unit has StateDirectory=.
 	EnvStateDirectory = "STATE_DIRECTORY"
 )
@@ -33,6 +35,9 @@ type Config struct {
 	// DevGuildID, when non-zero, registers slash commands in that one server
 	// (instant) instead of globally.
 	DevGuildID snowflake.ID
+	// YtDlp is yt-dlp's path for video uploads (spec section 8.8); "off" switches uploads off, and
+	// empty looks for it next to the binary, then on PATH.
+	YtDlp string
 }
 
 // Load builds a Config from getenv (os.Getenv in production).
@@ -46,6 +51,7 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	cfg.DBPath = dbPath(getenv)
+	cfg.YtDlp = strings.TrimSpace(getenv(EnvYtDlp))
 
 	if raw := strings.TrimSpace(getenv(EnvDevGuildID)); raw != "" {
 		id, err := snowflake.Parse(raw)
@@ -82,12 +88,13 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("token_set", c.Token != ""),
 		slog.String("db", c.DBPath),
 		slog.String("dev_guild_id", c.devGuildString()),
+		slog.String("yt_dlp", c.YtDlp),
 	)
 }
 
 // String implements fmt.Stringer without the token, so %v and %s are safe too.
 func (c Config) String() string {
-	return fmt.Sprintf("Config{token_set:%t db:%q dev_guild_id:%q}", c.Token != "", c.DBPath, c.devGuildString())
+	return fmt.Sprintf("Config{token_set:%t db:%q dev_guild_id:%q yt_dlp:%q}", c.Token != "", c.DBPath, c.devGuildString(), c.YtDlp)
 }
 
 // GoString implements fmt.GoStringer so %#v doesn't print the token either.

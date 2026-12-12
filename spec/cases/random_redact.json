@@ -1,0 +1,190 @@
+{
+  "version": 1,
+  "default_chances": {
+    "random": 50,
+    "random_word": 800
+  },
+  "cases": [
+    {
+      "name": "a message without trigger words isn't picked",
+      "text": "just a normal message",
+      "draws": [
+        50
+      ],
+      "want": null
+    },
+    {
+      "name": "picked: the words that win their roll are redacted",
+      "styles": [
+        "[A]",
+        "[B]"
+      ],
+      "text": "just a normal message",
+      "draws": [
+        49,
+        799,
+        800,
+        0,
+        9999,
+        0,
+        1
+      ],
+      "want": "`[A]` a `[B]` message"
+    },
+    {
+      "name": "picked, but no word wins: one is drawn",
+      "styles": [
+        "[A]"
+      ],
+      "text": "just a normal message",
+      "draws": [
+        0,
+        9999,
+        9999,
+        9999,
+        9999,
+        2,
+        0
+      ],
+      "want": "just a `[A]` message"
+    },
+    {
+      "name": "zero turns it off and draws nothing",
+      "chances": {
+        "random": 0,
+        "random_word": 800
+      },
+      "text": "just a normal message",
+      "draws": [],
+      "want": null
+    },
+    {
+      "name": "a trigger word that misses doesn't make way for a random pick",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "text": "a bomb",
+      "draws": [
+        99
+      ],
+      "want": null
+    },
+    {
+      "name": "a trigger word that hits is the usual redaction",
+      "triggers": [
+        {
+          "text": "bomb"
+        }
+      ],
+      "styles": [
+        "[A]"
+      ],
+      "text": "a bomb",
+      "draws": [
+        0,
+        0
+      ],
+      "want": "a `[A]`"
+    },
+    {
+      "name": "only masked text: picked, but nothing to redact",
+      "chances": {
+        "random": 10000,
+        "random_word": 10000
+      },
+      "text": "<@123> https://x.test/a `code` <t:1:R>",
+      "draws": [
+        0
+      ],
+      "want": null
+    },
+    {
+      "name": "punctuation stays with its word",
+      "chances": {
+        "random": 10000,
+        "random_word": 10000
+      },
+      "styles": [
+        "[A]"
+      ],
+      "text": "bomb! (ok)",
+      "draws": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "want": "`[A]` `[A]`"
+    },
+    {
+      "name": "masked text splits words",
+      "chances": {
+        "random": 10000,
+        "random_word": 10000
+      },
+      "styles": [
+        "[A]"
+      ],
+      "text": "a<@1>b",
+      "draws": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "want": "`[A]`<@1>`[A]`"
+    },
+    {
+      "name": "a backtick right after gets a zero-width space",
+      "styles": [
+        "[A]"
+      ],
+      "text": "x`code`",
+      "draws": [
+        0,
+        9999,
+        0,
+        0
+      ],
+      "want": "`[A]`​`code`"
+    },
+    {
+      "name": "unicode whitespace separates words",
+      "chances": {
+        "random": 10000,
+        "random_word": 0
+      },
+      "styles": [
+        "[A]"
+      ],
+      "text": "one　two",
+      "draws": [
+        0,
+        0,
+        0,
+        1,
+        0
+      ],
+      "want": "one　`[A]`"
+    },
+    {
+      "name": "emoji are words too",
+      "styles": [
+        "[A]",
+        "[B]"
+      ],
+      "text": "it's 🎉",
+      "draws": [
+        0,
+        9999,
+        0,
+        1
+      ],
+      "want": "it's `[B]`"
+    }
+  ]
+}

@@ -42,6 +42,7 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 	client, err := disgo.New(cfg.Token,
 		// disgo logs REST endpoint URLs, which hold webhook tokens: redact them.
 		disgobot.WithLogger(redactSecrets(log)),
+		disgobot.WithRestClientConfigOpts(rest.WithHTTPClient(restHTTPClient())),
 		disgobot.WithGatewayConfigOpts(
 			gateway.WithIntents(Intents...),
 			// disgo calls this when it won't reconnect: a non-resumable close code,
@@ -77,7 +78,15 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 	if err != nil {
 		return fmt.Errorf("create client: %w", err)
 	}
-	stopPipeline := startPipeline(client, st, log)
+	if cfg.DevGuildID == 0 {
+		// Global mode: drop guild-scoped commands left over from dev mode, or they show twice.
+		stale := &staleCommands{api: client.Rest, appID: client.ApplicationID, log: log}
+		client.AddEventListeners(
+			disgobot.NewListenerFunc(func(e *events.GuildReady) { stale.check(ctx, e.GuildID) }),
+			disgobot.NewListenerFunc(func(e *events.GuildJoin) { stale.check(ctx, e.GuildID) }),
+		)
+	}
+	stopPipeline := startPipeline(ctx, client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log)
 	defer func() {
 		stopPipeline()
 		closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)

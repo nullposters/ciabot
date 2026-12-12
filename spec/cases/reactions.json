@@ -1,0 +1,151 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "no rules use no randomness",
+      "rules": [],
+      "author": "100",
+      "draws": [],
+      "want": []
+    },
+    {
+      "name": "another author's message uses no randomness",
+      "rules": [{ "user": "200", "reaction": "🇱🇮🇧", "chance": 20 }],
+      "author": "100",
+      "draws": [],
+      "want": []
+    },
+    {
+      "name": "a roll below the chance reacts",
+      "rules": [{ "user": "200", "reaction": "🇱🇮🇧", "chance": 20 }],
+      "author": "200",
+      "draws": [19],
+      "want": ["🇱🇮🇧"]
+    },
+    {
+      "name": "a roll equal to the chance doesn't react",
+      "rules": [{ "user": "200", "reaction": "🇱🇮🇧", "chance": 20 }],
+      "author": "200",
+      "draws": [20],
+      "want": []
+    },
+    {
+      "name": "a chance of 100 still draws",
+      "rules": [{ "user": "200", "reaction": "👀", "chance": 100 }],
+      "author": "200",
+      "draws": [99],
+      "want": ["👀"]
+    },
+    {
+      "name": "one draw per matching rule, in rule order",
+      "rules": [
+        { "user": "200", "reaction": "🇱🇮🇧", "chance": 50 },
+        { "user": "300", "reaction": "🐍", "chance": 100 },
+        { "user": "200", "reaction": "<:dotnet:123456789012345678>", "chance": 50 },
+        { "user": "200", "reaction": "👀", "chance": 1 }
+      ],
+      "author": "200",
+      "draws": [70, 10, 0],
+      "want": ["<:dotnet:123456789012345678>", "👀"]
+    },
+    {
+      "name": "a spelled word is left out when a tally spells one",
+      "rules": [
+        { "user": "200", "reaction": "🇳🇪🇷🇩", "chance": 100 }
+      ],
+      "tallies": ["🇯🇸"],
+      "author": "200",
+      "draws": [0],
+      "want": []
+    },
+    {
+      "name": "even when the words share no letter, they'd read as one",
+      "rules": [
+        { "user": "200", "reaction": "🇱🇮🇧", "chance": 100 }
+      ],
+      "tallies": ["🐍", "🇯🇸"],
+      "author": "200",
+      "draws": [0],
+      "want": []
+    },
+    {
+      "name": "an emoji still goes next to a tally's word",
+      "rules": [
+        { "user": "200", "reaction": "🇳🇪🇷🇩", "chance": 100 },
+        { "user": "200", "reaction": "🤓", "chance": 100 }
+      ],
+      "tallies": ["🇯🇸"],
+      "author": "200",
+      "draws": [0, 0],
+      "want": ["🤓"]
+    },
+    {
+      "name": "a spelled word goes next to a tally's emoji",
+      "rules": [
+        { "user": "200", "reaction": "🇳🇪🇷🇩", "chance": 100 }
+      ],
+      "tallies": ["🐍"],
+      "author": "200",
+      "draws": [0],
+      "want": ["🇳🇪🇷🇩"]
+    },
+    {
+      "name": "only the first of a person's spelled words",
+      "rules": [
+        { "user": "200", "reaction": "🇳🇪🇷🇩", "chance": 50 },
+        { "user": "200", "reaction": "👀", "chance": 50 },
+        { "user": "200", "reaction": "🇱🇴🇽", "chance": 50 }
+      ],
+      "author": "200",
+      "draws": [0, 0, 0],
+      "want": ["🇳🇪🇷🇩", "👀"]
+    },
+    {
+      "name": "a word that loses its roll doesn't block the next",
+      "rules": [
+        { "user": "200", "reaction": "🇳🇪🇷🇩", "chance": 50 },
+        { "user": "200", "reaction": "🇱🇴🇽", "chance": 50 }
+      ],
+      "author": "200",
+      "draws": [50, 0],
+      "want": ["🇱🇴🇽"]
+    },
+    {
+      "name": "the draws happen even for a word left out",
+      "rules": [
+        { "user": "200", "reaction": "🇳🇪🇷🇩", "chance": 100 },
+        { "user": "300", "reaction": "👀", "chance": 100 },
+        { "user": "200", "reaction": "🤓", "chance": 10 }
+      ],
+      "tallies": ["🇯🇸"],
+      "author": "200",
+      "draws": [99, 9],
+      "want": ["🤓"]
+    }
+  ],
+  "invalid": [
+    {
+      "name": "zero chance",
+      "rules": [{ "user": "200", "reaction": "👀", "chance": 0 }]
+    },
+    {
+      "name": "chance over 100",
+      "rules": [{ "user": "200", "reaction": "👀", "chance": 101 }]
+    },
+    {
+      "name": "zero user",
+      "rules": [{ "user": "0", "reaction": "👀", "chance": 50 }]
+    },
+    {
+      "name": "unreadable reaction",
+      "rules": [{ "user": "200", "reaction": "lib", "chance": 50 }]
+    },
+    {
+      "name": "same user and reaction twice",
+      "rules": [
+        { "user": "200", "reaction": "👀", "chance": 50 },
+        { "user": "200", "reaction": "👀", "chance": 10 }
+      ]
+    }
+  ]
+}

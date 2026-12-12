@@ -1,0 +1,1159 @@
+{
+  "version": 1,
+  "imports": [
+    {
+      "name": "a tally's counts are replaced",
+      "before": {
+        "tallies": {
+          "js": [
+            {
+              "user": "323456789012345678",
+              "count": 4,
+              "last": 1764999900
+            }
+          ]
+        }
+      },
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 2,
+                "last": 1764999995
+              },
+              {
+                "user": "223456789012345678",
+                "count": 1,
+                "last": 1764999998.5
+              }
+            ]
+          }
+        ]
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 2,
+              "last": 1764999995.0
+            },
+            {
+              "user": "223456789012345678",
+              "count": 1,
+              "last": 1764999998.5
+            }
+          ]
+        },
+        "dossiers": [],
+        "skipped": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "tallies left out keep their counts",
+      "before": {
+        "tallies": {
+          "js": [
+            {
+              "user": "323456789012345678",
+              "count": 4,
+              "last": 1764999900
+            }
+          ],
+          "pets": [
+            {
+              "user": "323456789012345678",
+              "count": 1,
+              "last": 1765000000
+            }
+          ]
+        }
+      },
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "pets",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 3,
+                "last": 1765000000
+              }
+            ]
+          }
+        ]
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "323456789012345678",
+              "count": 4,
+              "last": 1764999900.0
+            }
+          ],
+          "pets": [
+            {
+              "user": "123456789012345678",
+              "count": 3,
+              "last": 1765000000.0
+            }
+          ]
+        },
+        "dossiers": [],
+        "skipped": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "a tally the server doesn't have is skipped",
+      "before": {
+        "tallies": {
+          "js": [
+            {
+              "user": "323456789012345678",
+              "count": 4,
+              "last": 1764999900
+            }
+          ]
+        }
+      },
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "food",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 3,
+                "last": 1765000000
+              }
+            ]
+          }
+        ]
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "323456789012345678",
+              "count": 4,
+              "last": 1764999900.0
+            }
+          ]
+        },
+        "dossiers": [],
+        "skipped": [
+          "food"
+        ],
+        "ignored": []
+      }
+    },
+    {
+      "name": "empty counts clear a tally",
+      "before": {
+        "tallies": {
+          "js": [
+            {
+              "user": "323456789012345678",
+              "count": 4,
+              "last": 1764999900
+            }
+          ]
+        }
+      },
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": []
+          }
+        ]
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "skipped": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "pause until resumed",
+      "before": {
+        "tallies": {}
+      },
+      "file": {
+        "ciabot_data": 1,
+        "pause": "forever"
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": "forever",
+        "tallies": {},
+        "dossiers": [],
+        "skipped": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "pause until a time",
+      "before": {
+        "tallies": {},
+        "pause": "forever"
+      },
+      "file": {
+        "ciabot_data": 1,
+        "pause": 1765003600
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": 1765003600.0,
+        "tallies": {},
+        "dossiers": [],
+        "skipped": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "null ends a pause",
+      "before": {
+        "tallies": {},
+        "pause": 1765003600
+      },
+      "file": {
+        "ciabot_data": 1,
+        "pause": null
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {},
+        "dossiers": [],
+        "skipped": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "a file without a pause keeps it",
+      "before": {
+        "tallies": {},
+        "pause": "forever"
+      },
+      "file": {
+        "ciabot_data": 1
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": "forever",
+        "tallies": {},
+        "dossiers": [],
+        "skipped": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "dossiers replace only the people in the file",
+      "before": {
+        "tallies": {},
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "messages": 9,
+                  "hours": [
+                    9,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "509": 9
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "user": "323456789012345678",
+            "enlisted": 1765000000,
+            "days": []
+          }
+        ]
+      },
+      "file": {
+        "ciabot_data": 1,
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1762408000,
+            "days": [
+              {
+                "day": 20427,
+                "totals": {
+                  "messages": 2,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 2
+                  },
+                  "replies": {
+                    "223456789012345678": 1
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "user": "223456789012345678",
+            "enlisted": 1764913600,
+            "days": []
+          }
+        ]
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {},
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1762408000.0,
+            "days": [
+              {
+                "day": 20427,
+                "totals": {
+                  "messages": 2,
+                  "scored": 0,
+                  "redactions": 0,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "interests": {},
+                  "channels": {
+                    "500": 2
+                  },
+                  "replies": {
+                    "223456789012345678": 1
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "user": "223456789012345678",
+            "enlisted": 1764913600.0,
+            "days": []
+          },
+          {
+            "user": "323456789012345678",
+            "enlisted": 1765000000.0,
+            "days": []
+          }
+        ],
+        "skipped": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "days before the window are dropped",
+      "before": {
+        "tallies": {}
+      },
+      "file": {
+        "ciabot_data": 1,
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1747720000,
+            "days": [
+              {
+                "day": 20338,
+                "totals": {
+                  "messages": 2,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 2
+                  },
+                  "replies": {
+                    "223456789012345678": 1
+                  }
+                }
+              },
+              {
+                "day": 20339,
+                "totals": {
+                  "messages": 2,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 2
+                  },
+                  "replies": {
+                    "223456789012345678": 1
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {},
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1747720000.0,
+            "days": [
+              {
+                "day": 20339,
+                "totals": {
+                  "messages": 2,
+                  "scored": 0,
+                  "redactions": 0,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    2,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "interests": {},
+                  "channels": {
+                    "500": 2
+                  },
+                  "replies": {
+                    "223456789012345678": 1
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "skipped": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "a file without dossiers keeps every file",
+      "before": {
+        "tallies": {},
+        "dossiers": [
+          {
+            "user": "323456789012345678",
+            "enlisted": 1765000000,
+            "days": []
+          }
+        ]
+      },
+      "file": {
+        "ciabot_data": 1,
+        "tallies": []
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {},
+        "dossiers": [
+          {
+            "user": "323456789012345678",
+            "enlisted": 1765000000.0,
+            "days": []
+          }
+        ],
+        "skipped": [],
+        "ignored": []
+      }
+    },
+    {
+      "name": "unknown tally keys are ignored and listed",
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "file": {
+        "ciabot_data": 1,
+        "colour": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 1,
+                "last": 1765000000,
+                "mood": "x"
+              }
+            ],
+            "emoji": "x"
+          }
+        ]
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 1,
+              "last": 1765000000
+            }
+          ]
+        },
+        "dossiers": [],
+        "skipped": [],
+        "ignored": [
+          "colour",
+          "tallies[0].emoji",
+          "tallies[0].counts[0].mood"
+        ]
+      }
+    },
+    {
+      "name": "unknown keys are ignored and listed",
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "file": {
+        "ciabot_data": 1,
+        "colour": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 1,
+                "last": 1765000000,
+                "mood": "x"
+              }
+            ],
+            "emoji": "x"
+          }
+        ],
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "hours": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "mood": "x"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "now": 1765000000,
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 1,
+              "last": 1765000000.0
+            }
+          ]
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000.0,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "scored": 0,
+                  "redactions": 0,
+                  "hours": [
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "interests": {},
+                  "channels": {},
+                  "replies": {}
+                }
+              }
+            ]
+          }
+        ],
+        "skipped": [],
+        "ignored": [
+          "colour",
+          "tallies[0].emoji",
+          "tallies[0].counts[0].mood",
+          "dossiers[0].days[0].totals.mood"
+        ]
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "not JSON",
+      "text": "{\"ciabot_data\": 1,"
+    },
+    {
+      "name": "not an object",
+      "text": "[1]"
+    },
+    {
+      "name": "more after the object",
+      "text": "{\"ciabot_data\": 1, \"pause\": null, \"tallies\": []} garbage"
+    },
+    {
+      "name": "no ciabot_data",
+      "file": {
+        "format": 1
+      }
+    },
+    {
+      "name": "a newer format",
+      "file": {
+        "ciabot_data": 2
+      }
+    },
+    {
+      "name": "a pause that isn't one",
+      "file": {
+        "ciabot_data": 1,
+        "pause": "soon"
+      }
+    },
+    {
+      "name": "a negative pause",
+      "file": {
+        "ciabot_data": 1,
+        "pause": -1
+      }
+    },
+    {
+      "name": "tallies not a list",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": {}
+      }
+    },
+    {
+      "name": "a bad tally name",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "JS!",
+            "counts": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "a tally without counts",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js"
+          }
+        ]
+      }
+    },
+    {
+      "name": "a tally listed twice",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": []
+          },
+          {
+            "name": "js",
+            "counts": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "a user ID as a number",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": 5,
+                "count": 1,
+                "last": 1765000000
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a zero user ID",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": "0",
+                "count": 1,
+                "last": 1765000000
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a count of zero",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 0,
+                "last": 1765000000
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a count that isn't whole",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 1.5,
+                "last": 1765000000
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a negative last time",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 1,
+                "last": -1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a count without last",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 1
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a user counted twice",
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [
+          {
+            "name": "js",
+            "counts": [
+              {
+                "user": "123456789012345678",
+                "count": 1,
+                "last": 1765000000
+              },
+              {
+                "user": "123456789012345678",
+                "count": 2,
+                "last": 1765000000
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "two dossiers for one person",
+      "file": {
+        "ciabot_data": 1,
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000,
+            "days": []
+          },
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000,
+            "days": []
+          }
+        ]
+      }
+    },
+    {
+      "name": "a dossier without days",
+      "file": {
+        "ciabot_data": 1,
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000
+          }
+        ]
+      }
+    },
+    {
+      "name": "a day listed twice",
+      "file": {
+        "ciabot_data": 1,
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {}
+              },
+              {
+                "day": 20428,
+                "totals": {}
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "hours that aren't 24",
+      "file": {
+        "ciabot_data": 1,
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "hours": [
+                    1
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a channel that isn't an ID",
+      "file": {
+        "ciabot_data": 1,
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "channels": {
+                    "general": 1
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "a zero in replies",
+      "file": {
+        "ciabot_data": 1,
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "replies": {
+                    "223456789012345678": 0
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "negative messages",
+      "file": {
+        "ciabot_data": 1,
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1765000000,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "messages": -1
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
