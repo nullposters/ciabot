@@ -88,6 +88,8 @@ Uploads work for TikTok and Facebook links too, once a mod turns them on:
 - `facebook.com/watch/?v=<id>` keeps the video id in the query, which a rule drops unless `keep_query` is on. With it dropped, the link can't be fetched and its fixed link is dead; with it on, the rest of the query is kept too.
 - `fb.watch` needs its own rule, and no fixer serves its paths, so its fallback link doesn't preview.
 
+TikTok and Facebook turn away most cloud servers' addresses: on one, send the bot's traffic through a home connection first ([Going out through a home connection](#going-out-through-a-home-connection)).
+
 #### The tracking sticker
 
 For people who keep pasting links with the tracking junk still on, mods can pick one of the server's stickers with `/cia-admin embeds sticker`. When a fixed link had tracking junk (something after `?` that the fix faked), the bot replies with that sticker once the fix is out: to the repost in replace mode, to the original in reply mode. To keep it a joke rather than a nag, `chance:` sends it only some of the time (`chance:25` for 1 in 4), and `cooldown:` gives each person a break after getting it (`cooldown:1d`: at most once a day each; the bot forgets these when it restarts). Run the command with no options to turn the sticker off.
@@ -304,6 +306,46 @@ To restore: `docker compose stop`, then `docker compose cp ./ciabot-backup.db ci
 #### Raspberry Pi notes
 
 You need a Pi 3, 4, 5 or Zero 2 W running the **64-bit** Raspberry Pi OS (Lite is enough). The steps are the same as for Oracle Cloud.
+
+#### Going out through a home connection
+
+TikTok, Facebook and at times Instagram turn away datacenter addresses like Oracle's, so [video uploads](#videos) from a cloud server mostly fall back to links. `deploy/exit-node.sh` sends the server's traffic out through a [Tailscale](https://tailscale.com) exit node at home instead, such as a Raspberry Pi, so sites see a home address. While the exit node can't get traffic out (the Pi or the home connection is down), the server goes out directly, as it does without it, and it switches back once the exit node works again: a check every 20 seconds, direct after about a minute of failures, then tries again after 1, 2, 4… minutes (at most 30). The bot sees a switch as a Discord reconnect; a video it was fetching gets its link.
+
+Replies from the server's own address (so SSH to its public address keeps working), its subnet and link-local addresses (Oracle's DNS, NTP and metadata service) always go out directly.
+
+1. **On the Pi**, [install Tailscale](https://tailscale.com/download/linux) and make it an exit node:
+
+   ```sh
+   curl -fsSL https://tailscale.com/install.sh | sh
+   printf 'net.ipv4.ip_forward = 1\nnet.ipv6.conf.all.forwarding = 1\n' | sudo tee /etc/sysctl.d/99-tailscale.conf
+   sudo sysctl -p /etc/sysctl.d/99-tailscale.conf
+   sudo tailscale up                         # logs in, if it isn't on the tailnet yet
+   sudo tailscale set --advertise-exit-node
+   ```
+
+   Then approve it in the [admin console](https://login.tailscale.com/admin/machines): the Pi's **⋯** menu, **Edit route settings**, **Use as exit node**.
+2. **On the server**, install Tailscale and log in to the same tailnet. `--accept-dns=false` keeps its DNS as it is:
+
+   ```sh
+   curl -fsSL https://tailscale.com/install.sh | sh
+   sudo tailscale up --accept-dns=false
+   ```
+
+   In the admin console, turn off **key expiry** for the server, or it drops off the tailnet (and goes out directly) every few months until you log in again.
+3. **Turn it on** from the repository on the server, with the Pi's Tailscale address (`tailscale ip -4` on the Pi) or name:
+
+   ```sh
+   sudo deploy/exit-node.sh install 100.x.y.z
+   ```
+
+   It switches, shows the address sites now see, and asks you to press Enter. If switching cut off your SSH session, you can't, and in 2 minutes it turns itself off again.
+
+`sudo ciabot-exit-node status` shows where traffic goes and the address sites see; `journalctl -u ciabot-exit-node` shows each switch. `sudo systemctl stop ciabot-exit-node` goes back to direct until the next reboot, and `sudo ciabot-exit-node uninstall` removes it.
+
+- Every video then comes down your home connection's download and goes up its upload: 20 MB takes about 16 seconds at 10 Mbit/s up. Everything else the server does goes that way too: Discord, updates, Docker builds.
+- With Tailscale's default policy, every device in the tailnet can reach every other. To keep the server to the exit node alone, [tag it](https://tailscale.com/kb/1068/tags) and allow that tag only `autogroup:internet`. With a policy of your own, the server needs `autogroup:internet` to use an exit node at all.
+- If the Pi also runs the bot, nothing changes there: its egress rules only cover the bot's containers.
+- IPv4 only, like Oracle's networks unless you add IPv6 to them.
 
 ### On your own computer, for development
 

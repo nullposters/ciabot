@@ -100,7 +100,15 @@ except OSError:
     fi
 fi
 
-# 6. Updates: every 10 minutes, pull new commits and rebuild if impl/python changed.
+# 6. If this machine goes out through a Tailscale exit node (deploy/exit-node.sh install), keep the
+#    installed copy of the script current.
+if [ -f /etc/default/ciabot-exit-node ] && ! cmp -s deploy/exit-node.sh /usr/local/sbin/ciabot-exit-node; then
+    say "Updating the exit node service"
+    sudo install -m 0755 deploy/exit-node.sh /usr/local/sbin/ciabot-exit-node
+    sudo systemctl restart ciabot-exit-node.service
+fi
+
+# 7. Updates: every 10 minutes, pull new commits and rebuild if impl/python changed.
 cron_line="*/10 * * * * $REPO_DIR/deploy/update.sh >> $HOME/ciabot-update.log 2>&1"
 (crontab -l 2> /dev/null | grep -vF "$REPO_DIR/deploy/update.sh" || true; echo "$cron_line") | crontab -
 
