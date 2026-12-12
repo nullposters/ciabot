@@ -52,6 +52,7 @@ Set `CIABOT_DB` to choose the SQLite path. Otherwise the bot uses the first `STA
 - For video replies, install [yt-dlp](https://github.com/yt-dlp/yt-dlp) on the bot host's `PATH` or set `CIABOT_YTDLP` to its absolute path. Use `off` to disable it. Set `/fbi-admin set embeds_mode:reply` and enable `upload` on the desired embed rule. Only Instagram starts with upload enabled. The default replace mode never fetches videos, even if replacement fails.
 - The fetcher streams the first video's single-file HTTPS MP4 into memory, with 30 seconds per post and a 20, 50 or 100 MiB cap at boost levels 0–1, 2 or 3. It keeps no video archive. A missing executable, unavailable video, unsupported format, missing Attach Files permission or failed upload leaves the fixed link in the reply. Tracking sticker cooldowns reset when the bot restarts.
 - Video replies run separately from message processing. The bot handles up to two video replies at a time across servers, with one per server. While either limit is reached, further posts get fixed links immediately.
+- Above 256 pending messages, the bot logs a warning and skips outgoing effects on the oldest waiting messages while processing eligible tallies and dossier totals in order. At 4,096 pending messages it logs and skips new messages, including their counts, until space opens. Commands, edits and deletions still reach the gateway handler.
 
 ## Optional local topics
 

@@ -113,26 +113,6 @@ private func gatewayBoundedVideos() async throws {
     }
 }
 
-@Test("A burst larger than the gateway buffer drains every original in arrival order")
-private func gatewayBackpressure() async throws {
-    let received = ReceivedMessages()
-    try await withGateway(onMessage: { message, settings, policy in
-        if message.messageID == 1 { try? await Task.sleep(for: .milliseconds(250)) }
-        await received.receive(message, settings, policy)
-    }) { gateway, _, _, _ in
-        let server = guild(channels: [["id":"50", "type":0]])
-        try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, server)))
-        let (events, input) = AsyncStream<Gateway.Event>.makeStream()
-        for id in 1...300 {
-            let raw = try decode(Gateway.MessageCreate.self, message(["id":String(id)]))
-            input.yield(.init(opcode: .dispatch, data: .messageCreate(raw)))
-        }
-        input.finish()
-        try await gateway.run(events)
-        #expect(await received.entries.map { $0.0.messageID } == Array(UInt64(1)...300))
-    }
-}
-
 private final class RecordedScoring: @unchecked Sendable {
     private let lock = NSLock()
     private var inputs: [String] = []
@@ -449,8 +429,8 @@ private func adminAndVisibility() throws {
                            sendMessagesInThreads: true, embedLinks: true, addReactions: true, attachFiles: true))
 }
 
-@Test("A slash interaction is answered while an earlier message is still being delivered")
-private func interactionsDuringDelivery() async throws {
+@Test("Interactions and edits bypass a stalled delivery even with a full queue", arguments: [1, 300, 302])
+private func interactionsDuringDelivery(count: Int) async throws {
     let settings = try StartupSettings(environment: [
         "DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:", "CIABOT_DEV_GUILD_ID": "42",
     ])
@@ -462,21 +442,41 @@ private func interactionsDuringDelivery() async throws {
         "data": ["id": "150", "name": "cia", "type": 1, "options": [["name": "status", "type": 1]]],
         "token": "dummy-interaction", "version": 1, "entitlements": [],
     ])
+    let originals = try (1...count).map { id in
+        try Gateway.Event(opcode: .dispatch, data: .messageCreate(decode(Gateway.MessageCreate.self, message(["id": String(id)]))))
+    }
+    let edit = try decode(DiscordChannel.PartialMessage.self, ["id":"1", "channel_id":"50", "guild_id":"42", "content":"edited"])
     let (events, input) = AsyncStream<Gateway.Event>.makeStream()
-    let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands,
-                               diagnostic: { Issue.record("\($0)") }) { _, _, _ in
-        // Trigger a new interaction only once the message handler is already in flight.
-        input.yield(.init(opcode: .dispatch, data: .interactionCreate(interaction)))
-        input.finish()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-        while await client.calls.isEmpty, ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(5))
+    let received = ReceivedMessages()
+    let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100, diagnostic: { _ in })
+    let limit = 300
+    let admitted = UInt64(min(limit, count))
+    let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands, pendingLimit: limit, diagnostic: { log in
+        let full = count > 256 && log.hasPrefix("Gateway delivery queue full")
+        let skipped = count > limit && (log.hasPrefix("Gateway backlog limit") || log.hasPrefix("Message intake resumed after skipping 2 "))
+        #expect(full || skipped, "\(log)")
+    }) { event, settings, policy in
+        await received.receive(event, settings, policy)
+        if event.messageID == 1 {
+            #expect(event.isCurrent())
+            for original in originals.dropFirst() { input.yield(original) }
+            input.yield(.init(opcode: .dispatch, data: .messageUpdate(edit)))
+            input.yield(.init(opcode: .dispatch, data: .interactionCreate(interaction)))
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while await client.calls.isEmpty, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(await client.calls.count == 1, "The interaction must reach Discord before message delivery returns.")
+            #expect(!event.isCurrent(), "The edit must reach the in-flight message before the connection closes.")
+            let board = try? await store.leaderboard("js", for: 42)
+            #expect(board?.entries.isEmpty == true, "Later tallies must never overtake the first one.")
         }
-        #expect(await client.calls.count == 1, "The interaction must reach Discord before message delivery returns.")
+        await pipeline.handle(event, settings: settings, eligibility: policy)
+        if event.messageID == admitted { input.finish() }
     }
     let channel: JSON = ["id": "50", "type": 0]
     input.yield(try .init(opcode: .dispatch, data: .guildCreate(decode(Gateway.GuildCreate.self, guild(channels: [channel])))))
-    input.yield(try .init(opcode: .dispatch, data: .messageCreate(decode(Gateway.MessageCreate.self, message()))))
+    input.yield(originals[0])
     // Bound the input even if a regression drops the message before its handler starts.
     let watchdog = Task {
         do { try await Task.sleep(for: .seconds(5)) } catch { return }
@@ -489,6 +489,11 @@ private func interactionsDuringDelivery() async throws {
         throw error
     }
     #expect(await client.calls.count == 1)
+    #expect(await received.entries.map { $0.0.messageID } == Array(UInt64(1)...admitted))
+    #expect(try await store.leaderboard("js", for: 42).entries.map(\.count) == [admitted])
+    if admitted > 256 {
+        #expect(await received.currentIDs == [1] + Array((admitted - 255)...admitted))
+    }
     try await store.close()
 }
 

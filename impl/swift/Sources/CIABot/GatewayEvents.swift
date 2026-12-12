@@ -106,6 +106,11 @@ actor GatewayEvents {
         case event(Gateway.Event.Payload)
     }
 
+    // Bound original messages at admission, leaving control events free to invalidate
+    // a delivery or acknowledge a command even when all message slots are occupied.
+    private static let deliveryLimit = 256
+    private let pendingLimit: Int
+    private var skipped = 0
     private var pending: [MessageSnowflake: PendingCreate] = [:]
     private var delivering: [MessageSnowflake: PendingCreate] = [:]
     private var videoGuilds = Set<GuildSnowflake>()
@@ -119,7 +124,8 @@ actor GatewayEvents {
     private var guilds: [GuildSnowflake: GuildContext] = [:]
 
     init(client: any DiscordClient, botID: UInt64, store: GuildStore, commands: DiscordCommands,
-         diagnostic: @escaping @Sendable (String) -> Void, messageHandler: @escaping Handler) {
+         pendingLimit: Int = 4096, diagnostic: @escaping @Sendable (String) -> Void, messageHandler: @escaping Handler) {
+        self.pendingLimit = pendingLimit
         self.client = client
         self.botID = UserSnowflake(String(botID))
         self.store = store
@@ -131,34 +137,28 @@ actor GatewayEvents {
     /// Keep message delivery and guild/channel changes ordered. An interaction has a short
     /// response deadline and can be acknowledged while a webhook or reaction is rate-limited.
     func run<Events: AsyncSequence & Sendable>(_ events: Events) async throws where Events.Element == Gateway.Event {
-        // At capacity the producer retries the same item when the consumer frees space.
-        // The second stream is a coalesced wakeup, never a second queue of messages.
-        let (ordered, queue) = AsyncStream<Queued>.makeStream(bufferingPolicy: .bufferingOldest(256))
-        let (space, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (ordered, queue) = AsyncStream<Queued>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
-                defer { signal.finish() }
                 try await withThrowingDiscardingTaskGroup { videos in
                     for await work in ordered {
-                        signal.yield()
                         if let job = try await self.process(work, allowDeferredVideo: true) {
                             videos.addTask { await job() }
                         }
                     }
                 }
             }
-            group.addTask { try await self.consume(events, into: queue, space: space) }
+            group.addTask { try await self.consume(events, into: queue) }
             while try await group.next() != nil {}
         }
     }
 
     private nonisolated func consume<Events: AsyncSequence & Sendable>(
-        _ events: Events, into queue: AsyncStream<Queued>.Continuation, space: AsyncStream<Void>
+        _ events: Events, into queue: AsyncStream<Queued>.Continuation
     ) async throws where Events.Element == Gateway.Event {
         try await withThrowingDiscardingTaskGroup { interactions in
             // Intake can end while the delivery worker or an interaction is suspended.
             defer { queue.finish() }
-            var capacity = space.makeAsyncIterator()
             do {
                 for try await event in events {
                     if event.opcode == .reconnect || event.opcode == .invalidSession || event.opcode == .hello {
@@ -169,12 +169,7 @@ actor GatewayEvents {
                     if case .interactionCreate = payload {
                         interactions.addTask { try await self.handle(payload) }
                     } else if let work = await enqueue(payload) {
-                        while case .dropped = queue.yield(work) {
-                            guard await capacity.next() != nil else {
-                                await invalidateSession()
-                                return
-                            }
-                        }
+                        queue.yield(work)
                     }
                 }
             } catch {
@@ -198,6 +193,14 @@ actor GatewayEvents {
                   raw.webhook_id == nil, raw.type == .default || raw.type == .reply,
                   raw.message_reference?.type != .forward, raw.flags?.contains(.hasSnapshot) != true,
                   raw.message_snapshots?.isEmpty != false else { return nil }
+            guard pending.count < pendingLimit else {
+                if skipped == 0 { diagnostic("Gateway backlog limit reached. New messages cannot be counted until space opens.") }
+                skipped += 1
+                return nil
+            }
+            if pending.count == Self.deliveryLimit {
+                diagnostic("Gateway delivery queue full. Processing overflow messages for counts only.")
+            }
             let create = PendingCreate(raw)
             if awaitingSession { create.loseSession() }
             pending[raw.id] = create
@@ -228,8 +231,12 @@ actor GatewayEvents {
             invalidatePending()
             awaitingSession = false
             return .event(payload)
-        default:
+        case .guildCreate, .guildUpdate, .guildDelete, .guildRoleCreate, .guildRoleUpdate, .guildRoleDelete,
+             .guildMemberAdd, .guildMemberUpdate, .channelCreate, .channelUpdate, .channelDelete,
+             .threadCreate, .threadUpdate, .threadDelete, .threadSyncList, .interactionCreate:
             return .event(payload)
+        default:
+            return nil
         }
     }
 
@@ -254,6 +261,10 @@ actor GatewayEvents {
         let id = create.original.id
         if pending[id] === create { pending.removeValue(forKey: id) }
         delivering.removeValue(forKey: id)
+        if skipped > 0, pending.count < pendingLimit {
+            diagnostic("Message intake resumed after skipping \(skipped) messages at the backlog limit.")
+            skipped = 0
+        }
     }
 
     private func finishVideo(_ create: PendingCreate, guild: GuildSnowflake) {
@@ -266,6 +277,8 @@ actor GatewayEvents {
         switch work {
         case .event(let event): payload = event
         case .create(let create, let intake):
+            // Counts stay in arrival order even when a lookup or inference is slow.
+            if pending.count > Self.deliveryLimit { create.invalidate() }
             // Only this ordered worker admits jobs. Never queue downloads behind another guild.
             let mode: VideoDelivery
             if allowDeferredVideo, let guild = create.original.guild_id {
