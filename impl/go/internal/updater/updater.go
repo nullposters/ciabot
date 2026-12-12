@@ -28,6 +28,9 @@ const (
 	DefaultAsset = "ciabot-linux-amd64"
 	// BinaryName is the file name of the bot binary inside releases/<tag>/.
 	BinaryName = "ciabot"
+	// SignatureSuffix is added to the binary's name for the release signature the updater keeps
+	// next to it (releases/<tag>/ciabot.minisig), so the bot can check its own build.
+	SignatureSuffix = ".minisig"
 
 	releasesDir = "releases"
 	currentLink = "current"
@@ -133,14 +136,14 @@ func (u *Updater) Update(ctx context.Context) (Result, error) {
 			u.Log.Info("skipping unsigned release", slog.String("tag", r.TagName))
 			continue
 		}
-		bin, err := u.verifiedRelease(ctx, r)
+		bin, sig, err := u.verifiedRelease(ctx, r)
 		if err != nil {
 			err = fmt.Errorf("refusing release %s: %w", r.TagName, err)
 			u.Log.Error("refused release", slog.String("tag", r.TagName), slog.Any("err", err))
 			refused = append(refused, err)
 			continue
 		}
-		if err := u.install(r.TagName, bin); err != nil {
+		if err := u.install(r.TagName, bin, sig); err != nil {
 			return res, errors.Join(append(refused, fmt.Errorf("install %s: %w", r.TagName, err))...)
 		}
 		if held != "" {
@@ -187,50 +190,50 @@ func (u *Updater) listReleases(ctx context.Context) ([]release, error) {
 	return out, nil
 }
 
-// verifiedRelease downloads r's binary, checksum and signature and returns the binary
-// only if all three agree and the signature is from the pinned key.
-func (u *Updater) verifiedRelease(ctx context.Context, r release) ([]byte, error) {
+// verifiedRelease downloads r's binary, checksum and signature and returns the binary and the
+// signature file only if all three agree and the signature is from the pinned key.
+func (u *Updater) verifiedRelease(ctx context.Context, r release) (bin, sigText []byte, err error) {
 	binA, _ := r.find(u.Asset)
 	sumA, _ := r.find(u.Asset + ".sha256")
 	sigA, _ := r.find(u.Asset + ".minisig")
 
-	sigText, err := u.get(ctx, sigA.URL, maxSmallFile)
+	sigText, err = u.get(ctx, sigA.URL, maxSmallFile)
 	if err != nil {
-		return nil, fmt.Errorf("download signature: %w", err)
+		return nil, nil, fmt.Errorf("download signature: %w", err)
 	}
 	sig, err := ParseSignature(string(sigText))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sumText, err := u.get(ctx, sumA.URL, maxSmallFile)
 	if err != nil {
-		return nil, fmt.Errorf("download checksum: %w", err)
+		return nil, nil, fmt.Errorf("download checksum: %w", err)
 	}
-	bin, err := u.get(ctx, binA.URL, maxBinarySize)
+	bin, err = u.get(ctx, binA.URL, maxBinarySize)
 	if err != nil {
-		return nil, fmt.Errorf("download binary: %w", err)
+		return nil, nil, fmt.Errorf("download binary: %w", err)
 	}
 
 	sum := sha256.Sum256(bin)
 	got := hex.EncodeToString(sum[:])
 	want, name, err := parseSHA256File(string(sumText))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if name != u.Asset {
-		return nil, fmt.Errorf("checksum file is for %q, not %q", name, u.Asset)
+		return nil, nil, fmt.Errorf("checksum file is for %q, not %q", name, u.Asset)
 	}
 	if want != got {
-		return nil, fmt.Errorf("checksum mismatch: file says %s, binary is %s", want, got)
+		return nil, nil, fmt.Errorf("checksum mismatch: file says %s, binary is %s", want, got)
 	}
 	comment, err := Verify(u.PublicKey, bin, sig)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if exp := TrustedComment(r.TagName, u.Asset, got); comment != exp {
-		return nil, fmt.Errorf("signature is for %q, expected %q", comment, exp)
+		return nil, nil, fmt.Errorf("signature is for %q, expected %q", comment, exp)
 	}
-	return bin, nil
+	return bin, sigText, nil
 }
 
 // parseSHA256File parses one line of sha256sum output: "<hex>  <name>" (or "<hex> *<name>").
@@ -297,9 +300,10 @@ func HTTPSOnly(c *http.Client) *http.Client {
 	return c
 }
 
-// install writes bin to releases/<tag>/ciabot and atomically points current at it,
-// pointing previous at the old current. Older releases are removed.
-func (u *Updater) install(tag string, bin []byte) error {
+// install writes bin to releases/<tag>/ciabot, with its signature as ciabot.minisig, and
+// atomically points current at it, pointing previous at the old current. Older releases are
+// removed.
+func (u *Updater) install(tag string, bin, sig []byte) error {
 	rels := filepath.Join(u.StateDir, releasesDir)
 	if err := os.MkdirAll(rels, 0o755); err != nil {
 		return err
@@ -313,6 +317,9 @@ func (u *Updater) install(tag string, bin []byte) error {
 		return err
 	}
 	if err := writeFileSync(filepath.Join(tmp, BinaryName), bin, 0o755); err != nil {
+		return err
+	}
+	if err := writeFileSync(filepath.Join(tmp, BinaryName+SignatureSuffix), sig, 0o644); err != nil {
 		return err
 	}
 	final := filepath.Join(rels, tag)

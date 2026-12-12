@@ -1,12 +1,13 @@
-# Started by ciabot-restart.path. Runs as root only because restarting a system service
-# needs it; it runs nothing but systemctl and has no network.
+# Started by ciabot-updater.service (OnSuccess= and OnFailure=) after every run: restarts the bot if the release it
+# runs isn't the one installed. Runs as root only because restarting a system service needs it; it
+# runs nothing but systemctl and has no network.
 
 [Unit]
 Description=Restart CIABot on a new release
 
 [Service]
 Type=oneshot
-ExecStart=systemctl restart ciabot.service
+ExecStart=/usr/local/libexec/ciabot-restart-if-new
 PrivateNetwork=yes
 IPAddressDeny=any
 ProtectHome=yes

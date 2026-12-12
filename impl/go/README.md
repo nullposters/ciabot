@@ -30,6 +30,7 @@ runs (`.env` is gitignored).
 | `CIABOT_DB` | no | SQLite database file. Default `$STATE_DIRECTORY/ciabot.db` when systemd sets `STATE_DIRECTORY`, else `./ciabot.db`. |
 | `CIABOT_DEV_GUILD_ID` | no | Register slash commands in this one server (instant) instead of globally (can take a while to appear). For development. Without it, the bot removes any server-only commands left over from dev mode in each server it is in, so commands don't show twice. |
 | `CIABOT_YTDLP` | no | Path to yt-dlp for video uploads, or `off` to switch uploads off. Default: `yt-dlp` next to the binary, then on `PATH`. |
+| `CIABOT_ANNOUNCE_CHANNEL_ID` | no | A channel ID. When the bot starts on a build it hasn't announced, it posts there once: the release and commit, the previous build, whether it is a signed release, and when it came up. Restarts on the same build post nothing. The last announced version is kept in `announced-version` next to the database. The bot needs View Channel and Send Messages there. |
 
 Per-server settings (trigger words, chances, tallies, pause) live in the database and are changed with
 slash commands, not env vars.

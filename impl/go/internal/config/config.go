@@ -18,6 +18,8 @@ const (
 	EnvDevGuildID = "CIABOT_DEV_GUILD_ID"
 	// EnvYtDlp is yt-dlp's path for video uploads, or "off". Unset: next to the binary, then PATH.
 	EnvYtDlp = "CIABOT_YTDLP"
+	// EnvAnnounceChannelID is a channel the bot posts to when it starts on a new build.
+	EnvAnnounceChannelID = "CIABOT_ANNOUNCE_CHANNEL_ID"
 	// EnvStateDirectory is set by systemd when the unit has StateDirectory=.
 	EnvStateDirectory = "STATE_DIRECTORY"
 )
@@ -38,6 +40,9 @@ type Config struct {
 	// YtDlp is yt-dlp's path for video uploads (spec section 8.8); "off" switches uploads off, and
 	// empty looks for it next to the binary, then on PATH.
 	YtDlp string
+	// AnnounceChannelID, when non-zero, is where the bot says so when it starts on a build it
+	// hasn't announced before.
+	AnnounceChannelID snowflake.ID
 }
 
 // Load builds a Config from getenv (os.Getenv in production).
@@ -59,6 +64,15 @@ func Load(getenv func(string) string) (Config, error) {
 			errs = append(errs, fmt.Errorf("%s must be a Discord server ID, got %q", EnvDevGuildID, raw))
 		} else {
 			cfg.DevGuildID = id
+		}
+	}
+
+	if raw := strings.TrimSpace(getenv(EnvAnnounceChannelID)); raw != "" {
+		id, err := snowflake.Parse(raw)
+		if err != nil || id == 0 {
+			errs = append(errs, fmt.Errorf("%s must be a Discord channel ID, got %q", EnvAnnounceChannelID, raw))
+		} else {
+			cfg.AnnounceChannelID = id
 		}
 	}
 
@@ -89,20 +103,23 @@ func (c Config) LogValue() slog.Value {
 		slog.String("db", c.DBPath),
 		slog.String("dev_guild_id", c.devGuildString()),
 		slog.String("yt_dlp", c.YtDlp),
+		slog.String("announce_channel_id", idString(c.AnnounceChannelID)),
 	)
 }
 
 // String implements fmt.Stringer without the token, so %v and %s are safe too.
 func (c Config) String() string {
-	return fmt.Sprintf("Config{token_set:%t db:%q dev_guild_id:%q yt_dlp:%q}", c.Token != "", c.DBPath, c.devGuildString(), c.YtDlp)
+	return fmt.Sprintf("Config{token_set:%t db:%q dev_guild_id:%q yt_dlp:%q announce_channel_id:%q}", c.Token != "", c.DBPath, c.devGuildString(), c.YtDlp, idString(c.AnnounceChannelID))
 }
 
 // GoString implements fmt.GoStringer so %#v doesn't print the token either.
 func (c Config) GoString() string { return c.String() }
 
-func (c Config) devGuildString() string {
-	if c.DevGuildID == 0 {
+func (c Config) devGuildString() string { return idString(c.DevGuildID) }
+
+func idString(id snowflake.ID) string {
+	if id == 0 {
 		return ""
 	}
-	return c.DevGuildID.String()
+	return id.String()
 }

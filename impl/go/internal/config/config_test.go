@@ -65,6 +65,11 @@ func TestLoad(t *testing.T) {
 			vars: map[string]string{EnvToken: testToken, EnvYtDlp: "off"},
 			want: Config{Token: testToken, DBPath: "./ciabot.db", YtDlp: "off"},
 		},
+		{
+			name: "announce channel",
+			vars: map[string]string{EnvToken: testToken, EnvAnnounceChannelID: " 223456789012345678 "},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", AnnounceChannelID: snowflake.ID(223456789012345678)},
+		},
 	}
 
 	for _, tt := range tests {
@@ -105,6 +110,11 @@ func TestLoadErrors(t *testing.T) {
 			name:    "dev guild id zero",
 			vars:    map[string]string{EnvToken: testToken, EnvDevGuildID: "0"},
 			wantErr: []string{"CIABOT_DEV_GUILD_ID must be a Discord server ID"},
+		},
+		{
+			name:    "announce channel not a number",
+			vars:    map[string]string{EnvToken: testToken, EnvAnnounceChannelID: "#bot-updates"},
+			wantErr: []string{"CIABOT_ANNOUNCE_CHANNEL_ID must be a Discord channel ID"},
 		},
 		{
 			name:    "all errors reported together",

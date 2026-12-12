@@ -13,7 +13,8 @@ into the host. The reasoning is in "Contributing and deploys" in
 3. **The host** runs `ciabot-updater` on a timer. It lists the releases over HTTPS, takes the newest
    signed one newer than what it runs, and installs it only if the signature verifies against the
    pinned public key, the signature's trusted comment names that exact release and checksum, and the
-   `.sha256` matches. It then switches a `current` link, and a `.path` unit restarts the bot.
+   `.sha256` matches. It then switches a `current` link and keeps the signature next to the binary;
+   after each run a small check restarts the bot if it isn't running the installed release.
 
 Nothing connects in to the host, and changing GitHub settings, workflows or releases can't produce
 a signature: only the secret key can.
@@ -26,7 +27,7 @@ a signature: only the secret key can.
 | [`ciabot-updater.service`](ciabot-updater.service) | Runs `ciabot-updater` once: no root, read-only system except `/var/lib/ciabot-updater`, outbound to the public internet only. |
 | [`ciabot-updater.timer`](ciabot-updater.timer) | Every 10 minutes, and shortly after boot. |
 | [`ciabot-updater.sysusers.conf`](ciabot-updater.sysusers.conf) | The `ciabot-updater` system user (no home, no shell). |
-| [`ciabot-restart.path`](ciabot-restart.path) + [`ciabot-restart.service`](ciabot-restart.service) | Restart `ciabot.service` when `current` changes. |
+| [`ciabot-restart.service`](ciabot-restart.service) + [`ciabot-restart-if-new.sh`](ciabot-restart-if-new.sh) | Started after each updater run: restarts `ciabot.service` if the binary it runs isn't `current/ciabot`. Leaves a stopped bot stopped. |
 | [`ciabot.service.d/pull-deploy.conf`](ciabot.service.d/pull-deploy.conf) | Drop-in: run `/var/lib/ciabot-updater/current/ciabot` instead of `/usr/local/bin/ciabot`. |
 | [`ciabot.service.d/egress.conf`](ciabot.service.d/egress.conf) | Drop-in: block loopback, link-local and private ranges for the bot (DNS via the local resolver only). Useful with or without pull deploy. |
 
@@ -102,7 +103,8 @@ sudo install -D -m 0644 deploy/minisign.pub /etc/ciabot-updater/minisign.pub
 sudo install -m 0644 deploy/ciabot-updater.sysusers.conf /etc/sysusers.d/ciabot-updater.conf
 sudo systemd-sysusers
 sudo install -m 0644 deploy/ciabot-updater.service deploy/ciabot-updater.timer \
-    deploy/ciabot-restart.path deploy/ciabot-restart.service /etc/systemd/system/
+    deploy/ciabot-restart.service /etc/systemd/system/
+sudo install -D -m 0755 deploy/ciabot-restart-if-new.sh /usr/local/libexec/ciabot-restart-if-new
 sudo install -D -m 0644 deploy/ciabot.service.d/pull-deploy.conf \
     /etc/systemd/system/ciabot.service.d/pull-deploy.conf
 sudo install -D -m 0644 deploy/ciabot.service.d/egress.conf \
@@ -112,11 +114,21 @@ sudo systemctl daemon-reload
 # First install (needs at least one signed release), then turn everything on:
 sudo systemctl start ciabot-updater.service
 journalctl -u ciabot-updater -n 20 --no-pager
-sudo systemctl enable --now ciabot-updater.timer ciabot-restart.path ciabot.service
+sudo systemctl enable --now ciabot-updater.timer ciabot.service
 ```
 
 `ciabot.service` itself and its env file are set up as in "Run under systemd" in the README; with
 pull deploy you skip installing `/usr/local/bin/ciabot`.
+
+Needs systemd 249 or newer (`OnSuccess=`/`OnFailure=` start the restart check after each run;
+older systemd ignores them with only a warning, and the bot would never be restarted).
+
+**Upgrading from the `.path` trigger.** Hosts set up before `ciabot-restart-if-new` have
+`ciabot-restart.path`, which never fires. Reinstall `ciabot-updater.service` and
+`ciabot-restart.service` and install the script as above, then:
+`sudo systemctl disable --now ciabot-restart.path && sudo rm /etc/systemd/system/ciabot-restart.path && sudo systemctl daemon-reload`.
+Rebuild and reinstall `ciabot-updater` too, so releases keep their signature for the bot's
+signed-build check.
 
 `make updater` needs `make`; elsewhere run the same build by hand:
 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/ciabot-updater ./cmd/ciabot-updater`.
@@ -143,13 +155,22 @@ uploaded that signature and delete it or the release.
 
 The updater never installs a release older than the current one, and needs no root.
 
+## Is it a signed build?
+
+The updater keeps each release's signature next to its binary (`releases/<tag>/ciabot.minisig`). At
+startup the bot checks it against the key built in from `minisign.pub`, the binary's checksum and its
+own version, and logs `signed release` or `unsigned build` with the reason. With
+`CIABOT_ANNOUNCE_CHANNEL_ID` set (see the README) it also says so in the new-build announcement.
+Releases installed by an updater older than this feature have no signature file and count as unsigned
+until the next release.
+
 ## Rollback
 
 ```sh
 sudo -u ciabot-updater /usr/local/bin/ciabot-updater -rollback -state-dir /var/lib/ciabot-updater
 ```
 
-This points `current` back at `previous` (and `previous` at the release you left); the `.path` unit
-restarts the bot. It also writes the release you left to `/var/lib/ciabot-updater/hold`: later runs
+This points `current` back at `previous` (and `previous` at the release you left). It doesn't run
+through the unit, so restart the bot yourself: `sudo systemctl start ciabot-restart.service`. It also writes the release you left to `/var/lib/ciabot-updater/hold`: later runs
 won't reinstall it or anything older. The next signed release newer than that is installed as usual
 and clears the hold. To reinstall the held release after all, delete `hold`.

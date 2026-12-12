@@ -4,7 +4,9 @@
 # Started by ciabot-updater.timer. Each run checks GitHub over HTTPS, verifies the
 # minisign signature (against the pinned key below) and the checksum, writes the binary
 # to /var/lib/ciabot-updater/releases/<tag>/ciabot and switches the
-# /var/lib/ciabot-updater/current link. ciabot-restart.path then restarts the bot.
+# /var/lib/ciabot-updater/current link, keeping the signature next to the binary so the bot can
+# check its own build. ciabot-restart.service (OnSuccess=/OnFailure=) then restarts the bot if it isn't
+# running that release.
 # Outbound HTTPS only; it listens on nothing.
 
 [Unit]
@@ -12,6 +14,11 @@ Description=CIABot signed release updater
 Documentation=https://github.com/nullposters/ciabot/blob/main/impl/go/deploy/PULL-DEPLOY.md
 Wants=network-online.target
 After=network-online.target
+# After every run, also a failed one: a refused release makes the run fail even when it installed an
+# older valid one. The check only restarts the bot if it isn't running the installed release.
+# OnSuccess= needs systemd 249 or newer.
+OnSuccess=ciabot-restart.service
+OnFailure=ciabot-restart.service
 
 [Service]
 Type=oneshot

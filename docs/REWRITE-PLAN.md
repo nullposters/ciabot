@@ -204,8 +204,9 @@ maintainer's review and a deploy signature only the maintainer can produce. GitH
    the binary with a minisign key that never leaves their machine, uploads the `.minisig`.
 5. **The host pulls**: a sandboxed updater on a timer checks the latest release (outbound HTTPS only),
    verifies the minisign signature against a pinned public key and the checksum, stores the binary in
-   its state directory and atomically switches a `current` link. A systemd `.path` unit notices the
-   switch and restarts the bot. The updater needs no root and no write access outside its state dir.
+   its state directory and atomically switches a `current` link. After each run, a small root unit
+   restarts the bot if it isn't running the installed release (a `.path` unit can't see the switch:
+   inotify follows the symlink). The updater needs no root and no write access outside its state dir.
 
 Why a signature rather than a GitHub setting: several people have admin on this repo and org and
 can change rulesets, environments or workflows. A key held only by the maintainer can't be
@@ -236,5 +237,5 @@ rotate it and redeploy a signed good build.
 - `impl/go/scripts/sign-release` (PowerShell and sh): verify, sign, upload.
 - `impl/go/cmd/ciabot-updater` (or a `ciabot update` subcommand): poll, verify signature + checksum, switch
   `current` atomically, keep the previous binary for rollback.
-- `impl/go/deploy/` examples: `ciabot.service`, `ciabot-updater.service` + `.timer`, `ciabot-restart.path`,
+- `impl/go/deploy/` examples: `ciabot.service`, `ciabot-updater.service` + `.timer`, `ciabot-restart.service`,
   all with the network restrictions above. Host-specific config stays out of the repo.
