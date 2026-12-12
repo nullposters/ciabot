@@ -113,3 +113,18 @@ minisign -V -p "$pubkey" -m "$ASSET" -x "$ASSET.minisig" >/dev/null \
 
 gh release upload "$tag" "$ASSET.minisig" --repo "$REPO"
 echo "Signed $tag. Hosts pick it up on their next updater run."
+
+# The release page said "unsigned" until now. Hosts only look at the signature, so a failure here
+# doesn't undo anything: say so and leave the page as it is.
+key_id="$(sed -n '1s/.* //p' "$pubkey")"
+notes="**Signed.** Built from $commit (\`$tag\`). \`$ASSET.minisig\` is the maintainer's signature (minisign key \`$key_id\`): hosts running ciabot-updater deploy this release.
+
+Verify the build provenance, the checksum and the signature:
+
+\`\`\`sh
+gh attestation verify $ASSET --repo $REPO
+sha256sum -c $ASSET.sha256
+minisign -V -p impl/go/deploy/minisign.pub -m $ASSET
+\`\`\`"
+gh release edit "$tag" --repo "$REPO" --title "$tag (signed)" --notes "$notes" >/dev/null \
+  || echo "sign-release: signed, but the release page still says unsigned (gh release edit failed)" >&2

@@ -34,6 +34,7 @@ case "\$1 \$2" in
   "attestation verify") [[ ! -f "$box/bad-attestation" ]]; cat "$box/attested" ;;
   "api repos/nullposters/ciabot/actions/runs/555") cat "$box/run-number" ;;
   "release upload") cp "\$4" "$box/uploaded.minisig" ;;
+  "release edit") [[ ! -f "$box/bad-edit" ]]; printf '%s\n' "\$@" > "$box/edited" ;;
   *) exit 99 ;;
 esac
 EOF
@@ -87,6 +88,15 @@ check "pins the attestation to release.yml runs on main" \
 check "looks up the attested run" grep -qx "gh api repos/nullposters/ciabot/actions/runs/555 --jq .run_number" "$box/log"
 check "shows the source commit before asking" grep -q "commit   $commit" <<<"$out"
 check "exit 0" test "$status" -eq 0
+check "retitles the release as signed" grep -qx "r12 (signed)" "$box/edited"
+check "the new notes name the commit and the key" grep -q "^\*\*Signed\.\*\* Built from $commit (\`r12\`).*minisign key \`TEST\`" "$box/edited"
+check "the notes no longer say unsigned" bash -c "! grep -qi 'unsigned' '$box/edited'"
+
+setup "binary"
+touch "$box/bad-edit"
+run_sign y r12
+check "a failed retitle still leaves the release signed" test -f "$box/uploaded.minisig"
+check "a failed retitle: exit 0, and says so" bash -c "[[ $status -eq 0 ]] && grep -q 'still says unsigned' <<<\"\$0\"" "$out"
 
 setup "binary"
 echo 11 > "$box/run-number"
