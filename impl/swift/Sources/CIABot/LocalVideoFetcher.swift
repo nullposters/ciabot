@@ -1,0 +1,108 @@
+import CIABotCore
+import Foundation
+#if canImport(Glibc)
+import Glibc
+#else
+import Darwin
+#endif
+
+/// Use a native HTTPS download to stdout. No cache, archive, merger or temporary media files.
+struct LocalVideoFetcher: VideoFetcher {
+    enum Failure: Error { case unavailable, timeout, tooLarge, failed, noVideo }
+    typealias Run = @Sendable ([String], Int, ContinuousClock.Instant) async throws -> Data
+    private let run: Run
+
+    init(executable: String? = ProcessInfo.processInfo.environment["CIABOT_YTDLP"]) {
+        let search = ProcessInfo.processInfo.environment["PATH", default: ""].split(separator: ":")
+        let binary = executable ?? search.filter { $0.hasPrefix("/") }.map { $0 + "/yt-dlp" }
+            .first { FileManager.default.isExecutableFile(atPath: $0) }
+        self.run = { arguments, limit, deadline in
+            guard let binary, binary.hasPrefix("/") else { throw Failure.unavailable }
+            return try await Self.output(binary, arguments: arguments, limit: limit, deadline: deadline)
+        }
+    }
+
+    init(run: @escaping Run) { self.run = run }
+
+    private struct Info: Decodable {
+        struct Format: Decodable {
+            let format_id: String
+            let ext: String?
+            let vcodec: String?
+            let acodec: String?
+            let transport: String?
+            enum CodingKeys: String, CodingKey { case format_id, ext, vcodec, acodec, transport = "protocol" }
+        }
+        let formats: [Format]?
+        let entries: [Info?]?
+        let playlist_index: Int?
+    }
+
+    func fetch(_ url: String, limit: Int) async throws -> Video {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        let common = ["--ignore-config", "--no-cache-dir", "--no-warnings", "--no-progress",
+                      "--socket-timeout", "10", "--retries", "0", "--use-extractors", "default,-generic"]
+        let metadata = try await run(common + ["-J", "--playlist-end", "20", "--", url], 16 << 20, deadline)
+        let post = try JSONDecoder().decode(Info.self, from: metadata)
+        for (offset, entry) in (post.entries ?? [post]).enumerated() {
+            guard let entry else { continue }
+            let videos = (entry.formats ?? []).filter { $0.vcodec != "none" && $0.transport == "https" }
+            guard !videos.isEmpty else { continue }
+            // Never skip ahead to another video if the first requires muxing or is too large.
+            guard let format = videos.last(where: {
+                $0.ext == "mp4" && !$0.format_id.hasPrefix("dash-") && ($0.vcodec == nil || $0.acodec != "none")
+            }), format.format_id.wholeMatch(of: #/[A-Za-z0-9._-]+/#) != nil else { throw Failure.noVideo }
+            let args = common + ["--playlist-items", String(entry.playlist_index ?? (offset + 1)),
+                                 "--max-filesize", String(limit), "--fixup", "never", "--downloader", "native",
+                                 "-f", format.format_id, "-o", "-", "--", url]
+            let bytes = try await run(args, limit, deadline)
+            guard bytes.count <= limit else { throw Failure.tooLarge }
+            guard bytes.count >= 12, bytes[4..<8].elementsEqual("ftyp".utf8) else { throw Failure.noVideo }
+            return Video(bytes: bytes)
+        }
+        throw Failure.noVideo
+    }
+
+    /// Poll nonblocking stdout to keep cancellation and the deadline effective even on a silent child.
+    static func output(_ path: String, arguments: [String], limit: Int, deadline: ContinuousClock.Instant) async throws -> Data {
+        try Task.checkCancellation()
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: path)
+        child.arguments = arguments
+        child.standardInput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        child.environment = ["PATH": ProcessInfo.processInfo.environment["PATH", default: "/usr/bin:/bin"]]
+        let pipe = Pipe()
+        child.standardOutput = pipe
+        let handle = pipe.fileHandleForReading
+        defer { try? handle.close() }
+        let fd = handle.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { throw Failure.failed }
+        try child.run()
+        defer {
+            if child.isRunning {
+                let pid = child.processIdentifier
+                _ = kill(getpgid(pid) == pid ? -pid : pid, SIGKILL)
+            }
+            child.waitUntilExit()
+        }
+        var result = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw Failure.timeout }
+            let n = read(fd, &buffer, buffer.count)
+            if n > 0 {
+                guard result.count + n <= limit else { throw Failure.tooLarge }
+                result.append(contentsOf: buffer.prefix(n))
+            } else if n == 0 && !child.isRunning {
+                guard child.terminationStatus == 0 else { throw Failure.failed }
+                return result
+            } else if n < 0 && errno != EAGAIN && errno != EINTR {
+                throw Failure.failed
+            } else {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+    }
+}

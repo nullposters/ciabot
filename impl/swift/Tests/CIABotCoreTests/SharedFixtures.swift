@@ -54,6 +54,9 @@ enum SharedFixtures {
 @Test("Every shared JSON file and section has a Swift fixture runner")
 private func sharedFixtureCatalog() throws {
     let covered: [String: Set<String>] = [
+        "bulk_words.json": ["max_words", "cases"],
+        "exclusions.json": ["cases", "valid", "invalid"],
+        "random_redact.json": ["default_chances", "cases"],
         "embed.json": ["default_rules", "cases", "sites", "hosts"],
         "embed_replace.json": ["cases", "tracking"],
         "fake_query.json": ["cases"],

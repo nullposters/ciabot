@@ -2,6 +2,7 @@ import Foundation
 
 /// Each failed Discord request logs its operation and target before throwing.
 package protocol MessageEffects: Sendable {
+    func upload(channelID: UInt64, messageID: UInt64, video: Video) async throws
     func reply(channelID: UInt64, messageID: UInt64, content: String) async throws
     func suppress(channelID: UInt64, messageID: UInt64, flags: UInt64) async throws
     func sticker(channelID: UInt64, messageID: UInt64, stickerID: UInt64) async throws
@@ -15,11 +16,14 @@ package struct MessagePipeline: Sendable {
     private let diagnostic: @Sendable (String) -> Void
     private let draw: @Sendable (Int) -> Int
     private let fakeQuery: @Sendable (String) -> String
+    private let fetcher: (any VideoFetcher)?
+    private let stickers = StickerHistory()
 
     package init(
         store: GuildStore, effects: any MessageEffects,
         replay: @escaping @Sendable (GatewayMessage, String) async -> ReplayOutcome,
         diagnostic: @escaping @Sendable (String) -> Void,
+        fetcher: (any VideoFetcher)? = nil,
         draw: @escaping @Sendable (Int) -> Int = { Int.random(in: 0..<$0) },
         fakeQuery: @escaping @Sendable (String) -> String = { FakeQuery.apply(to: $0) }
     ) {
@@ -29,26 +33,31 @@ package struct MessagePipeline: Sendable {
         self.diagnostic = diagnostic
         self.draw = draw
         self.fakeQuery = fakeQuery
+        self.fetcher = fetcher
     }
 
     package func handle(_ message: GatewayMessage, settings: GuildSettings, eligibility: MessageEligibility) async {
         // Tally the text as submitted, even if the author changed it while delivery was queued.
-        let tallies = await recordTallies(for: message)
+        let tallies = eligibility.canTally ? await recordTallies(for: message) : []
         guard message.isCurrent() else { return }
         var censored: String?
         if eligibility.canRedact {
             let result = Redaction.apply(
                 to: message.content, using: Matcher(terms: settings.words),
                 chances: .init(base: settings.baseChance, escalation: settings.escalation, max: settings.maxChance),
+                randomChance: settings.randomChance, randomWordChance: settings.randomWordChance,
                 styles: settings.styles, draw: draw
             )
             if result.changed { censored = result.text }
         }
 
         do {
-            let rules = try settings.embedsEnabled ? EmbedRules(settings.embedFixes) : nil
+            guard message.isCurrent() else { return }
+            let rules = try eligibility.canFixEmbeds ? EmbedRules(settings.embedFixes) : nil
             guard let survivor = await deliver(message, censored: censored, rules: rules, settings: settings) else { return }
-            let personal = try UserReactionRules(settings.reactions).selected(for: message.authorID, draw: draw)
+            guard message.canTarget(survivor) else { return }
+            let personal = try eligibility.canReact
+                ? UserReactionRules(settings.reactions).selected(for: message.authorID, tallies: tallies, draw: draw) : []
             let reactions = tallies + personal
             guard !reactions.isEmpty else { return }
             guard message.permissions.addReactions else {
@@ -98,7 +107,7 @@ package struct MessagePipeline: Sendable {
         {
             switch await post(fixed.text, for: message) {
             case let .replaced(messageID):
-                await sendSticker(for: fixed, stickerID: settings.trackingSticker, on: messageID, message: message)
+                await sendSticker(for: fixed, settings: settings, on: messageID, message: message)
                 return messageID
             case let .original(_, reason):
                 switch reason {
@@ -125,7 +134,7 @@ package struct MessagePipeline: Sendable {
             }
         }
         if let rules, let fix = EmbedContent(message.content, rules: rules).reply(fakingQuery: fakeQuery) {
-            await sendReply(fix, stickerID: settings.trackingSticker, on: survivor, message: message)
+            await sendReply(fix, settings: settings, on: survivor, message: message)
         }
         return survivor
     }
@@ -144,19 +153,49 @@ package struct MessagePipeline: Sendable {
     }
 
     private func sendReply(
-        _ fix: EmbedContent.Message, stickerID: UInt64?, on target: UInt64, message: GatewayMessage
+        _ fix: EmbedContent.Message, settings: GuildSettings, on target: UInt64, message: GatewayMessage
     ) async {
         guard message.canTarget(target) else { return }
         guard message.canSendReplies, message.permissions.embedLinks else {
             diagnostic("Cannot send an embed reply to message \(target): \(message.canSendReplies ? "missing Embed Links" : "missing channel send permission").")
             return
         }
-        do {
-            try await effects.reply(channelID: message.channelID, messageID: target, content: fix.text)
-        } catch { return }
+        let limit = Video.limit(boostTier: message.boostTier)
+        var remaining: [String] = []
+        var delivered = false
+        for candidate in fix.candidates {
+            guard message.canTarget(target), !Task.isCancelled else { return }
+            if settings.embedsMode == .reply, let url = candidate.fetchURL {
+                if !message.permissions.attachFiles {
+                    diagnostic("Missing Attach Files for message \(target). Using the fixed link.")
+                } else if let fetcher {
+                    do {
+                        let video = try await fetcher.fetch(url, limit: limit)
+                        guard message.canTarget(target), !Task.isCancelled else { return }
+                        if !video.bytes.isEmpty, video.bytes.count <= limit {
+                            try await effects.upload(channelID: message.channelID, messageID: target, video: video)
+                            delivered = true
+                            continue
+                        }
+                    } catch {
+                        diagnostic("Video unavailable or upload failed for message \(target). Using the fixed link.")
+                    }
+                }
+            }
+            remaining.append(candidate.fallback)
+        }
 
-        guard message.canTarget(target) else { return }
-        if fix.suppressPreviews {
+        guard message.canTarget(target), !Task.isCancelled else { return }
+        var complete = remaining.isEmpty
+        if !remaining.isEmpty {
+            do {
+                try await effects.reply(channelID: message.channelID, messageID: target, content: remaining.joined(separator: "\n"))
+                delivered = true
+                complete = true
+            } catch { /* A video may still have gone out. */ }
+        }
+        guard delivered, message.canTarget(target) else { return }
+        if complete && fix.suppressPreviews {
             if message.permissions.manageMessages {
                 let flags = target == message.messageID ? message.flags : 0
                 try? await effects.suppress(channelID: message.channelID, messageID: target, flags: flags)
@@ -164,19 +203,44 @@ package struct MessagePipeline: Sendable {
                 diagnostic("Missing Manage Messages to suppress previews on message \(target).")
             }
         }
-        await sendSticker(for: fix, stickerID: stickerID, on: target, message: message)
+        await sendSticker(for: fix, settings: settings, on: target, message: message)
     }
 
     private func sendSticker(
-        for fix: EmbedContent.Message, stickerID: UInt64?, on target: UInt64, message: GatewayMessage
+        for fix: EmbedContent.Message, settings: GuildSettings, on target: UInt64, message: GatewayMessage
     ) async {
-        guard fix.hasTrackingJunk, let stickerID else { return }
+        guard fix.hasTrackingJunk, let stickerID = settings.trackingSticker else { return }
         guard message.canTarget(target) else { return }
         guard message.canSendReplies else {
             diagnostic("Missing permission to send a tracking sticker to message \(target).")
             return
         }
-        try? await effects.sticker(channelID: message.channelID, messageID: target, stickerID: stickerID)
+        guard await stickers.permits(message, cooldown: settings.trackingStickerCooldown),
+              message.canTarget(target), draw(100) < settings.trackingStickerChance else { return }
+        do {
+            try await effects.sticker(channelID: message.channelID, messageID: target, stickerID: stickerID)
+            await stickers.sent(message)
+        } catch { /* The Discord adapter logs failure. No cooldown starts. */ }
+    }
+}
+
+/// The gateway's delivery worker handles one original at a time.
+private actor StickerHistory {
+    private struct Key: Hashable { let guild, author: UInt64 }
+    private var dates: [Key: Date] = [:]
+    private var lastPrune: Date?
+
+    func permits(_ message: GatewayMessage, cooldown: Int) -> Bool {
+        guard cooldown > 0, let last = dates[Key(guild: message.guildID, author: message.authorID)] else { return true }
+        return message.timestamp.timeIntervalSince(last) >= Double(cooldown)
+    }
+
+    func sent(_ message: GatewayMessage) {
+        if lastPrune.map({ message.timestamp.timeIntervalSince($0) >= 86400 }) ?? true {
+            dates = dates.filter { message.timestamp.timeIntervalSince($0.value) < 7 * 86400 }
+            lastPrune = message.timestamp
+        }
+        dates[Key(guild: message.guildID, author: message.authorID)] = message.timestamp
     }
 }
 

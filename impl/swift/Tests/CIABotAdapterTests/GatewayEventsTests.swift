@@ -168,7 +168,7 @@ private func adminAndVisibility() throws {
     let admin = GatewayEvents.permissions(guild: "42", owner: "111", bot: "100", botRoles: ["9"],
                                          roles: ["42": perms, "9": [.administrator]], overwrites: [deny])
     #expect(admin == .init(viewChannel: true, manageMessages: true, manageWebhooks: true, sendMessages: true,
-                           sendMessagesInThreads: true, embedLinks: true, addReactions: true))
+                           sendMessagesInThreads: true, embedLinks: true, addReactions: true, attachFiles: true))
 }
 
 @Test("A slash interaction is answered while an earlier message is still being delivered")

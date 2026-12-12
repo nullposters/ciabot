@@ -58,7 +58,7 @@ private func defaultRules(_ fixture: EmbedFixtureRule) throws {
     #expect(rule.host == fixture.host)
     let keepQuery = try #require(fixture.keepQuery as Bool?)
     #expect(rule.keepQuery == keepQuery)
-    let upload = try #require(fixture.upload)
+    let upload = try #require(fixture.upload as Bool?)
     #expect(rule.upload == upload)
 }
 

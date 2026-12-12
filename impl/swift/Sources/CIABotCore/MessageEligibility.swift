@@ -10,11 +10,12 @@ package struct MessagePermissions: Equatable, Sendable {
     package var sendMessagesInThreads: Bool
     package var embedLinks: Bool
     package var addReactions: Bool
+    package var attachFiles: Bool
 
     package init(
         viewChannel: Bool = false, manageMessages: Bool = false, manageWebhooks: Bool = false,
         sendMessages: Bool = false, sendMessagesInThreads: Bool = false,
-        embedLinks: Bool = false, addReactions: Bool = false
+        embedLinks: Bool = false, addReactions: Bool = false, attachFiles: Bool = false
     ) {
         self.viewChannel = viewChannel
         self.manageMessages = manageMessages
@@ -23,6 +24,7 @@ package struct MessagePermissions: Equatable, Sendable {
         self.sendMessagesInThreads = sendMessagesInThreads
         self.embedLinks = embedLinks
         self.addReactions = addReactions
+        self.attachFiles = attachFiles
     }
 }
 
@@ -32,6 +34,9 @@ package struct GatewayMessage: Sendable {
     package let channelID: UInt64
     package let messageID: UInt64
     package let authorID: UInt64
+    package let authorRoles: Set<UInt64>?
+    package let channelKnown: Bool
+    package let boostTier: Int
     package let content: String
     package let timestamp: Date
     package let editedAt: Date?
@@ -57,6 +62,7 @@ package struct GatewayMessage: Sendable {
 
     package init(
         guildID: UInt64, channelID: UInt64, messageID: UInt64, authorID: UInt64, content: String,
+        authorRoles: Set<UInt64>? = [], channelKnown: Bool = true, boostTier: Int = 0,
         timestamp: Date = Date(), editedAt: Date? = nil, isReply: Bool = false, flags: UInt64 = 0, parentID: UInt64? = nil,
         permissions: MessagePermissions = .init(), canReplace: Bool = true, reply: ReplayText.Reply? = nil,
         username: String = "", nickname: String? = nil, displayName: String? = nil,
@@ -68,6 +74,9 @@ package struct GatewayMessage: Sendable {
         self.channelID = channelID
         self.messageID = messageID
         self.authorID = authorID
+        self.authorRoles = authorRoles
+        self.channelKnown = channelKnown
+        self.boostTier = boostTier
         self.content = content
         self.timestamp = timestamp
         self.editedAt = editedAt
@@ -91,20 +100,44 @@ package struct GatewayMessage: Sendable {
 
 package struct MessageEligibility: Sendable {
     package let canRedact: Bool
+    package let canTally: Bool
+    package let canFixEmbeds: Bool
+    package let canReact: Bool
+    package let canRecord: Bool
 
     package static func bypasses(_ content: String, prefix: String) -> Bool {
         !prefix.isEmpty && content.utf8.starts(with: prefix.utf8)
     }
 
-    /// A bypass excludes every effect. The remaining gates affect redaction alone.
+    package static func allowsChannel(
+        _ channel: UInt64, parent: UInt64?, known: Bool, settings: GuildSettings
+    ) -> Bool {
+        let listed = settings.channels.contains(channel) || parent.map(settings.channels.contains) == true
+        switch settings.channelMode {
+        case .all: return true
+        case .allow: return listed
+        case .deny: return !listed && (known || settings.channels.isEmpty)
+        }
+    }
+
     package static func evaluate(_ message: GatewayMessage, settings: GuildSettings, now: Date) -> Self? {
         guard !bypasses(message.content, prefix: settings.bypassPrefix) else { return nil }
-        let listed = settings.channels.contains(message.channelID) || message.parentID.map(settings.channels.contains) == true
-        let allowsChannel = switch settings.channelMode {
-        case .all: true
-        case .allow: listed
-        case .deny: !listed
+        let allowed = allowsChannel(message.channelID, parent: message.parentID, known: message.channelKnown, settings: settings)
+        guard allowed || settings.channelsCover == .redaction else { return nil }
+        var excluded = settings.excludedFeatures(author: message.authorID, roles: message.authorRoles ?? [])
+        // On member lookup failure, withhold only effects whose permission could depend on roles.
+        if message.authorRoles == nil {
+            for entry in settings.exclusions {
+                if case .role = entry.target { excluded.formUnion(entry.features) }
+            }
         }
-        return Self(canRedact: message.canReplace && settings.enabled && !settings.isPaused(at: now) && allowsChannel)
+        return Self(
+            canRedact: allowed && message.canReplace && settings.enabled && !settings.isPaused(at: now)
+                && !excluded.contains(.redaction),
+            canTally: settings.talliesEnabled && !excluded.contains(.tallies),
+            canFixEmbeds: settings.embedsEnabled && !excluded.contains(.embeds),
+            canReact: settings.reactionsEnabled && !excluded.contains(.reactions),
+            canRecord: message.channelKnown && !excluded.contains(.dossiers)
+        )
     }
 }

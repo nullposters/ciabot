@@ -4,6 +4,7 @@ import Testing
 @testable import CIABotCore
 
 private enum Effect: Equatable {
+    case upload(UInt64, Data)
     case replay(String)
     case reply(UInt64, String)
     case suppress(UInt64, UInt64)
@@ -42,6 +43,10 @@ private actor DeliveryRecorder: MessageEffects {
 
     func reply(channelID: UInt64, messageID: UInt64, content: String) throws {
         try record(.reply(messageID, content), channelID: channelID)
+    }
+
+    func upload(channelID: UInt64, messageID: UInt64, video: Video) throws {
+        try record(.upload(messageID, video.bytes), channelID: channelID)
     }
 
     func suppress(channelID: UInt64, messageID: UInt64, flags: UInt64) throws {
@@ -106,7 +111,7 @@ private func runPipeline(
       arguments: [EmbedsMode.reply, .replace])
 private func pipelineDrawOrder(mode: EmbedsMode) async throws {
     let recorder = DeliveryRecorder([.replaced(messageID: 77)])
-    await confirmation("Two redaction rolls and two style draws", expectedCount: 4) { roll in
+    await confirmation("Two redaction rolls, two styles and one sticker draw", expectedCount: 5) { roll in
         do {
             try await runPipeline(message("hello " + link + " hello"), recorder: recorder, draw: { bound in
                 roll()

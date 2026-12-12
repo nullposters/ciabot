@@ -10,6 +10,7 @@ actor GatewayEvents {
         var owner: UserSnowflake
         var roles: [RoleSnowflake: StringBitField<Permission>]
         var botRoles: Set<RoleSnowflake>?
+        var boostTier = 0
         var channels: [ChannelSnowflake: DiscordChannel] = [:]
 
         init(owner: UserSnowflake, roles: [Role]) {
@@ -222,12 +223,14 @@ actor GatewayEvents {
             for guild in ready.guilds { try await observe(guild.id) }
         case .guildCreate(let guild):
             var context = GuildContext(owner: guild.owner_id, roles: guild.roles)
+            context.boostTier = Int(guild.premium_tier.rawValue)
             context.botRoles = guild.members.first { $0.user?.id == botID }.map { Set($0.roles) }
             for channel in guild.channels + guild.threads { context.channels[channel.id] = channel }
             guilds[guild.id] = context
             try await observe(guild.id)
         case .guildUpdate(let guild):
             guilds[guild.id]?.owner = guild.owner_id
+            guilds[guild.id]?.boostTier = Int(guild.premium_tier.rawValue)
             guilds[guild.id]?.roles = GuildContext(owner: guild.owner_id, roles: guild.roles).roles
         case .guildDelete(let guild):
             guilds.removeValue(forKey: guild.id)
@@ -275,10 +278,23 @@ actor GatewayEvents {
             let settings = try await store.settings(for: guildID)
             // A bypass must not cause any Discord requests, even on a cold channel cache.
             guard !MessageEligibility.bypasses(raw.content, prefix: settings.bypassPrefix) else { return }
-            let context = await channelContext(for: create, guild: guild)
+            let context = await channelContext(for: create, guild: guild, settings: settings)
+            guard settings.channelsCover == .redaction || MessageEligibility.allowsChannel(
+                channelID, parent: context.parent, known: context.known, settings: settings
+            ) else { return }
+            var roles = raw.member?.roles.map { Set($0.compactMap { UInt64($0.rawValue) }) }
+            if roles == nil, settings.exclusions.contains(where: { if case .role = $0.target { true } else { false } }) {
+                do {
+                    let member = try await client.getGuildMember(guildId: guild, userId: author.id).decode()
+                    roles = Set(member.roles.compactMap { UInt64($0.rawValue) })
+                } catch {
+                    diagnostic("Could not resolve author roles in guild \(guildID). Withholding role-dependent effects.")
+                }
+            }
             let defaultIndex = author.discriminator == "0" ? (authorID >> 22) % 6 : (UInt64(author.discriminator) ?? 0) % 5
             let message = GatewayMessage(
                 guildID: guildID, channelID: channelID, messageID: messageID, authorID: authorID, content: raw.content,
+                authorRoles: roles, channelKnown: context.known, boostTier: guilds[guild]?.boostTier ?? 0,
                 timestamp: raw.timestamp.date, editedAt: raw.edited_timestamp?.date, isReply: raw.type == .reply,
                 flags: UInt64(raw.flags?.rawValue ?? 0), parentID: context.parent,
                 permissions: context.permissions, canReplace: context.canReplace && raw.attachments.isEmpty
@@ -322,30 +338,36 @@ actor GatewayEvents {
                      messageID: messageID.rawValue, author: author)
     }
 
-    private func channelContext(for create: PendingCreate, guild: GuildSnowflake) async
-        -> (parent: UInt64?, canReplace: Bool, permissions: MessagePermissions) {
+    private func channelContext(for create: PendingCreate, guild: GuildSnowflake, settings: GuildSettings) async
+        -> (parent: UInt64?, known: Bool, canReplace: Bool, permissions: MessagePermissions) {
         let raw = create.original
         var parent: UInt64?
+        var known = false
         do {
-            guard create.isCurrent() else { return (nil, false, .init()) }
+            // An invalidated create still contributes its original counts if its channel permits it.
+            let needsParent = settings.channelsCover == .everything && settings.channelMode != .all
+                && !settings.channels.isEmpty && !settings.channels.contains(UInt64(raw.channel_id.rawValue) ?? 0)
+            guard create.isCurrent() || needsParent else { return (nil, false, false, .init()) }
             if guilds[guild] == nil {
                 let details = try await client.getGuild(id: guild).decode()
                 guilds[guild] = GuildContext(owner: details.owner_id, roles: details.roles)
+                guilds[guild]?.boostTier = Int(details.premium_tier.rawValue)
             }
-            guard create.isCurrent() else { return (nil, false, .init()) }
             let channel = try await channel(raw.channel_id, guild: guild)
             var permissionChannel = channel
             if channel.isThread {
                 guard let id = channel.parent_id, let parentID = UInt64(id.rawValue) else { throw ContextError.unknownChannel }
                 parent = parentID
-                guard create.isCurrent() else { return (parent, false, .init()) }
+                known = true
+                guard create.isCurrent() else { return (parent, true, false, .init()) }
                 permissionChannel = try await self.channel(ChannelSnowflake(id), guild: guild)
             }
+            known = true
+            guard create.isCurrent() else { return (parent, true, false, .init()) }
             // DiscordBM 1.16.2 represents guild media channels (wire type 16) as undocumented.
             let isOpeningPost = channel.isThread && raw.id.rawValue == channel.id.rawValue
                 && (permissionChannel.type == .guildForum || permissionChannel.type?.rawValue == 16)
             if guilds[guild]?.botRoles == nil {
-                guard create.isCurrent() else { return (parent, false, .init()) }
                 let member = try await client.getGuildMember(guildId: guild, userId: botID).decode()
                 guilds[guild]?.botRoles = Set(member.roles)
             }
@@ -354,10 +376,10 @@ actor GatewayEvents {
                 guild: guild, owner: context.owner, bot: botID, botRoles: botRoles,
                 roles: context.roles, overwrites: permissionChannel.permission_overwrites ?? []
             )
-            return (parent, !isOpeningPost, permissions)
+            return (parent, true, !isOpeningPost, permissions)
         } catch {
             diagnostic("Read channel permissions failed for guild \(guild.rawValue), channel \(raw.channel_id.rawValue).")
-            return (parent, false, MessagePermissions())
+            return (parent, known, false, MessagePermissions())
         }
     }
 
@@ -409,7 +431,7 @@ actor GatewayEvents {
         func has(_ permission: Permission) -> Bool { administrator || bits.contains(permission) }
         return .init(viewChannel: true, manageMessages: has(.manageMessages), manageWebhooks: has(.manageWebhooks),
                      sendMessages: has(.sendMessages), sendMessagesInThreads: has(.sendMessagesInThreads),
-                     embedLinks: has(.embedLinks), addReactions: has(.addReactions))
+                     embedLinks: has(.embedLinks), addReactions: has(.addReactions), attachFiles: has(.attachFiles))
     }
 }
 
@@ -436,6 +458,6 @@ extension GatewayEvents {
                                       watchReplay: { message.watchReplay($0, $1, author) },
                                       replayIsPresent: message.replayIsPresent, isCurrent: message.isCurrent)
             return await replays.deliver(source, body: body)
-        }, diagnostic: diagnostic)
+        }, diagnostic: diagnostic, fetcher: LocalVideoFetcher())
     }
 }

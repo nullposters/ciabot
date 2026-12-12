@@ -1,3 +1,4 @@
+import CIABotCore
 import DiscordBM
 import Foundation
 
@@ -23,14 +24,20 @@ struct DiscordMessageEffects: Sendable {
         try await sendReply("Send tracking sticker", channelID: channelID, messageID: messageID, stickerID: stickerID)
     }
 
+    func upload(channelID: UInt64, messageID: UInt64, video: Video) async throws {
+        let file = RawFile(data: .init(bytes: video.bytes), filename: "video.mp4")
+        try await sendReply("Upload video", channelID: channelID, messageID: messageID, file: file)
+    }
+
     private func sendReply(
-        _ operation: String, channelID: UInt64, messageID: UInt64, content: String? = nil, stickerID: UInt64? = nil
+        _ operation: String, channelID: UInt64, messageID: UInt64, content: String? = nil, stickerID: UInt64? = nil,
+        file: RawFile? = nil
     ) async throws {
         let channel = ChannelSnowflake(String(channelID))
         let payload = Payloads.CreateMessage(
             content: content, allowed_mentions: .init(parse: [], replied_user: false),
             message_reference: .init(message_id: .init(String(messageID)), channel_id: channel, fail_if_not_exists: true),
-            sticker_ids: stickerID.map { [String($0)] }
+            sticker_ids: stickerID.map { [String($0)] }, files: file.map { [$0] }
         )
         try await perform(operation, channelID: channelID, messageID: messageID) {
             try await client.createMessage(channelId: channel, payload: payload).guardSuccess()
