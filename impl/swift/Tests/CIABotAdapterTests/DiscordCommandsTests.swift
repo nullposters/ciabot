@@ -108,25 +108,32 @@ private func verifyEdit(_ call: Call) throws -> JSONObject {
     return message
 }
 
-@Test("Global bulk registration replaces renamed commands and registers guild contexts and moderator permissions")
-private func registerGlobalCommands() async throws {
-    try await withAdapter(replies: [.init(json: "[]"), .init(json: "[]")]) { original, client, store, log in
+@Test("Bulk registration replaces renamed roots and preserves guild permissions", arguments: [false, true])
+private func registerGlobalCommands(development: Bool) async throws {
+    let devGuild = development ? "42" : nil
+    try await withAdapter(replies: Array(repeating: .init(json: "[]"), count: 3), devGuild: devGuild) { original, client, store, log in
         try await original.register()
-        let renamed = DiscordCommands(client: client, settings: try StartupSettings(environment: [
-            "DISCORD_TOKEN": botToken, "CIABOT_COMMAND_NAME": "agency",
-        ]), store: store, diagnostic: log.add)
-        try await renamed.register()
+        for name in ["fbi", "agency"] {
+            var environment = ["DISCORD_TOKEN": botToken, "CIABOT_COMMAND_NAME": name]
+            environment["CIABOT_DEV_GUILD_ID"] = devGuild
+            let renamed = DiscordCommands(client: client, settings: try StartupSettings(environment: environment),
+                                          store: store, diagnostic: log.add)
+            try await renamed.register()
+        }
         let calls = await client.calls
-        try #require(calls.count == 2)
-        for (call, name) in zip(calls, ["cia", "agency"]) {
-            guard case let .api(.bulkSetApplicationCommands(id)) = call.request.endpoint else {
-                Issue.record("Expected one global bulk replacement"); return
+        try #require(calls.count == 3)
+        for (call, name) in zip(calls, ["cia", "fbi", "agency"]) {
+            switch call.request.endpoint {
+            case let .api(.bulkSetApplicationCommands(app)) where !development: #expect(app.rawValue == "100")
+            case let .api(.bulkSetGuildApplicationCommands(app, guild)) where development:
+                #expect(app.rawValue == "100" && guild.rawValue == devGuild)
+            default: Issue.record("Expected a bulk replacement in the configured scope"); return
             }
-            #expect(id.rawValue == "100" && call.body == .json)
+            #expect(call.body == .json)
             let roots = try call.json(as: [JSONObject].self)
             #expect(Set(roots.compactMap { $0["name"] as? String }) == Set([name, name + "-admin"]))
             for root in roots {
-                #expect((root["contexts"] as? [Int]) == [0])
+                #expect((root["contexts"] as? [Int]) == (development ? nil : [0]))
                 let mod = root["name"] as? String == name + "-admin"
                 #expect((root["default_member_permissions"] as? String) == (mod ? "8192" : nil))
             }
@@ -401,5 +408,34 @@ private func deferredAttachment() async throws {
         let details = absent.map { "“\($0)” isn't a word in this tally." }.joined(separator: "\n")
         #expect(Data(file.data.readableBytesView) == Data(details.utf8))
         #expect(try await store.tallies(for: 42).all.first?.words.count == 1)
+    }
+}
+
+@Test("Configured names reach status, moderation and command references", arguments: ["fbi", "field-office"])
+private func renamedInteractions(name: String) async throws {
+    try await withAdapter(replies: Array(repeating: .init(204), count: 6)) { _, client, store, log in
+        let commands = DiscordCommands(client: client, settings: try StartupSettings(environment: [
+            "DISCORD_TOKEN": botToken, "CIABOT_COMMAND_NAME": name,
+        ]), store: store, diagnostic: log.add)
+        await commands.handle(try interaction(name, options: [sub("status")]))
+        await commands.handle(try interaction(name + "-admin", options: [sub("pause", [
+            ["name": "duration", "type": 3, "value": "forever"],
+        ])]))
+        let tally: JSONObject = ["name": "tally", "type": 3, "value": "absent"]
+        await commands.handle(try interaction(name, options: [sub("leaderboard", [tally])]))
+        await commands.handle(try interaction("leaderboard", options: [tally]))
+        await commands.handle(try interaction("tally", options: [sub("list")]))
+        let calls = await client.calls
+        try #require(calls.count == 6)
+        let status = try verifyMessage(calls[0], ephemeral: true)
+        #expect((status["content"] as? String)?.contains("watching") == true)
+        try verifyDeferral(calls[1])
+        try verifyEdit(calls[2])
+        let missing = try verifyMessage(calls[3], ephemeral: true)
+        #expect((missing["content"] as? String)?.contains("/\(name)-admin tally list") == true)
+        for call in calls.suffix(2) {
+            let reply = try verifyMessage(call, ephemeral: true)
+            #expect(reply["content"] as? String == "Unknown command.")
+        }
     }
 }

@@ -11,7 +11,7 @@ The Swift implementation has completed all eight stages of the [base implementat
 | Scopes | `applications.commands`, `bot` |
 | Permissions | Add Reactions, Attach Files, Embed Links, Manage Messages, Manage Webhooks, Read Message History, Send Messages, Use External Emojis, View Channels |
 
-Run `/cia status` to see the server's current settings, `/cia-admin tally list` to see its tallies, and `/cia leaderboard tally:js` to view the standings. For bot replies inside threads, also grant Send Messages in Threads.
+With the launch configuration below, run `/fbi status` to see the server's current settings, `/fbi-admin tally list` to see its tallies, and `/fbi leaderboard tally:js` to view the standings. For bot replies inside threads, also grant Send Messages in Threads.
 
 ## Message replays
 
@@ -23,13 +23,14 @@ Before deleting the original, CIABot reads both messages in the source channel. 
 
 Use Swift 6.4.2 to match Linux CI. From this directory, run `swift test --force-resolved-versions` to exercise the nine base fixture files, SQLite tests and offline Discord adapter tests.
 
-To run your own instance, enable Message Content Intent on your Discord test application and invite it to a test server with the scopes and permissions above. Set `CIABOT_DEV_GUILD_ID` to the test server ID for guild-only command registration. To keep the bot token in a private local file, create `impl/swift/.env` with this assignment and replace the placeholder with your test token.
+To run your own instance, enable Message Content Intent on your Discord test application and invite it to a test server with the scopes and permissions above. Set `CIABOT_DEV_GUILD_ID` to the test server ID for guild-only command registration. To keep the bot token in a private local file, create `impl/swift/.env` with these assignments and replace the placeholder with your test token.
 
 ```dotenv
 DISCORD_TOKEN=your-bot-token
+CIABOT_COMMAND_NAME=fbi
 ```
 
-From `impl/swift`, have your shell export the assignment before it launches CIABot.
+From `impl/swift`, have your shell export both assignments before it launches CIABot.
 
 ```sh
 set -a
@@ -40,4 +41,4 @@ swift run ciabot
 
 Debug builds (`swift run ciabot`) write one line to standard error for every incoming Discord gateway event, including control frames and decode failures. Each line includes the available opcode, dispatch name and sequence number. Release builds (`swift run -c release ciabot`) keep the usual production logging.
 
-CIABot reads startup settings from the process environment. See [spec §2.1](../../spec/SPEC.md#21-environment-variables) for the optional settings and their defaults.
+CIABot reads startup settings from the process environment. Omitting `CIABOT_COMMAND_NAME` uses `cia`. See [spec §2.1](../../spec/SPEC.md#21-environment-variables) for the optional settings and their defaults.
