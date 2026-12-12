@@ -3,6 +3,7 @@ package bot
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"runtime/debug"
 	"strings"
@@ -25,6 +26,7 @@ type embedAPI interface {
 }
 
 // videoFetcher gets a post's video for an upload (spec section 8.8). *media.Fetcher implements it.
+// Its error may be a media.Reencoder: an offer to make a version of the video that fits.
 type videoFetcher interface {
 	Fetch(ctx context.Context, url string, limit int64) (*media.Video, error)
 }
@@ -33,8 +35,12 @@ const (
 	// fetchTimeout bounds fetching one video.
 	fetchTimeout = time.Minute
 	// uploadTimeout bounds all of a message's video replies, waiting for the upload slot included.
-	// It replaces the pipeline's shorter deadline, which a cover-up fits but a video doesn't.
+	// It replaces the pipeline's shorter deadline, which a cover-up fits but a video doesn't. A
+	// re-encode isn't held to it: it gets media.EncodeBudget, and its video postTimeout.
 	uploadTimeout = 90 * time.Second
+	// postTimeout bounds posting a re-encoded video: the message's uploadTimeout is mostly gone by
+	// then.
+	postTimeout = time.Minute
 	// replyTimeout bounds the fixed-link reply and hiding previews after video replies, with a
 	// deadline of their own so slow videos never cost the links.
 	replyTimeout = 30 * time.Second
@@ -62,8 +68,11 @@ type embedFixer struct {
 	// limit is a server's upload limit in bytes (uploadLimit by its boost tier).
 	limit func(guildID snowflake.ID) int64
 	log   *slog.Logger
-	// uploadFor overrides uploadTimeout, for tests.
-	uploadFor time.Duration
+	// uploadFor overrides uploadTimeout, encodeFor media.EncodeBudget and typingTick typingEvery,
+	// for tests.
+	uploadFor  time.Duration
+	encodeFor  time.Duration
+	typingTick time.Duration
 }
 
 // hook is the embed fixer's messageHook. It replies to the replay when the cover-up replaced the
@@ -179,11 +188,12 @@ func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, c
 	}
 	ctx, cancel := context.WithTimeout(base, timeout)
 	defer cancel()
-	stopTyping := f.keepTyping(ctx, channelID)
+	// Typing lasts until the videos or their links are out: a re-encode outlives ctx.
+	stopTyping := f.keepTyping(base, channelID)
 	defer stopTyping()
 
 	for _, u := range fixes.Uploads {
-		if f.uploadOne(ctx, log.With(slog.String("source", u.Source)), channelID, ref, u.Source, limit) {
+		if f.uploadOne(ctx, base, log.With(slog.String("source", u.Source)), channelID, ref, u.Source, limit) {
 			uploaded[u.Index] = true
 		}
 	}
@@ -191,8 +201,15 @@ func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, c
 }
 
 // uploadOne fetches and posts one video while holding the upload slot, and reports whether it went
-// out.
-func (f *embedFixer) uploadOne(ctx context.Context, log *slog.Logger, channelID snowflake.ID, ref *discord.MessageReference, source string, limit int64) bool {
+// out. ctx is the message's time for its videos. When the fetch offers to re-encode the video, that
+// runs past ctx, on a budget of its own under base, which only ends when the bot shuts down; the
+// slot is held throughout, so one video at a time is fetched, encoded and in memory.
+func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, channelID snowflake.ID, ref *discord.MessageReference, source string, limit int64) bool {
+	if ctx.Err() != nil {
+		// An earlier link's video took what time the message had, or the bot is shutting down.
+		log.Info("embed fixes: no time left for the video, posting the link", slog.Any("err", ctx.Err()))
+		return false
+	}
 	if f.slot != nil {
 		select {
 		case f.slot <- struct{}{}:
@@ -208,16 +225,42 @@ func (f *embedFixer) uploadOne(ctx context.Context, log *slog.Logger, channelID 
 	fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
 	v, err := f.videos.Fetch(fctx, source, limit)
 	cancel()
+	fetched := time.Since(start)
+	postCtx := ctx
+	var encoded []any // what a re-encode adds to the log: the video's length and how long it took
+	var enc media.Reencoder
+	if errors.As(err, &enc) {
+		log.Info("embed fixes: re-encoding the video to fit", slog.Any("cause", safeErr(err)), slog.Float64("video_secs", enc.Seconds()))
+		budget := f.encodeFor
+		if budget <= 0 {
+			budget = media.EncodeBudget
+		}
+		began := time.Now()
+		ectx, cancel := context.WithTimeout(base, budget)
+		v, err = enc.Run(ectx)
+		cancel()
+		encoded = []any{slog.Float64("video_secs", enc.Seconds()), slog.Duration("encode", time.Since(began).Round(time.Millisecond))}
+		if err != nil {
+			log.With(encoded...).Warn("embed fixes: re-encode failed, posting the link", slog.Any("err", safeErr(err)))
+			return false
+		}
+		var cancelPost context.CancelFunc
+		postCtx, cancelPost = context.WithTimeout(base, postTimeout)
+		defer cancelPost()
+	}
 	if err != nil {
 		log.Info("embed fixes: no video to upload, posting the link", slog.Any("err", safeErr(err)))
 		return false
 	}
-	fetched := time.Since(start)
+	if postCtx.Err() != nil {
+		log.Info("embed fixes: no time left to post the video, posting the link", slog.Any("err", postCtx.Err()))
+		return false
+	}
 	_, err = f.api.CreateMessage(channelID, discord.MessageCreate{
 		Files:            []*discord.File{discord.NewFile(v.Name, "", bytes.NewReader(v.Data))},
 		MessageReference: ref,
 		AllowedMentions:  noMentions(),
-	}, rest.WithCtx(ctx))
+	}, rest.WithCtx(postCtx))
 	if err != nil {
 		log.Error("embed fixes: video reply failed, posting the link",
 			slog.Int("bytes", len(v.Data)),
@@ -225,19 +268,23 @@ func (f *embedFixer) uploadOne(ctx context.Context, log *slog.Logger, channelID 
 			slog.Any("err", safeErr(err)))
 		return false
 	}
-	log.Info("embed fixes: uploaded the video", slog.Int("bytes", len(v.Data)), slog.String("how", v.How),
+	log.With(encoded...).Info("embed fixes: uploaded the video", slog.Int("bytes", len(v.Data)), slog.String("how", v.How), slog.String("format", v.Format),
 		slog.Duration("fetch", fetched.Round(time.Millisecond)), slog.Duration("total", time.Since(start).Round(time.Millisecond)))
 	return true
 }
 
-// keepTyping shows the typing indicator in the channel until the returned func is called. It is
-// best effort: a failure is ignored.
+// keepTyping shows the typing indicator in the channel until the returned func is called, or ctx is
+// done. It is best effort: a failure is ignored.
 func (f *embedFixer) keepTyping(ctx context.Context, channelID snowflake.ID) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
+	every := f.typingTick
+	if every <= 0 {
+		every = typingEvery
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		t := time.NewTicker(typingEvery)
+		t := time.NewTicker(every)
 		defer t.Stop()
 		for {
 			_ = f.api.SendTyping(channelID, rest.WithCtx(ctx))

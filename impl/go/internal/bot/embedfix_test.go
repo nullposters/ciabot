@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/url"
@@ -538,6 +539,214 @@ func TestEmbedFixFetchErrorLogHasNoAddress(t *testing.T) {
 	v.errs = map[string]error{"https://instagram.com/reel/A": &url.Error{Op: "Get", URL: "https://cdn.example/v.mp4?sig=secret", Err: errors.New("timeout")}}
 	h.run("https://instagram.com/reel/A", outcome{})
 	if strings.Contains(h.logs.String(), "secret") {
+		t.Errorf("log holds the signed address:\n%s", h.logs)
+	}
+}
+
+// fakeOffer is a fetch's error that offers a re-encode, as the media fetcher's does.
+type fakeOffer struct {
+	cause error
+	secs  float64
+	run   func(ctx context.Context) (*media.Video, error)
+}
+
+func (o *fakeOffer) Error() string                                 { return o.cause.Error() + " (a re-encode may fit)" }
+func (o *fakeOffer) Unwrap() error                                 { return o.cause }
+func (o *fakeOffer) Run(ctx context.Context) (*media.Video, error) { return o.run(ctx) }
+func (o *fakeOffer) Seconds() float64                              { return o.secs }
+
+// reencoded is what a fakeOffer's run returns when it works.
+func reencoded() *media.Video {
+	return &media.Video{Name: "v.mp4", Data: []byte("re-encoded"), How: "re-encoded 480p 810 kbps", Format: "hd"}
+}
+
+// untilDone waits for ctx to end, as an encode that never finishes would, and returns its error.
+func untilDone(ctx context.Context) (*media.Video, error) {
+	select {
+	case <-ctx.Done():
+		return nil, fmt.Errorf("re-encode: %w", ctx.Err())
+	case <-time.After(30 * time.Second):
+		return nil, errors.New("the re-encode was never stopped")
+	}
+}
+
+func TestEmbedFixReencodeOutlivesUploadTimeout(t *testing.T) {
+	// A re-encode takes longer than a message's videos get. It runs on time of its own, and so does
+	// posting what it made: the message's time is over by then.
+	h, v := newUploadHarness(uploadPerms())
+	h.f.uploadFor = 40 * time.Millisecond
+	h.f.encodeFor = time.Minute
+	v.errs = map[string]error{"https://instagram.com/reel/Big": &fakeOffer{cause: media.ErrTooBig, secs: 120, run: func(ctx context.Context) (*media.Video, error) {
+		time.Sleep(150 * time.Millisecond) // well past uploadFor
+		if err := ctx.Err(); err != nil {
+			t.Errorf("the re-encode's context ended with the message's time: %v", err)
+		}
+		deadline, ok := ctx.Deadline()
+		if left := time.Until(deadline); !ok || left > time.Minute || left < 50*time.Second {
+			t.Errorf("the re-encode has %v left (deadline: %v), want what's left of encodeFor's minute", left, ok)
+		}
+		return reencoded(), nil
+	}}}
+	h.run("https://instagram.com/reel/Big https://instagram.com/reel/Next", outcome{})
+
+	// The video is posted, which a context that had ended would have stopped. The message's next
+	// link has no time left for its video, and isn't fetched.
+	want := []string{"<v.mp4: re-encoded>", "https://kkinstagram.com/reel/Next"}
+	if got := replyTexts(t, h); !slices.Equal(got, want) {
+		t.Errorf("replies = %q, want %q", got, want)
+	}
+	if want := []fetchCall{{"https://instagram.com/reel/Big", defaultUploadLimit}}; !slices.Equal(v.calls, want) {
+		t.Errorf("fetches = %+v, want %+v", v.calls, want)
+	}
+	if len(h.api.updates) != 1 {
+		t.Errorf("updates = %+v, want previews hidden", h.api.updates)
+	}
+	for _, want := range []string{"re-encoding the video to fit", "uploaded the video", "video_secs=120", " encode=", `how="re-encoded 480p 810 kbps"`, "format=hd"} {
+		if !strings.Contains(h.logs.String(), want) {
+			t.Errorf("log lacks %q:\n%s", want, h.logs)
+		}
+	}
+}
+
+func TestEmbedFixReencodeTimesOut(t *testing.T) {
+	h, v := newUploadHarness(uploadPerms())
+	h.f.encodeFor = 40 * time.Millisecond
+	v.errs = map[string]error{"https://instagram.com/reel/Big": &fakeOffer{cause: media.ErrTooBig, secs: 200, run: untilDone}}
+	start := time.Now()
+	h.run("https://instagram.com/reel/Big", outcome{})
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("the hook took %v, want the re-encode stopped when its time ran out", took)
+	}
+	if got := replyTexts(t, h); !slices.Equal(got, []string{"https://kkinstagram.com/reel/Big"}) {
+		t.Errorf("replies = %q, want the link", got)
+	}
+	for _, want := range []string{"re-encode failed, posting the link", "video_secs=200", " encode=", "deadline exceeded"} {
+		if !strings.Contains(h.logs.String(), want) {
+			t.Errorf("log lacks %q:\n%s", want, h.logs)
+		}
+	}
+}
+
+func TestEmbedFixShutdownStopsReencode(t *testing.T) {
+	h, v := newUploadHarness(uploadPerms())
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
+	h.f.stopping = stopping
+	started := make(chan struct{})
+	v.errs = map[string]error{"https://instagram.com/reel/Big": &fakeOffer{cause: media.ErrTooBig, secs: 200, run: func(ctx context.Context) (*media.Video, error) {
+		close(started)
+		return untilDone(ctx)
+	}}}
+	done := make(chan struct{})
+	go func() {
+		h.run("https://instagram.com/reel/Big", outcome{})
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the re-encode never started")
+	}
+	stop()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hook is still re-encoding after shutdown")
+	}
+	if got := replyTexts(t, h); !slices.Equal(got, []string{"https://kkinstagram.com/reel/Big"}) {
+		t.Errorf("replies = %q, want the link", got)
+	}
+	if !strings.Contains(h.logs.String(), "re-encode failed, posting the link") || !strings.Contains(h.logs.String(), "context canceled") {
+		t.Errorf("log doesn't say the re-encode was stopped:\n%s", h.logs)
+	}
+}
+
+func TestEmbedFixNoPostAfterShutdown(t *testing.T) {
+	// A re-encode that ends just as the bot shuts down has a video and no time left to post it: the
+	// link goes out, as it does when the encode is stopped.
+	h, v := newUploadHarness(uploadPerms())
+	stopping, stop := context.WithCancel(context.Background())
+	defer stop()
+	h.f.stopping = stopping
+	v.errs = map[string]error{"https://instagram.com/reel/Big": &fakeOffer{cause: media.ErrTooBig, secs: 60, run: func(context.Context) (*media.Video, error) {
+		stop()
+		return reencoded(), nil
+	}}}
+	h.run("https://instagram.com/reel/Big", outcome{})
+	if got := replyTexts(t, h); !slices.Equal(got, []string{"https://kkinstagram.com/reel/Big"}) {
+		t.Errorf("replies = %q, want the link", got)
+	}
+	if !strings.Contains(h.logs.String(), "no time left to post the video") {
+		t.Errorf("log doesn't say why the video wasn't posted:\n%s", h.logs)
+	}
+}
+
+func TestEmbedFixHoldsTheSlotThroughReencode(t *testing.T) {
+	// One video at a time is fetched, encoded and in memory: the slot is held from the fetch through
+	// the re-encode to the post.
+	h, v := newUploadHarness(uploadPerms())
+	h.f.slot = make(chan struct{}, 1)
+	steps := 0
+	held := func(when string) {
+		steps++
+		if len(h.f.slot) != 1 {
+			t.Errorf("the slot was free while the video was %s", when)
+		}
+	}
+	v.errs = map[string]error{"https://instagram.com/reel/Big": &fakeOffer{cause: media.ErrTooBig, secs: 60, run: func(context.Context) (*media.Video, error) {
+		held("re-encoded")
+		return reencoded(), nil
+	}}}
+	h.api.onFile = func() { held("posted") }
+	h.run("https://instagram.com/reel/Big", outcome{})
+	if steps != 2 {
+		t.Errorf("%d of the re-encode and the post happened, want both", steps)
+	}
+	if len(h.f.slot) != 0 {
+		t.Error("the slot is still held after the hook")
+	}
+	if got := replyTexts(t, h); !slices.Equal(got, []string{"<v.mp4: re-encoded>"}) {
+		t.Errorf("replies = %q, want the video", got)
+	}
+}
+
+func TestEmbedFixTypingLastsThroughReencode(t *testing.T) {
+	h, v := newUploadHarness(uploadPerms())
+	h.f.uploadFor = 30 * time.Millisecond
+	h.f.typingTick = 5 * time.Millisecond
+	var before, after int32
+	v.errs = map[string]error{"https://instagram.com/reel/Big": &fakeOffer{cause: media.ErrTooBig, secs: 60, run: func(context.Context) (*media.Video, error) {
+		time.Sleep(150 * time.Millisecond) // the message's time is over
+		before = h.api.typing.Load()
+		time.Sleep(150 * time.Millisecond)
+		after = h.api.typing.Load()
+		return reencoded(), nil
+	}}}
+	h.run("https://instagram.com/reel/Big", outcome{})
+	if after <= before {
+		t.Errorf("typing was sent %d times by the end of the message's time and %d times later in the re-encode, want it kept up", before, after)
+	}
+	// It stops when the video is out.
+	n := h.api.typing.Load()
+	time.Sleep(60 * time.Millisecond)
+	if now := h.api.typing.Load(); now != n {
+		t.Errorf("typing was sent %d more times after the hook", now-n)
+	}
+}
+
+func TestEmbedFixEncodeLogHasNoAddress(t *testing.T) {
+	signed := &url.Error{Op: "Get", URL: "https://cdn.example/v.mp4?sig=secret", Err: errors.New("timeout")}
+	h, v := newUploadHarness(uploadPerms())
+	v.errs = map[string]error{"https://instagram.com/reel/A": &fakeOffer{cause: signed, secs: 60, run: func(context.Context) (*media.Video, error) {
+		return nil, fmt.Errorf("re-encode: %w", signed)
+	}}}
+	h.run("https://instagram.com/reel/A", outcome{})
+	for _, want := range []string{"re-encoding the video to fit", "re-encode failed, posting the link"} {
+		if !strings.Contains(h.logs.String(), want) {
+			t.Errorf("log lacks %q:\n%s", want, h.logs)
+		}
+	}
+	if strings.Contains(h.logs.String(), "secret") || strings.Contains(h.logs.String(), "cdn.example") {
 		t.Errorf("log holds the signed address:\n%s", h.logs)
 	}
 }

@@ -59,15 +59,21 @@ func newServer(t *testing.T, files map[string][]byte) *server {
 // fakeTools records commands and answers yt-dlp with info (or ytErr), ffprobe with secs, and ffmpeg
 // by writing remuxed to its output file.
 type fakeTools struct {
-	info     string
-	ytErr    error
-	secs     string
-	remuxed  []byte
-	ffErr    error
+	info    string
+	ytErr   error
+	secs    string
+	remuxed []byte
+	ffErr   error
+	// probe, when set, answers ffprobe in place of secs: a source and the file made from it can
+	// differ.
+	probe func(args []string) string
+	// ffmpegFn, when set, is ffmpeg: it can wait for ctx to end, fail, or write its output (the last
+	// of args) itself.
+	ffmpegFn func(ctx context.Context, args []string) error
 	commands [][]string
 }
 
-func (f *fakeTools) run(_ context.Context, name string, args ...string) ([]byte, error) {
+func (f *fakeTools) run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	f.commands = append(f.commands, append([]string{name}, args...))
 	switch name {
 	case "yt-dlp":
@@ -76,8 +82,14 @@ func (f *fakeTools) run(_ context.Context, name string, args ...string) ([]byte,
 		}
 		return []byte(f.info), nil
 	case "ffprobe":
+		if f.probe != nil {
+			return []byte(f.probe(args)), nil
+		}
 		return []byte(f.secs), nil
 	case "ffmpeg":
+		if f.ffmpegFn != nil {
+			return nil, f.ffmpegFn(ctx, args)
+		}
 		if f.ffErr != nil {
 			return nil, f.ffErr
 		}
@@ -1203,6 +1215,43 @@ func TestInputArgsCookies(t *testing.T) {
 			t.Errorf("%s got -cookies %d times, want once for each of its %d inputs", name, n, inputs)
 		}
 	}
+
+	t.Run("a re-encode", func(t *testing.T) {
+		// A re-encode reads its source the same way: the cookies in -cookies, right before -i.
+		tools := &fakeTools{info: fixture(t, "tiktok_single_h264", fixtureCDN), secs: "111.0\n", remuxed: []byte("re-encoded")}
+		f := newTestFetcher(t, tools, true)
+		_, err := f.Fetch(context.Background(), tiktokVideo, 8<<20)
+		var offer Reencoder
+		if !errors.As(err, &offer) {
+			t.Fatalf("Fetch() = %v, want an offer to re-encode", err)
+		}
+		if _, err := offer.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		ff, probe := tools.ran("ffmpeg"), tools.ran("ffprobe")
+		if len(ff) != 1 || len(probe) != 1 {
+			t.Fatalf("ffmpeg ran %d times and ffprobe %d, want once each", len(ff), len(probe))
+		}
+		n := 0
+		for i, a := range ff[0] {
+			if strings.Contains(strings.ToLower(a), "cookie:") || a != fixtureFFmpegCookies && strings.Contains(a, "aB/cD+eF") {
+				t.Errorf("ffmpeg got the cookies outside -cookies, in %q", a)
+			}
+			if a == "-cookies" {
+				n++
+				if ff[0][i+1] != fixtureFFmpegCookies || ff[0][i+2] != "-i" {
+					t.Errorf("ffmpeg got -cookies %q then %q, want the cookies right before -i", ff[0][i+1], ff[0][i+2])
+				}
+			}
+		}
+		if n != 1 {
+			t.Errorf("ffmpeg got -cookies %d times, want once for its one input", n)
+		}
+		// What came out is a file on disk: ffprobe reads it without cookies or headers.
+		if slices.Contains(probe[0], "-cookies") || slices.Contains(probe[0], "-headers") || slices.Contains(probe[0], "-protocol_whitelist") {
+			t.Errorf("ffprobe ran as %q on the file that came out, want no network options", probe[0])
+		}
+	})
 }
 
 func TestInputArgsDropsHeaderInjection(t *testing.T) {
@@ -1358,6 +1407,32 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 		got := lastLine("WARNING: something\nERROR: [Instagram] AbC: Requested content is not available, rate-limit reached or login required. Use --cookies, --cookies-from-browser, --username and --password")
 		if !strings.HasPrefix(got, "ERROR: [Instagram] AbC: Requested content is not available") || strings.Contains(got, "cookies") {
 			t.Errorf("lastLine = %q, want the error up to its talk of cookies", got)
+		}
+	})
+	t.Run("an offer to re-encode", func(t *testing.T) {
+		// The offer takes the source's signed address and its cookies to ffmpeg, and prints neither
+		// whatever the verb: its fields are the reason, a number and a func.
+		answer := strings.ReplaceAll(fixture(t, "tiktok_single_h264", fixtureCDN), `.mp4"`, `.mp4?sig=made-up-signature"`)
+		tools := &fakeTools{info: answer, secs: "50.0\n", remuxed: []byte("re-encoded")}
+		f := newTestFetcher(t, tools, true)
+		_, err := f.Fetch(context.Background(), tiktokVideo, 8<<20)
+		var offer Reencoder
+		if !errors.As(err, &offer) {
+			t.Fatalf("Fetch() = %v, want an offer to re-encode", err)
+		}
+		cleanErr(t, err)
+		clean(t, fmt.Sprintf("%d", err)) // no verb for text: fmt prints the fields themselves
+		// Nor do the errors of taking it: a video that came out cut short, an encode that's stopped.
+		_, err = offer.Run(context.Background())
+		cleanErr(t, err)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		tools.ffErr = errors.New("ffmpeg: signal: killed: ")
+		_, err = offer.Run(ctx)
+		cleanErr(t, err)
+		// ffmpeg did get both: they're what the offer keeps to itself.
+		if args := strings.Join(tools.ran("ffmpeg")[0], " "); !strings.Contains(args, "?sig=made-up-signature") || !strings.Contains(args, "aB/cD+eF==") {
+			t.Errorf("ffmpeg ran without the signed address or the cookies:\n%s", args)
 		}
 	})
 }

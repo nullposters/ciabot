@@ -2,10 +2,12 @@
 // the post's formats; the video is held in memory until it's posted and never kept.
 //
 // The usual case needs no ffmpeg: Instagram's progressive MP4 already has its audio and is already
-// faststart, so it's streamed into memory as is. Only when that file is over the limit does the
-// fetcher pick a smaller DASH rendition that fits and stream-copy it with the audio track into one
-// MP4 (no re-encode). ffmpeg can't write a faststart MP4 to a pipe, so that remux goes through a
-// temp file (in the service's private /tmp, which is RAM on a tmpfs host), deleted right away.
+// faststart, so it's streamed into memory as is. Only when no such file is H.264 and under the limit
+// does the fetcher pick a smaller DASH rendition that fits and stream-copy it with the audio track
+// into one MP4. When there's none either, Fetch's error offers to re-encode the video to fit
+// (reencode.go), which takes minutes: the caller runs it, under a time budget of its own. ffmpeg
+// can't write a faststart MP4 to a pipe, so the remux and the re-encode go through a temp file (in
+// the service's private /tmp, which is RAM on a tmpfs host), deleted right away.
 //
 // A Fetcher doesn't limit how many fetches run at once: the caller does, since a video's memory is
 // only freed once it's posted.
@@ -62,8 +64,12 @@ type Video struct {
 	// Name is the file name to upload it as, like "DgtXpWsukeY.mp4".
 	Name string
 	Data []byte
-	// How says how it was made, for logs: "progressive" or "dash <size> <kbps> + audio".
+	// How says how it was made, for logs: "progressive", "dash <size> <kbps> + audio" or
+	// "re-encoded <height>p <kbps> kbps".
 	How string
+	// Format names what it was made from, for logs: the id of yt-dlp's format, or of the two that
+	// were joined, like "hd" or "dash-mid+dash-a".
+	Format string
 }
 
 // Runner runs a command and returns its stdout. exec in production; tests swap it.
@@ -79,7 +85,7 @@ type Fetcher struct {
 	redirects http.RoundTripper
 	// MaxBytes caps the upload limit to bound memory (spec section 8.8, step 3, allows it).
 	MaxBytes int64
-	// TempDir is where the DASH remux writes its short-lived file; "" means os.TempDir().
+	// TempDir is where a remux or a re-encode writes its short-lived file; "" means os.TempDir().
 	TempDir string
 }
 
@@ -199,6 +205,7 @@ func (f *Fetcher) Version(ctx context.Context) (string, error) {
 
 // Fetch gets the video of the post at url, at most limit bytes (capped at MaxBytes). The video is
 // H.264 as far as yt-dlp says, or its own header where yt-dlp names no codec, with its own sound.
+// When no version can be posted as it is and one made to measure could, the error is a Reencoder.
 // Errors never hold the video's CDN address (it's signed) or its cookies; they may hold url.
 func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, error) {
 	if f.MaxBytes > 0 && limit > f.MaxBytes {
@@ -219,10 +226,15 @@ func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, e
 	if tooBig > 0 {
 		sizeErr = &sizeError{tooBig}
 	}
+	// What the files that were asked for turned out to weigh, by format: a re-encode's source is
+	// chosen with it.
+	sizes := map[string]int64{}
 	for _, c := range files {
-		data, err := f.download(ctx, c.format, limit)
+		got := c.format
+		data, err := f.download(ctx, got, limit)
 		if err != nil && !errors.Is(err, ErrTooBig) && c.twin != nil && ctx.Err() == nil {
-			data, err = f.download(ctx, *c.twin, limit) // the same file on another host
+			got = *c.twin
+			data, err = f.download(ctx, got, limit) // the same file on another host
 		}
 		if err == nil {
 			if c.VCodec == nil {
@@ -230,13 +242,18 @@ func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, e
 				// taken to be H.264, as every such file was before.
 				if codec, ok := videoCodec(data); ok && !isH264(codec) {
 					refused = true
+					sizes[got.ID] = int64(len(data))
 					continue
 				}
 			}
-			return &Video{Name: name, Data: data, How: "progressive"}, nil
+			return &Video{Name: name, Data: data, How: "progressive", Format: formatName(got.ID)}, nil
 		}
 		if !errors.Is(err, ErrTooBig) {
 			return nil, err // a failed download won't go better with another version
+		}
+		var size *sizeError
+		if errors.As(err, &size) {
+			sizes[got.ID] = size.n
 		}
 		sizeErr = err
 	}
@@ -253,37 +270,46 @@ func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, e
 	case refused || otherCodec:
 		cause = ErrNoH264
 	}
+	// The video's length once it's known, and whether ffprobe measured it or yt-dlp said so.
+	secs, measured := 0.0, false
 	switch {
 	case len(video) == 0:
-		return nil, cause
 	case audio == nil && slices.ContainsFunc(info.Formats, single):
 		// The full file may have sound that no separate track carries: no silent copies.
-		return nil, fmt.Errorf("%w, and there's no separate audio track for a smaller version", cause)
+		cause = fmt.Errorf("%w, and there's no separate audio track for a smaller version", cause)
 	case f.ffmpeg == "" || f.ffprobe == "":
 		if sizeErr != nil {
 			return nil, fmt.Errorf("%w, and there's no ffmpeg to make a smaller version", cause)
 		}
 		return nil, errors.New("the video and audio come apart, and there's no ffmpeg to join them")
-	}
-	secs := info.Duration
-	if secs <= 0 {
-		if secs, err = f.duration(ctx, video[0]); err != nil {
-			return nil, fmt.Errorf("read the duration: %w", err)
+	default:
+		if secs = info.Duration; secs <= 0 {
+			if secs, err = f.duration(ctx, video[0]); err != nil {
+				return nil, fmt.Errorf("read the duration: %w", err)
+			}
+			measured = true
 		}
+		rung, ok := pickRung(video, audio, secs, limit)
+		if !ok {
+			cause = fmt.Errorf("%w: %.0f s is too long for %d MiB", ErrTooBig, secs, limit>>20)
+			break
+		}
+		data, err := f.remux(ctx, rung, audio, limit)
+		if err == nil {
+			v := &Video{Name: name, Data: data, How: fmt.Sprintf("dash %dx%d %.0f kbps", rung.Width, rung.Height, rung.TBR), Format: formatName(rung.ID)}
+			if audio != nil {
+				v.How += " + audio"
+				v.Format = formatName(rung.ID, audio.ID)
+			}
+			return v, nil
+		}
+		if !errors.Is(err, ErrTooBig) {
+			return nil, err
+		}
+		cause = err
 	}
-	rung, ok := pickRung(video, audio, secs, limit)
-	if !ok {
-		return nil, fmt.Errorf("%w: %.0f s is too long for %d MiB", ErrTooBig, secs, limit>>20)
-	}
-	data, err := f.remux(ctx, rung, audio, limit)
-	if err != nil {
-		return nil, err
-	}
-	how := fmt.Sprintf("dash %dx%d %.0f kbps", rung.Width, rung.Height, rung.TBR)
-	if audio != nil {
-		how += " + audio"
-	}
-	return &Video{Name: name, Data: data, How: how}, nil
+	// Nothing can be posted as it is: what's left is making a version to measure.
+	return nil, f.offer(cause, info, s, sizes, secs, measured, limit)
 }
 
 // format is one entry of yt-dlp's formats.
@@ -423,19 +449,21 @@ func progressive(fs []format) []format {
 			out = append(out, f)
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i], out[j]
-		switch {
-		case a.Height != b.Height:
-			return a.Height > b.Height
-		case a.TBR != b.TBR:
-			return a.TBR > b.TBR
-		case a.Quality != nil && b.Quality != nil:
-			return *a.Quality > *b.Quality
-		}
-		return false
-	})
+	sort.SliceStable(out, func(i, j int) bool { return better(out[i], out[j]) })
 	return out
+}
+
+// better: a goes before b in progressive's order.
+func better(a, b format) bool {
+	switch {
+	case a.Height != b.Height:
+		return a.Height > b.Height
+	case a.TBR != b.TBR:
+		return a.TBR > b.TBR
+	case a.Quality != nil && b.Quality != nil:
+		return *a.Quality > *b.Quality
+	}
+	return false
 }
 
 // candidate is a file to try. twin is the same file on another host, to try when the first fails;
@@ -645,7 +673,13 @@ func inputArgs(fm format) []string {
 }
 
 func (f *Fetcher) duration(ctx context.Context, fm format) (float64, error) {
-	args := append([]string{"-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"}, inputArgs(fm)...)
+	return f.probeDuration(ctx, inputArgs(fm)...)
+}
+
+// probeDuration asks ffprobe how many seconds an input lasts. input is its options, -i and the
+// input itself last.
+func (f *Fetcher) probeDuration(ctx context.Context, input ...string) (float64, error) {
+	args := append([]string{"-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"}, input...)
 	out, err := f.run(ctx, f.ffprobe, args...)
 	if err != nil {
 		return 0, err
@@ -661,6 +695,33 @@ func (f *Fetcher) duration(ctx context.Context, fm format) (float64, error) {
 // limit bytes. ffmpeg stops a little past limit (-fs) if the estimate was wrong, so the temp file
 // stays bounded, and a file over limit is refused before it's read.
 func (f *Fetcher) remux(ctx context.Context, video format, audio *format, limit int64) ([]byte, error) {
+	return f.tempFile(func(name string) ([]byte, error) {
+		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y"}
+		args = append(args, inputArgs(video)...)
+		maps := []string{"-map", "0:v:0"}
+		if audio != nil {
+			args = append(args, inputArgs(*audio)...)
+			maps = append(maps, "-map", "1:a:0")
+		}
+		args = append(args, maps...)
+		args = append(args, "-c", "copy", "-movflags", "+faststart", "-fs", strconv.FormatInt(limit+1<<20, 10), "-f", "mp4", name)
+		if _, err := f.run(ctx, f.ffmpeg, args...); err != nil {
+			return nil, err
+		}
+		st, err := os.Stat(name)
+		if err != nil {
+			return nil, err
+		}
+		if st.Size() > limit {
+			return nil, fmt.Errorf("%w: the remux came out at %d bytes", ErrTooBig, st.Size())
+		}
+		return os.ReadFile(name)
+	})
+}
+
+// tempFile gives fn the name of a new, empty file for ffmpeg to write a video to, and returns what
+// fn returns. The file is removed when fn is done, whatever happened.
+func (f *Fetcher) tempFile(fn func(name string) ([]byte, error)) ([]byte, error) {
 	tmp, err := os.CreateTemp(f.TempDir, "ciabot-video-*.mp4")
 	if err != nil {
 		return nil, err
@@ -668,30 +729,23 @@ func (f *Fetcher) remux(ctx context.Context, video format, audio *format, limit 
 	name := tmp.Name()
 	tmp.Close()
 	defer os.Remove(name)
-
-	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y"}
-	args = append(args, inputArgs(video)...)
-	maps := []string{"-map", "0:v:0"}
-	if audio != nil {
-		args = append(args, inputArgs(*audio)...)
-		maps = append(maps, "-map", "1:a:0")
-	}
-	args = append(args, maps...)
-	args = append(args, "-c", "copy", "-movflags", "+faststart", "-fs", strconv.FormatInt(limit+1<<20, 10), "-f", "mp4", name)
-	if _, err := f.run(ctx, f.ffmpeg, args...); err != nil {
-		return nil, err
-	}
-	st, err := os.Stat(name)
-	if err != nil {
-		return nil, err
-	}
-	if st.Size() > limit {
-		return nil, fmt.Errorf("%w: the remux came out at %d bytes", ErrTooBig, st.Size())
-	}
-	return os.ReadFile(name)
+	return fn(name)
 }
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
+
+// formatName is a Video's Format for the formats with the given ids. A site chooses its formats'
+// ids, so only letters, digits, "_" and "-" are kept of each, and 64 characters of the whole.
+func formatName(ids ...string) string {
+	for i, id := range ids {
+		ids[i] = unsafeName.ReplaceAllString(id, "")
+	}
+	name := strings.Join(ids, "+")
+	if len(name) > 64 {
+		name = name[:64]
+	}
+	return name
+}
 
 func fileName(id string) string {
 	id = unsafeName.ReplaceAllString(id, "")

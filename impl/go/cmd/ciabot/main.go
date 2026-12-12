@@ -3,8 +3,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -31,8 +33,10 @@ func main() {
 }
 
 // videoCmd fetches one post's video the way an upload would, without Discord, and reports what it
-// got; the video isn't kept. For checking a host: ciabot video https://www.instagram.com/reel/<id>/
-// -limit (MiB) tries another upload limit: a small one shows the ffmpeg path working.
+// got and how it was made; the video isn't kept. For checking a host:
+// ciabot video https://www.instagram.com/reel/<id>/
+// -limit (MiB) tries another upload limit: a small one shows the ffmpeg paths working, a smaller
+// rendition where the site has one and a re-encode where it doesn't.
 func videoCmd(args []string) int {
 	fs := flag.NewFlagSet("video", flag.ContinueOnError)
 	limit := fs.Int64("limit", 20, "upload limit in MiB, 1 to 100")
@@ -53,17 +57,41 @@ func videoCmd(args []string) int {
 	fmt.Printf("yt-dlp %s, ffmpeg %q, ffprobe %q\n", tools.YtDlp, tools.FFmpeg, tools.FFprobe)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
 	f := media.New(tools)
 	f.MaxBytes = *limit << 20
+	return fetchVideo(ctx, os.Stdout, f, fs.Arg(0), *limit<<20)
+}
+
+// videoFetchTimeout bounds the fetch of ciabot video. A re-encode comes on top, with the budget
+// the bot gives it.
+const videoFetchTimeout = 2 * time.Minute
+
+// fetchVideo is what ciabot video does once it has a fetcher: it fetches link's video, takes the
+// offer of a re-encode when the fetch ends in one, as the bot does, and writes to w what it got,
+// from which of yt-dlp's formats and how, or why it got nothing. It returns the exit code.
+func fetchVideo(ctx context.Context, w io.Writer, f interface {
+	Fetch(context.Context, string, int64) (*media.Video, error)
+}, link string, limit int64) int {
 	start := time.Now()
-	v, err := f.Fetch(ctx, fs.Arg(0), *limit<<20)
+	fctx, cancel := context.WithTimeout(ctx, videoFetchTimeout)
+	v, err := f.Fetch(fctx, link, limit)
+	cancel()
+	var enc media.Reencoder
+	if errors.As(err, &enc) {
+		cause := errors.Unwrap(enc)
+		if cause == nil {
+			cause = enc
+		}
+		fmt.Fprintf(w, "re-encoding: %v\n", cause)
+		ectx, cancel := context.WithTimeout(ctx, media.EncodeBudget)
+		v, err = enc.Run(ectx)
+		cancel()
+	}
 	if err != nil {
-		fmt.Printf("no video after %v: %v\n", time.Since(start).Round(time.Millisecond), err)
+		fmt.Fprintf(w, "no video after %v: %v\n", time.Since(start).Round(time.Millisecond), err)
 		return 1
 	}
-	fmt.Printf("ok: %s, %.2f MiB, %s, %v\n", v.Name, float64(len(v.Data))/(1<<20), v.How, time.Since(start).Round(time.Millisecond))
+	fmt.Fprintf(w, "ok: %s, %.2f MiB, %s, format %s, %v\n", v.Name, float64(len(v.Data))/(1<<20), v.How, v.Format, time.Since(start).Round(time.Millisecond))
 	return 0
 }
 
