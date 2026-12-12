@@ -16,6 +16,7 @@ package struct ReactionValue: Sendable {
     package let stored: String
     /// Each entry is one Discord reaction. Spelled words keep their letter order.
     package let reactions: [String]
+    package let isSpelling: Bool
 
     package init(_ raw: String) throws(ValidationError) {
         stored = raw.trimmingUnicodeWhitespace()
@@ -23,9 +24,10 @@ package struct ReactionValue: Sendable {
         guard (1...100).contains(scalars.count) else { throw .invalidLength }
 
         let customEmoji = #/<a?:[A-Za-z0-9_]{2,32}:[0-9]{1,20}>/#.matchingSemantics(.unicodeScalar)
+        isSpelling = scalars.allSatisfy { (0x1F1E6...0x1F1FF).contains($0.value) }
         if stored.wholeMatch(of: customEmoji) != nil {
             reactions = [stored]
-        } else if scalars.allSatisfy({ (0x1F1E6...0x1F1FF).contains($0.value) }) {
+        } else if isSpelling {
             guard scalars.count <= 10, Set(scalars).count == scalars.count else {
                 throw .invalidSpelledWord
             }

@@ -46,13 +46,17 @@ package struct UserReactionRules: Sendable {
 
     /// The draw receives 100 and returns an integer in 0 ..< 100 for each matching rule.
     package func selected(
-        for authorID: UInt64, draw: (_ upperBound: Int) throws -> Int
+        for authorID: UInt64, tallies: [ReactionValue] = [], draw: (_ upperBound: Int) throws -> Int
     ) rethrows -> [ReactionValue] {
         var selected: [ReactionValue] = []
+        var hasSpelling = tallies.contains(where: \.isSpelling)
         for rule in all where rule.userID == authorID {
-            if try draw(100) < rule.chance {
-                selected.append(rule.reaction)
+            guard try draw(100) < rule.chance else { continue }
+            if rule.reaction.isSpelling {
+                guard !hasSpelling else { continue }
+                hasSpelling = true
             }
+            selected.append(rule.reaction)
         }
         return selected
     }

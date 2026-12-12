@@ -18,6 +18,7 @@ private struct UserReactionFixture: Decodable {
         let name: String
         let rules: [Rule]
         let author: String
+        let tallies: [String]?
         let draws: [Int]
         let want: [String]
 
@@ -47,7 +48,8 @@ private func sharedUserReactionSelection(_ fixture: UserReactionFixture.Selectio
     let rules = try UserReactionRules(fixture.rules.map { try $0.validated() })
     let authorID = try #require(UInt64(fixture.author))
     var draws = fixture.draws.makeIterator()
-    let selected = try rules.selected(for: authorID) { upperBound in
+    let tallies = try (fixture.tallies ?? []).map(ReactionValue.init)
+    let selected = try rules.selected(for: authorID, tallies: tallies) { upperBound in
         try #require(upperBound == 100)
         let next = draws.next()
         let roll = try #require(next, "Scripted percent draws exhausted")
@@ -100,4 +102,17 @@ private func userReactionGroups() throws {
         UserReactionRule(userID: .max, reaction: "👀", chance: 100),
     ])
     #expect(rules.selected(for: .max).map(\.reactions) == [["🇱", "🇮", "🇧"], ["👀"]])
+}
+
+@Test("A single regional indicator reserves the spelling even when it comes from a tally")
+private func spelledReactionSingleIndicator() throws {
+    let rules = try UserReactionRules([
+        UserReactionRule(userID: 1, reaction: "🇬", chance: 50),
+        UserReactionRule(userID: 1, reaction: "🇺🇵", chance: 100),
+        UserReactionRule(userID: 1, reaction: "👍", chance: 100),
+    ])
+    #expect(rules.selected(for: 1) { _ in 0 }.map(\.stored) == ["🇬", "👍"])
+    #expect(rules.selected(for: 1) { _ in 50 }.map(\.stored) == ["🇺🇵", "👍"])
+    let tally = try ReactionValue("🇦")
+    #expect(rules.selected(for: 1, tallies: [tally]) { _ in 0 }.map(\.stored) == ["👍"])
 }
