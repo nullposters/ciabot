@@ -192,15 +192,15 @@ private func adminEmbedRules() async throws {
         let edit = try await session.message("embeds add", [
             "site": .string(" HTTPS://www.X.COM/123 "), "host": .string("http://NEW-FIXER.test/post"), "keep_query": .boolean(true),
         ]).content
-        #expect(edit.contains("x.com → fxtwitter.com (keep query off)"))
-        #expect(edit.contains("x.com → new-fixer.test (keep query on)"))
+        #expect(edit.contains("x.com → fxtwitter.com (keep query off, upload off)"))
+        #expect(edit.contains("x.com → new-fixer.test (keep query on, upload off)"))
         let saved = try await session.store.settings(for: session.guild)
         #expect(saved.embedFixes.map(\.site) == EmbedRules.defaults.all.map(\.site) + ["new.test"])
         #expect(saved.embedFixes.last?.keepQuery == false)
         let list = try await session.message("embeds list").content
         let lines = list.components(separatedBy: "\n")
-        #expect(lines.dropFirst(3).first == "x.com → new-fixer.test (keep query on)")
-        #expect(lines.last == "new.test → new-fixer.test (keep query off)")
+        #expect(lines.dropFirst(3).first == "x.com → new-fixer.test (keep query on, upload off)")
+        #expect(lines.last == "new.test → new-fixer.test (keep query off, upload off)")
         try await session.message("embeds remove", ["site": .string("WWW.NEW.TEST/path")])
         #expect(try await session.rejection("embeds remove", ["site": .string("new.test")]).contains("No embed fix"))
     }
@@ -295,5 +295,22 @@ private func bulkTriggerCommands() async throws {
         #expect(none.content.contains("Added 0 (word mode), 1000 total"))
         #expect(none.content.contains("Already listed: 1. Repeated: 1. Too long: 0. Cut off at the 1000-word limit: 1."))
         #expect(!none.content.contains("Last added"))
+    }
+}
+
+@Test("Embed rule upload omission preserves old values and sticker edits preserve omitted fields")
+private func embedDeliveryCommandOptions() async throws {
+    try await withAdminSession { bot in
+        let rule: [String: CommandValue] = ["site": .string("instagram.com"), "host": .string("example.test")]
+        #expect(try await bot.message("embeds add", rule).content.contains("upload on"))
+        var disabled = rule
+        disabled["upload"] = .boolean(false)
+        _ = try await bot.message("embeds add", disabled)
+        #expect(try await bot.message("embeds add", rule).content.contains("upload off"))
+        _ = try await bot.message("embeds sticker", ["sticker": .string("45"), "chance": .integer(1), "cooldown": .string("1w")],
+                                  stickers: [CommandSticker(id: 45, name: "Track")])
+        #expect(try await bot.message("embeds sticker", ["chance": .integer(25)]).content == "Tracking sticker: 45. Chance: 25%. Cooldown: 604800s.")
+        _ = try await bot.rejection("embeds sticker", ["chance": .integer(60), "cooldown": .string("8d")])
+        #expect(try await bot.message("embeds sticker").content == "Tracking sticker: off. Chance: 25%. Cooldown: 604800s.")
     }
 }

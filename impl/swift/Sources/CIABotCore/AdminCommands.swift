@@ -161,21 +161,25 @@ package enum AdminCommands {
             return try exclusion(request, settings: &settings)
         case ["embeds", "add"], ["embeds", "remove"]: return try embeds(request, settings: &settings)
         case ["embeds", "sticker"]:
-            guard let raw = request.string("sticker") else {
-                settings.trackingSticker = nil
-                return "Tracking sticker is off."
+            if request.options.isEmpty { settings.trackingSticker = nil }
+            if let raw = request.string("sticker") {
+                let query = raw.trimmingUnicodeWhitespace()
+                let sticker: CommandSticker
+                if let found = stickers.first(where: { String($0.id) == query }) { sticker = found }
+                else {
+                    let matches = stickers.filter { $0.name.caseInsensitiveCompare(query) == .orderedSame }
+                    guard let found = matches.first else { throw CommandInputError("Choose a sticker belonging to this server.") }
+                    guard matches.count == 1 else { throw CommandInputError("Several stickers have that name. Choose one by ID.") }
+                    sticker = found
+                }
+                settings.trackingSticker = sticker.id
             }
-            let query = raw.trimmingUnicodeWhitespace()
-            let sticker: CommandSticker
-            if let found = stickers.first(where: { String($0.id) == query }) { sticker = found }
-            else {
-                let matches = stickers.filter { $0.name.caseInsensitiveCompare(query) == .orderedSame }
-                guard let found = matches.first else { throw CommandInputError("Choose a sticker belonging to this server.") }
-                guard matches.count == 1 else { throw CommandInputError("Several stickers have that name. Choose one by ID.") }
-                sticker = found
+            if let chance = request.integer("chance") { settings.trackingStickerChance = chance }
+            if let raw = request.string("cooldown") {
+                do { settings.trackingStickerCooldown = try CommandDuration.parseCooldown(raw) }
+                catch { throw CommandInputError(error.description) }
             }
-            settings.trackingSticker = sticker.id
-            return "Tracking sticker set to \(sticker.name) (\(sticker.id))."
+            return "Tracking sticker: \(settings.trackingSticker.map(String.init) ?? "off"). Chance: \(settings.trackingStickerChance)%. Cooldown: \(settings.trackingStickerCooldown)s."
         case ["reactions", "add"], ["reactions", "remove"]: return try reactions(request, settings: &settings)
         default: throw CommandInputError("Unknown administration command.")
         }
@@ -273,9 +277,11 @@ package enum AdminCommands {
             throw CommandInputError(problems.joined(separator: "\n"))
         }
         let rule: EmbedRule
-        do { rule = try EmbedRule(storedSite: site, storedHost: host, keepQuery: request.boolean("keep_query") ?? false) }
+        let index = settings.embedFixes.firstIndex { $0.site == site }
+        let upload = request.boolean("upload") ?? index.map { settings.embedFixes[$0].upload } ?? false
+        do { rule = try EmbedRule(storedSite: site, storedHost: host, keepQuery: request.boolean("keep_query") ?? false, upload: upload) }
         catch { throw CommandInputError("The fixer host must be outside the site's domain.") }
-        if let index = settings.embedFixes.firstIndex(where: { $0.site == site }) {
+        if let index {
             let old = settings.embedFixes[index]
             settings.embedFixes[index] = rule
             return "Updated embed fix from \(describe(old)) to \(describe(rule))."
@@ -308,7 +314,9 @@ package enum AdminCommands {
         } catch let error as ReactionValue.ValidationError { throw CommandInputError(error.description) }
     }
 
-    private static func describe(_ rule: EmbedRule) -> String { "\(rule.site) → \(rule.host) (keep query \(onOff(rule.keepQuery)))" }
+    private static func describe(_ rule: EmbedRule) -> String {
+        "\(rule.site) → \(rule.host) (keep query \(onOff(rule.keepQuery)), upload \(onOff(rule.upload)))"
+    }
     private static func onOff(_ value: Bool) -> String { value ? "on" : "off" }
     private static func percent(_ hundredths: Int) -> String {
         "\(Decimal(hundredths) / 100)%"

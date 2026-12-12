@@ -17,7 +17,7 @@ private func completeCommandTree(name: String) throws {
          "set base_chance? escalation? max_chance? random_chance? random_word_chance? random_mode? bypass_prefix? enabled? tallies? reactions? embeds? embeds_mode?",
          "channels allow channel", "channels deny channel", "channels clear channel?", "channels list", "channels scope covers",
          "exclude add who features?", "exclude remove who features?", "exclude list",
-         "embeds add site host keep_query?", "embeds remove site", "embeds list", "embeds sticker sticker?",
+         "embeds add site host keep_query? upload?", "embeds remove site", "embeds list", "embeds sticker sticker? chance? cooldown?",
          "reactions add user reaction chance?", "reactions remove user reaction?", "reactions list",
          "tally create name words reaction match?", "tally words-add tally words match?", "tally words-remove tally words",
          "tally reaction tally reaction", "tally header tally text?", "tally cooldown tally duration", "tally skip-urls tally enabled",
@@ -76,7 +76,7 @@ private func commandOptionMetadata() {
                     #expect(option.kind == .integer)
                     #expect(option.minValue == (option.name == "chance" ? 1 : 0))
                     #expect(option.maxValue == 100)
-                case "enabled", "embeds", "keep_query", "tallies", "reactions", "data", "dossiers": #expect(option.kind == .boolean)
+                case "enabled", "embeds", "keep_query", "upload", "tallies", "reactions", "data", "dossiers": #expect(option.kind == .boolean)
                 case "file": #expect(option.kind == .attachment)
                 case "channel":
                     #expect(option.kind == .channel)
