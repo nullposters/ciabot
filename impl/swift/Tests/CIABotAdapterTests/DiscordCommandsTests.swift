@@ -706,3 +706,44 @@ private func policyCommandsLatestSettings() async throws {
         try await store.close()
     } catch { try? await store.close(); throw error }
 }
+
+@Test("Dossier views resolve the subject's roles and withhold only inaccessible information")
+private func roleFilteredDossierCommands() async throws {
+    try await withAdapter(replies: [.init(204), .init(json: #"{"roles":[]}"#), .init(),
+        .init(204), .init(503), .init(), .init(204), .init(503), .init()]) { commands, client, store, log in
+        let now = Date()
+        try await store.observe(42)
+        try await store.updateSettings(for: 42) {
+            $0.dossiersEnabled = true
+            $0.exclusions = [Exclusion(target: .role(80), features: [.tallies])]
+        }
+        _ = try await store.enlist(for: 42, user: 51, at: now) { _ in true }
+        let token = try #require(try await store.enlistment(for: 42, user: 51))
+        _ = try await store.recordDossier(token, at: now, channel: 90, replyAuthor: nil, redacted: false,
+                                          scored: false, interest: nil) { _ in true }
+        try await store.createTally(TallyDefinition(name: "a", words: [MatchTerm(text: "test")], reaction: "☕"), for: 42)
+        for tally in ["js", "a"] { _ = try await store.recordMatch(tally, for: 42, originalAuthorID: 51, at: now) }
+        let view = try interaction("cia", options: [group("dossier", sub("view", [["name":"agent","type":6,"value":"51"]]))],
+            resolved: ["users":["51":["id":"51","username":"Subject","discriminator":"0"]]],
+            member: ["user":["id":"60","username":"Viewer","discriminator":"0"],"roles":[]])
+        await commands.handle(view)
+        await commands.handle(view)
+        try await store.updateSettings(for: 42) { $0.exclusions = [Exclusion(target: .role(80), features: [.dossiers])] }
+        await commands.handle(view)
+        let calls = await client.calls
+        try #require(calls.count == 9)
+        for index in [0,3,6] {
+            try verifyDeferral(calls[index])
+            guard case let .api(.getGuildMember(guild, subject)) = calls[index+1].request.endpoint else {
+                Issue.record("Expected a member lookup before rendering"); return
+            }
+            #expect(guild.rawValue == "42" && subject.rawValue == "51")
+        }
+        let visible = try #require(try verifyEdit(calls[2])["content"] as? String)
+        #expect(visible.contains("top tally: a (1)"))
+        let limited = try #require(try verifyEdit(calls[5])["content"] as? String)
+        #expect(limited.contains("FILE #0051") && !limited.contains("top tally:"))
+        #expect(try verifyEdit(calls[8])["content"] as? String == "That dossier is unavailable.")
+        #expect(log.text.contains("Resolve member roles") && !log.text.contains(interactionToken))
+    }
+}
