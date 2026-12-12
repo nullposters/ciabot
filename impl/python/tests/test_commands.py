@@ -7,7 +7,15 @@ import pytest
 from discord import app_commands
 
 from ciabot.bot import CiaBot
-from ciabot.commands import UserError, check_reaction, parse_pause, parse_terms, show_duration
+from ciabot.commands import (
+    UserError,
+    check_reaction,
+    parse_pause,
+    parse_terms,
+    parse_words,
+    show_duration,
+    show_words,
+)
 from ciabot.embeds import Rule
 from ciabot.matching import Term
 from ciabot.store import FOREVER
@@ -740,3 +748,105 @@ def test_import_leaves_out_roles_this_server_lacks(tree, store):
     assert "Left out 1 excluded role this server doesn't have." in text
     press(kwargs["view"], "Import")
     assert [(e.kind, e.id) for e in store.guild(GUILD_ID).exclusions] == [("role", 2), ("user", 3)]
+
+
+# Editing a tally with a form (#162)
+
+
+@pytest.fixture
+def js(store):
+    # A server starts with the js tally.
+    store.ensure_guild(GUILD_ID)
+
+
+def open_form(tree, name="js"):
+    interaction = make_interaction(manage_messages=True)
+    interaction.response.send_modal = AsyncMock()
+    run(command(tree, "cia-admin tally edit").callback(interaction, name))
+    return interaction.response.send_modal.call_args.args[0]
+
+
+def submit(form, **fields):
+    for key, value in fields.items():
+        getattr(form, key)._value = value
+    interaction = make_interaction(manage_messages=True)
+    run(form.on_submit(interaction))
+    return interaction.response.send_message.call_args.args[0]
+
+
+def test_parse_and_show_words():
+    terms = parse_words("js (substring), dotnet ,, JS, node (SUBSTRING)\nrust")
+    assert terms == [Term("js", "substring"), Term("dotnet"), Term("node", "substring"), Term("rust")]
+    assert show_words(terms) == "js (substring), dotnet, node (substring), rust"
+    assert parse_words(show_words(terms)) == terms
+    assert parse_words("  ") == []
+
+
+def test_edit_form_is_prefilled(tree, store, js):
+    form = open_form(tree)
+    assert (form.words.value, form.reaction.value, form.header.value) == (
+        "js (substring)",
+        "🇧🇦🇩",
+        "Biggest JS enjoyers",
+    )
+    assert (form.cooldown.value, form.topic.value) == ("", "")
+    assert call(tree, "cia-admin tally edit", "nope").startswith("ERROR: There's no tally called `nope`")
+
+
+def test_edit_form_saves_every_change_at_once(tree, store, js):
+    form = open_form(tree)
+    text = submit(
+        form,
+        words="js, typescript (substring)",
+        reaction="bad",
+        header="",
+        cooldown="1h",
+        topic="javascript, node",
+    )
+    assert text.splitlines() == [
+        "Changed `js`:",
+        "- Words: added js, typescript (substring); removed js (substring)",
+        "- Header: `Biggest JS enjoyers` → `none`",
+        "- Cooldown: off → 1h",
+        "- Topic: added javascript, node",
+    ]
+    t = store.tally(GUILD_ID, "js")
+    assert t.terms == [Term("js"), Term("typescript", "substring")]
+    assert (t.header, t.cooldown_s, t.topic) == ("", 3600, ["javascript", "node"])
+    # bad is the reaction it already had, spelled in letters, so it isn't a change.
+    assert t.reaction == "🇧🇦🇩"
+    assert submit(open_form(tree)) == "Nothing changed in `js`."
+
+
+def test_edit_form_keeps_changes_made_meanwhile(tree, store, js):
+    form = open_form(tree)
+    t = store.tally(GUILD_ID, "js")
+    t.reaction, t.header = "🐍", "Snakes"
+    store.save_tally(t)
+    assert submit(form, cooldown="30m") == "Changed `js`:\n- Cooldown: off → 30m"
+    t = store.tally(GUILD_ID, "js")
+    assert (t.reaction, t.header, t.cooldown_s) == ("🐍", "Snakes", 1800)
+
+
+def test_edit_form_refuses_bad_input_and_changes_nothing(tree, store, js):
+    before = store.tally(GUILD_ID, "js")
+    assert "needs words or a topic" in submit(open_form(tree), words="")
+    assert "couldn't read" in submit(open_form(tree), words="node", cooldown="soon")
+    assert "at most 7 days" in submit(open_form(tree), cooldown="2w")
+    assert submit(open_form(tree), reaction="not an emoji").startswith("The reaction must be")
+    assert "at most 20 examples" in submit(open_form(tree), topic=", ".join(f"e{i}" for i in range(21)))
+    assert "at most 50 words" in submit(open_form(tree), words=", ".join(f"w{i}" for i in range(51)))
+    assert store.tally(GUILD_ID, "js") == before
+    form = open_form(tree)
+    store.delete_tally(GUILD_ID, "js")
+    assert "was deleted while the form was open" in submit(form, header="x")
+
+
+def test_header_can_be_cleared_and_skip_urls_set(tree, store, js):
+    assert call(tree, "cia-admin tally header", "js") == "`js` has no header now."
+    assert store.tally(GUILD_ID, "js").header == ""
+    assert call(tree, "cia-admin tally header", "js", "Top") == "`js` header: Top"
+    assert call(tree, "cia-admin tally skip-urls", "js", False) == "Messages with a link count too for `js`."
+    assert store.tally(GUILD_ID, "js").skip_links is False
+    assert call(tree, "cia-admin tally skip-urls", "js", True) == "Messages with a link don't count for `js`."
+    assert store.tally(GUILD_ID, "js").skip_links is True

@@ -33,6 +33,8 @@ A tally is a named counter with its own words, reaction and leaderboard. When a 
 
 Every server starts with the `js` tally, the Programmer ɴᴜʟʟposting "js bad" running joke: anything containing "js" (nodejs, .jsx) gets 🇧🇦🇩, except messages with a link. Moderators can change or delete it, and once deleted it doesn't come back.
 
+To change a tally, `/cia-admin tally edit name:js` opens a form with its words, reaction, leaderboard header, cooldown and topic filled in. Change what you like and submit: everything is checked first and saved at once, and the reply lists what changed. A word followed by `(substring)` matches inside other words, as `tally list` shows it. Only the fields you touch are saved, so another mod's change made while the form was open stays.
+
 ### Embed fixes
 
 Links to Instagram, Twitter, TikTok, Reddit and Bluesky barely preview in Discord. When a message links to one of them, the bot swaps in the same link on an embed-fixer site, which Discord previews with the picture or video, with a fake tracking token in place of the real one (see below). How depends on `/cia-admin set embeds_mode`:
@@ -147,7 +149,9 @@ The assessment line can be written by a language model instead of the template, 
 | `/cia-admin tally create name reaction [words] [topic]` | Words separated by commas, a topic's examples separated by commas, or both. Optional: `match:substring`, `header`, `threshold` (for the topic, default 35%) |
 | `/cia-admin tally topic name [examples] [threshold]` | Give a tally a topic, change it or its threshold, or remove it (no options) |
 | `/cia-admin tally test text` | A message's key words, and how every topic scores it |
-| `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change a tally. `words-add` skips words the tally already has and says which. With a cooldown (`cooldown duration:1h`, up to `1w`; `off` for none), each person counts at most once per that long |
+| `/cia-admin tally edit name` | Opens a form with the tally's words, reaction, header, cooldown and topic, to change any of them at once (not in the spec yet, #162) |
+| `/cia-admin tally skip-urls name enabled` | Whether messages with a link count for the tally |
+| `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change one thing about a tally. `header` with no text clears it. `words-add` skips words the tally already has and says which. With a cooldown (`cooldown duration:1h`, up to `1w`; `off` for none), each person counts at most once per that long |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
 
 Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies, embed fixes or reactions; they have their own switches (`tallies`, `embeds`, `reactions`).
@@ -345,6 +349,8 @@ exclusions, dossiers and topics (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 
 **Ahead of the mainline.** [Data files](#moving-to-another-bot-account) (spec section 2.5: `export data:` and `dossiers:`, and importing `cia-data.json`) are planned in the spec but not built in Go yet (#150).
 
 **Ahead of the mainline.** [Dossiers](#dossiers) (spec section 10) are planned in the spec but not built in Go yet (#146). Until they are, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features`, so exports still load there (spec 2.3 allows this). An exclusion from some features that include `dossiers` names it, and Go refuses that file until it has dossiers.
+
+**Not in the spec yet.** [`/cia-admin tally edit`](#tallies), a form for changing a tally's settings at once (#162).
 
 **Not in the spec yet.** [Dossier assessments written by a model](#written-by-a-model) (`/cia-admin dossiers model`, `CIABOT_OPENROUTER_KEY`) are an experiment (#160). In [settings files](#settings-files), its key, `dossier_model`, is written only when a model is picked, and other implementations ignore it.
 

@@ -54,6 +54,7 @@ from .store import (
     MAX_COOLDOWN,
     MAX_HEADER_LENGTH,
     MAX_STYLE_LENGTH,
+    MAX_TALLY_WORDS,
     MAX_TERM_LENGTH,
     MAX_TERMS,
     MAX_TOPIC_EXAMPLES,
@@ -185,6 +186,108 @@ def parse_topic(text: str) -> list[str]:
 
 def describe_topic(t: Tally) -> str:
     return f"topic {', '.join(t.topic)} (from {t.topic_threshold}%)"
+
+
+SUBSTRING = "(substring)"
+# Discord's limit on a form field's text.
+MAX_FIELD_LENGTH = 4000
+
+
+def show_words(terms: list[Term]) -> str:
+    """A tally's words as the edit form shows them: "js (substring), dotnet", like tally list."""
+    return ", ".join(map(str, terms))
+
+
+def parse_words(text: str) -> list[Term]:
+    """The edit form's words: comma-separated, a word ending in "(substring)" matches anywhere.
+    Empty is no words. Repeats keep the first."""
+    terms = []
+    for part in re.split(r"[,\n]", text):
+        part = part.strip()
+        mode: MatchMode = "word"
+        if part.lower().endswith(SUBSTRING):
+            part, mode = part[: -len(SUBSTRING)], "substring"
+        if term := Term.parse(part, mode):
+            terms.append(term)
+    if any(len(t.text) > MAX_TERM_LENGTH for t in terms):
+        raise UserError(f"Words can be at most {MAX_TERM_LENGTH} characters.")
+    unique: dict[str, Term] = {}
+    for t in terms:
+        unique.setdefault(t.key, t)
+    return list(unique.values())
+
+
+@dataclass(frozen=True)
+class TallyFields:
+    """The edit form's fields, as text."""
+
+    words: str
+    reaction: str
+    header: str
+    cooldown: str
+    topic: str
+
+    @classmethod
+    def of(cls, t: Tally) -> TallyFields:
+        return cls(
+            words=show_words(t.terms),
+            reaction=t.reaction,
+            header=t.header,
+            cooldown=show_duration(t.cooldown_s) if t.cooldown_s else "",
+            topic=", ".join(t.topic),
+        )
+
+
+def describe_items(what: str, before: list[str], after: list[str]) -> str | None:
+    """Like "Words: added node; removed nodejs", or None when nothing changed."""
+    if before == after:
+        return None
+    added = [item for item in after if item not in before]
+    removed = [item for item in before if item not in after]
+    parts = [f"{how} {', '.join(items)}" for how, items in (("added", added), ("removed", removed)) if items]
+    return f"{what}: {'; '.join(parts) if parts else 'same ones, new order'}"
+
+
+def edit_tally(t: Tally, shown: TallyFields, sent: TallyFields) -> list[str]:
+    """Applies the fields a mod changed in the edit form (sent differs from shown) to t, the tally
+    as it is now, so a field left alone doesn't undo another mod's change. Returns each change in
+    plain words; raises UserError for one that can't be read."""
+    changes = []
+    if sent.words.strip() != shown.words.strip():
+        words = parse_words(sent.words)
+        if len(words) > MAX_TALLY_WORDS:
+            raise UserError(f"A tally can have at most {MAX_TALLY_WORDS} words.")
+        line = describe_items("Words", list(map(str, t.terms)), list(map(str, words)))
+        t.terms = words
+        if line:
+            changes.append(line)
+    if sent.reaction.strip() != shown.reaction.strip():
+        reaction = check_reaction(sent.reaction)
+        if reaction != t.reaction:
+            changes.append(f"Reaction: {show_reaction(t.reaction)} → {show_reaction(reaction)}")
+            t.reaction = reaction
+    if sent.header.strip() != shown.header.strip():
+        header = sent.header.strip()
+        if len(header) > MAX_HEADER_LENGTH:
+            raise UserError(f"The header can be at most {MAX_HEADER_LENGTH} characters.")
+        if header != t.header:
+            changes.append(f"Header: {show_value(t.header or 'none')} → {show_value(header or 'none')}")
+            t.header = header
+    if sent.cooldown.strip() != shown.cooldown.strip():
+        seconds = parse_cooldown(sent.cooldown) if sent.cooldown.strip() else 0
+        if seconds != t.cooldown_s:
+            was = show_duration(t.cooldown_s) if t.cooldown_s else "off"
+            changes.append(f"Cooldown: {was} → {show_duration(seconds) if seconds else 'off'}")
+            t.cooldown_s = seconds
+    if sent.topic.strip() != shown.topic.strip():
+        topic = parse_topic(sent.topic) if sent.topic.strip() else []
+        line = describe_items("Topic", t.topic, topic)
+        t.topic = topic
+        if line:
+            changes.append(line)
+    if not t.terms and not t.topic:
+        raise UserError("A tally needs words or a topic. Nothing was changed.")
+    return changes
 
 
 def check_reaction(reaction: str) -> str:
@@ -494,6 +597,65 @@ async def reply(interaction: discord.Interaction, text: str, *, public: bool = F
         await send(f"{first}\n(The full list is attached.)", file=file, ephemeral=not public, allowed_mentions=mentions)
     else:
         await send(text, ephemeral=not public, allowed_mentions=mentions)
+
+
+class TallyForm(discord.ui.Modal):
+    """The edit form of /cia-admin tally edit, prefilled with the tally's settings. submit gets
+    what was shown and what was sent, and returns the reply."""
+
+    def __init__(self, t: Tally, submit: Callable[[TallyFields, TallyFields], str]):
+        super().__init__(title=f"Edit the {t.name} tally"[:45])
+        self.shown = TallyFields.of(t)
+        self.submit = submit
+        self.words = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            default=self.shown.words,
+            placeholder="js (substring), dotnet",
+            required=False,
+            max_length=MAX_FIELD_LENGTH,
+        )
+        self.reaction = discord.ui.TextInput(default=self.shown.reaction, placeholder="🐍", max_length=100)
+        self.header = discord.ui.TextInput(default=self.shown.header, required=False, max_length=MAX_HEADER_LENGTH)
+        self.cooldown = discord.ui.TextInput(
+            default=self.shown.cooldown, placeholder="off", required=False, max_length=30
+        )
+        self.topic = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            default=self.shown.topic,
+            placeholder="cat, dog, vet",
+            required=False,
+            max_length=MAX_FIELD_LENGTH,
+        )
+        for text, description, field_ in (
+            ("Words", "Separated by commas. Add (substring) after one to match it inside other words.", self.words),
+            ("Reaction", "An emoji, a custom emoji, or a short word spelled in letters, like bad", self.reaction),
+            ("Leaderboard header", "Shown above the leaderboard. Empty: none", self.header),
+            (
+                "Cooldown",
+                "Counts each person at most once per this long, like 30m or 1d (at most 1w). Empty: none",
+                self.cooldown,
+            ),
+            ("Topic", "Examples of the topic, separated by commas. Empty: no topic", self.topic),
+        ):
+            self.add_item(discord.ui.Label(text=text, description=description, component=field_))
+
+    def sent(self) -> TallyFields:
+        return TallyFields(
+            self.words.value, self.reaction.value, self.header.value, self.cooldown.value, self.topic.value
+        )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            text = self.submit(self.shown, self.sent())
+        except UserError as e:
+            text = str(e)
+        await reply(interaction, text)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error("The tally form failed", exc_info=error)
+        text = "Something went wrong; nothing was changed. The details are in the bot's logs."
+        if not interaction.response.is_done():
+            await interaction.response.send_message(text, ephemeral=True)
 
 
 def register_commands(
@@ -1718,15 +1880,50 @@ def register_commands(
         save_tally(t)
         await reply(interaction, f"`{t.name}` now reacts with {show_reaction(t.reaction)}.")
 
-    @tally.command(name="header", description="Changes the text above a tally's leaderboard")
+    @tally.command(name="header", description="Changes the text above a tally's leaderboard, or clears it")
+    @app_commands.describe(text="Leave out to have no header")
     @app_commands.autocomplete(name=tally_names)
     async def tally_header(
-        interaction: discord.Interaction, name: str, text: app_commands.Range[str, 1, MAX_HEADER_LENGTH]
+        interaction: discord.Interaction, name: str, text: app_commands.Range[str, 1, MAX_HEADER_LENGTH] | None = None
     ):
         t = get_tally(interaction, name)
-        t.header = text
+        t.header = (text or "").strip()
         save_tally(t)
-        await reply(interaction, f"`{t.name}` header: {text}")
+        await reply(interaction, f"`{t.name}` header: {t.header}" if t.header else f"`{t.name}` has no header now.")
+
+    @tally.command(name="skip-urls", description="Whether messages with a link count for a tally")
+    @app_commands.describe(enabled="true: messages with a link don't count (so a link to a .js file isn't js)")
+    @app_commands.autocomplete(name=tally_names)
+    async def tally_skip_urls(interaction: discord.Interaction, name: str, enabled: bool):
+        t = get_tally(interaction, name)
+        t.skip_links = enabled
+        save_tally(t)
+        how = "Messages with a link don't count" if enabled else "Messages with a link count too"
+        await reply(interaction, f"{how} for `{t.name}`.")
+
+    @tally.command(name="edit", description="Opens a form with a tally's words, reaction, header, cooldown and topic")
+    @app_commands.autocomplete(name=tally_names)
+    async def tally_edit(interaction: discord.Interaction, name: str):
+        t = get_tally(interaction, name)
+        if len(show_words(t.terms)) > MAX_FIELD_LENGTH:
+            raise UserError(
+                f"`{t.name}` has too many words to fit in a form. "
+                f"Use `/{admin_name} tally words-add` and `words-remove` instead."
+            )
+        server = guild_id(interaction)
+
+        def submit(shown: TallyFields, sent: TallyFields) -> str:
+            # The tally as it is now: another mod may have changed it while the form was open.
+            latest = store.tally(server, t.name)
+            if latest is None:
+                raise UserError(f"`{t.name}` was deleted while the form was open. Nothing was changed.")
+            changes = edit_tally(latest, shown, sent)
+            if not changes:
+                return f"Nothing changed in `{t.name}`."
+            save_tally(latest)
+            return f"Changed `{t.name}`:\n" + "\n".join(f"- {c}" for c in changes)
+
+        await interaction.response.send_modal(TallyForm(t, submit))
 
     @tally.command(name="cooldown", description="Counts each person at most once per this long (off: no cooldown)")
     @app_commands.describe(duration="Like 30m, 1h or 1d, at most 1w; off turns the cooldown off")
