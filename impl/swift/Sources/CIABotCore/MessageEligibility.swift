@@ -34,9 +34,14 @@ package struct GatewayMessage: Sendable {
     package let authorID: UInt64
     package let content: String
     package let timestamp: Date
+    package let editedAt: Date?
+    package let isReply: Bool
     package let flags: UInt64
     /// Whether the original create still describes its source. A confirmed replay has its own identity.
     package let isCurrent: @Sendable () -> Bool
+    /// Whether the gateway can still account for a posted replay in the source channel.
+    package let replayIsPresent: @Sendable (UInt64) -> Bool
+    package let watchReplay: @Sendable (UInt64, String, ReplayAuthor) -> Void
     /// Only threads have a parent here. Category IDs never affect channel-list or webhook selection.
     package let parentID: UInt64?
     package let permissions: MessagePermissions
@@ -52,11 +57,12 @@ package struct GatewayMessage: Sendable {
 
     package init(
         guildID: UInt64, channelID: UInt64, messageID: UInt64, authorID: UInt64, content: String,
-        timestamp: Date = Date(), flags: UInt64 = 0, parentID: UInt64? = nil,
+        timestamp: Date = Date(), editedAt: Date? = nil, isReply: Bool = false, flags: UInt64 = 0, parentID: UInt64? = nil,
         permissions: MessagePermissions = .init(), canReplace: Bool = true, reply: ReplayText.Reply? = nil,
         username: String = "", nickname: String? = nil, displayName: String? = nil,
         serverAvatarURL: String? = nil, userAvatarURL: String? = nil, defaultAvatarURL: String = "",
-        isCurrent: @escaping @Sendable () -> Bool = { true }
+        watchReplay: @escaping @Sendable (UInt64, String, ReplayAuthor) -> Void = { _, _, _ in },
+        replayIsPresent: @escaping @Sendable (UInt64) -> Bool = { _ in true }, isCurrent: @escaping @Sendable () -> Bool = { true }
     ) {
         self.guildID = guildID
         self.channelID = channelID
@@ -64,8 +70,12 @@ package struct GatewayMessage: Sendable {
         self.authorID = authorID
         self.content = content
         self.timestamp = timestamp
+        self.editedAt = editedAt
+        self.isReply = isReply
         self.flags = flags
         self.isCurrent = isCurrent
+        self.replayIsPresent = replayIsPresent
+        self.watchReplay = watchReplay
         self.parentID = parentID
         self.permissions = permissions
         self.canReplace = canReplace

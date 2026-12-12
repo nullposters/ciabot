@@ -32,7 +32,7 @@ package struct MessagePipeline: Sendable {
     }
 
     package func handle(_ message: GatewayMessage, settings: GuildSettings, eligibility: MessageEligibility) async {
-        guard message.isCurrent() else { return }
+        // Tally the text as submitted, even if the author changed it while delivery was queued.
         let tallies = await recordTallies(for: message)
         guard message.isCurrent() else { return }
         var censored: String?
@@ -57,7 +57,7 @@ package struct MessagePipeline: Sendable {
             }
             for reaction in reactions {
                 for emoji in reaction.reactions {
-                    guard survivor != message.messageID || message.isCurrent() else { return }
+                    guard message.canTarget(survivor) else { return }
                     do { try await effects.react(channelID: message.channelID, messageID: survivor, emoji: emoji) }
                     catch { break } // A failed letter stops this word. Later rules still run.
                 }
@@ -146,7 +146,7 @@ package struct MessagePipeline: Sendable {
     private func sendReply(
         _ fix: EmbedContent.Message, stickerID: UInt64?, on target: UInt64, message: GatewayMessage
     ) async {
-        guard target != message.messageID || message.isCurrent() else { return }
+        guard message.canTarget(target) else { return }
         guard message.canSendReplies, message.permissions.embedLinks else {
             diagnostic("Cannot send an embed reply to message \(target): \(message.canSendReplies ? "missing Embed Links" : "missing channel send permission").")
             return
@@ -155,7 +155,7 @@ package struct MessagePipeline: Sendable {
             try await effects.reply(channelID: message.channelID, messageID: target, content: fix.text)
         } catch { return }
 
-        guard target != message.messageID || message.isCurrent() else { return }
+        guard message.canTarget(target) else { return }
         if fix.suppressPreviews {
             if message.permissions.manageMessages {
                 let flags = target == message.messageID ? message.flags : 0
@@ -171,7 +171,7 @@ package struct MessagePipeline: Sendable {
         for fix: EmbedContent.Message, stickerID: UInt64?, on target: UInt64, message: GatewayMessage
     ) async {
         guard fix.hasTrackingJunk, let stickerID else { return }
-        guard target != message.messageID || message.isCurrent() else { return }
+        guard message.canTarget(target) else { return }
         guard message.canSendReplies else {
             diagnostic("Missing permission to send a tracking sticker to message \(target).")
             return
@@ -181,6 +181,10 @@ package struct MessagePipeline: Sendable {
 }
 
 private extension GatewayMessage {
+    func canTarget(_ target: UInt64) -> Bool {
+        target == messageID ? isCurrent() : replayIsPresent(target)
+    }
+
     var canSendReplies: Bool {
         parentID == nil ? permissions.sendMessages : permissions.sendMessagesInThreads
     }

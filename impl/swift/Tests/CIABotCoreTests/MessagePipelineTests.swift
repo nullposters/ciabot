@@ -67,12 +67,13 @@ private let pipelineTime = Date(timeIntervalSince1970: 12345)
 
 private func message(
     _ text: String = "hello " + link, parentID: UInt64? = nil, canReplace: Bool = true,
-    permissions: MessagePermissions = permissions, isCurrent: @escaping @Sendable () -> Bool = { true }
+    permissions: MessagePermissions = permissions, isCurrent: @escaping @Sendable () -> Bool = { true },
+    replayIsPresent: @escaping @Sendable (UInt64) -> Bool = { _ in true }
 ) -> GatewayMessage {
     GatewayMessage(
         guildID: 1, channelID: 2, messageID: 3, authorID: 4, content: text,
         timestamp: pipelineTime, flags: 16, parentID: parentID, permissions: permissions, canReplace: canReplace,
-        isCurrent: isCurrent
+        replayIsPresent: replayIsPresent, isCurrent: isCurrent
     )
 }
 
@@ -137,10 +138,10 @@ private func combinedEffects() async throws {
     ])
 }
 
-@Test("A rejected combined post retries censorship alone and replies to the surviving replay")
-private func retryCensored() async throws {
+@Test("A rejected combined post retries censorship alone and suppresses previews after the fixed-link reply", arguments: [false, true])
+private func retryCensored(inThread: Bool) async throws {
     let recorder = DeliveryRecorder([.original(messageID: 3, reason: .postFailed), .replaced(messageID: 77)])
-    try await runPipeline(message(), recorder: recorder)
+    try await runPipeline(message(parentID: inThread ? 20 : nil), recorder: recorder)
     #expect(await recorder.events == [
         .replay("`X` " + fixedLink), .replay("`X` " + link), .reply(77, fixedLink), .suppress(77, 0),
         .sticker(77, 9), .react(77, "🇧"), .react(77, "🇦"), .react(77, "🇩"),
@@ -195,20 +196,31 @@ private final class OriginalVersion: @unchecked Sendable {
     func isCurrent() -> Bool { lock.withLock { current } }
 }
 
-@Test("A pending edit skips original effects, while deleting the original preserves effects on a confirmed replay")
+@Test("A pending edit counts the original text once and skips Discord effects")
 private func sourceValidity() async throws {
     let skipped = DeliveryRecorder()
     try await runPipeline(message(isCurrent: { false }), recorder: skipped, verify: { store in
         let board = try await store.leaderboard("greeting", for: 1)
-        #expect(board.entries.isEmpty)
+        #expect(board.entries.map(\.userID) == [4])
+        #expect(board.entries.map(\.count) == [1])
     })
     #expect(await skipped.events.isEmpty)
+}
 
+@Test("Deleting the original preserves effects on a confirmed replay")
+private func confirmedReplayEffects() async throws {
     let original = OriginalVersion()
     let replaced = DeliveryRecorder([.replaced(messageID: 77)], afterPost: { original.changed() })
     try await runPipeline(message(isCurrent: { original.isCurrent() }), recorder: replaced)
     #expect(await replaced.events == [.replay("`X` " + fixedLink), .sticker(77, 9),
                                       .react(77, "🇧"), .react(77, "🇦"), .react(77, "🇩")])
+}
+
+@Test("A deleted replacement receives no follow-up sticker or reactions")
+private func deletedReplayEffects() async throws {
+    let recorder = DeliveryRecorder([.replaced(messageID: 77)])
+    try await runPipeline(message(replayIsPresent: { $0 != 77 }), recorder: recorder)
+    #expect(await recorder.events == [.replay("`X` " + fixedLink)])
 }
 
 @Test("Thread send permission controls replies on messages with attachments")

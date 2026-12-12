@@ -18,8 +18,10 @@ private func decode<T: Decodable>(_ type: T.Type, _ object: JSON) throws -> T {
 
 private actor ReceivedMessages {
     var entries: [(GatewayMessage, MessageEligibility)] = []
+    var currentIDs: [UInt64] = []
     func receive(_ message: GatewayMessage, _ settings: GuildSettings, _ eligibility: MessageEligibility) {
         entries.append((message, eligibility))
+        if message.isCurrent() { currentIDs.append(message.messageID) }
     }
 }
 
@@ -51,6 +53,7 @@ private func guild(_ id: String = "42", channels: [JSON] = [], threads: [JSON] =
 }
 
 private func withGateway(
+    onMessage: GatewayEvents.Handler? = nil,
     _ body: (GatewayEvents, ReceivedMessages, GuildStore, RecordingDiscordClient) async throws -> Void
 ) async throws {
     let settings = try StartupSettings(environment: [
@@ -61,7 +64,7 @@ private func withGateway(
     let commands = DiscordCommands(client: client, settings: settings, store: store)
     let messages = ReceivedMessages()
     let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands,
-                               diagnostic: { Issue.record("\($0)") }, messageHandler: { await messages.receive($0, $1, $2) })
+                               diagnostic: { Issue.record("\($0)") }, messageHandler: onMessage ?? { await messages.receive($0, $1, $2) })
     do { try await body(gateway, messages, store, client) }
     catch {
         try? await store.close()
@@ -113,11 +116,12 @@ private func threadPermissions() async throws {
         try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, guild(channels: [parent], threads: [thread]))))
         let reference: JSON = ["type": 0, "message_id": "101", "channel_id": "10", "guild_id": "42"]
         try await gateway.handle(.messageCreate(decode(Gateway.MessageCreate.self, message([
-            "type": 19, "message_reference": reference, "referenced_message": message(), "flags": 4,
+            "type": 19, "message_reference": reference, "referenced_message": message(), "flags": 4, "edited_timestamp": timestamp,
         ]))))
         let (event, eligibility) = try #require(await messages.entries.first)
         #expect(event.guildID == 42 && event.channelID == 50 && event.parentID == 10 && event.authorID == 4194304)
         #expect(event.content == "js" && event.messageID == 60 && event.flags == 4 && event.timestamp.timeIntervalSince1970 == 1767323045)
+        #expect(event.editedAt == event.timestamp && event.isReply)
         #expect(event.username == "example" && event.displayName == "Display" && event.nickname == "Nickname")
         #expect(event.serverAvatarURL == "https://cdn.discordapp.com/guilds/42/users/4194304/avatars/a_serverhash.gif")
         #expect(event.userAvatarURL == "https://cdn.discordapp.com/avatars/4194304/userhash.png")
@@ -210,17 +214,19 @@ private func interactionsDuringDelivery() async throws {
     try await store.close()
 }
 
-/// The second input is read only after the first create enters delivery. Finishing input releases that delivery.
+/// Feed the burst while the first delivery is suspended, then keep the connection open until the queue drains.
 private actor PendingInputs {
     private var events: ArraySlice<Gateway.Event>
     private var first = true
     private let entered: AsyncStream<Void>
     private let release: AsyncStream<Void>.Continuation
+    private let drained: AsyncStream<Void>
 
-    init(_ events: [Gateway.Event.Payload], entered: AsyncStream<Void>, release: AsyncStream<Void>.Continuation) {
+    init(_ events: [Gateway.Event.Payload], entered: AsyncStream<Void>, release: AsyncStream<Void>.Continuation, drained: AsyncStream<Void>) {
         self.events = events.map { Gateway.Event(opcode: .dispatch, data: $0) }[...]
         self.entered = entered
         self.release = release
+        self.drained = drained
     }
 
     func next() async -> Gateway.Event? {
@@ -230,12 +236,15 @@ private actor PendingInputs {
         }
         for await _ in entered {}
         let event = events.popFirst()
-        if event == nil { release.finish() }
+        if event == nil {
+            release.finish()
+            for await _ in drained {}
+        }
         return event
     }
 }
 
-@Test("Queued source edits and deletes invalidate delivery, while embed unfurls and normal resumes preserve it",
+@Test("Edited, deleted and interrupted creates still reach tallies, while embed unfurls preserve delivery",
       arguments: [false, true])
 private func pendingCreates(newSession: Bool) async throws {
     let settings = try StartupSettings(environment: [
@@ -247,6 +256,8 @@ private func pendingCreates(newSession: Bool) async throws {
     let received = ReceivedMessages()
     let (entered, started) = AsyncStream<Void>.makeStream()
     let (released, release) = AsyncStream<Void>.makeStream()
+    let (drained, drain) = AsyncStream<Void>.makeStream()
+    let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100, diagnostic: { _ in })
     let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands,
                                diagnostic: { Issue.record("\($0)") }) { event, settings, eligibility in
         if event.messageID == 1 {
@@ -256,6 +267,8 @@ private func pendingCreates(newSession: Bool) async throws {
             #expect(!event.isCurrent(), "An edit observed during delivery must be visible to that operation.")
         }
         await received.receive(event, settings, eligibility)
+        await pipeline.handle(event, settings: settings, eligibility: eligibility)
+        if event.messageID == 10 { drain.finish() }
     }
     let channel: JSON = ["id": "50", "type": 0]
     let details = try decode(Gateway.GuildCreate.self, guild(channels: [channel]))
@@ -266,11 +279,13 @@ private func pendingCreates(newSession: Bool) async throws {
         return .messageUpdate(try decode(DiscordChannel.PartialMessage.self, object))
     }
     var events = try (1...10).map { id in
-        Gateway.Event.Payload.messageCreate(try decode(Gateway.MessageCreate.self, message(["id": String(id)])))
+        // Source 2 has no cached channel. Its queued edit must suppress even a context lookup.
+        Gateway.Event.Payload.messageCreate(try decode(Gateway.MessageCreate.self, message(["id": String(id), "channel_id": id == 2 ? "51" : "50"])))
     }
+    events.append(events[1]) // Duplicate delivery while the same original is still queued.
     events += try [
         update(1, ["content": "changed while delivering"]),
-        update(2, ["content": "changed while queued"]),
+        update(2, ["channel_id": "51", "content": "changed while queued"]),
         .messageDelete(decode(Gateway.MessageDelete.self, ["id": "3", "channel_id": "50", "guild_id": "42"])),
         .messageDeleteBulk(decode(Gateway.MessageDeleteBulk.self, ["ids": ["4", "5"], "channel_id": "50", "guild_id": "42"])),
         update(6, ["content": "js", "embeds": [["type": "link"]], "attachments": [], "flags": 0]),
@@ -285,27 +300,128 @@ private func pendingCreates(newSession: Bool) async throws {
             "v": 10, "user": bot, "guilds": [["id": "42"]], "session_id": "new", "application": ["id": "100"],
         ])))
         events.append(.guildCreate(details))
-    } else {
-        events.append(.resumed)
     }
-    let inputs = PendingInputs(events, entered: entered, release: release)
+    let inputs = PendingInputs(events, entered: entered, release: release, drained: drained)
     let watchdog = Task {
         do { try await Task.sleep(for: .seconds(5)) } catch { return }
         Issue.record("Timed out waiting for gateway intake or message delivery")
         started.finish()
         release.finish()
+        drain.finish()
     }
     defer { watchdog.cancel() }
     do {
         try await gateway.run(AsyncStream(unfolding: { await inputs.next() }))
-        #expect(await received.entries.map { $0.0.messageID } == (newSession ? [1] : [1, 6]))
-        // Once delivery finishes, the gateway retains no create or invalidation history.
-        try await gateway.handle(.messageCreate(decode(Gateway.MessageCreate.self, message(["id": "3"]))))
-        #expect(await received.entries.last?.0.messageID == 3)
+        #expect(await received.entries.map { $0.0.messageID } == Array(UInt64(1)...10))
+        #expect(await received.currentIDs == (newSession ? [] : [6]))
+        let entries = try await store.leaderboard("js", for: 42).entries
+        #expect(entries.map(\.userID) == [4_194_304])
+        #expect(entries.map(\.count) == [10])
         #expect(await client.calls.isEmpty)
     } catch {
         try? await store.close()
         throw error
     }
     try await store.close()
+}
+
+private enum GatewayBoundary: CaseIterable {
+    case reconnect, invalidSession, hello, ready, resumed, endOfStream, streamError
+
+    func event() throws -> Gateway.Event? {
+        switch self {
+        case .reconnect: return .init(opcode: .reconnect)
+        case .invalidSession: return .init(opcode: .invalidSession, data: .invalidSession(canResume: true))
+        case .hello: return .init(opcode: .hello, data: .hello(try decode(Gateway.Hello.self, ["heartbeat_interval": 45000])))
+        case .ready:
+            return .init(opcode: .dispatch, data: .ready(try decode(Gateway.Ready.self, [
+                "v": 10, "user": bot, "guilds": [], "session_id": "new", "application": ["id": "100"],
+            ])))
+        case .resumed: return .init(opcode: .dispatch, data: .resumed)
+        case .endOfStream, .streamError: return nil
+        }
+    }
+}
+
+@Test("Gateway connection boundaries invalidate the source and its replay while delivery is still suspended",
+      arguments: GatewayBoundary.allCases)
+private func connectionBoundary(_ boundary: GatewayBoundary) async throws {
+    struct Disconnected: Error {}
+    let (events, input) = AsyncThrowingStream<Gateway.Event, any Error>.makeStream()
+    let boundaryEvent = try boundary.event()
+    try await withGateway(onMessage: { message, _, _ in
+        #expect(message.isCurrent() && message.replayIsPresent(888))
+        if let boundaryEvent {
+            input.yield(boundaryEvent)
+        } else if boundary == .streamError {
+            input.finish(throwing: Disconnected())
+        } else {
+            input.finish()
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while message.isCurrent() && ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(2)) }
+        #expect(!message.isCurrent() && !message.replayIsPresent(888))
+        input.finish()
+    }) { gateway, _, _, _ in
+        let details = try decode(Gateway.GuildCreate.self, guild(channels: [["id": "50", "type": 0]]))
+        try await gateway.handle(.guildCreate(details))
+        input.yield(.init(opcode: .dispatch, data: .messageCreate(try decode(Gateway.MessageCreate.self, message()))))
+        do { try await gateway.run(events) } catch is Disconnected { #expect(boundary == .streamError) }
+    }
+}
+
+@Test("Replay tracking observes conflicting edits, single and bulk deletes, and fails closed on overflow")
+private func replayDeletes() async throws {
+    let (messages, delivered) = AsyncStream<GatewayMessage>.makeStream()
+    let (released, release) = AsyncStream<Void>.makeStream()
+    try await withGateway(onMessage: { message, _, _ in
+        delivered.yield(message)
+        delivered.finish()
+        for await _ in released {}
+    }) { gateway, _, _, _ in
+        let details = try decode(Gateway.GuildCreate.self, guild(channels: [["id": "50", "type": 0]]))
+        try await gateway.handle(.guildCreate(details))
+        let raw = try decode(Gateway.MessageCreate.self, message())
+        async let processing: Void = gateway.handle(.messageCreate(raw))
+        defer { release.finish() }
+        for await source in messages {
+            let author = ReplayAuthor(username: "member", defaultAvatarURL: "https://example.invalid/avatar.png")
+            func updateReplay(_ id: UInt64, fields: JSON) async throws {
+                var record: JSON = ["id": String(id), "channel_id": "50"]
+                record.merge(fields) { _, new in new }
+                try await gateway.handle(.messageUpdate(decode(DiscordChannel.PartialMessage.self, record)))
+            }
+            source.watchReplay(690, "replacement", author)
+            try await updateReplay(690, fields: ["content": "replacement", "embeds": [["type": "link"]]])
+            try await updateReplay(691, fields: ["content": "unrelated"])
+            #expect(source.replayIsPresent(690))
+            try await updateReplay(690, fields: ["content": "overwritten"])
+            #expect(!source.replayIsPresent(690))
+            source.watchReplay(691, "replacement", author)
+            try await updateReplay(691, fields: ["flags": 4, "embeds": []])
+            #expect(source.replayIsPresent(691))
+            try await updateReplay(691, fields: ["author": ["id": "10", "username": "different", "discriminator": "0000"]])
+            #expect(!source.replayIsPresent(691))
+            try await gateway.handle(.messageDelete(decode(Gateway.MessageDelete.self, [
+                "id": "701", "channel_id": "51", "guild_id": "42",
+            ])))
+            try await gateway.handle(.messageDelete(decode(Gateway.MessageDelete.self, [
+                "id": "700", "channel_id": "50", "guild_id": "42",
+            ])))
+            #expect(!source.replayIsPresent(700) && source.replayIsPresent(701))
+            try await gateway.handle(.messageDeleteBulk(decode(Gateway.MessageDeleteBulk.self, [
+                "ids": ["701", "702"], "channel_id": "50", "guild_id": "42",
+            ])))
+            #expect(!source.replayIsPresent(701) && !source.replayIsPresent(702))
+            #expect(source.isCurrent() && source.replayIsPresent(703))
+            for lower in [1000, 1100] {
+                try await gateway.handle(.messageDeleteBulk(decode(Gateway.MessageDeleteBulk.self, [
+                    "ids": (lower..<lower + 100).map(String.init), "channel_id": "50", "guild_id": "42",
+                ])))
+            }
+            #expect(source.isCurrent() && !source.replayIsPresent(703))
+        }
+        release.finish()
+        try await processing
+    }
 }

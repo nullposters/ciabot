@@ -1,3 +1,5 @@
+import Foundation
+
 package struct ReplayAuthor: Sendable {
     package let name: String
     package let avatarURL: String
@@ -19,11 +21,20 @@ package struct ReplaySource: Sendable {
     package let manageMessages: Bool
     package let manageWebhooks: Bool
     package let author: ReplayAuthor
+    package let originalContent: String
+    package let originalAuthorID: UInt64
+    package let originalEditedAt: Date?
+    package let isReply: Bool
+    package let watchReplay: @Sendable (UInt64, String) -> Void
+    package let replayIsPresent: @Sendable (UInt64) -> Bool
     package let isCurrent: @Sendable () -> Bool
 
     package init(
         channelID: UInt64, parentChannelID: UInt64? = nil, messageID: UInt64,
         manageMessages: Bool, manageWebhooks: Bool, author: ReplayAuthor,
+        originalContent: String, originalAuthorID: UInt64, originalEditedAt: Date?, isReply: Bool,
+        watchReplay: @escaping @Sendable (UInt64, String) -> Void = { _, _ in },
+        replayIsPresent: @escaping @Sendable (UInt64) -> Bool,
         isCurrent: @escaping @Sendable () -> Bool = { true }
     ) {
         self.channelID = channelID
@@ -32,6 +43,12 @@ package struct ReplaySource: Sendable {
         self.manageMessages = manageMessages
         self.manageWebhooks = manageWebhooks
         self.author = author
+        self.originalContent = originalContent
+        self.originalAuthorID = originalAuthorID
+        self.originalEditedAt = originalEditedAt
+        self.isReply = isReply
+        self.watchReplay = watchReplay
+        self.replayIsPresent = replayIsPresent
         self.isCurrent = isCurrent
     }
 

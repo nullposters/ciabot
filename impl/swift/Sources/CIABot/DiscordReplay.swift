@@ -12,6 +12,8 @@ actor DiscordReplay {
     private struct PostedMessage: Decodable {
         let id: MessageSnowflake
         let channel_id: ChannelSnowflake?
+        let webhook_id: WebhookSnowflake?
+        let author: DiscordUser?
     }
 
     private let client: any DiscordClient
@@ -91,7 +93,8 @@ actor DiscordReplay {
                 log("Webhook post for message \(source.messageID) returned no usable replay ID.")
                 return .unconfirmedPost(originalID: source.messageID)
             }
-            guard let actualChannel = posted.channel_id, let actualID = UInt64(actualChannel.rawValue), actualID != 0 else {
+            guard posted.webhook_id == address.id, let actualChannel = posted.channel_id,
+                  let actualID = UInt64(actualChannel.rawValue), actualID != 0 else {
                 invalidate(address, in: channel)
                 log("Could not confirm the destination of replay \(id) for original \(source.messageID).")
                 return .unconfirmedPost(originalID: source.messageID)
@@ -109,7 +112,9 @@ actor DiscordReplay {
                 }.value
             }
             // Once the destination is confirmed, finish the delete/rollback even if the gateway task is cancelled.
-            return await Task { await finish(source: source, address: address, replayID: id) }.value
+            return await Task {
+                await finish(source: source, body: body, address: address, replayID: id, nativeAuthor: posted.author)
+            }.value
         }
     }
 
@@ -136,12 +141,35 @@ actor DiscordReplay {
         return .original(messageID: source.messageID, reason: .rolledBack)
     }
 
-    private func finish(source: ReplaySource, address: WebhookAddress, replayID: UInt64) async -> ReplayOutcome {
+    private func finish(source: ReplaySource, body: String, address: WebhookAddress, replayID: UInt64,
+                        nativeAuthor: DiscordUser?) async -> ReplayOutcome {
         let originalID = source.messageID
-        var originalGone = false
-        guard source.isCurrent() else {
+        let channel = ChannelSnowflake(source.channelID)
+        let replay = MessageSnowflake(replayID)
+        // A gateway gap can hide an edit that keeps identical content or adds media. Both
+        // reads use the uncached bot-authenticated channel endpoint, independent of the webhook.
+        guard source.isCurrent(), source.replayIsPresent(replayID),
+              let original = try? await writeClient.getMessage(channelId: channel, messageId: .init(originalID)).decode(),
+              original.id == .init(originalID), original.channel_id == channel,
+              original.author?.id == .init(source.originalAuthorID), original.author?.bot != true, original.webhook_id == nil,
+              original.content.utf8.elementsEqual(source.originalContent.utf8), original.edited_timestamp?.date == source.originalEditedAt,
+              original.type == (source.isReply ? .reply : .default), original.message_reference?.type != .forward,
+              original.flags?.contains(.hasSnapshot) != true, original.message_snapshots?.isEmpty != false,
+              original.attachments.isEmpty, original.sticker_items?.isEmpty != false, original.stickers?.isEmpty != false,
+              original.poll == nil else {
+            log("Could not verify original \(originalID) before deletion. Removing replay \(replayID).")
             return await rollback(source, address: address, replayID: replayID, originalGone: true)
         }
+        source.watchReplay(replayID, body)
+        guard source.isCurrent(), source.replayIsPresent(replayID),
+              let copy = try? await writeClient.getMessage(channelId: channel, messageId: replay).decode(),
+              copy.id == replay, copy.channel_id == channel, copy.webhook_id == address.id, copy.content.utf8.elementsEqual(body.utf8),
+              Self.hasAttribution(copy, source: source, nativeAuthor: nativeAuthor),
+              source.isCurrent(), source.replayIsPresent(replayID) else {
+            log("Could not verify replay \(replayID) before deleting original \(originalID). Removing replay.")
+            return await rollback(source, address: address, replayID: replayID, originalGone: false)
+        }
+        var originalGone = false
         do {
             let deleted = try await writeClient.deleteMessage(channelId: .init(source.channelID), messageId: .init(originalID))
             guard deleted.status.code < 500 else {
@@ -161,15 +189,24 @@ actor DiscordReplay {
         return await rollback(source, address: address, replayID: replayID, originalGone: originalGone)
     }
 
+    private static func hasAttribution(_ message: DiscordChannel.Message, source: ReplaySource, nativeAuthor: DiscordUser?) -> Bool {
+        guard let nativeAuthor, let avatar = nativeAuthor.avatar, !avatar.isEmpty else { return false }
+        return nativeAuthor.username.utf8.elementsEqual(source.author.name.utf8) &&
+            message.author?.username.utf8.elementsEqual(source.author.name.utf8) == true && message.author?.avatar == avatar
+    }
+
     private func rollback(_ source: ReplaySource, address: WebhookAddress, replayID: UInt64, originalGone: Bool) async -> ReplayOutcome {
-        do {
-            let rollback = try await client.deleteWebhookMessage(
-                address: address, messageId: .init(replayID), threadId: source.threadID.map { ChannelSnowflake($0) }
-            )
-            if Self.removed(rollback) { return Self.afterRollback(source, originalGone: originalGone) }
-        } catch { /* Report the operation and IDs without formatting the transport error. */ }
-        log("Could not confirm removal of replay \(replayID) for original \(source.messageID).")
-        return .cleanupFailed(originalID: source.messageID, replayID: replayID)
+        // A moved webhook can report Unknown Message even when the copy is still in its old channel.
+        let channelDelete = try? await client.deleteMessage(channelId: .init(source.channelID), messageId: .init(replayID))
+        if let channelDelete, Self.removed(channelDelete) { return Self.afterRollback(source, originalGone: originalGone) }
+        let fallback = try? await client.deleteWebhookMessage(
+            address: address, messageId: .init(replayID), threadId: source.threadID.map { ChannelSnowflake($0) }
+        )
+        guard let fallback, fallback.asError() == nil else {
+            log("Could not confirm removal of replay \(replayID) for original \(source.messageID).")
+            return .cleanupFailed(originalID: source.messageID, replayID: replayID)
+        }
+        return Self.afterRollback(source, originalGone: originalGone)
     }
 
     private static func removed(_ response: DiscordHTTPResponse) -> Bool {

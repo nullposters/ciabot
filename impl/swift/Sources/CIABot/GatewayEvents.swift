@@ -23,10 +23,42 @@ actor GatewayEvents {
         let original: Gateway.MessageCreate
         private let lock = NSLock()
         private var valid = true
+        // A delete can arrive before the POST response identifies the replay. On a burst of
+        // unrelated deletes, retain the original instead of evicting a potentially relevant ID.
+        private var unusableReplays: Set<UInt64>? = []
+        private var watchedReplay: (id: UInt64, body: String, author: ReplayAuthor)?
 
         init(_ original: Gateway.MessageCreate) { self.original = original }
         func isCurrent() -> Bool { lock.withLock { valid } }
         func invalidate() { lock.withLock { valid = false } }
+        func loseSession() {
+            lock.withLock {
+                valid = false
+                unusableReplays = nil
+            }
+        }
+
+        func observeDeletion(_ id: UInt64) {
+            lock.withLock {
+                unusableReplays?.insert(id)
+                if let count = unusableReplays?.count, count > 128 { unusableReplays = nil }
+            }
+        }
+
+        func replayIsPresent(_ id: UInt64) -> Bool { lock.withLock { unusableReplays?.contains(id) == false } }
+
+        func watchReplay(_ id: UInt64, body: String, author: ReplayAuthor) {
+            lock.withLock { watchedReplay = (id, body, author) }
+        }
+
+        func observeReplayUpdate(_ update: DiscordChannel.PartialMessage) {
+            lock.withLock {
+                guard let replay = watchedReplay, update.id == MessageSnowflake(replay.id) else { return }
+                let bodyChanged = update.content.map { !$0.utf8.elementsEqual(replay.body.utf8) } ?? false
+                let attributionChanged = update.author.map { !$0.username.utf8.elementsEqual(replay.author.name.utf8) } ?? false
+                if bodyChanged || attributionChanged { unusableReplays?.insert(replay.id) }
+            }
+        }
 
         func observe(_ update: DiscordChannel.PartialMessage) {
             // Discord also sends MESSAGE_UPDATE for automatic embed unfurls and poll results.
@@ -59,6 +91,8 @@ actor GatewayEvents {
     }
 
     private var pending: [MessageSnowflake: PendingCreate] = [:]
+    private var delivering: [MessageSnowflake: PendingCreate] = [:]
+    private var awaitingSession = false
     private let client: any DiscordClient
     private let botID: UserSnowflake
     private let store: GuildStore
@@ -80,26 +114,39 @@ actor GatewayEvents {
     /// Keep message delivery and guild/channel changes ordered. An interaction has a short
     /// response deadline and can be acknowledged while a webhook or reaction is rate-limited.
     func run<Events: AsyncSequence & Sendable>(_ events: Events) async throws where Events.Element == Gateway.Event {
-        defer { discardPending() }
         let (ordered, queue) = AsyncStream<Queued>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 for await work in ordered { try await self.process(work) }
             }
-            group.addTask {
-                defer { queue.finish() }
-                try await withThrowingDiscardingTaskGroup { interactions in
-                    for try await event in events {
-                        guard let payload = event.data else { continue }
-                        if case .interactionCreate = payload {
-                            interactions.addTask { try await self.handle(payload) }
-                        } else if let work = await self.enqueue(payload) {
-                            queue.yield(work)
-                        }
+            group.addTask { try await self.consume(events, into: queue) }
+            while try await group.next() != nil {}
+        }
+    }
+
+    private nonisolated func consume<Events: AsyncSequence & Sendable>(_ events: Events, into queue: AsyncStream<Queued>.Continuation)
+        async throws where Events.Element == Gateway.Event {
+        try await withThrowingDiscardingTaskGroup { interactions in
+            // Intake can end while the delivery worker or an interaction is suspended.
+            defer { queue.finish() }
+            do {
+                for try await event in events {
+                    if event.opcode == .reconnect || event.opcode == .invalidSession || event.opcode == .hello {
+                        await invalidateSession()
+                        continue
+                    }
+                    guard let payload = event.data else { continue }
+                    if case .interactionCreate = payload {
+                        interactions.addTask { try await self.handle(payload) }
+                    } else if let work = await enqueue(payload) {
+                        queue.yield(work)
                     }
                 }
+            } catch {
+                await invalidateSession()
+                throw error
             }
-            while try await group.next() != nil {}
+            await invalidateSession()
         }
     }
 
@@ -113,29 +160,48 @@ actor GatewayEvents {
         case .messageCreate(let raw):
             guard pending[raw.id] == nil else { return nil }
             let create = PendingCreate(raw)
+            if awaitingSession { create.loseSession() }
             pending[raw.id] = create
             return .create(create)
         case .messageUpdate(let update):
             pending[update.id]?.observe(update)
+            for create in delivering.values where create.original.channel_id == update.channel_id {
+                create.observeReplayUpdate(update)
+            }
             return nil
         case .messageDelete(let deletion):
-            pending[deletion.id]?.invalidate()
+            deleted(deletion.id, in: deletion.channel_id)
             return nil
         case .messageDeleteBulk(let deletion):
-            for id in deletion.ids { pending[id]?.invalidate() }
+            for id in deletion.ids { deleted(id, in: deletion.channel_id) }
             return nil
-        case .ready:
-            // A new session cannot account for edits or deletes since the previous session ended.
-            discardPending()
+        case .hello, .invalidSession:
+            invalidateSession()
+            return nil
+        case .ready, .resumed:
+            invalidatePending()
+            awaitingSession = false
             return .event(payload)
         default:
             return .event(payload)
         }
     }
 
-    private func discardPending() {
-        for create in pending.values { create.invalidate() }
-        pending.removeAll()
+    private func deleted(_ id: MessageSnowflake, in channel: ChannelSnowflake) {
+        pending[id]?.invalidate()
+        guard let replayID = UInt64(id.rawValue) else { return }
+        for create in delivering.values where create.original.channel_id == channel {
+            create.observeDeletion(replayID)
+        }
+    }
+
+    private func invalidateSession() {
+        invalidatePending()
+        awaitingSession = true
+    }
+
+    private func invalidatePending() {
+        for create in pending.values { create.loseSession() }
     }
 
     private func process(_ work: Queued) async throws {
@@ -147,7 +213,7 @@ actor GatewayEvents {
             defer {
                 if pending[id] === create { pending.removeValue(forKey: id) }
             }
-            if create.isCurrent() { await handleMessage(create) }
+            await handleMessage(create)
             return
         }
         switch payload {
@@ -208,13 +274,13 @@ actor GatewayEvents {
         do {
             let settings = try await store.settings(for: guildID)
             // A bypass must not cause any Discord requests, even on a cold channel cache.
-            guard create.isCurrent(), !MessageEligibility.bypasses(raw.content, prefix: settings.bypassPrefix) else { return }
-            let context = await channelContext(for: raw, guild: guild)
-            guard create.isCurrent() else { return }
+            guard !MessageEligibility.bypasses(raw.content, prefix: settings.bypassPrefix) else { return }
+            let context = await channelContext(for: create, guild: guild)
             let defaultIndex = author.discriminator == "0" ? (authorID >> 22) % 6 : (UInt64(author.discriminator) ?? 0) % 5
             let message = GatewayMessage(
                 guildID: guildID, channelID: channelID, messageID: messageID, authorID: authorID, content: raw.content,
-                timestamp: raw.timestamp.date, flags: UInt64(raw.flags?.rawValue ?? 0), parentID: context.parent,
+                timestamp: raw.timestamp.date, editedAt: raw.edited_timestamp?.date, isReply: raw.type == .reply,
+                flags: UInt64(raw.flags?.rawValue ?? 0), parentID: context.parent,
                 permissions: context.permissions, canReplace: context.canReplace && raw.attachments.isEmpty
                     && raw.sticker_items?.isEmpty != false && raw.stickers?.isEmpty != false && raw.poll == nil,
                 reply: Self.reply(to: raw, guild: guild), username: author.username, nickname: raw.member?.nick,
@@ -224,9 +290,12 @@ actor GatewayEvents {
                 },
                 userAvatarURL: author.avatar.map { CDNEndpoint.userAvatar(userId: author.id, avatar: Self.imageFile($0)).url },
                 defaultAvatarURL: CDNEndpoint.defaultUserAvatar(discriminator: String(defaultIndex)).url,
-                isCurrent: { create.isCurrent() }
+                watchReplay: { create.watchReplay($0, body: $1, author: $2) },
+                replayIsPresent: { create.replayIsPresent($0) }, isCurrent: { create.isCurrent() }
             )
             if let eligibility = MessageEligibility.evaluate(message, settings: settings, now: Date()) {
+                delivering[raw.id] = create
+                defer { delivering.removeValue(forKey: raw.id) }
                 await messageHandler(message, settings, eligibility)
             }
         } catch {
@@ -253,25 +322,30 @@ actor GatewayEvents {
                      messageID: messageID.rawValue, author: author)
     }
 
-    private func channelContext(for raw: Gateway.MessageCreate, guild: GuildSnowflake) async
+    private func channelContext(for create: PendingCreate, guild: GuildSnowflake) async
         -> (parent: UInt64?, canReplace: Bool, permissions: MessagePermissions) {
+        let raw = create.original
         var parent: UInt64?
         do {
+            guard create.isCurrent() else { return (nil, false, .init()) }
             if guilds[guild] == nil {
                 let details = try await client.getGuild(id: guild).decode()
                 guilds[guild] = GuildContext(owner: details.owner_id, roles: details.roles)
             }
+            guard create.isCurrent() else { return (nil, false, .init()) }
             let channel = try await channel(raw.channel_id, guild: guild)
             var permissionChannel = channel
             if channel.isThread {
                 guard let id = channel.parent_id, let parentID = UInt64(id.rawValue) else { throw ContextError.unknownChannel }
                 parent = parentID
+                guard create.isCurrent() else { return (parent, false, .init()) }
                 permissionChannel = try await self.channel(ChannelSnowflake(id), guild: guild)
             }
             // DiscordBM 1.16.2 represents guild media channels (wire type 16) as undocumented.
             let isOpeningPost = channel.isThread && raw.id.rawValue == channel.id.rawValue
                 && (permissionChannel.type == .guildForum || permissionChannel.type?.rawValue == 16)
             if guilds[guild]?.botRoles == nil {
+                guard create.isCurrent() else { return (parent, false, .init()) }
                 let member = try await client.getGuildMember(guildId: guild, userId: botID).decode()
                 guilds[guild]?.botRoles = Set(member.roles)
             }
@@ -357,7 +431,10 @@ extension GatewayEvents {
                                       defaultAvatarURL: message.defaultAvatarURL)
             let source = ReplaySource(channelID: message.channelID, parentChannelID: message.parentID, messageID: message.messageID,
                                       manageMessages: message.permissions.manageMessages, manageWebhooks: message.permissions.manageWebhooks,
-                                      author: author, isCurrent: message.isCurrent)
+                                      author: author, originalContent: message.content, originalAuthorID: message.authorID,
+                                      originalEditedAt: message.editedAt, isReply: message.isReply,
+                                      watchReplay: { message.watchReplay($0, $1, author) },
+                                      replayIsPresent: message.replayIsPresent, isCurrent: message.isCurrent)
             return await replays.deliver(source, body: body)
         }, diagnostic: diagnostic)
     }
