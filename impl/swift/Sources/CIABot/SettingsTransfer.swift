@@ -175,12 +175,18 @@ actor SettingsTransfer {
 
     private func export(_ request: CommandRequest) async throws -> Reply {
         let guild = request.guildID
-        let settings = try await SettingsFile.export(store: store, guild: guild)
+        let dossiers = request.boolean("dossiers") == true
+        let settings: Data
+        let data: Data?
+        if dossiers || request.boolean("data") == true {
+            (settings, data) = try await SettingsFile.exportWithData(store: store, guild: guild, includeDossiers: dossiers, now: Date())
+        } else {
+            settings = try await SettingsFile.export(store: store, guild: guild)
+            data = nil
+        }
         var reply = Reply(text: "Server settings and tally definitions.",
                           files: [.init(data: .init(bytes: settings), filename: "\(request.commandName)-settings.toml")])
-        let dossiers = request.boolean("dossiers") == true
-        if dossiers || request.boolean("data") == true {
-            let data = try await store.activityData(for: guild, includeDossiers: dossiers, now: Date()).encode()
+        if let data {
             reply.files.append(.init(data: .init(bytes: data), filename: "\(request.commandName)-data.json"))
             reply.text = "Import the settings file first, then the data file with the pause and tally counts."
             if dossiers {

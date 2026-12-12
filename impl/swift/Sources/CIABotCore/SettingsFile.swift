@@ -19,6 +19,12 @@ package enum SettingsFile {
         }
     }
 
+    package static func exportWithData(store: GuildStore, guild: UInt64, includeDossiers: Bool, now: Date) async throws
+        -> (settings: Data, data: Data) {
+        let snapshot = try await store.activitySnapshot(for: guild, includeDossiers: includeDossiers, now: now)
+        return try (encode(snapshot.settings, snapshot.tallies), snapshot.data.encode())
+    }
+
     static func encode(_ settings: GuildSettings, _ tallies: TallyDefinitions) throws -> Data {
         let ids = settings.channels + settings.exclusions.map(\.target.id) + settings.reactions.map(\.userID)
             + [settings.trackingSticker ?? 0]

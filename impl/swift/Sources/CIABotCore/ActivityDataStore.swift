@@ -10,14 +10,22 @@ package struct ActivityImportResult: Sendable {
 
 extension GuildStore {
     package func activityData(for guild: UInt64, includeDossiers: Bool, now: Date) async throws -> ActivityDataFile {
+        try await activitySnapshot(for: guild, includeDossiers: includeDossiers, now: now).data
+    }
+
+    /// Capture definitions, counts and optional dossiers in one SQLite read transaction.
+    /// Encoding the two files afterwards cannot see a concurrent edit or tally deletion.
+    func activitySnapshot(for guild: UInt64, includeDossiers: Bool, now: Date) async throws
+        -> (settings: GuildSettings, tallies: TallyDefinitions, data: ActivityDataFile) {
         try await transaction(writing: false) {
             let settings = try await requireSettings(for: guild)
+            let tallies = try await storedTallies(for: guild)
             var document = ActivityDataFile()
             document.pause = .cleared
             if settings.pausedForever { document.pause = .forever }
             else if let until = settings.pausedUntil, now < until { document.pause = .until(until) }
             document.tallies = [:]
-            for tally in try await storedTallies(for: guild).all {
+            for tally in tallies.all {
                 document.tallies?[tally.name] = try await countMap(tally.name, guild: guild)
             }
             if includeDossiers {
@@ -34,7 +42,7 @@ extension GuildStore {
                 }
                 document.dossiers = people
             }
-            return document
+            return (settings, tallies, document)
         }
     }
 

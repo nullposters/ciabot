@@ -72,6 +72,39 @@ private func buttons(_ call: Call) throws -> [String] {
 }
 
 @Suite struct SettingsTransferTests {
+    @Test func exportDuringTallyReplacement() async throws {
+        let iterations = 16
+        try await withTransfer(Array(repeating: callbacks, count: iterations).flatMap { $0 }) { commands, client, store in
+            try await store.observe(42)
+            let now = Date()
+            try await store.recordMatch("js", for: 42, originalAuthorID: 5, at: now)
+            // Each swap deletes the previous tally and its counts. Both attachments must
+            // describe the same generation, whichever side of the transaction won.
+            async let replacements: Void = {
+                for i in 0..<iterations {
+                    let name = i.isMultiple(of: 2) ? "swift" : "js"
+                    let next = try TallyDefinition(name: name, words: [MatchTerm(text: name)], reaction: "👀")
+                    try await store.editConfiguration(for: 42, apply: true) { _, definitions in
+                        definitions = try TallyDefinitions([next])
+                    }
+                    try await store.recordMatch(name, for: 42, originalAuthorID: 5, at: now)
+                }
+            }()
+            for _ in 0..<iterations {
+                await commands.handle(try interaction("export", options: ["data": true]))
+                let files = try #require(await client.calls.last?.files)
+                try #require(files.count == 2)
+                let settings = String(decoding: files[0].data.readableBytesView, as: UTF8.self)
+                let data = try #require(try JSONSerialization.jsonObject(with: Data(files[1].data.readableBytesView)) as? Object)
+                let tallies = try #require(data["tallies"] as? [Object])
+                try #require(tallies.count == 1)
+                let name = try #require(tallies.first?["name"] as? String)
+                #expect(settings.contains("tallies = [{ name = \"\(name)\""))
+            }
+            try await replacements
+        }
+    }
+
     @Test func moveBetweenBots() async throws {
         var exported = [Data]()
         try await withTransfer(callbacks) { commands, client, store in
