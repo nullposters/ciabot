@@ -1,6 +1,6 @@
 """The new-build announcement. With CIABOT_ANNOUNCE_CHANNEL_ID set, the bot posts once to that channel
 the first time it's ready on a build it hasn't announced: the commit, the one announced before it,
-and the pull requests merged into the Python bot in between. Restarts on the same build post
+the pull requests merged into the Python bot in between, and whether GitHub signed it. Restarts on the same build post
 nothing. Like the Go version's (impl/go/internal/bot/announce.go), it isn't in the spec.
 
 A build is the newest commit that changed impl/python. deploy/build-info.sh writes its history into
@@ -31,6 +31,7 @@ MAX_MESSAGE = 1900
 MAX_TITLE = 90
 
 _COMMIT = re.compile(r"[0-9a-f]{40}")
+_FINGERPRINT = re.compile(r"[0-9A-F]{40}")
 _MERGE = re.compile(r"Merge pull request #(\d+) from (\S+)")
 _SQUASH = re.compile(r"(.*\S)\s*\(#(\d+)\)")
 
@@ -49,6 +50,10 @@ class Build:
     """The commits that changed impl/python, newest first; the first is this build."""
 
     history: tuple[Change, ...]
+    # Whether GitHub signed this build (deploy/signatures.sh): True or False when the server checked,
+    # None when it doesn't; key is the fingerprint of GitHub's key it was checked against.
+    signed: bool | None = None
+    key: str = ""
 
     @property
     def version(self) -> str:
@@ -79,8 +84,19 @@ def parse_build_info(text: str) -> Build:
     if not lines or lines[0].strip() != HEADER:
         raise ValueError(f"doesn't start with {HEADER!r}")
     history = []
+    signed: bool | None = None
+    key = ""
     for n, line in enumerate(lines[1:], start=2):
         if not line.strip():
+            continue
+        if line.strip() == "unsigned" and not history:
+            signed = False
+            continue
+        if line.startswith("signed ") and not history:
+            key = line.removeprefix("signed ").strip()
+            if not _FINGERPRINT.fullmatch(key):
+                raise ValueError(f"line {n}: not a key fingerprint")
+            signed = True
             continue
         commit, subject, body = ([*line.split("\t", 2), "", ""])[:3]
         if not _COMMIT.fullmatch(commit):
@@ -88,7 +104,7 @@ def parse_build_info(text: str) -> Build:
         history.append(change_of(commit, subject, body))
     if not history:
         raise ValueError("names no commit")
-    return Build(tuple(history))
+    return Build(tuple(history), signed, key)
 
 
 def read_build_info(path: Path = BUILD_INFO) -> Build | None:
@@ -137,6 +153,14 @@ def change_line(change: Change) -> str:
     return f"- [`{change.commit[:7]}`](<{REPO_URL}/commit/{change.commit}>) {title}"
 
 
+def signature_line(build: Build) -> str:
+    if build.signed:
+        return f"Signed by GitHub, checked against key `{build.key[-16:]}`"
+    if build.signed is False:
+        return "**Not signed by GitHub**: it wasn't merged on GitHub"
+    return "GitHub's signature not checked"
+
+
 def announcement(build: Build, previous: str, started: float) -> str:
     """The message for build; previous is the last build announced ("" for none), started when the
     bot started (a Unix time)."""
@@ -151,7 +175,7 @@ def announcement(build: Build, previous: str, started: float) -> str:
             shown = previous[:40].replace("`", "'")
             head.append(f"Previous: `{shown}`")
     unix = int(started)
-    tail = f"Up since <t:{unix}:f> (<t:{unix}:R>)"
+    tail = f"{signature_line(build)}\nUp since <t:{unix}:f> (<t:{unix}:R>)"
     if changes is None:
         return "\n".join([*head, tail])
     if not changes:

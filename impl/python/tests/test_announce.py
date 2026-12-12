@@ -76,6 +76,26 @@ def test_parse_build_info_refuses(text):
         parse_build_info(text)
 
 
+KEY = "968479A1AFF927E37D1A566BB5690EEEBB952194"
+
+
+def test_signature():
+    assert parse_build_info(SAMPLE).signed is None
+    signed = parse_build_info(info(f"signed {KEY}", f"{A}\tx\t"))
+    assert (signed.signed, signed.key, signed.version) == (True, KEY, A)
+    assert "Signed by GitHub, checked against key `B5690EEEBB952194`\nUp since" in announcement(signed, "", STARTED)
+    unsigned = parse_build_info(info("unsigned", f"{A}\tx\t"))
+    assert unsigned.signed is False
+    assert "**Not signed by GitHub**" in announcement(unsigned, "", STARTED)
+    assert "GitHub's signature not checked" in announcement(parse_build_info(SAMPLE), "", STARTED)
+
+
+@pytest.mark.parametrize("line", ["signed nothex", f"signed {KEY.lower()}"])
+def test_signature_refuses(line):
+    with pytest.raises(ValueError):
+        parse_build_info(info(line, f"{A}\tx\t"))
+
+
 def test_parse_build_info_takes_a_line_without_tabs():
     assert parse_build_info(info(A)).history == (Change(A, None, ""),)
 
@@ -111,6 +131,7 @@ def test_announcement_lists_the_pull_requests_since_the_last_one():
             f"- [#12](<{REPO_URL}/pull/12>) Add the thing",
             f"- [#11](<{REPO_URL}/pull/11>) Fix a typo",
             f"- [`ccccccc`](<{REPO_URL}/commit/{C}>) Pushed straight to main",
+            "GitHub's signature not checked",
             f"Up since <t:{STARTED}:f> (<t:{STARTED}:R>)",
         ]
     )
@@ -154,7 +175,7 @@ def test_long_lists_stop_under_discords_limit():
     lines = text.splitlines()
     assert lines[2] == "Merged since then (299):"
     listed = [line for line in lines if line.startswith("- [#")]
-    assert lines[-2] == f"- …and {299 - len(listed)} more"
+    assert lines[-3] == f"- …and {299 - len(listed)} more"
     assert len(listed) >= 10
     assert lines[-1].startswith("Up since")
 

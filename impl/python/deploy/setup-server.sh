@@ -52,12 +52,25 @@ if ! grep -Eq '^CIABOT_TOKEN=.+' .env; then
     exit 1
 fi
 
-# 4. Build the image from this checkout and start the bot.
+# 4. GitHub's signing key, so updates deploy only commits GitHub signed (see deploy/signatures.sh).
+#    Set CIABOT_SKIP_SIGNATURES=1 to leave this out.
+if [ "${CIABOT_SKIP_SIGNATURES:-}" != 1 ]; then
+    command -v gpg > /dev/null 2>&1 || sudo apt-get install --yes gnupg > /dev/null || true
+    if ! deploy/signatures.sh installed; then
+        say "Installing GitHub's signing key, to check updates"
+        if ! deploy/signatures.sh install; then
+            say "WARNING: couldn't install GitHub's signing key, so updates are NOT checked. See the output above."
+        fi
+    fi
+    deploy/signatures.sh status
+fi
+
+# 5. Build the image from this checkout and start the bot.
 say "Building and starting the bot"
 deploy/build-info.sh || rm -f ciabot/build-info.txt
 $DOCKER compose up --detach --build --remove-orphans
 
-# 5. Limit where the bot's container can connect (see deploy/egress-rules.sh).
+# 6. Limit where the bot's container can connect (see deploy/egress-rules.sh).
 #    Set CIABOT_SKIP_EGRESS=1 to leave this out.
 if [ "${CIABOT_SKIP_EGRESS:-0}" != 1 ]; then
     say "Limiting the bot's network access to the public internet"
@@ -101,7 +114,7 @@ except OSError:
     fi
 fi
 
-# 6. If this machine goes out through a Tailscale exit node (deploy/exit-node.sh install), keep the
+# 7. If this machine goes out through a Tailscale exit node (deploy/exit-node.sh install), keep the
 #    installed copy of the script current.
 if [ -f /etc/default/ciabot-exit-node ] && ! cmp -s deploy/exit-node.sh /usr/local/sbin/ciabot-exit-node; then
     say "Updating the exit node service"
@@ -109,7 +122,7 @@ if [ -f /etc/default/ciabot-exit-node ] && ! cmp -s deploy/exit-node.sh /usr/loc
     sudo systemctl restart ciabot-exit-node.service
 fi
 
-# 7. Updates: every 10 minutes, pull new commits and rebuild if impl/python changed.
+# 8. Updates: every 10 minutes, fetch new commits and rebuild if impl/python changed.
 cron_line="*/10 * * * * $REPO_DIR/deploy/update.sh >> $HOME/ciabot-update.log 2>&1"
 (crontab -l 2> /dev/null | grep -vF "$REPO_DIR/deploy/update.sh" || true; echo "$cron_line") | crontab -
 
