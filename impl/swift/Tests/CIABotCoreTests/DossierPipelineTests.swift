@@ -65,6 +65,19 @@ private func day(_ store: GuildStore) async throws -> DossierTotals? {
 }
 
 @Suite private struct DossierRecording {
+    @Test func queuedBeforeEnlistment() async throws {
+        try await withDossier { store, _ in
+            _ = try await store.forget(for: 7, user: 33)
+            _ = try await store.enlist(for: 7, user: 33, at: messageTime.addingTimeInterval(1)) { _ in true }
+            let model = TopicScoring(state: { .ready }, similarities: { _, _ in
+                Issue.record("Dossier scoring must not include an earlier queued message")
+                return nil
+            })
+            try await process(original("kitten plays"), store: store, pipeline: pipeline(store, DossierEffects(), model: model))
+            #expect(try await day(store) == nil)
+        }
+    }
+
     @Test func originalThreadRepliesAndReadiness() async throws {
         try await withDossier { store, _ in
             try await store.updateSettings(for: 7) {

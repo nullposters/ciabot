@@ -61,7 +61,7 @@ CIABOT_TOPIC_EXECUTABLE=/opt/llama.cpp/build/bin/llama-embedding
 CIABOT_TOPIC_MODEL=/opt/models/all-MiniLM-L6-v2-ggml-model-f16.gguf
 ```
 
-The bot probes the model at startup. It sends batches to the local process over standard input. Check readiness with `/fbi status` and test an example with `/fbi-admin tally test`. Set `random_mode:keywords` under `/fbi-admin set` for keyword selection. When the model is off, loading or unavailable, the bot uses ordinary random words, counts tallies by words alone and skips interest scoring. It never processes earlier messages again. To exercise real inference in the test suite, set `CIABOT_TEST_TOPIC_EXECUTABLE` and `CIABOT_TEST_TOPIC_MODEL` to the same paths.
+The bot probes the model at startup. It sends batches to the local process over standard input. If an input exceeds the encoder's token window, the bot retries the batch with at most 254 Unicode scalars per input. Check readiness with `/fbi status` and test an example with `/fbi-admin tally test`. Set `random_mode:keywords` under `/fbi-admin set` for keyword selection. When the model is off, loading or unavailable, the bot uses ordinary random words, counts tallies by words alone and skips interest scoring. It never processes earlier messages again. To exercise real inference in the test suite, set `CIABOT_TEST_TOPIC_EXECUTABLE` and `CIABOT_TEST_TOPIC_MODEL` to the same paths.
 
 ## Dossiers and transfers
 

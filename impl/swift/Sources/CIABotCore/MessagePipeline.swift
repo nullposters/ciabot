@@ -43,7 +43,12 @@ package struct MessagePipeline: Sendable {
         let model = topicModel.state == .ready ? topicModel : .off
         var consent: DossierEnlistment?
         if eligibility.canRecord {
-            do { consent = try await store.enlistment(for: message.guildID, user: message.authorID) }
+            do {
+                if let token = try await store.enlistment(for: message.guildID, user: message.authorID),
+                   message.timestamp >= token.enlistedAt {
+                    consent = token
+                }
+            }
             catch { diagnostic("Could not check dossier consent for guild \(message.guildID).") }
         }
         // Tally the text as submitted, even if the author changed it while delivery was queued.
