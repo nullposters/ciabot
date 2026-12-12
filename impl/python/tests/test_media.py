@@ -13,7 +13,7 @@ import pytest
 from aiohttp import web
 
 from ciabot import media
-from ciabot.media import Fetcher, Format, MediaError, NoVideo, TooBig, Tools
+from ciabot.media import Fetcher, Format, MediaError, NoVideo, Reencode, TooBig, Tools
 from tests.conftest import run
 
 
@@ -23,10 +23,12 @@ class Server:
     def __init__(self, files: dict[str, bytes] | None = None):
         self.files = files or {}
         self.headers: list[dict[str, str]] = []
+        self.paths: list[str] = []
         self.url = ""
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         self.headers.append(dict(request.headers))
+        self.paths.append(request.path)
         if request.path == "/redirect":
             raise web.HTTPFound(request.query["to"])
         data = self.files.get(request.path)
@@ -59,11 +61,13 @@ async def serving(server: Server):
 
 
 class FakeTools:
-    """Records commands and answers yt-dlp with info, ffprobe with secs, and ffmpeg by writing
-    remuxed to its output file."""
+    """Records commands and answers yt-dlp with info, ffprobe with secs (or what probe says for its
+    arguments), and ffmpeg by writing remuxed to its output file (or by calling ffmpeg_fn with its
+    arguments)."""
 
-    def __init__(self, info="", secs="", remuxed=b"", ff_error=None):
+    def __init__(self, info="", secs="", remuxed=b"", ff_error=None, probe=None, ffmpeg_fn=None):
         self.info, self.secs, self.remuxed, self.ff_error = info, secs, remuxed, ff_error
+        self.probe, self.ffmpeg_fn = probe, ffmpeg_fn
         self.commands: list[list[str]] = []
 
     async def run(self, name, *args):
@@ -71,10 +75,13 @@ class FakeTools:
         if name == "yt-dlp":
             return self.info.encode()
         if name == "ffprobe":
-            return self.secs.encode()
+            return (self.probe(list(args)) if self.probe else self.secs).encode()
         if name == "ffmpeg":
             if self.ff_error:
                 raise self.ff_error
+            if self.ffmpeg_fn:
+                self.ffmpeg_fn(list(args))
+                return b""
             Path(args[-1]).write_bytes(self.remuxed)
             return b""
         raise AssertionError(f"unexpected command {name}")
@@ -170,17 +177,19 @@ def test_fetch_smaller_version_when_too_big(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "audio, ffmpeg, secs, limit, ff_error, want, too_big",
+    "audio, ffmpeg, secs, limit, ff_error, want, too_big, offer",
     [
-        (True, False, "", 100, None, "no ffmpeg", True),
-        (False, True, "", 100, None, "no separate audio", True),
-        (True, True, "600", 100_000, None, "too long", True),
-        (True, True, "1", 100_000, MediaError("ffmpeg: boom"), "boom", False),
-        (True, True, "0.5", 100_000, None, "remux came out", True),
+        (True, False, "", 100, None, "no ffmpeg", True, False),
+        (False, True, "", 100, None, "no separate audio", True, True),
+        (True, True, "600", 100_000, None, "too long", True, False),
+        (True, True, "1", 100_000, MediaError("ffmpeg: boom"), "boom", False, False),
+        (True, True, "0.5", 100_000, None, "remux came out", True, True),
     ],
     ids=["no ffmpeg", "no separate audio", "too long for any rung", "ffmpeg fails", "remux comes out too big"],
 )
-def test_fetch_gives_up(tmp_path, audio, ffmpeg, secs, limit, ff_error, want, too_big):
+def test_fetch_gives_up(tmp_path, audio, ffmpeg, secs, limit, ff_error, want, too_big, offer):
+    # Nothing can be posted as it is. Where a re-encode might still fit, the error offers one, and
+    # its cause is what went wrong.
     async def go():
         async with serving(Server({"/prog.mp4": bytes(200_000)})) as srv:
             tools = FakeTools(info_json(srv.url, audio), secs=secs, remuxed=bytes(100_001), ff_error=ff_error)
@@ -188,7 +197,13 @@ def test_fetch_gives_up(tmp_path, audio, ffmpeg, secs, limit, ff_error, want, to
 
     with pytest.raises(MediaError, match=want) as e:
         run(go())
-    assert isinstance(e.value, TooBig) is too_big
+    assert isinstance(e.value, Reencode) is offer
+    assert isinstance(cause_of(e.value), TooBig) is too_big
+
+
+def cause_of(e: MediaError) -> MediaError:
+    """What went wrong: the cause of an offer to re-encode, or e itself."""
+    return e.cause if isinstance(e, Reencode) else e
 
 
 def test_fetch_download_failure_is_reported(tmp_path):
@@ -418,6 +433,11 @@ def test_run_command(tmp_path):
     assert run(media.run_command("sh", "-c", "echo out; echo err >&2")) == b"out\n"
     with pytest.raises(MediaError, match="sh: exit status 3: see <address>"):
         run(media.run_command("sh", "-c", "echo 'see https://cdn/x?sig=secret' >&2; exit 3"))
+
+
+def test_run_command_tool_that_wont_start(tmp_path):
+    with pytest.raises(MediaError, match="^yt-dlp: No such file or directory$"):
+        run(media.run_command(str(tmp_path / "yt-dlp"), "--version"))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process groups")

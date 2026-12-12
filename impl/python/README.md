@@ -64,11 +64,29 @@ Fixer previews are flaky: sometimes only a thumbnail shows, sometimes nothing. S
 
 - The bot fetches the post from the site itself (`instagram.com`), without the tracking junk, so the real token never leaves the server either.
 - The video is held in memory until it's posted, then dropped: nothing is saved. One video is fetched at a time.
-- The size limit is the server's upload limit: 20 MB, or 50 MB from Boost Level 2. This bot never goes over 50 MB, to bound its memory. When the full video is too big and `ffmpeg` is installed (the Docker image has it), the bot picks a smaller version that fits and joins its video and sound without re-encoding.
+- The size limit is the server's upload limit: 20 MB, or 50 MB from Boost Level 2. This bot never goes over 50 MB, to bound its memory.
+- What gets posted is H.264, so it plays in every Discord client, phones included: the best single file with the video's own sound that fits. yt-dlp's name for the codec decides, and the file's own header when yt-dlp names none (a file whose header can't be read is taken to be H.264). When none fits and `ffmpeg` and `ffprobe` are installed (the Docker image has them), the bot joins a smaller H.264 version's video and sound without re-encoding, and failing that re-encodes the video to H.264/AAC sized to the limit (480p, or 360p when that leaves too little bitrate). A VP9, AV1 or HEVC version is never joined as it is: recent Instagram reels list only VP9 below the full file, so a reel too big to post whole is re-encoded. Without ffmpeg, such a video gets the link.
+- A re-encode reads the video from its address, with one decoder and one encoder thread, and gets 3 minutes. It isn't tried for a video over 4 and a half minutes, a source known to be over 150 MiB or more than 1920 pixels on a side, or one that would need under 300 kbit/s of video to fit: those get the link. Other videos wait for it as for any upload, and get their link after 90 seconds. ffmpeg takes about 120 MB more memory while it runs, and its output sits in the temp folder until the bot has read it.
+- `python -m ciabot video [--limit MiB] <link>` fetches one video the way an upload would and reports what it got, without Discord. Use it to check a host: `--limit 1` makes it pick a smaller version, or re-encode when the site has none in H.264. It says which of yt-dlp's formats it used and whether it re-encoded, and how long that took tells you whether the host is fast enough. In Docker: `docker compose exec ciabot python -m ciabot video <link>`.
 - It needs the **Attach Files** permission; without it, the bot posts links and logs a warning. In `replace` mode nothing is uploaded: the repost's links preview as usual.
 - Turn uploads on or off for a site with `/cia-admin embeds add site:… host:… upload:true` (or `upload:false`). Without yt-dlp (`CIABOT_YTDLP=off`, or not installed), the bot posts links only.
 
 Instagram rate-limits and sometimes asks for a login from cloud servers. When it does, those links fall back to the fixer; nothing breaks. Keep yt-dlp current: the image pins a version that Dependabot updates, and rebuilding picks it up.
+
+##### TikTok and Facebook
+
+Uploads work for TikTok and Facebook links too, once a mod turns them on:
+
+```
+/cia-admin embeds add site:tiktok.com host:tnktok.com upload:True
+/cia-admin embeds add site:facebook.com host:facebed.com upload:True
+/cia-admin embeds add site:fb.watch host:facebed.com upload:True
+```
+
+- TikTok: video links and short links (`vm.`, `vt.`, `/t/`). Profiles, live streams and photo posts get the link. TikTok's files want the cookies yt-dlp got while reading the post, so the bot sends them with the download, to TikTok's servers only, and never logs them. yt-dlp needs `curl_cffi` for TikTok: `requirements.txt` installs it (not under Elide, where TikTok videos get the link).
+- Facebook: `/reel/<id>`, `/<page>/videos/<id>/` and share links (`/share/r/`, `/share/v/`, `/share/<code>/`, `fb.watch/<code>`). A share link costs one extra request to Facebook to find its video, without cookies, and only a page on `facebook.com` is followed.
+- `facebook.com/watch/?v=<id>` keeps the video id in the query, which a rule drops unless `keep_query` is on. With it dropped, the link can't be fetched and its fixed link is dead; with it on, the rest of the query is kept too.
+- `fb.watch` needs its own rule, and no fixer serves its paths, so its fallback link doesn't preview.
 
 #### The tracking sticker
 
@@ -226,7 +244,7 @@ Like settings files, unknown keys are ignored and listed, and any mistake reject
 
 ## Running it
 
-The bot only makes outgoing connections, so the machine needs no open ports (other than SSH for you), domain name or static IP. It uses about 100 MB of RAM, or about 320 MB with the [topic model](#topics), and up to about 100 MB more for a moment while it uploads a [video](#videos). Its state is one SQLite file on a Docker volume.
+The bot only makes outgoing connections, so the machine needs no open ports (other than SSH for you), domain name or static IP. It uses about 100 MB of RAM, or about 320 MB with the [topic model](#topics), and up to about 100 MB more for a moment while it uploads a [video](#videos), or about 170 MB while ffmpeg re-encodes one (`CIABOT_MEM_LIMIT=768m` with the topic model on a server at Boost Level 2). Its state is one SQLite file on a Docker volume.
 
 ### On a server: Oracle Cloud, a Raspberry Pi or any VPS
 
@@ -329,9 +347,9 @@ Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_N
 | `CIABOT_BRIDGE` | no | The Docker bridge name; only change it for a second copy of the bot on the same machine |
 | `CIABOT_DB` | no | Where the database lives; the Docker image sets `/data/ciabot.db` |
 | `CIABOT_TOPICS` | no | `true` (default) builds the [topic model](#topics) into the Docker image; `false` leaves it out |
-| `CIABOT_FFMPEG` | no | `true` (default) installs ffmpeg in the Docker image, so a [video](#videos) too big to upload whole can be uploaded smaller; `false` leaves it out for a smaller image, and those videos get the link |
+| `CIABOT_FFMPEG` | no | `true` (default) installs ffmpeg in the Docker image, so a [video](#videos) too big to upload whole, or not H.264, can be uploaded as a smaller version or re-encoded; `false` leaves it out for a smaller image, and those videos get the link |
 | `CIABOT_YTDLP` | no | Path to yt-dlp for [video uploads](#videos), or `off` to post links only. Default: `yt-dlp` next to Python (in a virtualenv), then on `PATH`. `requirements.txt` installs it |
-| `CIABOT_MEM_LIMIT` | no | The container's memory limit: `512m` by default, `256m` is enough with `CIABOT_TOPICS=false` |
+| `CIABOT_MEM_LIMIT` | no | The container's memory limit: `512m` by default, `256m` is enough with `CIABOT_TOPICS=false`. A [video](#videos) re-encode takes about 170 MB more for a moment: `384m` without the topic model, `768m` with it, leaves room for one on a server at Boost Level 2 |
 | `CIABOT_TOPIC_MODEL` | no | `off` turns the topic model off. Otherwise a [fastembed](https://github.com/qdrant/fastembed) model name; the default, `sentence-transformers/all-MiniLM-L6-v2`, is built into the image |
 | `CIABOT_OPENROUTER_KEY` | no | An [OpenRouter](https://openrouter.ai) key, so mods can have a model [write dossier assessments](#written-by-a-model). Off when unset. OpenRouter bills it for every assessment written |
 | `CIABOT_OPENROUTER_MODELS` | no | The OpenRouter models mods may pick, separated by commas, like `meta-llama/llama-3.3-70b-instruct,mistralai/mistral-small-3.2-24b-instruct`. Empty: any model OpenRouter lists |

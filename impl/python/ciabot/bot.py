@@ -21,7 +21,7 @@ from .commands import register_commands
 from .config import Config
 from .dossiers import Activity, closest, interests
 from .embeds import Fixes, find_fixes, fix_text, has_tracking
-from .media import OFF, Fetcher, MediaError, find_tools
+from .media import ENCODE_BUDGET, OFF, Fetcher, MediaError, Reencode, Video, find_tools
 from .reactions import drawn
 from .redaction import redact
 from .replay import ReplyTo, replay_text
@@ -119,8 +119,12 @@ def message_permissions(message: discord.Message) -> discord.Permissions:
 
 # Bounds fetching one video.
 FETCH_TIMEOUT = 60.0
-# Bounds all of a message's video replies, waiting for the upload slot included.
+# Bounds all of a message's video replies, waiting for the upload slot included. A re-encode isn't
+# held to it: it gets media.ENCODE_BUDGET, and its video POST_TIMEOUT.
 UPLOAD_TIMEOUT = 90.0
+# Bounds posting a re-encoded video: the message's UPLOAD_TIMEOUT is mostly gone by then. In a
+# minute, 20 MiB need about 2.8 Mbit/s and 50 MiB about 7.
+POST_TIMEOUT = 60.0
 # How often the typing indicator is sent again while videos are fetched; Discord shows it for
 # about 10 seconds.
 TYPING_EVERY = 8.0
@@ -144,7 +148,11 @@ def video_fetcher(ytdlp: str) -> Fetcher | None:
     except MediaError as e:
         logger.warning("Video uploads off, embed fixes post links only: %s", e)
         return None
-    smaller = "on" if tools.ffmpeg else "off (no ffmpeg/ffprobe): videos whose file is too big get the link"
+    smaller = (
+        "on: a smaller rendition when there is one, else a re-encode to fit"
+        if tools.ffmpeg
+        else "off (no ffmpeg/ffprobe): a video whose file is too big or isn't H.264 gets the link"
+    )
     logger.info("Video uploads on with %s; smaller versions %s", tools.ytdlp, smaller)
     return Fetcher(tools)
 
@@ -445,29 +453,42 @@ class CiaBot(discord.Client):
         can't be fetched, doesn't fit or fails to post is left for the link reply."""
         assert self.videos
         limit = upload_limit(message_guild(message).premium_tier)
+        deadline = asyncio.get_running_loop().time() + UPLOAD_TIMEOUT
         uploaded: set[int] = set()
+        # Typing lasts until the videos are out: a re-encode outlives the deadline.
         typing = asyncio.create_task(self.keep_typing(message.channel))
         try:
-            async with asyncio.timeout(UPLOAD_TIMEOUT):
-                for upload in fixes.uploads:
-                    if await self.upload_one(message, target, upload.source, limit):
-                        uploaded.add(upload.index)
-        except TimeoutError:
-            logger.info("No time left for the videos of message %s, posting the links", target.id)
+            for upload in fixes.uploads:
+                if await self.upload_one(message, target, upload.source, limit, deadline):
+                    uploaded.add(upload.index)
         finally:
             typing.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await typing
         return uploaded
 
-    async def upload_one(self, message: discord.Message, target, source: str, limit: int) -> bool:
-        """Fetches and posts one video while holding the upload slot. Returns whether it went out."""
+    async def upload_one(self, message: discord.Message, target, source: str, limit: int, deadline: float) -> bool:
+        """Fetches and posts one video while holding the upload slot, by deadline (the event loop's
+        time). Returns whether it went out. When the fetch offers to re-encode the video, that runs
+        past deadline, on ENCODE_BUDGET of its own; the slot is held throughout, so one video at a
+        time is fetched, encoded and in memory."""
         assert self.videos
-        async with self._upload_slot:
+        loop = asyncio.get_running_loop()
+        try:
+            async with asyncio.timeout_at(deadline):
+                await self._upload_slot.acquire()
+        except TimeoutError:
+            # An earlier link's video took what time the message had.
+            logger.info("No time left for the video from %s, posting the link", source)
+            return False
+        try:
             start = time.monotonic()
+            offer: Reencode | None = None
             try:
-                async with asyncio.timeout(FETCH_TIMEOUT):
-                    video = await self.videos.fetch(source, limit)
+                async with asyncio.timeout_at(min(deadline, loop.time() + FETCH_TIMEOUT)):
+                    video: Video = await self.videos.fetch(source, limit)
+            except Reencode as e:
+                offer = e
             except (MediaError, TimeoutError) as e:
                 logger.info("No video to upload from %s, posting the link: %s", source, str(e) or "timed out")
                 return False
@@ -475,25 +496,54 @@ class CiaBot(discord.Client):
                 logger.exception("Could not fetch the video at %s, posting the link", source)
                 return False
             fetched = time.monotonic() - start
+            post_by = deadline
+            encoded = ""
+            if offer is not None:
+                logger.info("Re-encoding the video from %s to fit: %s", source, offer.cause)
+                began = time.monotonic()
+                try:
+                    async with asyncio.timeout(ENCODE_BUDGET):
+                        video = await offer.run()
+                except (MediaError, TimeoutError) as e:
+                    logger.warning(
+                        "Re-encoding the video from %s failed, posting the link: %s", source, str(e) or "timed out"
+                    )
+                    return False
+                except Exception:
+                    logger.exception("Could not re-encode the video from %s, posting the link", source)
+                    return False
+                encoded = f", {offer.secs:.0f} s of video re-encoded in {time.monotonic() - began:.1f} s"
+                post_by = loop.time() + POST_TIMEOUT
+            if loop.time() >= post_by:
+                logger.info("No time left to post the video from %s, posting the link", source)
+                return False
             try:
-                await message.channel.send(
-                    file=discord.File(io.BytesIO(video.data), filename=video.name),
-                    reference=self.reference_to(message, target),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                async with asyncio.timeout_at(post_by):
+                    await message.channel.send(
+                        file=discord.File(io.BytesIO(video.data), filename=video.name),
+                        reference=self.reference_to(message, target),
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+            except TimeoutError:
+                logger.info("No time left to post the video from %s, posting the link", source)
+                return False
             except discord.HTTPException:
                 size = len(video.data)
                 logger.exception("Could not post the video from %s (%d bytes), posting the link", source, size)
                 return False
             logger.info(
-                "Uploaded the video from %s: %d bytes, %s, fetched in %.1f s, posted in %.1f s",
+                "Uploaded the video from %s: %d bytes, %s, format %s, fetched in %.1f s%s, posted in %.1f s total",
                 source,
                 len(video.data),
                 video.how,
+                video.format or "?",
                 fetched,
-                time.monotonic() - start - fetched,
+                encoded,
+                time.monotonic() - start,
             )
             return True
+        finally:
+            self._upload_slot.release()
 
     @staticmethod
     async def keep_typing(channel) -> None:

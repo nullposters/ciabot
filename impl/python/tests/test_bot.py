@@ -10,7 +10,7 @@ import pytest
 from ciabot.bot import CiaBot, reaction_emoji, upload_limit, video_fetcher, webhook_username
 from ciabot.embeds import Rule
 from ciabot.matching import Term
-from ciabot.media import MediaError, NoVideo, TooBig, Video
+from ciabot.media import MediaError, NoH264, NoVideo, Reencode, TooBig, Video
 from ciabot.reactions import ReactionRule
 from ciabot.store import FEATURES, Exclusion, Tally
 from ciabot.topics import Topics
@@ -1117,6 +1117,103 @@ def test_slow_uploads_fall_back_to_links(uploader, store, monkeypatch):
     msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
     run(uploader.on_message(msg))
     assert sends(msg.channel) == [FIXED]
+
+
+def offer(video=None, error=None, delay=0.0, secs=111.0):
+    """fetch's offer to re-encode: its run makes video after delay, or raises error."""
+    runs = []
+
+    async def make(_offer):
+        runs.append(1)
+        await asyncio.sleep(delay)
+        if error:
+            raise error
+        return video or Video("DgtXpWsukeY.mp4", b"re-encoded", "re-encoded 360p 515 kbps", "0")
+
+    o = Reencode(TooBig(size=30 << 20), make, secs)
+    o.runs = runs  # type: ignore[attr-defined]
+    return o
+
+
+def test_upload_takes_the_offer_to_re_encode(uploader, store, caplog):
+    never_redact(store)
+    uploader.videos.answers[REEL_SOURCE] = o = offer()
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    with caplog.at_level("INFO"):
+        run(uploader.on_message(msg))
+    assert o.runs == [1]
+    (call,) = msg.channel.send.call_args_list
+    assert call.kwargs["file"].fp.read() == b"re-encoded"
+    uploader.suppress_embeds.assert_awaited_once()
+    assert "Re-encoding the video from" in caplog.text and "111 s of video re-encoded in" in caplog.text
+
+
+def test_re_encode_outlives_the_message_deadline(uploader, store, monkeypatch):
+    # A re-encode takes minutes: it isn't held to the message's time for its videos, only to its own
+    # budget.
+    never_redact(store)
+    monkeypatch.setattr("ciabot.bot.UPLOAD_TIMEOUT", 0.05)
+    uploader.videos.answers[REEL_SOURCE] = offer(delay=0.2)
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    run(uploader.on_message(msg))
+    assert sends(msg.channel) == ["DgtXpWsukeY.mp4"]
+
+
+@pytest.mark.parametrize(
+    "o, budget",
+    [
+        (lambda: offer(error=TooBig("the video doesn't fit the upload limit: the re-encode came out at 9 bytes")), 1.0),
+        (lambda: offer(error=MediaError("the re-encode came out cut short: 7.1 s of 30.0")), 1.0),
+        (lambda: offer(error=RuntimeError("bug")), 1.0),
+        (lambda: offer(delay=1), 0.05),
+    ],
+    ids=["over the limit", "cut short", "unexpected error", "over its budget"],
+)
+def test_failed_re_encode_falls_back_to_the_link(uploader, store, monkeypatch, o, budget):
+    never_redact(store)
+    monkeypatch.setattr("ciabot.bot.ENCODE_BUDGET", budget)
+    uploader.videos.answers[REEL_SOURCE] = o()
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    run(uploader.on_message(msg))
+    assert sends(msg.channel) == [FIXED]
+
+
+def test_an_offer_not_taken_is_its_cause(uploader, store):
+    # Code that doesn't know offers sees a MediaError like any other, and says why.
+    o = offer()
+    assert (
+        isinstance(o, MediaError)
+        and str(o) == "the video doesn't fit the upload limit: 31457280 bytes (a re-encode may fit)"
+    )
+    assert isinstance(Reencode(NoH264(), o._run).cause, NoH264)
+
+
+def test_re_encode_holds_the_upload_slot(uploader, store):
+    # One video at a time is fetched, encoded and in memory: the second message waits.
+    never_redact(store)
+    order = []
+
+    async def fetch(source, limit):
+        order.append("fetch")
+
+        async def make(_offer):
+            order.append("encode start")
+            await asyncio.sleep(0.05)
+            order.append("encode end")
+            return Video("DgtXpWsukeY.mp4", b"re-encoded", "re-encoded", "0")
+
+        raise Reencode(TooBig(size=1), make)
+
+    uploader.videos.fetch = fetch
+
+    async def go():
+        msgs = [make_message(REEL, channel=make_channel(perms=CAN_UPLOAD)) for _ in range(2)]
+        await asyncio.gather(*(uploader.on_message(m) for m in msgs))
+        return msgs
+
+    msgs = run(go())
+    assert order == ["fetch", "encode start", "encode end"] * 2
+    assert all(sends(m.channel) == ["DgtXpWsukeY.mp4"] for m in msgs)
 
 
 def test_one_upload_at_a_time(uploader, store):

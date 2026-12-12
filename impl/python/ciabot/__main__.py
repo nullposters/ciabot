@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 from .bot import CiaBot
 from .config import Config, ConfigError
 from .logging_setup import setup_logging
+from .media import video_command
 from .store import Store
 
 logger = logging.getLogger("ciabot")
@@ -40,6 +41,9 @@ async def run(config: Config, store: Store) -> None:
 
 def main() -> int:
     load_dotenv()
+    if sys.argv[1:2] == ["video"]:
+        # python -m ciabot video [--limit MiB] <link>: checks a link's video upload without Discord.
+        return video_command(sys.argv[2:])
     try:
         config = Config.from_env()
     except ConfigError as e:
