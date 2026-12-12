@@ -22,6 +22,7 @@ actor GatewayEvents {
     /// The gateway actor owns the pending table. Replay and pipeline tasks may check a token synchronously.
     private final class PendingCreate: @unchecked Sendable {
         let original: Gateway.MessageCreate
+        let authorRoles: Set<UInt64>?
         private let lock = NSLock()
         private var valid = true
         // A delete can arrive before the POST response identifies the replay. On a burst of
@@ -30,7 +31,13 @@ actor GatewayEvents {
         private var watchedReplay: (id: UInt64, body: String, author: ReplayAuthor)?
         private var video: VideoDelivery.Job?
 
-        init(_ original: Gateway.MessageCreate) { self.original = original }
+        init(_ original: Gateway.MessageCreate) {
+            self.original = original
+            authorRoles = original.member?.roles.flatMap { roles in
+                let ids = roles.compactMap { UInt64($0.rawValue) }
+                return ids.count == roles.count ? Set(ids) : nil
+            }
+        }
         func isCurrent() -> Bool { lock.withLock { valid } }
         func invalidate() { lock.withLock { valid = false } }
         func scheduleVideo(_ job: @escaping VideoDelivery.Job) { lock.withLock { video = job } }
@@ -195,7 +202,8 @@ actor GatewayEvents {
             if awaitingSession { create.loseSession() }
             pending[raw.id] = create
             do {
-                let intake = try await store.dossierIntake(guild: guild, user: user, timestamp: raw.timestamp.date, content: raw.content)
+                let intake = try await store.dossierIntake(guild: guild, user: user, roles: create.authorRoles,
+                                                           timestamp: raw.timestamp.date, content: raw.content)
                 return .create(create, intake)
             } catch {
                 diagnostic("Could not check initial dossier policy for guild \(guild). Skipping recording.")
@@ -337,8 +345,8 @@ actor GatewayEvents {
             guard settings.channelsCover == .redaction || MessageEligibility.allowsChannel(
                 channelID, parent: context.parent, known: context.known, settings: settings
             ) else { return }
-            var roles = raw.member?.roles.map { Set($0.compactMap { UInt64($0.rawValue) }) }
-            if roles == nil, intake?.needsRoles == true || settings.exclusions.contains(where: { if case .role = $0.target { true } else { false } }) {
+            var roles = create.authorRoles
+            if roles == nil, settings.exclusions.contains(where: { if case .role = $0.target { true } else { false } }) {
                 do {
                     let member = try await client.getGuildMember(guildId: guild, userId: author.id).decode()
                     roles = Set(member.roles.compactMap { UInt64($0.rawValue) })

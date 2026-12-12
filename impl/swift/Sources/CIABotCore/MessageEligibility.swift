@@ -110,7 +110,6 @@ package struct MessageEligibility: Sendable {
 
     package mutating func constrainRecording(to intake: DossierIntake?, for message: GatewayMessage) {
         guard canRecord, let intake,
-              intake.excludedRoles.isEmpty || message.authorRoles.map(intake.excludedRoles.isDisjoint(with:)) == true,
               Self.allowsChannel(message.channelID, parent: message.parentID, known: message.channelKnown,
                                  mode: intake.channelMode, channels: intake.channels) else {
             canRecord = false

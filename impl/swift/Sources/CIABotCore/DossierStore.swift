@@ -43,14 +43,11 @@ package struct DossierEnlistment: Equatable, Sendable {
     package let enlistedAt: Date
 }
 
-/// Only the consent and restrictions needed after a queued original's thread and roles resolve.
+/// The consent and channel policy needed once a queued original's thread resolves.
 package struct DossierIntake: Sendable {
     let enlistment: DossierEnlistment
-    let excludedRoles: Set<UInt64>
     let channelMode: ChannelMode
     let channels: [UInt64]
-
-    package var needsRoles: Bool { !excludedRoles.isEmpty }
 }
 
 extension GuildStore {
@@ -120,21 +117,22 @@ extension GuildStore {
     }
 
     /// Take this snapshot at gateway intake, before later commands can re-enable recording.
-    package func dossierIntake(guild: UInt64, user: UInt64, timestamp: Date, content: String) async throws -> DossierIntake? {
+    package func dossierIntake(guild: UInt64, user: UInt64, roles: Set<UInt64>?,
+                               timestamp: Date, content: String) async throws -> DossierIntake? {
         try await transaction(writing: false) {
             guard let consent = try await storedPerson(guild: guild, user: user),
                   timestamp >= consent.enlistedAt else { return nil }
             let settings = try await requireSettings(for: guild)
             guard settings.dossiersEnabled, !MessageEligibility.bypasses(content, prefix: settings.bypassPrefix) else { return nil }
-            var roles = Set<UInt64>()
             for entry in settings.exclusions where entry.features.contains(.dossiers) {
                 switch entry.target {
                 case .user(user): return nil
-                case .role(let id): roles.insert(id)
+                // A later member lookup can't establish which roles the author had at receipt.
+                case .role(let id) where roles?.contains(id) != false: return nil
                 default: break
                 }
             }
-            return DossierIntake(enlistment: consent, excludedRoles: roles,
+            return DossierIntake(enlistment: consent,
                                  channelMode: settings.channelsCover == .everything ? settings.channelMode : .all,
                                  channels: settings.channels)
         }

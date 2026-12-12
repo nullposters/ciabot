@@ -526,14 +526,14 @@ private actor PendingInputs {
     }
 }
 
-private enum RecordingRestriction: CaseIterable { case disabled, user, role, parent, reenlisted, allowed }
+private enum RecordingRestriction: CaseIterable { case disabled, user, role, missingRoles, parent, reenlisted, allowed }
 
 @Test("Queued originals require permission at receipt and the same enlistment at delivery",
       arguments: RecordingRestriction.allCases)
 private func queuedRecordingRestriction(_ restriction: RecordingRestriction) async throws {
     let config = try StartupSettings(environment: ["DISCORD_TOKEN":"dummy", "CIABOT_DB":":memory:", "CIABOT_DEV_GUILD_ID":"42"])
     let store = try await GuildStore.open(settings: config)
-    let client = RecordingDiscordClient()
+    let client = RecordingDiscordClient(restriction == .missingRoles ? [.init(json: #"{"roles":[]}"#)] : [])
     let commands = DiscordCommands(client: client, settings: config, store: store)
     let scores = RecordedScoring()
     let diagnostic: @Sendable (String) -> Void = { Issue.record("\($0)") }
@@ -571,7 +571,7 @@ private func queuedRecordingRestriction(_ restriction: RecordingRestriction) asy
             switch restriction {
             case .disabled: $0.dossiersEnabled = false
             case .user: $0.exclusions = [.init(target: .user(4194304), features: [.dossiers])]
-            case .role: $0.exclusions = [.init(target: .role(77), features: [.dossiers])]
+            case .role, .missingRoles: $0.exclusions = [.init(target: .role(77), features: [.dossiers])]
             case .parent: $0.channelsCover = .everything; $0.channelMode = .deny; $0.channels = [10]
             default: break
             }
@@ -579,7 +579,7 @@ private func queuedRecordingRestriction(_ restriction: RecordingRestriction) asy
         let burst = try [1, 2].map { id in
             Gateway.Event.Payload.messageCreate(try decode(Gateway.MessageCreate.self, message([
                 "id": String(id), "channel_id": id == 1 ? "20" : "50",
-                "content": "kitten playing", "member": ["roles": ["77"]]
+                "content": "kitten playing", "member": id == 2 && restriction == .missingRoles ? [:] : ["roles": ["77"]]
             ])))
         }
         // Intake already observed both messages, but the first delivery is still suspended.
@@ -587,7 +587,8 @@ private func queuedRecordingRestriction(_ restriction: RecordingRestriction) asy
             do {
                 try await store.updateSettings(for: 42) {
                     $0.dossiersEnabled = true
-                    $0.exclusions = []
+                    // The current role lookup can authorize a tally, never historical recording.
+                    $0.exclusions = restriction == .missingRoles ? [.init(target: .role(77), features: [.tallies])] : []
                     $0.channelMode = .all
                     $0.channels = []
                 }
@@ -602,7 +603,7 @@ private func queuedRecordingRestriction(_ restriction: RecordingRestriction) asy
         let expected = restriction == .allowed ? 1 : 0
         #expect(snapshot.days.count == expected)
         #expect(scores.texts.count == expected)
-        #expect(await client.calls.isEmpty)
+        #expect(await client.calls.count == (restriction == .missingRoles ? 1 : 0))
         try await store.close()
     } catch { try? await store.close(); throw error }
 }
