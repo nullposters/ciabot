@@ -402,11 +402,11 @@ private func verifySurvivor() async {
     }
 }
 
-@Test("A replay deletion at gateway intake blocks original deletion even across the POST or final GET response")
+@Test("A replay deleted during POST or final verification leaves the verified original as the survivor")
 private func gatewayReplayDeletion() async {
     for duringPost in [true, false] {
         let validity = ChangingReplaySource()
-        let reads = duringPost ? [] : verified()
+        let reads = duringPost ? [message(700, channel: 31, content: originalText)] : verified()
         let recorder = RecordingDiscordClient([list([hook(9)]), posted] + reads + [unknownMessage])
         let client = ObservedReplayClient(recorder: recorder) { request in
             switch request.endpoint {
@@ -417,9 +417,19 @@ private func gatewayReplayDeletion() async {
         }
         let delivery = DiscordReplay(client: client, botUserID: 100, log: { _ in })
         let result = await delivery.deliver(source(replayIsPresent: { id in id != 800 || validity.isCurrent() }), body: replayBody)
-        #expect(result == (duringPost ? .sourceChanged(originalID: 700) : .original(messageID: 700, reason: .rolledBack)))
-        let operations = ["list 30", "post 9"] + (duringPost ? [] : ["get 31/700", "get 31/800"]) + ["delete 31/800"]
+        #expect(result == .original(messageID: 700, reason: .rolledBack))
+        let operations = ["list 30", "post 9", "get 31/700"] + (duringPost ? [] : ["get 31/800"]) + ["delete 31/800"]
         #expect(await recorder.calls.map(operation) == operations)
+    }
+}
+
+@Test("A missing replay does not establish that the original is unchanged")
+private func missingReplayUnverifiedSource() async {
+    for read in [message(700, channel: 31, content: "edited"), unknownMessage, denied, Reply.lostResponse] {
+        let (delivery, client, _) = adapter([list([hook(9)]), posted, read, unknownMessage])
+        let result = await delivery.deliver(source(replayIsPresent: { _ in false }), body: replayBody)
+        #expect(result == .sourceChanged(originalID: 700))
+        #expect(await client.calls.map(operation) == ["list 30", "post 9", "get 31/700", "delete 31/800"])
     }
 }
 

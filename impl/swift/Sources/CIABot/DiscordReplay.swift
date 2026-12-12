@@ -148,7 +148,9 @@ actor DiscordReplay {
         let replay = MessageSnowflake(replayID)
         // A gateway gap can hide an edit that keeps identical content or adds media. Both
         // reads use the uncached bot-authenticated channel endpoint, independent of the webhook.
-        guard source.isCurrent(), source.replayIsPresent(replayID),
+        // Even if the replay disappeared during POST, verify the original before
+        // deciding whether it can receive fallback replies and reactions.
+        guard source.isCurrent(),
               let original = try? await writeClient.getMessage(channelId: channel, messageId: .init(originalID)).decode(),
               original.id == .init(originalID), original.channel_id == channel,
               original.author?.id == .init(source.originalAuthorID), original.author?.bot != true, original.webhook_id == nil,

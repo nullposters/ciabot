@@ -118,6 +118,54 @@ private func gatewayDelivery(rollbackFails: Bool, inThread: Bool) async throws {
     }
 }
 
+@Test("A deleted replay redirects the fallback link, preview suppression and reactions to the verified original")
+private func deletedReplayFallback() async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.enabled = false
+        settings.reactions = [try .init(userID: 44, reaction: "👀", chance: 100)]
+        try await store.updateTally("js", for: 10) { old in
+            try TallyDefinition(name: old.name, words: old.words, reaction: "🔎", skipURLs: false)
+        }
+        let text = "js https://x.com/p?s=20"
+        let posted = try messageResponse(id: "88", content: "js https://fxtwitter.com/p", webhookID: "55")
+        let listed = #"[{"id":"55","type":1,"channel_id":"22","name":"CIABot","token":"dummy","user":{"id":"100","username":"test","discriminator":"0"}}]"#
+        let client = try RecordingDiscordClient([
+            .init(json: listed), posted, messageResponse(id: "33", content: text),
+            .init(404, json: #"{"code":10008,"message":"Unknown Message"}"#), .init(), .init(), .init(204), .init(204),
+        ])
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store,
+                                                  botUserID: 100, diagnostic: { _ in })
+        let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44, content: text,
+            permissions: .init(viewChannel: true, manageMessages: true, manageWebhooks: true, sendMessages: true,
+                               embedLinks: true, addReactions: true),
+            username: "author", defaultAvatarURL: "https://cdn.discordapp.com/embed/avatars/0.png",
+            replayIsPresent: { $0 != 88 })
+        let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
+        await pipeline.handle(message, settings: settings, eligibility: eligibility)
+
+        let calls = await client.calls
+        try #require(calls.count == 8)
+        guard case let .api(.getMessage(_, original)) = calls[2].request.endpoint,
+              case let .api(.deleteMessage(_, replay)) = calls[3].request.endpoint,
+              case .api(.createMessage) = calls[4].request.endpoint,
+              case let .api(.updateMessage(_, target)) = calls[5].request.endpoint else {
+            Issue.record("Expected source verification, replay cleanup, link reply and preview suppression")
+            return
+        }
+        #expect(original.rawValue == "33" && replay.rawValue == "88" && target == original)
+        let reply = try calls[4].json(as: [String: Any].self)
+        #expect(reply["content"] as? String == "https://fxtwitter.com/p")
+        #expect((reply["message_reference"] as? [String: Any])?["message_id"] as? String == "33")
+        for (call, expected) in zip(calls.suffix(2), ["🔎", "👀"]) {
+            guard case let .api(.addMessageReaction(_, id, emoji)) = call.request.endpoint else {
+                Issue.record("Expected a reaction on the original"); return
+            }
+            #expect(id == original && emoji == expected)
+        }
+    }
+}
+
 private actor Fetches: VideoFetcher {
     private(set) var urls: [String] = []
     private let action: @Sendable () -> Void
