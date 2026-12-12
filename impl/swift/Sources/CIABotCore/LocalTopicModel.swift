@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 extension TopicScoring {
     /// The optional llama.cpp embedding example takes tokenization and weights from one local GGUF.
@@ -14,8 +19,6 @@ extension TopicScoring {
     }
 }
 
-/// Each bounded batch runs on CPU and receives its text on stdin. No message data enters
-/// the command line, inherited environment, filesystem or diagnostic log.
 private final class LocalTopicModel: @unchecked Sendable {
     let executable: String
     let model: String
@@ -39,52 +42,122 @@ private final class LocalTopicModel: @unchecked Sendable {
     func embed(_ texts: [String]) -> [[Double]]? {
         inferenceLock.withLock {
             var vectors: [[Double]] = []
-            // Bound each subprocess' memory and the number of simultaneously encoded sequences.
             for start in stride(from: 0, to: texts.count, by: 32) {
-                let batch = texts[start..<min(start + 32, texts.count)]
-                guard let result = run(batch), result.count == batch.count else { return nil }
+                let batch = Array(texts[start..<min(start + 32, texts.count)])
+                var output = run(batch)
+                // llama-embedding checks each sequence's token length *before* inference.
+                // On context overflow only, truncate long inputs to a prefix within the BERT window.
+                if output?.contextExceeded == true {
+                    let shortened = batch.map { String($0.unicodeScalars.prefix(254)) }
+                    guard shortened != batch else { return nil }
+                    output = run(shortened)
+                }
+                guard let output, output.status == 0,
+                      let result = try? JSONDecoder().decode([[Double]].self, from: output.stdout),
+                      result.count == batch.count,
+                      result.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isFinite) && $0.contains(where: { $0 != 0 }) })
+                else { return nil }
                 vectors += result
             }
             return vectors
         }
     }
 
-    private func run(_ texts: ArraySlice<String>) -> [[Double]]? {
-        // Plain text can itself contain any fixed delimiter, as can moderator-supplied examples.
+    private func run(_ texts: [String]) -> EmbeddingProcess.Output? {
         var separator = UUID().uuidString
         while texts.contains(where: { $0.contains(separator) }) { separator = UUID().uuidString }
-        let input = Pipe(), output = Pipe()
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: executable)
-        task.environment = [:]
-        task.arguments = [
+        let args = [
             "--file", "/dev/stdin", "--model", model, "--pooling", "mean", "--embd-normalize", "2",
-            "--embd-output-format", "array", "--embd-separator", separator, "--no-escape",
+            "--embd-output-format", "array", "--embd-separator", separator, "--no-escape", "--log-verbosity", "1",
             "--n-gpu-layers", "0", "--threads", "2", "--ctx-size", "512", "--batch-size", "512",
         ]
-        task.standardInput = input
-        task.standardOutput = output
-        task.standardError = FileHandle.nullDevice
-        do {
-            try task.run()
-            let timeout = DispatchWorkItem { if task.isRunning { task.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: timeout)
-            defer { timeout.cancel() }
-            let data = Data(texts.joined(separator: separator).utf8)
-            try input.fileHandleForWriting.write(contentsOf: data)
-            try input.fileHandleForWriting.close()
-            let response = try output.fileHandleForReading.readToEnd()
-            task.waitUntilExit()
-            guard task.terminationStatus == 0, let response else { return nil }
-            let result = try JSONDecoder().decode([[Double]].self, from: response)
-            guard result.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isFinite) && $0.contains(where: { $0 != 0 }) }) else {
-                return nil
+        return EmbeddingProcess.run(executable: executable, arguments: args, input: Data(texts.joined(separator: separator).utf8),
+                                    outputLimit: 16_384 * texts.count + 4096, timeout: 30)
+    }
+}
+
+/// Run the operator-provisioned CPU encoder with private stdin. Keep both output streams bounded,
+/// and enforce the deadline even if the child is silent or ignores graceful termination.
+enum EmbeddingProcess {
+    struct Output {
+        let status: Int32
+        let stdout: Data
+        let contextExceeded: Bool
+    }
+
+    static func run(executable: String, arguments: [String], input: Data, outputLimit: Int, timeout: TimeInterval) -> Output? {
+        let source = Pipe(), destination = Pipe(), errors = Pipe()
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: executable)
+        task.arguments = arguments
+        task.environment = [:]
+        task.standardInput = source
+        task.standardOutput = destination
+        task.standardError = errors
+
+        // Retain a reader through writeInput. A child that exits before reading can never
+        // deliver SIGPIPE to the bot. Nonblocking writes also handle inputs bigger than a pipe.
+        let fd = dup(source.fileHandleForReading.fileDescriptor)
+        guard fd >= 0 else { return nil }
+        defer { _ = close(fd) }
+        let writer = source.fileHandleForWriting.fileDescriptor
+        let flags = fcntl(writer, F_GETFL)
+        guard flags >= 0, fcntl(writer, F_SETFL, flags | O_NONBLOCK) == 0 else { return nil }
+        do { try task.run() } catch { return nil }
+        let stop: @Sendable () -> Void = { if task.isRunning { _ = kill(task.processIdentifier, SIGKILL) } }
+        let deadline = DispatchWorkItem(block: stop)
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: deadline)
+        defer { deadline.cancel() }
+
+        let stdout = Collector(destination.fileHandleForReading, limit: outputLimit, stop: stop)
+        let stderr = Collector(errors.fileHandleForReading, limit: 16_384, stop: stop)
+        let sent = writeInput(input, to: writer, whileRunning: task)
+        try? source.fileHandleForWriting.close()
+        if !sent { stop() }
+        task.waitUntilExit()
+        guard let bytes = stdout.result(), let diagnostic = stderr.result(), sent,
+              task.terminationReason == .exit else { return nil }
+        let tooLong = task.terminationStatus == 1 && diagnostic.range(of: Data("exceeds batch size".utf8)) != nil
+        return Output(status: task.terminationStatus, stdout: bytes, contextExceeded: tooLong)
+    }
+
+    private static func writeInput(_ data: Data, to fd: Int32, whileRunning task: Process) -> Bool {
+        data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return true }
+            var written = 0
+            while written < bytes.count, task.isRunning {
+                let count = write(fd, base.advanced(by: written), bytes.count - written)
+                if count > 0 { written += count; continue }
+                if count < 0 && errno == EINTR { continue }
+                guard count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) else { return false }
+                var wait = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                if poll(&wait, 1, 50) < 0, errno != EINTR { return false }
             }
-            return result
-        } catch {
-            try? input.fileHandleForWriting.close()
-            if task.isRunning { task.terminate() }
-            return nil
+            return written == bytes.count
+        }
+    }
+
+    /// Only the collector queue writes data. The caller reads it after the group completes.
+    private final class Collector: @unchecked Sendable {
+        private let finished = DispatchGroup()
+        private var data: Data?
+
+        init(_ file: FileHandle, limit: Int, stop: @escaping @Sendable () -> Void) {
+            DispatchQueue.global().async(group: finished) {
+                do {
+                    var buffer = Data()
+                    while let chunk = try file.read(upToCount: 8192), !chunk.isEmpty {
+                        guard chunk.count <= limit - buffer.count else { stop(); return }
+                        buffer.append(chunk)
+                    }
+                    self.data = buffer
+                } catch { stop() }
+            }
+        }
+
+        func result() -> Data? {
+            finished.wait()
+            return data
         }
     }
 }

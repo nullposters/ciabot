@@ -50,6 +50,24 @@ final class TopicRequests: @unchecked Sendable {
         #expect(absent.state == .unavailable("not available"))
     }
 
+    @Test func boundedAndSilentEncoders() {
+        let input = Data(repeating: 65, count: 160_000)
+        let echo = EmbeddingProcess.run(executable: "/bin/cat", arguments: [], input: input,
+                                        outputLimit: input.count, timeout: 3)
+        #expect(echo?.stdout == input)
+        #expect(echo?.status == 0)
+        let overflow = EmbeddingProcess.run(executable: "/usr/bin/yes", arguments: [], input: Data(),
+                                            outputLimit: 4096, timeout: 3)
+        #expect(overflow == nil)
+        let start = ContinuousClock.now
+        let silent = EmbeddingProcess.run(executable: "/bin/sleep", arguments: ["5"], input: Data(),
+                                          outputLimit: 1, timeout: 0.05)
+        #expect(silent == nil && start.duration(to: .now) < .seconds(3))
+        let earlyExit = EmbeddingProcess.run(executable: "/usr/bin/false", arguments: [], input: input,
+                                             outputLimit: 1, timeout: 3)
+        #expect(earlyExit?.status != 0)
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["CIABOT_TEST_TOPIC_MODEL"] != nil))
     func realEmbeddings() async throws {
         let env = ProcessInfo.processInfo.environment
@@ -62,5 +80,8 @@ final class TopicRequests: @unchecked Sendable {
         let pets = try #require(scores["pets"]), space = try #require(scores["space"])
         #expect(pets > space)
         #expect(model.rankedKeywords(in: TopicText("kitten")).map(\.key) == ["kitten"])
+        let long = TopicText(String(repeating: "猫 ", count: 850))
+        let longScores = try #require(model.scores(for: long, topics: topics))
+        #expect(Set(longScores.keys) == ["pets", "space"])
     }
 }
