@@ -119,6 +119,26 @@ try {
 
     Invoke-Checked { gh release upload $Tag "$Asset.minisig" --repo $Repo }
     Write-Host "Signed $Tag. Hosts pick it up on their next updater run."
+
+    # The release page said "unsigned" until now. Hosts only look at the signature, so a failure
+    # here doesn't undo anything: say so and leave the page as it is.
+    $keyId = ((Get-Content -LiteralPath $PubKey -TotalCount 1) -split ' ')[-1]
+    $fence = '```'
+    $notes = @(
+        "**Signed.** Built from $commit (``$Tag``). ``$Asset.minisig`` is the maintainer's signature (minisign key ``$keyId``): hosts running ciabot-updater deploy this release."
+        ''
+        'Verify the build provenance, the checksum and the signature:'
+        ''
+        "${fence}sh"
+        "gh attestation verify $Asset --repo $Repo"
+        "sha256sum -c $Asset.sha256"
+        "minisign -V -p impl/go/deploy/minisign.pub -m $Asset"
+        $fence
+    ) -join "`n"
+    gh release edit $Tag --repo $Repo --title "$Tag (signed)" --notes $notes | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning 'signed, but the release page still says unsigned (gh release edit failed)'
+    }
 }
 finally {
     Pop-Location

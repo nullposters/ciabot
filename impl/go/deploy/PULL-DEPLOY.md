@@ -77,6 +77,9 @@ impl/go/scripts/sign-release r123                  # Linux, macOS, WSL, Git Bash
 impl/go/scripts/sign-release.ps1 r123              # PowerShell
 ```
 
+Once the signature is up, it retitles the release from `r<N> (unsigned)` to `r<N> (signed)` and rewrites its
+notes. Hosts go by the signature alone, so a release whose page still says unsigned is deployed all the same.
+
 It refuses if the checksum is wrong, the attestation doesn't verify as built by this repo's release
 workflow from `main`, the workflow run behind the attestation isn't run number `<N>` of tag `r<N>`
 (so an old binary can't be re-released under a newer tag), the release is already signed, or the
