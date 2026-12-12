@@ -524,7 +524,7 @@ private func filteredLeaderboardInteraction() async throws {
 
 @Test("Random redaction percentages round-trip through Discord number options without rounding invalid input")
 private func discordRandomRedactionSettings() async throws {
-    try await withAdapter(replies: Array(repeating: .init(204), count: 16)) { commands, client, store, _ in
+    try await withAdapter(replies: Array(repeating: .init(204), count: 17)) { commands, client, store, _ in
         try await commands.register()
         for value in [0, 0.01, 0.5, 8, 100, -0.01, 100.01, 0.001] {
             let changes = sub("set", [
