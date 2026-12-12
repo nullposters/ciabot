@@ -1,4 +1,4 @@
-import CIABotCore
+@testable import CIABotCore
 import DiscordBM
 import Foundation
 import Testing
@@ -427,6 +427,57 @@ private func adminAndVisibility() throws {
                                          roles: ["42": perms, "9": [.administrator]], overwrites: [deny])
     #expect(admin == .init(viewChannel: true, manageMessages: true, manageWebhooks: true, sendMessages: true,
                            sendMessagesInThreads: true, embedLinks: true, addReactions: true, attachFiles: true))
+}
+
+@Test("A queued dossier read cannot delay an edit or another guild's command acknowledgement")
+private func interactionsDuringDatabaseWait() async throws {
+    let settings = try StartupSettings(environment: ["DISCORD_TOKEN":"dummy", "CIABOT_DB":":memory:",
+                                                    "CIABOT_COMMAND_NAME":"fbi", "CIABOT_DEV_GUILD_ID":"42"])
+    let store = try await GuildStore.open(settings: settings)
+    let client = RecordingDiscordClient([.init(204), .init()])
+    let commands = DiscordCommands(client: client, settings: settings, store: store)
+    let interaction = try decode(Interaction.self, [
+        "id":"250", "application_id":"100", "guild_id":"43", "type":2,
+        "member":["roles":[], "user":["id":"51", "username":"test", "discriminator":"0"]],
+        "data":["id":"150", "name":"fbi-admin", "type":1, "options":[["name":"export", "type":1]]],
+        "token":"dummy", "version":1, "entitlements":[]
+    ])
+    let second = try decode(Gateway.MessageCreate.self, message(["id":"2"]))
+    let edit = try decode(DiscordChannel.PartialMessage.self, ["id":"1", "channel_id":"50", "guild_id":"42", "content":"changed"])
+    let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+    let received = ReceivedMessages()
+    let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands,
+                               diagnostic: { Issue.record("\($0)") }) { event, settings, policy in
+        await received.receive(event, settings, policy)
+        guard event.messageID == 1 else { return }
+        defer { input.finish() }
+        do {
+            try await store.transaction {
+                input.yield(.init(opcode: .dispatch, data: .messageCreate(second)))
+                input.yield(.init(opcode: .dispatch, data: .messageUpdate(edit)))
+                input.yield(.init(opcode: .dispatch, data: .interactionCreate(interaction)))
+                let deadline = ContinuousClock.now + .seconds(2)
+                while await client.calls.isEmpty, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                #expect(!event.isCurrent())
+                let call = try #require(await client.calls.first)
+                #expect(try call.json(as: JSON.self)["type"] as? Int == 5)
+            }
+        } catch { Issue.record(error) }
+    }
+    do {
+        let server = guild(channels: [["id":"50", "type":0]])
+        try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, server)))
+        input.yield(try .init(opcode: .dispatch, data: .messageCreate(decode(Gateway.MessageCreate.self, message(["id":"1"])))))
+        try await gateway.run(events)
+        #expect(await received.entries.map { $0.0.messageID } == [1, 2])
+        #expect(await client.calls.count == 2)
+    } catch {
+        try? await store.close()
+        throw error
+    }
+    try await store.close()
 }
 
 @Test("Interactions and edits bypass a stalled delivery even with a full queue", arguments: [1, 300, 302])

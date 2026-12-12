@@ -116,13 +116,13 @@ extension GuildStore {
         try await transaction(writing: false) { try await storedPerson(guild: guild, user: user) }
     }
 
-    /// Take this snapshot at gateway intake, before later commands can re-enable recording.
-    package func dossierIntake(guild: UInt64, user: UInt64, roles: Set<UInt64>?,
-                               timestamp: Date, content: String) async throws -> DossierIntake? {
-        try await transaction(writing: false) {
-            guard let consent = try await storedPerson(guild: guild, user: user),
+    /// Reserve this snapshot at gateway intake, before later commands can re-enable recording.
+    package func queueDossierIntake(guild: UInt64, user: UInt64, roles: Set<UInt64>?,
+                                    timestamp: Date, content: String) -> Task<DossierIntake?, Error> {
+        queueRead { store in
+            guard let consent = try await store.storedPerson(guild: guild, user: user),
                   timestamp >= consent.enlistedAt else { return nil }
-            let settings = try await requireSettings(for: guild)
+            let settings = try await store.requireSettings(for: guild)
             guard settings.dossiersEnabled, !MessageEligibility.bypasses(content, prefix: settings.bypassPrefix) else { return nil }
             for entry in settings.exclusions where entry.features.contains(.dossiers) {
                 switch entry.target {

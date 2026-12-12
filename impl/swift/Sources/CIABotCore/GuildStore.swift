@@ -16,7 +16,7 @@ package actor GuildStore {
     private let threadPool: NIOThreadPool
     private var isRetired = false
     private var inUse = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [@Sendable () -> Void] = []
 
     private init(database: SQLiteConnection, threadPool: NIOThreadPool) {
         self.database = database
@@ -233,6 +233,25 @@ package actor GuildStore {
         writing: Bool = true, _ operation: () async throws -> Result
     ) async throws -> Result {
         await acquireConnection()
+        return try await runTransaction(writing: writing, operation)
+    }
+
+    /// Reserve a place in the same FIFO as writes before returning to the gateway.
+    /// The delivery worker awaits the result, so intake need not wait for SQLite.
+    func queueRead<Result: Sendable>(
+        _ operation: @escaping @Sendable (isolated GuildStore) async throws -> Result
+    ) -> Task<Result, Error> {
+        let turn = database.eventLoop.makePromise(of: Void.self)
+        reserveConnection { turn.succeed(()) }
+        return Task {
+            try await turn.futureResult.get()
+            return try await runTransaction(writing: false) { try await operation(self) }
+        }
+    }
+
+    private func runTransaction<Result: Sendable>(
+        writing: Bool, _ operation: () async throws -> Result
+    ) async throws -> Result {
         defer { releaseConnection() }
         guard !isRetired else { throw StoreError.closed }
         // Acquire SQLite's write lock before reading the value a mutation will change.
@@ -255,10 +274,17 @@ package actor GuildStore {
     // An actor can run another request at each await. Hold this connection until the whole
     // transaction finishes, including COMMIT or ROLLBACK.
     private func acquireConnection() async {
+        await withCheckedContinuation { continuation in
+            reserveConnection { continuation.resume() }
+        }
+    }
+
+    private func reserveConnection(_ start: @escaping @Sendable () -> Void) {
         if inUse {
-            await withCheckedContinuation { waiters.append($0) }
+            waiters.append(start)
         } else {
             inUse = true
+            start()
         }
     }
 
@@ -266,7 +292,7 @@ package actor GuildStore {
         if waiters.isEmpty {
             inUse = false
         } else {
-            waiters.removeFirst().resume()
+            waiters.removeFirst()()
         }
     }
 }

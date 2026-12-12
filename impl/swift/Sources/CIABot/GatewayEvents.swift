@@ -102,7 +102,7 @@ actor GatewayEvents {
     }
 
     private enum Queued: Sendable {
-        case create(PendingCreate, DossierIntake?)
+        case create(PendingCreate, Task<DossierIntake?, Error>)
         case event(Gateway.Event.Payload)
     }
 
@@ -204,14 +204,9 @@ actor GatewayEvents {
             let create = PendingCreate(raw)
             if awaitingSession { create.loseSession() }
             pending[raw.id] = create
-            do {
-                let intake = try await store.dossierIntake(guild: guild, user: user, roles: create.authorRoles,
-                                                           timestamp: raw.timestamp.date, content: raw.content)
-                return .create(create, intake)
-            } catch {
-                diagnostic("Could not check initial dossier policy for guild \(guild). Skipping recording.")
-                return .create(create, nil)
-            }
+            let intake = await store.queueDossierIntake(guild: guild, user: user, roles: create.authorRoles,
+                                                        timestamp: raw.timestamp.date, content: raw.content)
+            return .create(create, intake)
         case .messageUpdate(let update):
             pending[update.id]?.observe(update)
             for create in delivering.values where create.original.channel_id == update.channel_id {
@@ -276,7 +271,13 @@ actor GatewayEvents {
         let payload: Gateway.Event.Payload
         switch work {
         case .event(let event): payload = event
-        case .create(let create, let intake):
+        case .create(let create, let snapshot):
+            let intake: DossierIntake?
+            do { intake = try await snapshot.value }
+            catch {
+                diagnostic("Could not check initial dossier policy. Skipping recording.")
+                intake = nil
+            }
             // Counts stay in arrival order even when a lookup or inference is slow.
             if pending.count > Self.deliveryLimit { create.invalidate() }
             // Only this ordered worker admits jobs. Never queue downloads behind another guild.
