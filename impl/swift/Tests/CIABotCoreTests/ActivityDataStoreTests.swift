@@ -5,8 +5,9 @@ import Testing
 @Suite struct ActivityDataStoreTests {
     struct Fixture: Decodable {
         let imports: [Row]
-        struct Row: Decodable {
+        struct Row: Decodable, CustomTestStringConvertible {
             let name: String
+            var testDescription: String { name }
             let now: Double
             let before, file, want: ActivityFixtureValue
         }

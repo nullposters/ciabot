@@ -5,14 +5,16 @@ import Testing
 private struct ExclusionFixture: Decodable {
     let cases: [Resolution]
     let valid, invalid: [Validation]
-    struct Resolution: Decodable {
+    struct Resolution: Decodable, CustomTestStringConvertible {
         let name, author: String
+        var testDescription: String { name }
         let roles: [String]
         let want: Set<ExclusionFeature>
         let exclusions: [Exclusion]
     }
-    struct Validation: Decodable {
+    struct Validation: Decodable, CustomTestStringConvertible {
         let name: String
+        var testDescription: String { name }
         let exclusions: [[String: Field]]
         enum Field: Codable {
             case text(String), features([String])
@@ -40,20 +42,20 @@ private func sharedExclusionResolution(_ row: ExclusionFixture.Resolution) throw
     #expect(features == row.want, "\(row.name)")
 }
 
-@Test private func sharedExclusionValidation() throws {
-    let fixture = try SharedFixtures.load("exclusions.json", as: ExclusionFixture.self)
-    for (rows, valid) in [(fixture.valid, true), (fixture.invalid, false)] {
-        for row in rows {
-            let bytes = try JSONEncoder().encode(row.exclusions)
-            func validate() throws {
-                var settings = GuildSettings.defaults
-                settings.exclusions = try JSONDecoder().decode([Exclusion].self, from: bytes)
-                try settings.validate(guildID: 999)
-            }
-            if valid { #expect(throws: Never.self, "\(row.name)") { try validate() } }
-            else { #expect(throws: (any Error).self, "\(row.name)") { try validate() } }
-        }
-    }
+private func validateFixture(_ row: ExclusionFixture.Validation) throws {
+    var settings = GuildSettings.defaults
+    settings.exclusions = try JSONDecoder().decode([Exclusion].self, from: JSONEncoder().encode(row.exclusions))
+    try settings.validate(guildID: 999)
+}
+
+@Test(arguments: try SharedFixtures.load("exclusions.json", as: ExclusionFixture.self).valid)
+private func sharedExclusionValid(_ row: ExclusionFixture.Validation) throws {
+    try validateFixture(row)
+}
+
+@Test(arguments: try SharedFixtures.load("exclusions.json", as: ExclusionFixture.self).invalid)
+private func sharedExclusionInvalid(_ row: ExclusionFixture.Validation) {
+    #expect(throws: (any Error).self) { try validateFixture(row) }
 }
 
 @Test private func exclusionPolicyBoundsAndMigration() async throws {

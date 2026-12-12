@@ -32,8 +32,9 @@ enum ActivityFixtureValue: Codable {
 @Suite struct ActivityDataFileTests {
     struct Fixture: Decodable {
         let invalid: [Row]
-        struct Row: Decodable {
+        struct Row: Decodable, CustomTestStringConvertible {
             let name: String
+            var testDescription: String { name }
             let file: ActivityFixtureValue?
             let text: String?
         }

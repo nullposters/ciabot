@@ -5,8 +5,9 @@ import Testing
 private struct BulkFixture: Decodable {
     let max_words: Int
     let cases: [Row]
-    struct Row: Decodable {
+    struct Row: Decodable, CustomTestStringConvertible {
         let name: String
+        var testDescription: String { name }
         let words: [MatchTerm]?
         let input: String
         let match: MatchMode?
