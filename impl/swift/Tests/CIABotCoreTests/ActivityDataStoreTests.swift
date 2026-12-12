@@ -1,0 +1,126 @@
+import Foundation
+import Testing
+@testable import CIABotCore
+
+@Suite struct ActivityDataStoreTests {
+    struct Fixture: Decodable {
+        let imports: [Row]
+        struct Row: Decodable {
+            let name: String
+            let now: Double
+            let before, file, want: ActivityFixtureValue
+        }
+    }
+
+    private func jsonObject(_ raw: ActivityFixtureValue) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(raw)) as? [String: Any])
+    }
+
+    /// The fixture represents tallies by name. Only user and day ordering is insignificant.
+    private func normalize(_ object: [String: Any]) -> NSDictionary {
+        var object = object
+        if let tallies = object["tallies"] as? [String: [[String: Any]]] {
+            object["tallies"] = tallies.mapValues { $0.sorted { ($0["user"] as? String ?? "") < ($1["user"] as? String ?? "") } }
+        }
+        if let dossiers = object["dossiers"] as? [[String: Any]] {
+            object["dossiers"] = dossiers.sorted { ($0["user"] as? String ?? "") < ($1["user"] as? String ?? "") }.map { person in
+                var person = person
+                if let days = person["days"] as? [[String: Any]] {
+                    person["days"] = days.sorted { ($0["day"] as? Int ?? 0) < ($1["day"] as? Int ?? 0) }
+                }
+                return person
+            }
+        }
+        object["ignored"] = (object["ignored"] as? [String])?.sorted()
+        return object as NSDictionary
+    }
+
+    @Test(arguments: try SharedFixtures.load("data_file.json", as: Fixture.self).imports)
+    func imports(_ row: Fixture.Row) async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let guild: UInt64 = 672
+        let now = Date(timeIntervalSince1970: row.now)
+        var before = try jsonObject(row.before)
+        let counts = try #require(before["tallies"] as? [String: [[String: Any]]])
+        before["ciabot_data"] = 1
+        before["tallies"] = counts.map { ["name": $0.key, "counts": $0.value] as [String: Any] }
+        let seed = try ActivityDataFile.decode(JSONSerialization.data(withJSONObject: before))
+        let definitions = try TallyDefinitions(counts.keys.sorted().map {
+            try TallyDefinition(name: $0, words: [MatchTerm(text: $0)], reaction: "👀")
+        })
+        let proposed = try ActivityDataFile.decode(JSONEncoder().encode(row.file))
+        let actual = try await GuildStore.open(settings: db.settings)
+        do {
+            try await actual.observe(guild)
+            try await actual.editConfiguration(for: guild, apply: true) { _, list in list = definitions }
+            _ = try await actual.importActivity(seed, for: guild, now: now, apply: true)
+            let snapshot = try await actual.activityData(for: guild, includeDossiers: true, now: now).encode()
+            let preview = try await actual.importActivity(proposed, for: guild, now: now, apply: false)
+            #expect(try await actual.activityData(for: guild, includeDossiers: true, now: now).encode() == snapshot, "\(row.name)")
+            let result = try await actual.importActivity(proposed, for: guild, now: now, apply: true)
+            #expect(result.changes == preview.changes, "\(row.name)")
+            let second = try await actual.importActivity(proposed, for: guild, now: now, apply: true)
+            #expect(!second.changed, "\(row.name)")
+            let export = try await actual.activityData(for: guild, includeDossiers: true, now: now).encode()
+            var output = try #require(JSONSerialization.jsonObject(with: export) as? [String: Any])
+            let tables = try #require(output["tallies"] as? [[String: Any]])
+            var mapped = [String: [[String: Any]]]()
+            for table in tables {
+                mapped[try #require(table["name"] as? String)] = try #require(table["counts"] as? [[String: Any]])
+            }
+            output.removeValue(forKey: "ciabot_data")
+            output["tallies"] = mapped
+            output["skipped"] = result.skipped
+            output["ignored"] = result.ignored
+            #expect(normalize(output) == normalize(try jsonObject(row.want)), "\(row.name)")
+            try await actual.close()
+        } catch { try? await actual.close(); throw error }
+    }
+}
+
+extension ActivityDataStoreTests {
+    @Test func fractionalTimesAndRollbackAfterPreview() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let raw = #"""
+        {"ciabot_data":1,"pause":1700000000.125,
+         "tallies":[{"name":"js","counts":[{"user":"5","count":27,"last":1699999999.25}]}],
+         "dossiers":[{"user":"8","enlisted":1600000000.75,"days":[]}]}
+        """#
+        let input = try ActivityDataFile.decode(Data(raw.utf8))
+        let now = Date(timeIntervalSince1970: 1_699_999_999)
+        try await db.withStore { store in
+            try await store.observe(11)
+            let preview = try await store.importActivity(input, for: 11, now: now, apply: false)
+            #expect(preview.changes.count == 3)
+            try await store.recordMatch("js", for: 11, originalAuthorID: 5, at: now)
+            // Dossier failure happens after both the pause change and the counts replacement.
+            try await db.withSQL { sql in
+                _ = try await sql.query("""
+                    CREATE TRIGGER fail_dossier BEFORE INSERT ON dossier_people
+                    BEGIN SELECT RAISE(ABORT, 'test dossier failure'); END
+                    """)
+                await #expect(throws: (any Error).self) {
+                    try await store.importActivity(input, for: 11, now: now, apply: true)
+                }
+                #expect(try await store.settings(for: 11).pausedUntil == nil)
+                #expect(try await store.rankedCandidates("js", for: 11).entries.first?.count == 1)
+                _ = try await sql.query("DROP TRIGGER fail_dossier")
+            }
+            try await store.recordMatch("js", for: 11, originalAuthorID: 6, at: now)
+            let applied = try await store.importActivity(input, for: 11, now: now, apply: true)
+            #expect(applied.changes.contains { $0.contains("2 stored, 1 in the file") })
+        }
+        try await db.withStore { store in
+            let actual = try await store.activityData(for: 11, includeDossiers: true, now: now)
+            #expect(actual.pause == input.pause && actual.dossiers == input.dossiers && actual.tallies == input.tallies)
+            let expired = try await store.activityData(for: 11, includeDossiers: false, now: now.addingTimeInterval(2))
+            #expect(expired.pause == .cleared && expired.dossiers == nil)
+            #expect(try await store.settings(for: 11).pausedUntil?.timeIntervalSince1970 == 1_700_000_000.125)
+            try await store.observe(12)
+            #expect(try await store.enlistedCount(for: 12) == 0)
+            #expect(try await store.rankedCandidates("js", for: 12).entries.isEmpty)
+        }
+    }
+}
