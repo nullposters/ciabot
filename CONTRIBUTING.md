@@ -55,6 +55,24 @@ Never commit a token, paste one in an issue, PR or chat, or share it with anyone
 reset it in the Developer Portal right away. Unit tests and the spec cases must not need a token,
 and CI has no secrets.
 
+### Go dev setup
+
+For `impl/go`, with the personal test bot from the steps above:
+
+1. When you invite the bot (Developer Portal, **OAuth2** > **URL Generator**), tick the `bot` and
+   `applications.commands` scopes so it can register slash commands in your server.
+2. In `impl/go`, copy `.env.example` to `.env` and set `DISCORD_TOKEN` to your test bot's token.
+3. Set `CIABOT_DEV_GUILD_ID` to your test server's ID (in Discord, turn on **Developer Mode** under
+   **Settings** > **Advanced**, then right-click the server and **Copy Server ID**). The bot then
+   registers its slash commands in that one server, where they show up right away. Without it they
+   are registered globally, which can take a while to appear.
+4. Run it as shown in "Run locally" in [impl/go/README.md](impl/go/README.md). The bot reads its
+   settings from the environment, not from `.env` itself; the README shows how to load the file.
+
+Switching back to global mode is safe: when the bot starts without `CIABOT_DEV_GUILD_ID`, it
+removes the server-only commands that dev mode left in each server it's in, so your commands don't
+show up twice.
+
 ## Changing behavior
 
 The spec is the source of truth for what the bot does. A PR that changes behavior updates
@@ -73,9 +91,31 @@ the `impl/go` change. Other implementations catch up in their own PRs.
   [.github/CODEOWNERS](.github/CODEOWNERS)).
 - CI must be green.
 
-## Deploys
+The repository settings that enforce these rules (the `main` ruleset, Actions permissions) are
+listed in [docs/REPO-SETTINGS.md](docs/REPO-SETTINGS.md). The maintainer applies them by hand.
 
-Only `impl/go` ships to the production bot, and only through the maintainer's signed release
-process (see [docs/REWRITE-PLAN.md](docs/REWRITE-PLAN.md)). Other implementations never deploy from
-this repo: no release, deploy or publish steps in their workflows. Running your own copy on your own
-test server is fine and encouraged.
+## Releases and deploys
+
+Only `impl/go` ships to the production bot. A merged change gets there in three steps, and only the
+second one needs a person:
+
+1. **CI builds a release.** When a change to `impl/go` or `spec/` merges to `main`, the
+   [release workflow](.github/workflows/release.yml) runs the same checks as PR CI, builds a static
+   `linux/amd64` binary with its SHA-256, attaches a GitHub build provenance attestation and
+   publishes it as an *unsigned* pre-release `r<N>`. It holds no secrets and deploys nothing.
+2. **The maintainer signs it.** Running `impl/go/scripts/sign-release r<N>` on their own machine
+   checks the checksum and the attestation, signs the binary with a minisign key that never leaves
+   that machine, and uploads the signature. Signing is the deploy approval.
+3. **Hosts pull signed releases only.** The updater on a host checks for new releases over
+   outbound HTTPS and installs one only if its signature verifies against the pinned public key (committed as
+   `impl/go/deploy/minisign.pub`). Unsigned releases are skipped. Nothing connects in to a host, and
+   no GitHub setting, workflow or release edit can produce a valid signature.
+
+The full flow (updater, host setup, key handling, rollback) is in
+[impl/go/deploy/PULL-DEPLOY.md](impl/go/deploy/PULL-DEPLOY.md), and the reasoning in "Contributing
+and deploys" in [docs/REWRITE-PLAN.md](docs/REWRITE-PLAN.md). The signing scripts and the pinned key
+are owned by the maintainer in [CODEOWNERS](.github/CODEOWNERS); a PR that touches them gets extra
+scrutiny.
+
+Other implementations never deploy from this repo: no release, deploy or publish steps in their
+workflows. Running your own copy on your own test server is fine and encouraged.
