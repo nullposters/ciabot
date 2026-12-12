@@ -90,6 +90,32 @@ private struct PortableCase: Decodable, Sendable, CustomTestStringConvertible {
         #expect(throws: TransferError.self) { try SettingsImport(Data([0xFF])) }
     }
 
+    @Test func settingsImportReportsIndependentProblems() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let file = try SettingsImport(Data("""
+        format = 1
+        enabled = "false"
+        base_chance = 99
+        reactions = [{user = 0, reaction = "none", chance = 110}]
+        embed_fixes = [{site = "bad", host = "invalid"}]
+        tallies = [{name = "bad name", reaction = "none", cooldown = -1}]
+        """.utf8))
+        try await db.withStore { store in
+            try await store.observe(1)
+            let failure = try await #require(throws: TransferError.self) {
+                try await file.process(store: store, guild: 1, checking: nil, apply: true)
+            }
+            for path in ["enabled", "base chance", "reactions[1].user", "reactions[1].reaction",
+                         "reactions[1].chance", "embed_fixes[1].site", "embed_fixes[1].host",
+                         "tallies[1].name", "tallies[1].cooldown", "tallies[1].reaction"] {
+                #expect(failure.description.lowercased().contains(path), "Missing diagnostic for \(path)")
+            }
+            #expect(try await store.tallies(for: 1).all.map(\.name) == ["js"])
+            #expect(try await store.settings(for: 1).baseChance == 20)
+        }
+    }
+
     @Test func settingsImportPruningAndAtomicity() async throws {
         let db = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: db.directory) }

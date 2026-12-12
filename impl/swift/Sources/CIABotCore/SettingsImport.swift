@@ -143,7 +143,13 @@ private final class Fields {
         }?.compactMap { row in
             defer { row.finish() }
             do { return try transform(row) }
-            catch { row.problem("Invalid entry (\(error))."); return nil }
+            catch let error as TransferError {
+                for message in error.problems { row.problem(message) }
+                return nil
+            } catch {
+                row.problem("The entry is invalid.")
+                return nil
+            }
         }
     }
 
@@ -162,10 +168,58 @@ private final class Fields {
         var seen = Set<[UInt8]>()
         let topic = (strings("topic") ?? []).map(MatchTerm.cleanedText).filter { seen.insert(Array($0.utf8)).inserted }
         let threshold = integer("topic_threshold") ?? TallyDefinition.defaultTopicThreshold
-        for message in TallyDefinition.topicProblems(topic, threshold: threshold) { problem(message) }
-        return try TallyDefinition(name: name, words: words() ?? [], reaction: reaction, header: string("header") ?? "",
-                                   cooldownSeconds: integer("cooldown") ?? 0, skipURLs: boolean("skip_urls") ?? false,
-                                   topic: topic, topicThreshold: threshold)
+        let terms = words() ?? []
+        let header = string("header")?.trimmingUnicodeWhitespace() ?? ""
+        let cooldown = integer("cooldown") ?? 0
+        let skipURLs = boolean("skip_urls") ?? false
+        var problems = TallyDefinition.topicProblems(topic, threshold: threshold)
+        if name.wholeMatch(of: #/[a-z0-9_-]{1,32}/#.matchingSemantics(.unicodeScalar)) == nil {
+            problems.append("name needs 1–32 letters a–z, digits, hyphens or underscores.")
+        }
+        if header.unicodeScalars.count > 200 { problems.append("header exceeds 200 characters.") }
+        if !(0...604_800).contains(cooldown) { problems.append("cooldown must be 0–604800 seconds.") }
+        if terms.isEmpty && topic.isEmpty { problems.append("Provide at least one word or topic example.") }
+        if terms.count > 50 { problems.append("words allows at most 50 entries.") }
+        var identities = Set<[Unicode.Scalar]>()
+        for (index, term) in terms.enumerated() {
+            if !(1...100).contains(term.text.unicodeScalars.count) {
+                problems.append("words[\(index + 1)] must have 1–100 characters.")
+            }
+            if !identities.insert(term.normalizedScalars).inserted {
+                problems.append("words[\(index + 1)] is a duplicate.")
+            }
+        }
+        do { _ = try ReactionValue(reaction) }
+        catch { problems.append("reaction is invalid. \(error)") }
+        guard problems.isEmpty else { throw TransferError(problems) }
+        return try TallyDefinition(name: name, words: terms, reaction: reaction, header: header,
+                                   cooldownSeconds: cooldown, skipURLs: skipURLs, topic: topic, topicThreshold: threshold)
+    }
+
+    func embedRule() throws -> EmbedRule {
+        let site = string("site", required: true) ?? ""
+        let host = string("host", required: true) ?? ""
+        let keep = boolean("keep_query") ?? false
+        let upload = boolean("upload") ?? false
+        var problems: [String] = []
+        if (try? EmbedRule.normalizedSite(site)) == nil { problems.append("site must be a valid domain.") }
+        if (try? EmbedRule.normalizedHost(host)) == nil { problems.append("host must be a valid domain.") }
+        guard problems.isEmpty else { throw TransferError(problems) }
+        do { return try EmbedRule(site: site, host: host, keepQuery: keep, upload: upload) }
+        catch { throw TransferError("host must be outside the original site.") }
+    }
+
+    func reactionRule() throws -> UserReactionRule {
+        let user = id("user", required: true) ?? 0
+        let reaction = string("reaction", required: true) ?? ""
+        let chance = integer("chance") ?? 100
+        var problems: [String] = []
+        if user == 0 { problems.append("user must be a nonzero ID.") }
+        if !(1...100).contains(chance) { problems.append("chance must be 1–100.") }
+        do { _ = try ReactionValue(reaction) }
+        catch { problems.append("reaction is invalid. \(error)") }
+        guard problems.isEmpty else { throw TransferError(problems) }
+        return try UserReactionRule(userID: user, reaction: reaction, chance: chance)
     }
 
     func exclusion() -> Exclusion {
@@ -204,21 +258,20 @@ private final class Fields {
         if let sticker = id("tracking_sticker") { settings.trackingSticker = sticker == 0 ? nil : sticker }
         settings.trackingStickerChance = integer("tracking_sticker_chance") ?? settings.trackingStickerChance
         settings.trackingStickerCooldown = integer("tracking_sticker_cooldown") ?? settings.trackingStickerCooldown
-        settings.embedFixes = rows("embed_fixes") { row in
-            try EmbedRule(site: row.string("site", required: true) ?? "", host: row.string("host", required: true) ?? "",
-                          keepQuery: row.boolean("keep_query") ?? false, upload: row.boolean("upload") ?? false)
-        } ?? settings.embedFixes
+        settings.embedFixes = rows("embed_fixes") { try $0.embedRule() } ?? settings.embedFixes
         settings.reactionsEnabled = boolean("reactions_enabled") ?? settings.reactionsEnabled
-        settings.reactions = rows("reactions") { row in
-            try UserReactionRule(userID: row.id("user", required: true) ?? 0,
-                                 reaction: row.string("reaction", required: true) ?? "", chance: row.integer("chance") ?? 100)
-        } ?? settings.reactions
+        settings.reactions = rows("reactions") { try $0.reactionRule() } ?? settings.reactions
         settings.exclusions = rows("exclusions") { $0.exclusion() } ?? settings.exclusions
         settings.dossiersEnabled = boolean("dossiers_enabled") ?? settings.dossiersEnabled
         settings.dossierInterests = strings("dossier_interests") ?? settings.dossierInterests
         if let definitions = rows("tallies", transform: { try $0.tally() }) {
             do { tallies = try TallyDefinitions(definitions) }
-            catch { problem("Invalid tally list (\(error)).") }
+            catch {
+                switch error {
+                case .tooManyTallies: problem("At most 25 tallies are allowed.")
+                case .duplicateName(let name): problem("The tally name \(name) is listed twice.")
+                }
+            }
         }
     }
 }
