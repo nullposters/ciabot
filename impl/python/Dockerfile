@@ -23,7 +23,8 @@ RUN pip install -r requirements.txt
 
 # Topics (experimental): keyword redaction and topic tallies. The model is downloaded here, while
 # building, so the running bot never downloads anything. Build with CIABOT_TOPICS=false to leave
-# it out: the image is about 300 MB smaller and the bot needs less memory (for a Raspberry Pi).
+# it out: the image is about 300 MB smaller and the bot needs less memory (for a Raspberry Pi). The
+# download writes some files readable by root only, and the bot runs as its own user: chmod.
 ARG CIABOT_TOPICS=true
 ARG CIABOT_TOPIC_MODEL=sentence-transformers/all-MiniLM-L6-v2
 ENV CIABOT_MODEL_DIR=/app/models \
@@ -31,7 +32,8 @@ ENV CIABOT_MODEL_DIR=/app/models \
 RUN if [ "$CIABOT_TOPICS" = "true" ]; then \
         pip install -r requirements-topics.txt \
         && python -c "import os; from fastembed import TextEmbedding; \
-TextEmbedding(os.environ['CIABOT_TOPIC_MODEL'], cache_dir=os.environ['CIABOT_MODEL_DIR'])"; \
+TextEmbedding(os.environ['CIABOT_TOPIC_MODEL'], cache_dir=os.environ['CIABOT_MODEL_DIR'])" \
+        && chmod -R a+rX "$CIABOT_MODEL_DIR"; \
     fi
 ENV HF_HUB_OFFLINE=1
 
