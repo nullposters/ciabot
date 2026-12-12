@@ -1,6 +1,6 @@
 import Foundation
 
-package enum CommandRootKind: Sendable { case status, admin, tally, leaderboard }
+package enum CommandRootKind: Sendable { case general, admin }
 package enum CommandOptionKind: Sendable { case string, integer, boolean, user, channel }
 
 package struct CommandChoice: Equatable, Sendable {
@@ -93,7 +93,7 @@ package struct CommandRootDefinition: Sendable {
     package let groupDescriptions: [String: String]
     package let routes: [CommandRoute]
     package var guildOnly: Bool { true }
-    package var requiresManageMessages: Bool { kind == .admin || kind == .tally }
+    package var requiresManageMessages: Bool { kind == .admin }
 }
 
 package struct CommandDefinitions: Sendable {
@@ -118,12 +118,13 @@ package struct CommandDefinitions: Sendable {
         // Text limits that apply after trimming or collapsing whitespace are checked by the handlers.
         // A raw-input cap on such fields would reject valid formatted input before it can be normalized.
         roots = [
-            CommandRootDefinition(kind: .status, name: commandName, description: "View server settings", groupDescriptions: [:], routes: [
+            CommandRootDefinition(kind: .general, name: commandName, description: "View server settings and leaderboards", groupDescriptions: [:], routes: [
                 route("status", "Show redaction, tally and embed settings"),
+                route("leaderboard", "Show a tally's leaderboard", tally),
             ]),
             CommandRootDefinition(kind: .admin, name: commandName + "-admin", description: "Manage server settings", groupDescriptions: [
                 "words": "Manage trigger words", "styles": "Manage redaction styles", "channels": "Manage channel selection",
-                "embeds": "Manage embed fixes", "reactions": "Manage reactions to members",
+                "tally": "Manage server tallies", "embeds": "Manage embed fixes", "reactions": "Manage reactions to members",
             ], routes: [
                 route("pause", "Pause redaction", Option("duration", "Duration such as 1h30m, or forever")),
                 route("resume", "Resume redaction"),
@@ -154,21 +155,16 @@ package struct CommandDefinitions: Sendable {
                       Option("chance", "Chance to react (%)", .integer, required: false, range: 1...100)),
                 route("reactions remove", "Remove one or all reactions for a member", user, Option("reaction", "Reaction to remove", required: false)),
                 route("reactions list", "List member reactions"),
-            ]),
-            CommandRootDefinition(kind: .tally, name: "tally", description: "Manage server tallies", groupDescriptions: [:], routes: [
-                route("create", "Create a tally", Option("name", "Name for the new tally"), words, reaction, match),
-                route("words-add", "Add words to a tally", tally, words, match),
-                route("words-remove", "Remove words from a tally", tally, words),
-                route("reaction", "Change the reaction for a tally", tally, reaction),
-                route("header", "Set or clear the leaderboard header", tally, Option("text", "Leaderboard heading", required: false)),
-                route("cooldown", "Set the per-user cooldown", tally, Option("duration", "Duration up to seven days, or off")),
-                route("skip-urls", "Choose whether messages with a link count", tally, Option("enabled", "Skip messages containing a URL", .boolean)),
-                route("delete", "Delete a tally and its counts", tally),
-                route("reset", "Clear a tally's counts", tally),
-                route("list", "List the tallies for this server"),
-            ]),
-            CommandRootDefinition(kind: .leaderboard, name: "leaderboard", description: "Show a tally's leaderboard", groupDescriptions: [:], routes: [
-                route("", "Show a tally's leaderboard", tally),
+                route("tally create", "Create a tally", Option("name", "Name for the new tally"), words, reaction, match),
+                route("tally words-add", "Add words to a tally", tally, words, match),
+                route("tally words-remove", "Remove words from a tally", tally, words),
+                route("tally reaction", "Change the reaction for a tally", tally, reaction),
+                route("tally header", "Set or clear the leaderboard header", tally, Option("text", "Leaderboard heading", required: false)),
+                route("tally cooldown", "Set the per-user cooldown", tally, Option("duration", "Duration up to seven days, or off")),
+                route("tally skip-urls", "Choose whether messages with a link count", tally, Option("enabled", "Skip messages containing a URL", .boolean)),
+                route("tally delete", "Delete a tally and its counts", tally),
+                route("tally reset", "Clear a tally's counts", tally),
+                route("tally list", "List the tallies for this server"),
             ]),
         ]
     }
@@ -207,6 +203,9 @@ package struct CommandRequest: Sendable {
     package let options: [String: CommandValue]
     package let focused: String?
 
+    package var isLeaderboard: Bool { root == .general && path == ["leaderboard"] }
+    package var isTallyManagement: Bool { root == .admin && path.first == "tally" }
+
     package func string(_ name: String) -> String? { if case .string(let v) = options[name] { v } else { nil } }
     package func integer(_ name: String) -> Int? { if case .integer(let v) = options[name] { v } else { nil } }
     package func boolean(_ name: String) -> Bool? { if case .boolean(let v) = options[name] { v } else { nil } }
@@ -237,7 +236,7 @@ package enum CommandResponse: Equatable, Sendable {
     case autocomplete([CommandChoice])
 
     package static func reply(_ text: String, for request: CommandRequest, filename: String = "response.txt") -> Self {
-        message(text, ephemeral: request.root != .leaderboard, filename: filename)
+        message(text, ephemeral: !request.isLeaderboard, filename: filename)
     }
 
     package static func failure(_ text: String = "Something went wrong. Please try again later.") -> Self {

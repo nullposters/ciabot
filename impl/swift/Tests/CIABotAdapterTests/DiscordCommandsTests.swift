@@ -124,10 +124,10 @@ private func registerGlobalCommands() async throws {
             }
             #expect(id.rawValue == "100" && call.body == .json)
             let roots = try call.json(as: [JSONObject].self)
-            #expect(Set(roots.compactMap { $0["name"] as? String }) == Set([name, name + "-admin", "tally", "leaderboard"]))
+            #expect(Set(roots.compactMap { $0["name"] as? String }) == Set([name, name + "-admin"]))
             for root in roots {
                 #expect((root["contexts"] as? [Int]) == [0])
-                let mod = root["name"] as? String == "tally" || root["name"] as? String == name + "-admin"
+                let mod = root["name"] as? String == name + "-admin"
                 #expect((root["default_member_permissions"] as? String) == (mod ? "8192" : nil))
             }
             let admin = try #require(roots.first { $0["name"] as? String == name + "-admin" })
@@ -142,7 +142,12 @@ private func registerGlobalCommands() async throws {
             #expect(match["type"] as? Int == 3 && match["required"] as? Bool == false)
             let choices = try #require(match["choices"] as? [JSONObject])
             #expect(choices.compactMap { $0["value"] as? String } == ["word", "substring"])
-            let board = try #require(roots.first { $0["name"] as? String == "leaderboard" })
+            let general = try #require(roots.first { $0["name"] as? String == name })
+            let leaves = try #require(general["options"] as? [JSONObject])
+            let board = try #require(leaves.first { $0["name"] as? String == "leaderboard" })
+            #expect(board["type"] as? Int == 1)
+            let tally = try #require(groups.first { $0["name"] as? String == "tally" })
+            #expect(tally["type"] as? Int == 2)
             let boardFields = try #require(board["options"] as? [JSONObject])
             #expect(boardFields.first?["name"] as? String == "tally" && boardFields.first?["autocomplete"] as? Bool == true)
         }
@@ -170,7 +175,7 @@ private func registerDevelopmentCommands() async throws {
             Issue.record("Expected a guild bulk replacement"); return
         }
         #expect(app.rawValue == "100" && guild.rawValue == "42")
-        #expect(try calls[0].json(as: [JSONObject].self).count == 4)
+        #expect(try calls[0].json(as: [JSONObject].self).count == 2)
     }
 }
 
@@ -223,8 +228,8 @@ private func serveDiscordCommands() async throws {
         await commands.handle(try interaction("cia-admin", options: [settings]))
         let allowed = group("channels", sub("allow", [["name": "channel", "type": 7, "value": "43"]]))
         await commands.handle(try interaction("cia-admin", options: [allowed], resolved: ["channels": ["43": ["id": "43", "type": 0]]]))
-        await commands.handle(try interaction("leaderboard", options: [["name": "tally", "type": 3, "value": "JS"]]))
-        await commands.handle(try interaction("leaderboard", options: [["name": "tally", "type": 3, "value": "unknown"]]))
+        await commands.handle(try interaction("cia", options: [sub("leaderboard", [["name": "tally", "type": 3, "value": "JS"]])]))
+        await commands.handle(try interaction("cia", options: [sub("leaderboard", [["name": "tally", "type": 3, "value": "unknown"]])]))
         await commands.handle(try interaction("cia-admin", options: [sub("resume")], guild: nil))
         let saved = try await store.settings(for: 42)
         #expect(!saved.enabled && saved.baseChance == 17 && saved.channels == [43])
@@ -237,7 +242,7 @@ private func serveDiscordCommands() async throws {
         let board = try verifyMessage(calls[4], ephemeral: false)
         #expect((board["content"] as? String)?.contains("Biggest JS enjoyers") == true)
         let missing = try verifyMessage(calls[5], ephemeral: true)
-        #expect((missing["content"] as? String)?.contains("/tally list") == true)
+        #expect((missing["content"] as? String)?.contains("/cia-admin tally list") == true)
         let dm = try verifyMessage(calls[6], ephemeral: true)
         #expect((dm["content"] as? String)?.lowercased().contains("server") == true)
     }
@@ -247,8 +252,8 @@ private func serveDiscordCommands() async throws {
 private func discordAutocomplete() async throws {
     try await withAdapter(replies: [.init(204), .init(204)]) { commands, client, store, _ in
         let chosen: JSONObject = ["name": "tally", "type": 3, "value": "js", "focused": true]
-        await commands.handle(try interaction("tally", options: [sub("delete", [chosen])], type: 4))
-        await commands.handle(try interaction("tally", options: [sub("delete", [["name": "tally", "type": 3, "value": "js"]])], type: 4))
+        await commands.handle(try interaction("cia-admin", options: [group("tally", sub("delete", [chosen]))], type: 4))
+        await commands.handle(try interaction("cia-admin", options: [group("tally", sub("delete", [["name": "tally", "type": 3, "value": "js"]]))], type: 4))
         let calls = await client.calls
         try #require(calls.count == 2)
         let choices = try verifyCallback(calls[0], type: 8)
@@ -267,7 +272,7 @@ private func discordCommandAttachment() async throws {
         _ = try await store.updateTally("js", for: 42) { previous in
             try TallyDefinition(name: previous.name, words: words, reaction: previous.reaction.stored)
         }
-        await commands.handle(try interaction("tally", options: [sub("list")]))
+        await commands.handle(try interaction("cia-admin", options: [group("tally", sub("list"))]))
         let calls = await client.calls
         try #require(calls.count == 1)
         let call = calls[0]
@@ -357,7 +362,7 @@ private func failedMutationEdit() async throws {
     try await withAdapter(replies: [.init(204), .init(500, json: apiErrorText), .init(400, json: apiErrorText)]) {
         commands, client, store, log in
         let field: JSONObject = ["name": "tally", "type": 3, "value": "js"]
-        let deletion = try interaction("tally", options: [sub("delete", [field])])
+        let deletion = try interaction("cia-admin", options: [group("tally", sub("delete", [field]))])
         await commands.handle(deletion)
         #expect(try await store.tallies(for: 42).all.isEmpty)
         // Another moderator restores the tally before Discord delivers the same interaction again.
@@ -384,7 +389,7 @@ private func deferredAttachment() async throws {
             ["name": "tally", "type": 3, "value": "js"],
             ["name": "words", "type": 3, "value": absent.joined(separator: ",")],
         ])
-        await commands.handle(try interaction("tally", options: [remove]))
+        await commands.handle(try interaction("cia-admin", options: [group("tally", remove)]))
         let calls = await client.calls
         try #require(calls.count == 2)
         try verifyDeferral(calls[0])

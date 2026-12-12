@@ -14,7 +14,7 @@ private struct TallyInteractions {
         if let tally { values["tally"] = .string(tally) }
         let leaderboard = command == "leaderboard"
         let request = try CommandDefinitions().request(
-            guildID: guildID, root: leaderboard ? "leaderboard" : "tally", path: leaderboard ? [] : [command],
+            guildID: guildID, root: leaderboard ? "cia" : "cia-admin", path: leaderboard ? [command] : ["tally", command],
             options: values, focused: focused
         )
         return try await TallyCommands.handle(request, store: store)
@@ -195,7 +195,7 @@ private func tallyNameSuggestions() async throws {
             let missing = try await #require(throws: CommandInputError.self) {
                 try await first.send(command, tally: " OTHER-mocha ")
             }
-            #expect(missing.description.contains("/tally list"))
+            #expect(missing.description.contains("/cia-admin tally list"))
         }
         #expect(try await first.store.tallies(for: 1).all.count == 3)
     }

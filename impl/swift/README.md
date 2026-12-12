@@ -11,7 +11,7 @@ The Swift implementation has completed all eight stages of the [base implementat
 | Scopes | `applications.commands`, `bot` |
 | Permissions | Add Reactions, Attach Files, Embed Links, Manage Messages, Manage Webhooks, Read Message History, Send Messages, Use External Emojis, View Channels |
 
-Run `/cia status` to see the server's current settings. For bot replies inside threads, also grant Send Messages in Threads.
+Run `/cia status` to see the server's current settings, `/cia-admin tally list` to see its tallies, and `/cia leaderboard tally:js` to view the standings. For bot replies inside threads, also grant Send Messages in Threads.
 
 ## Message replays
 

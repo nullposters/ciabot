@@ -1,6 +1,6 @@
 package enum TallyCommands {
     package static func handle(_ request: CommandRequest, store: GuildStore) async throws -> CommandResponse {
-        guard request.root == .tally || request.root == .leaderboard else {
+        guard request.isTallyManagement || request.isLeaderboard else {
             throw CommandInputError("Unknown tally command.")
         }
         let name = (request.string("tally") ?? "").trimmingUnicodeWhitespace().lowercased()
@@ -11,22 +11,22 @@ package enum TallyCommands {
             return .suggestions(names.map { CommandChoice(name: $0, value: $0) })
         }
         do {
-            if request.root == .leaderboard {
+            if request.isLeaderboard {
                 let board = try await store.leaderboard(name, for: guildID)
                 return .reply(board.content, for: request)
             }
             switch request.path {
-            case ["list"]:
+            case ["tally", "list"]:
                 let tallies = try await store.tallies(for: guildID)
                 let listing = tallies.all.map(summary).joined(separator: "\n")
                 return .reply(listing.isEmpty ? "No tallies yet." : listing, for: request, filename: "tallies.txt")
-            case ["create"]:
+            case ["tally", "create"]:
                 let created = try await create(request, store: store)
                 return .reply("Created tally \(created.name).", for: request)
-            case ["delete"]:
+            case ["tally", "delete"]:
                 try await store.deleteTally(name, for: guildID)
                 return .reply("Deleted \(name) and its counts.", for: request)
-            case ["reset"]:
+            case ["tally", "reset"]:
                 try await store.resetTally(name, for: guildID)
                 return .reply("Cleared the counts for \(name).", for: request)
             default:
@@ -36,7 +36,7 @@ package enum TallyCommands {
                 return .reply(confirmation(for: updated, path: request.path), for: request)
             }
         } catch GuildStore.StoreError.unknownTally {
-            throw CommandInputError("That tally doesn't exist in this server. Use `/tally list` to see its tallies.")
+            throw CommandInputError("That tally doesn't exist in this server. Use `/\(request.commandName)-admin tally list` to see its tallies.")
         }
     }
 
@@ -73,9 +73,9 @@ package enum TallyCommands {
         var skipURLs = previous.skipURLs
         var problems: [String] = []
         switch request.path {
-        case ["words-add"]:
+        case ["tally", "words-add"]:
             words = addingWords(from: request, to: words, problems: &problems)
-        case ["words-remove"]:
+        case ["tally", "words-remove"]:
             let removals = wordList(request)
             if removals.isEmpty { problems.append("Give at least one word to remove.") }
             for term in removals {
@@ -85,17 +85,17 @@ package enum TallyCommands {
                     problems.append("“\(term.text)” isn't a word in this tally.")
                 }
             }
-            if words.isEmpty { problems.append("A tally needs at least one word. Use `/tally delete` to remove the tally.") }
-        case ["reaction"]:
+            if words.isEmpty { problems.append("A tally needs at least one word. Use `/\(request.commandName)-admin tally delete` to remove the tally.") }
+        case ["tally", "reaction"]:
             reaction = request.string("reaction") ?? ""
             if let problem = reactionProblem(reaction) { problems.append(problem) }
-        case ["header"]:
+        case ["tally", "header"]:
             header = (request.string("text") ?? "").trimmingUnicodeWhitespace()
             if header.unicodeScalars.count > 200 { problems.append("A leaderboard header can have at most 200 characters.") }
-        case ["cooldown"]:
+        case ["tally", "cooldown"]:
             do { cooldown = try CommandDuration.parseCooldown(request.string("duration") ?? "") }
             catch { problems.append(error.description) }
-        case ["skip-urls"]:
+        case ["tally", "skip-urls"]:
             guard let enabled = request.boolean("enabled") else { throw CommandInputError("Choose whether to skip URLs.") }
             skipURLs = enabled
         default:
@@ -156,10 +156,10 @@ package enum TallyCommands {
 
     private static func confirmation(for tally: TallyDefinition, path: [String]) -> String {
         switch path {
-        case ["reaction"]: "\(tally.name) now reacts with \(tally.reaction.stored)."
-        case ["header"]: tally.header.isEmpty ? "Cleared the leaderboard header for \(tally.name)." : "Saved the leaderboard header for \(tally.name)."
-        case ["cooldown"]: tally.cooldownSeconds == 0 ? "Turned off the cooldown for \(tally.name)." : "Set the cooldown for \(tally.name) to \(tally.cooldownSeconds)s."
-        case ["skip-urls"]: tally.skipURLs ? "\(tally.name) now skips messages with URLs." : "\(tally.name) now counts messages with URLs."
+        case ["tally", "reaction"]: "\(tally.name) now reacts with \(tally.reaction.stored)."
+        case ["tally", "header"]: tally.header.isEmpty ? "Cleared the leaderboard header for \(tally.name)." : "Saved the leaderboard header for \(tally.name)."
+        case ["tally", "cooldown"]: tally.cooldownSeconds == 0 ? "Turned off the cooldown for \(tally.name)." : "Set the cooldown for \(tally.name) to \(tally.cooldownSeconds)s."
+        case ["tally", "skip-urls"]: tally.skipURLs ? "\(tally.name) now skips messages with URLs." : "\(tally.name) now counts messages with URLs."
         default: "Saved the words for \(tally.name) (\(tally.words.count) total)."
         }
     }

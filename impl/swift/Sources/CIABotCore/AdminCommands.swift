@@ -4,7 +4,7 @@ package enum AdminCommands {
     package static func handle(
         _ request: CommandRequest, store: GuildStore, now: Date = Date(), stickers: [CommandSticker] = []
     ) async throws -> CommandResponse {
-        if request.root == .status {
+        if request.root == .general, request.path == ["status"] {
             let settings = try await store.settings(for: request.guildID)
             let tallies = try await store.tallies(for: request.guildID)
             return .reply(status(settings, tallyCount: tallies.all.count, now: now), for: request)

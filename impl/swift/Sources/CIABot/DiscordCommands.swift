@@ -65,7 +65,7 @@ actor DiscordCommands {
         var deferred = false
         do {
             let request = try request(from: interaction, guildID: guildID, autocomplete: autocomplete)
-            if !autocomplete, request.root == .admin || request.root == .tally, request.path.last != "list" {
+            if !autocomplete, request.root == .admin, request.path.last != "list" {
                 // Confirm Discord accepted the interaction before applying a moderator's change.
                 do {
                     try await client.createInteractionResponse(
@@ -113,7 +113,6 @@ actor DiscordCommands {
     }
 
     private static func options(for root: CommandRootDefinition) -> [ApplicationCommand.Option] {
-        if let route = root.routes.first, route.path.isEmpty { return route.options.map(option) }
         var result: [ApplicationCommand.Option] = []
         var emittedGroups: Set<String> = []
         for route in root.routes {

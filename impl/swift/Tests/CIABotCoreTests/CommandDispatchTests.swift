@@ -22,20 +22,20 @@ private func dispatchCommandRoots() async throws {
         #expect(body.ephemeral && !body.mentionsAllowed)
         _ = try await dispatch.handle(request("agency-admin", ["pause"], ["duration": .string("1h")]), now: now)
         #expect(try await store.settings(for: 8).pausedUntil == now.addingTimeInterval(3600))
-        let add = try request("tally", ["create"], ["name": .string("tea"), "reaction": .string("🍵"), "words": .string("tea")])
+        let add = try request("agency-admin", ["tally", "create"], ["name": .string("tea"), "reaction": .string("🍵"), "words": .string("tea")])
         _ = try await dispatch.handle(add)
-        let completion = try request("tally", ["delete"], ["tally": .string("TE")], focused: "tally")
+        let completion = try request("agency-admin", ["tally", "delete"], ["tally": .string("TE")], focused: "tally")
         #expect(try await dispatch.handle(completion) == .autocomplete([CommandChoice(name: "tea", value: "tea")]))
         let sticker = try request("agency-admin", ["embeds", "sticker"], ["sticker": .string("cat")], focused: "sticker")
         #expect(try await dispatch.handle(sticker, stickers: [CommandSticker(id: 12, name: "Cat")]) ==
             .autocomplete([CommandChoice(name: "Cat", value: "12")]))
-        let board = try request("leaderboard", [], ["tally": .string("tea")])
+        let board = try request("agency", ["leaderboard"], ["tally": .string("tea")])
         #expect(try await dispatch.handle(board) == .reply("tea leaderboard\nNobody yet.", for: board))
-        let absent = try request("leaderboard", [], ["tally": .string("unknown")])
+        let absent = try request("agency", ["leaderboard"], ["tally": .string("unknown")])
         guard case .message(let error) = try await dispatch.handle(absent) else {
             Issue.record("Expected an error reply"); return
         }
-        #expect(error.ephemeral && !error.mentionsAllowed && error.content.contains("/tally list"))
+        #expect(error.ephemeral && !error.mentionsAllowed && error.content.contains("/agency-admin tally list"))
         try await store.close()
         await #expect(throws: GuildStore.StoreError.closed) { try await dispatch.handle(status) }
     }

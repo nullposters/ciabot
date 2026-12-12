@@ -15,12 +15,10 @@ package struct CommandDispatch: Sendable {
         // An interaction can arrive while the first guild-create event is still being handled.
         try await store.observe(request.guildID)
         do {
-            switch request.root {
-            case .status, .admin:
-                return try await AdminCommands.handle(request, store: store, now: now, stickers: stickers)
-            case .tally, .leaderboard:
+            if request.isTallyManagement || request.isLeaderboard {
                 return try await TallyCommands.handle(request, store: store)
             }
+            return try await AdminCommands.handle(request, store: store, now: now, stickers: stickers)
         } catch let error as CommandInputError {
             return request.focused == nil ? .failure(error.description) : .suggestions([])
         }

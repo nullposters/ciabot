@@ -6,22 +6,21 @@ import Testing
 @Test("Registration and routing share every command, group, required option and optional option", arguments: ["cia", "field-office"])
 private func completeCommandTree(name: String) throws {
     let definitions = CommandDefinitions(commandName: name)
-    #expect(definitions.roots.map(\.name) == [name, "\(name)-admin", "tally", "leaderboard"])
+    #expect(definitions.roots.map(\.name) == [name, "\(name)-admin"])
     let guildOnly = definitions.roots.allSatisfy(\.guildOnly)
     #expect(guildOnly)
-    #expect(definitions.roots.filter(\.requiresManageMessages).map(\.name) == ["\(name)-admin", "tally"])
+    #expect(definitions.roots.filter(\.requiresManageMessages).map(\.name) == ["\(name)-admin"])
     let expected: [[String]] = [
-        ["status"],
+        ["status", "leaderboard tally"],
         ["pause duration", "resume", "words add text match?", "words remove text", "words list",
          "styles add text", "styles remove text", "styles list",
          "set base_chance? escalation? max_chance? bypass_prefix? enabled? embeds? embeds_mode?",
          "channels allow channel", "channels deny channel", "channels clear channel?", "channels list",
          "embeds add site host keep_query?", "embeds remove site", "embeds list", "embeds sticker sticker?",
-         "reactions add user reaction chance?", "reactions remove user reaction?", "reactions list"],
-        ["create name words reaction match?", "words-add tally words match?", "words-remove tally words",
-         "reaction tally reaction", "header tally text?", "cooldown tally duration", "skip-urls tally enabled",
-         "delete tally", "reset tally", "list"],
-        ["tally"],
+         "reactions add user reaction chance?", "reactions remove user reaction?", "reactions list",
+         "tally create name words reaction match?", "tally words-add tally words match?", "tally words-remove tally words",
+         "tally reaction tally reaction", "tally header tally text?", "tally cooldown tally duration", "tally skip-urls tally enabled",
+         "tally delete tally", "tally reset tally", "tally list"],
     ]
     for (root, signatures) in zip(definitions.roots, expected) {
         let actual = root.routes.map { route in
@@ -46,7 +45,7 @@ private func completeCommandTree(name: String) throws {
             #expect(request.path == route.path)
             #expect(request.options == options)
             if case .message(let message) = CommandResponse.reply("@everyone", for: request) {
-                #expect(message.ephemeral == (root.kind != .leaderboard))
+                #expect(message.ephemeral == (!request.isLeaderboard))
                 #expect(!message.mentionsAllowed)
             } else {
                 Issue.record("Expected a message reply for \(root.name) \(route.path)")
@@ -96,7 +95,7 @@ private func rejectInvalidRequests() throws {
         #expect(throws: CommandInputError.self) { try definitions.request(guildID: guild, root: "agency", path: ["status"]) }
     }
     for (root, path) in [("cia", ["status"]), ("cia-admin", ["resume"]), ("agency", ["resume"]),
-                         ("agency-admin", ["words"]), ("leaderboard", ["list"])] {
+                         ("agency-admin", ["words"]), ("leaderboard", []), ("tally", ["list"])] {
         #expect(throws: CommandInputError.self) { try definitions.request(guildID: 1, root: root, path: path) }
     }
     let error = try #require(throws: CommandInputError.self) {
@@ -109,7 +108,7 @@ private func rejectInvalidRequests() throws {
         #expect(error.description.contains(field))
     }
     let missing = try #require(throws: CommandInputError.self) {
-        try definitions.request(guildID: 1, root: "tally", path: ["create"])
+        try definitions.request(guildID: 1, root: "agency-admin", path: ["tally", "create"])
     }
     for field in ["name", "words", "reaction"] { #expect(missing.description.contains(field)) }
     for channel in [CommandValue.channel(id: 7, type: 12), .channel(id: 0, type: 0), .user(7)] {
@@ -125,14 +124,14 @@ private func rejectInvalidRequests() throws {
 @Test("Autocomplete accepts a partial request only for a focused suggestion option")
 private func autocompleteRequests() throws {
     let definitions = CommandDefinitions()
-    let partial = try definitions.request(guildID: .max, root: "tally", path: ["words-add"], options: ["tally": .string("")], focused: "tally")
+    let partial = try definitions.request(guildID: .max, root: "cia-admin", path: ["tally", "words-add"], options: ["tally": .string("")], focused: "tally")
     #expect(partial.guildID == UInt64.max)
     #expect(partial.focused == "tally")
     #expect(partial.string("tally") == "")
     #expect(partial.string("words") == nil)
     for focus in ["tally", "words", "unknown"] {
         #expect(throws: CommandInputError.self) {
-            try definitions.request(guildID: 1, root: "tally", path: ["words-add"], options: ["words": .string("x")], focused: focus)
+            try definitions.request(guildID: 1, root: "cia-admin", path: ["tally", "words-add"], options: ["words": .string("x")], focused: focus)
         }
     }
     let sticker = try definitions.request(guildID: 1, root: "cia-admin", path: ["embeds", "sticker"], options: ["sticker": .string("s")], focused: "sticker")
@@ -141,7 +140,7 @@ private func autocompleteRequests() throws {
 
 @Test("Reply boundaries preserve Unicode content in attachments and failures stay private")
 private func commandReplyPolicy() throws {
-    let request = try CommandDefinitions().request(guildID: 1, root: "leaderboard", options: ["tally": .string("js")])
+    let request = try CommandDefinitions().request(guildID: 1, root: "cia", path: ["leaderboard"], options: ["tally": .string("js")])
     let atLimit = String(repeating: "e\u{301}", count: 1000)
     guard case .message(let inline) = CommandResponse.reply(atLimit, for: request) else {
         Issue.record("Missing inline reply")
