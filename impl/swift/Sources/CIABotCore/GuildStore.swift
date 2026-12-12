@@ -135,7 +135,7 @@ package actor GuildStore {
         try await transaction {
             var settings = try await requireSettings(for: guildID)
             let result = try edit(&settings)
-            try settings.validate()
+            try settings.validate(guildID: guildID)
             _ = try await database.query("UPDATE guilds SET settings = ? WHERE id = ?", [
                 try Self.json(settings), .text(String(guildID)),
             ])
@@ -169,7 +169,10 @@ package actor GuildStore {
 
     private func storedSettings(for guildID: UInt64) async throws -> GuildSettings? {
         let rows = try await database.query("SELECT settings FROM guilds WHERE id = ?", [.text(String(guildID))])
-        return try rows.first.map { try Self.decode(GuildSettings.self, from: $0, column: "settings") }
+        guard let row = rows.first else { return nil }
+        let settings = try Self.decode(GuildSettings.self, from: row, column: "settings")
+        try settings.validate(guildID: guildID)
+        return settings
     }
 
     private static func json(_ value: some Encodable) throws -> SQLiteData {
@@ -237,14 +240,23 @@ extension GuildStore {
     package func updateTally(
         _ name: String, for guildID: UInt64, _ edit: @Sendable (TallyDefinition) throws -> TallyDefinition
     ) async throws -> TallyDefinition {
+        try await updateTally(name, for: guildID) { current in
+            let updated = try edit(current)
+            return (updated, updated)
+        }
+    }
+
+    package func updateTally<Result: Sendable>(
+        _ name: String, for guildID: UInt64, _ edit: @Sendable (TallyDefinition) throws -> (TallyDefinition, Result)
+    ) async throws -> Result {
         try await transaction {
             let previous = try await requireTally(name, for: guildID)
-            let updated = try edit(previous)
+            let (updated, result) = try edit(previous)
             guard updated.name == name else { throw StoreError.cannotRenameTally }
             _ = try await database.query("UPDATE tallies SET definition = ? WHERE guild_id = ? AND name = ?", [
                 try Self.json(updated), .text(String(guildID)), .text(name),
             ])
-            return updated
+            return result
         }
     }
 
@@ -308,19 +320,36 @@ extension GuildStore {
     package func leaderboard(_ name: String, for guildID: UInt64) async throws -> TallyLeaderboard {
         try await transaction(writing: false) {
             let tally = try await requireTally(name, for: guildID)
-            let rows = try await database.query("""
-                SELECT author_id, total, last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ?
-                ORDER BY length(total) DESC, total DESC, last_counted_at, length(author_id), author_id LIMIT 10
-                """, [.text(String(guildID)), .text(name)])
+            let rows = try await rankedCounts(name, for: guildID, limit: 10)
             var counts: [TallyCount.Key: TallyCount] = [:]
-            for row in rows {
-                guard let author = row.column("author_id")?.string.flatMap(UInt64.init) else {
-                    throw StoreError.invalidStoredValue
-                }
+            for (author, count) in rows {
                 let key = TallyCount.Key(guildID: guildID, tallyName: name, originalAuthorID: author)
-                counts[key] = try Self.count(from: row)
+                counts[key] = count
             }
             return TallyLeaderboard(tally: tally, guildID: guildID, counts: counts)
+        }
+    }
+
+    package func rankedCandidates(_ name: String, for guildID: UInt64) async throws
+        -> (tally: TallyDefinition, entries: [(userID: UInt64, count: UInt64)]) {
+        try await transaction(writing: false) {
+            let tally = try await requireTally(name, for: guildID)
+            let counts = try await rankedCounts(name, for: guildID)
+            return (tally, counts.map { ($0.userID, $0.count.total) })
+        }
+    }
+
+    private func rankedCounts(_ name: String, for guildID: UInt64, limit: Int = -1) async throws
+        -> [(userID: UInt64, count: TallyCount)] {
+        let rows = try await database.query("""
+            SELECT author_id, total, last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ?
+            ORDER BY length(total) DESC, total DESC, last_counted_at, length(author_id), author_id LIMIT ?
+            """, [.text(String(guildID)), .text(name), .integer(SQLiteInt64(limit))])
+        return try rows.map { row in
+            guard let author = row.column("author_id")?.string.flatMap(UInt64.init) else {
+                throw StoreError.invalidStoredValue
+            }
+            return (author, try Self.count(from: row))
         }
     }
 

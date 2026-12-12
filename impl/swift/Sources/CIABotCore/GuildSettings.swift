@@ -25,6 +25,10 @@ package struct GuildSettings: Codable, Sendable {
     package var words: [MatchTerm] = []
     package var styles = Redaction.defaultStyles
     package var channelMode = ChannelMode.all
+    package var channelsCover = ChannelsCover.redaction
+    package var reactionsEnabled = true
+    package var talliesEnabled = true
+    package var exclusions: [Exclusion] = []
     package var channels: [UInt64] = []
     package var pausedUntil: Date?
     package var pausedForever = false
@@ -41,7 +45,7 @@ package struct GuildSettings: Codable, Sendable {
     }
 
     /// Check the final values together after applying an edit to a copy of the saved settings.
-    package func validate() throws(ValidationError) {
+    package func validate(guildID: UInt64? = nil) throws(ValidationError) {
         var problems: [String] = []
         for (name, percent) in [("Base chance", baseChance), ("Escalation", escalation), ("Max chance", maxChance)] {
             if !(0...100).contains(percent) {
@@ -94,6 +98,7 @@ package struct GuildSettings: Codable, Sendable {
                 problems.append("Reaction rule \(index + 1) repeats a reaction for user \(rule.userID).")
             }
         }
+        problems += exclusionProblems(guildID: guildID)
         if !problems.isEmpty { throw ValidationError(problems: problems) }
     }
 
@@ -101,6 +106,8 @@ package struct GuildSettings: Codable, Sendable {
         case enabled, escalation, words, styles, channels, reactions
         case baseChance = "base_chance", maxChance = "max_chance", bypassPrefix = "bypass_prefix"
         case channelMode = "channel_mode", pausedUntil = "paused_until", pausedForever = "paused_forever"
+        case channelsCover = "channels_cover", reactionsEnabled = "reactions_enabled", talliesEnabled = "tallies_enabled"
+        case exclusions
         case embedsEnabled = "embeds_enabled", embedsMode = "embeds_mode", trackingSticker = "tracking_sticker"
         case embedFixes = "embed_fixes"
     }
@@ -115,6 +122,10 @@ package struct GuildSettings: Codable, Sendable {
         words = try fields.decode([MatchTerm].self, forKey: .words)
         styles = try fields.decode([String].self, forKey: .styles)
         channelMode = try fields.decode(ChannelMode.self, forKey: .channelMode)
+        if fields.contains(.channelsCover) { channelsCover = try fields.decode(ChannelsCover.self, forKey: .channelsCover) }
+        if fields.contains(.reactionsEnabled) { reactionsEnabled = try fields.decode(Bool.self, forKey: .reactionsEnabled) }
+        if fields.contains(.talliesEnabled) { talliesEnabled = try fields.decode(Bool.self, forKey: .talliesEnabled) }
+        if fields.contains(.exclusions) { exclusions = try fields.decode([Exclusion].self, forKey: .exclusions) }
         channels = try fields.decode([UInt64].self, forKey: .channels)
         pausedUntil = try fields.decodeIfPresent(Date.self, forKey: .pausedUntil)
         pausedForever = try fields.decode(Bool.self, forKey: .pausedForever)
