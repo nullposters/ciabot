@@ -54,14 +54,39 @@ Set `CIABOT_DB` to choose the SQLite path. Otherwise the bot uses the first `STA
 
 ## Optional local topics
 
-Provision a CPU build of [llama.cpp](https://github.com/ggml-org/llama.cpp) with the `llama-embedding` executable and an [all-MiniLM-L6-v2 GGUF](https://huggingface.co/second-state/All-MiniLM-L6-v2-Embedding-GGUF) containing its tokenizer. Set both paths in the environment before launching.
+**MiniLM is enabled by default.** The bot looks for two local files at startup. Install them once for the account that runs the bot. CIABot never downloads model assets or sends messages to an inference service. Set `CIABOT_TOPIC_MODEL=off` to skip discovery and loading.
+
+| Asset | Default location |
+| --- | --- |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/releases/tag/b13171) CPU encoder | `~/.local/share/ciabot/bin/llama-embedding`, then `llama-embedding` on `PATH` |
+| [MiniLM weights and tokenizer](https://huggingface.co/second-state/All-MiniLM-L6-v2-Embedding-GGUF/blob/main/all-MiniLM-L6-v2-ggml-model-f16.gguf) | `~/.local/share/ciabot/models/all-MiniLM-L6-v2-ggml-model-f16.gguf` |
+
+If `XDG_DATA_HOME` is an absolute path, it replaces `~/.local/share` for both files. Only absolute directories on `PATH` are searched. No topic environment variables are needed with these defaults.
+
+To reproduce the tested CPU build on another host, run the following from the [llama.cpp b13171 source directory](https://github.com/ggml-org/llama.cpp/tree/b13171) with CMake and a C++ compiler. Download the GGUF linked above into the same directory first. Its SHA-256 is `797b70c4edf85907fe0a49eb85811256f65fa0f7bf52166b147fd16be2be4662`.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+  -DGGML_METAL=OFF -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_EXAMPLES=ON
+cmake --build build --target llama-embedding --parallel 4
+assets="${XDG_DATA_HOME:-$HOME/.local/share}/ciabot"
+mkdir -p "$assets/bin" "$assets/models"
+install -m 700 build/bin/llama-embedding "$assets/bin/"
+install -m 600 all-MiniLM-L6-v2-ggml-model-f16.gguf "$assets/models/"
+```
+
+To use another installation, override either path independently with an absolute path. If a path is invalid, correct it and restart the bot to restore inference.
 
 ```dotenv
 CIABOT_TOPIC_EXECUTABLE=/opt/llama.cpp/build/bin/llama-embedding
 CIABOT_TOPIC_MODEL=/opt/models/all-MiniLM-L6-v2-ggml-model-f16.gguf
 ```
 
-The bot probes the model at startup. It sends batches to the local process over standard input. If an input exceeds the encoder's token window, the bot retries the batch with at most 254 Unicode scalars per input. Check readiness with `/fbi status` and test an example with `/fbi-admin tally test`. Set `random_mode:keywords` under `/fbi-admin set` for keyword selection. When the model is off, loading or unavailable, the bot uses ordinary random words, counts tallies by words alone and skips interest scoring. It never processes earlier messages again. To exercise real inference in the test suite, set `CIABOT_TEST_TOPIC_EXECUTABLE` and `CIABOT_TEST_TOPIC_MODEL` to the same paths.
+Restart the bot and check for `Topic model: ready` with `/fbi status`. Test an example with `/fbi-admin tally test`. Random redaction still defaults to ordinary words. Choose `random_mode:keywords` under `/fbi-admin set` for keyword selection.
+
+The bot probes the model in the background and sends batches to the local process over standard input. If an input exceeds the encoder's token window, the bot retries with at most 254 Unicode scalars per input. When the model is off, loading or unavailable, the bot uses ordinary random words, counts tallies by words alone and skips interest scoring. It never processes earlier messages again.
+
+To check the default installation offline, run `CIABOT_TEST_TOPICS=1 swift test --force-resolved-versions --filter realEmbeddings` from `impl/swift/`. For a custom test installation, set `CIABOT_TEST_TOPIC_EXECUTABLE` and `CIABOT_TEST_TOPIC_MODEL` to the corresponding paths.
 
 ## Dossiers and transfers
 

@@ -5,17 +5,72 @@ import Darwin
 import Glibc
 #endif
 
-extension TopicScoring {
-    /// The optional llama.cpp embedding example takes tokenization and weights from one local GGUF.
-    package static func local(executable: String?, model: String?) -> Self {
-        guard executable != nil || model != nil else { return .off }
-        guard let executable, executable.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable),
-              let model, model.hasPrefix("/"), FileManager.default.isReadableFile(atPath: model) else {
-            return Self(state: { .unavailable("not available") }, embed: { _ in nil })
+/// The bot loads local assets only. An explicit path always wins, even if it is unusable.
+enum TopicAssets: Equatable {
+    case off, missingExecutable, missingModel
+    case installed(executable: String, model: String)
+
+    static let modelName = "all-MiniLM-L6-v2-ggml-model-f16.gguf"
+
+    init(environment: [String: String]) {
+        func value(_ key: String) -> String? {
+            guard let text = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else { return nil }
+            return text
         }
-        let runtime = LocalTopicModel(executable: executable, model: model)
-        runtime.probe()
-        return Self(state: { runtime.state }, embed: { runtime.embed($0) })
+        let model = value("CIABOT_TOPIC_MODEL")
+        if model?.lowercased() == "off" {
+            self = .off
+            return
+        }
+
+        let dataHome = [value("XDG_DATA_HOME"), value("HOME").map { $0 + "/.local/share" }]
+            .compactMap { $0 }.first { $0.hasPrefix("/") }
+        let directory = dataHome.map { $0 + "/ciabot" }
+        let files = FileManager.default
+        func regularFile(_ path: String) -> Bool {
+            guard path.hasPrefix("/") else { return false }
+            let file = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            return (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }
+        var candidates: [String] = []
+        if let executable = value("CIABOT_TOPIC_EXECUTABLE") {
+            candidates.append(executable)
+        } else {
+            // Never search the working directory through empty or relative PATH entries.
+            if let directory { candidates.append(directory + "/bin/llama-embedding") }
+            for path in environment["PATH", default: ""].split(separator: ":") where path.hasPrefix("/") {
+                candidates.append(path + "/llama-embedding")
+            }
+        }
+        guard let executable = candidates.first(where: { regularFile($0) && files.isExecutableFile(atPath: $0) }) else {
+            self = .missingExecutable
+            return
+        }
+        guard let model = model ?? directory.map({ $0 + "/models/" + Self.modelName }),
+              regularFile(model), files.isReadableFile(atPath: model) else {
+            self = .missingModel
+            return
+        }
+        self = .installed(executable: executable, model: model)
+    }
+}
+
+extension TopicScoring {
+    package static func local(environment: [String: String], diagnostic: @escaping @Sendable (String) -> Void = { _ in }) -> Self {
+        switch TopicAssets(environment: environment) {
+        case .off:
+            return .off
+        case .missingExecutable:
+            diagnostic("Topic model unavailable. Install llama-embedding or set CIABOT_TOPIC_EXECUTABLE.")
+        case .missingModel:
+            diagnostic("Topic model unavailable. Install the MiniLM GGUF or set CIABOT_TOPIC_MODEL.")
+        case let .installed(executable, model):
+            let runtime = LocalTopicModel(executable: executable, model: model)
+            runtime.probe(diagnostic: diagnostic)
+            return Self(state: { runtime.state }, embed: { runtime.embed($0) })
+        }
+        return Self(state: { .unavailable("not available") }, embed: { _ in nil })
     }
 }
 
@@ -32,10 +87,11 @@ private final class LocalTopicModel: @unchecked Sendable {
         self.model = model
     }
 
-    func probe() {
+    func probe(diagnostic: @escaping @Sendable (String) -> Void) {
         DispatchQueue.global(qos: .utility).async {
             let ready = self.embed(["topic model readiness"]) != nil
             self.stateLock.withLock { self.availability = ready ? .ready : .unavailable("not available") }
+            if !ready { diagnostic("Topic model probe failed. Check the llama-embedding build and GGUF file.") }
         }
     }
 

@@ -6,9 +6,10 @@ import Foundation
 struct CIABot {
     static func main() async {
         let diagnostic: @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
+        let environment = ProcessInfo.processInfo.environment
         let settings: StartupSettings
         do {
-            settings = try StartupSettings(environment: ProcessInfo.processInfo.environment)
+            settings = try StartupSettings(environment: environment)
         } catch {
             diagnostic(error.description)
             exit(EXIT_FAILURE)
@@ -38,8 +39,7 @@ struct CIABot {
             try? await store.close()
             exit(EXIT_FAILURE)
         }
-        let environment = ProcessInfo.processInfo.environment
-        let topics = TopicScoring.local(executable: environment["CIABOT_TOPIC_EXECUTABLE"], model: environment["CIABOT_TOPIC_MODEL"])
+        let topics = TopicScoring.local(environment: environment, diagnostic: diagnostic)
         let commands = DiscordCommands(client: bot.client, settings: settings, store: store, topicModel: topics, diagnostic: diagnostic)
         do {
             try await commands.register()
