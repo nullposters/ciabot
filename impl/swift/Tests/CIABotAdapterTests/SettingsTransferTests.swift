@@ -92,7 +92,8 @@ private func buttons(_ call: Call) throws -> [String] {
         let file = Data("format = 1\nchannel_mode = \"allow\"\nchannels = [81,82,83]\n".utf8)
         let lookup: [Response] = Array(inventory.dropLast()) + [
             .init(json: #"{"id":"81","type":11,"guild_id":"42","parent_id":"25"}"#),
-            .init(404), .init(json: #"{"id":"83","type":12,"guild_id":"99","parent_id":"26"}"#), .init()
+            .init(404, json: #"{"code":10003,"message":"Unknown Channel"}"#),
+            .init(json: #"{"id":"83","type":12,"guild_id":"99","parent_id":"26"}"#), .init()
         ]
         try await withTransfer(lookup + lookup, bytes: file) { commands, client, store in
             await commands.handle(try interaction("import"))
@@ -109,7 +110,7 @@ private func buttons(_ call: Call) throws -> [String] {
                 return nil
             } == ["81","82","83","81","82","83"])
         }
-        for status in [403, 503] {
+        for status in [403, 404, 503] {
             try await withTransfer(lookup + Array(inventory.dropLast()) + [.init(status), .init()], bytes: file) { commands, client, store in
                 try await store.observe(42)
                 try await store.updateSettings(for: 42) { $0.channelMode = .allow; $0.channels = [90] }

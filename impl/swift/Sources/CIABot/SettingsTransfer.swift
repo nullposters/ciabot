@@ -221,7 +221,8 @@ actor SettingsTransfer {
             let target = ChannelSnowflake(String(requested))
             do {
                 let response = try await client.getChannel(id: target)
-                if response.httpResponse.status.code == 404 { continue }
+                if response.httpResponse.status.code == 404,
+                   (try? response.httpResponse.decodeJSONError())?.code == .unknownChannel { continue }
                 let channel = try response.decode()
                 guard channel.id == target, let owner = channel.guild_id else {
                     throw TransferError("Invalid channel response.")
