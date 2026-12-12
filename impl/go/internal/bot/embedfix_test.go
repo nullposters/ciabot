@@ -25,6 +25,35 @@ import (
 type sentReply struct {
 	channel snowflake.ID
 	create  discord.MessageCreate
+	// ctx is the context the request was given, and at when.
+	ctx context.Context
+	at  time.Time
+}
+
+// left is how long the reply's request had when it was made; ok is false if it had no deadline.
+func (r sentReply) left() (time.Duration, bool) {
+	deadline, ok := r.ctx.Deadline()
+	return deadline.Sub(r.at), ok
+}
+
+// requestCtx is the context a call's options give its request; context.TODO, as in disgo, if none
+// does.
+func requestCtx(opts []rest.RequestOpt) context.Context {
+	ctx := context.TODO()
+	for _, opt := range opts {
+		if c := applyTo(opt).Ctx; c != nil {
+			ctx = c
+		}
+	}
+	return ctx
+}
+
+// applyTo is what opt makes of an empty T. disgo keeps a request's settings in a type it doesn't
+// export; T is found from what the option takes.
+func applyTo[T any](opt func(*T)) *T {
+	var settings T
+	opt(&settings)
+	return &settings
 }
 
 type suppressed struct {
@@ -42,7 +71,7 @@ type fakeEmbedAPI struct {
 	typing    atomic.Int32
 }
 
-func (f *fakeEmbedAPI) CreateMessage(ch snowflake.ID, m discord.MessageCreate, _ ...rest.RequestOpt) (*discord.Message, error) {
+func (f *fakeEmbedAPI) CreateMessage(ch snowflake.ID, m discord.MessageCreate, opts ...rest.RequestOpt) (*discord.Message, error) {
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
@@ -52,7 +81,7 @@ func (f *fakeEmbedAPI) CreateMessage(ch snowflake.ID, m discord.MessageCreate, _
 	if f.fileErr != nil && len(m.Files) > 0 {
 		return nil, f.fileErr
 	}
-	f.replies = append(f.replies, sentReply{ch, m})
+	f.replies = append(f.replies, sentReply{ch, m, requestCtx(opts), time.Now()})
 	return &discord.Message{ID: 9999, ChannelID: ch}, nil
 }
 
@@ -605,6 +634,86 @@ func TestEmbedFixReencodeOutlivesUploadTimeout(t *testing.T) {
 		if !strings.Contains(h.logs.String(), want) {
 			t.Errorf("log lacks %q:\n%s", want, h.logs)
 		}
+	}
+}
+
+func TestEmbedFixReencodeGetsItsBudget(t *testing.T) {
+	// With nothing overridden: a re-encode gets media.EncodeBudget, which a message's videos don't
+	// have, and the post of what it made gets postTimeout, counted from the end of the encode.
+	h, v := newUploadHarness(uploadPerms())
+	var encode time.Duration
+	v.errs = map[string]error{"https://instagram.com/reel/Big": &fakeOffer{cause: media.ErrTooBig, secs: 120, run: func(ctx context.Context) (*media.Video, error) {
+		if deadline, ok := ctx.Deadline(); ok {
+			encode = time.Until(deadline)
+		}
+		return reencoded(), nil
+	}}}
+	h.run("https://instagram.com/reel/Big https://x.com/a/status/1", outcome{})
+	if got := replyTexts(t, h); !slices.Equal(got, []string{"<v.mp4: re-encoded>", "https://fxtwitter.com/a/status/1"}) {
+		t.Fatalf("replies = %q, want the video and the other link", got)
+	}
+	const slack = 10 * time.Second
+	if encode > media.EncodeBudget || encode < media.EncodeBudget-slack {
+		t.Errorf("the re-encode had %v, want media.EncodeBudget (%v)", encode, media.EncodeBudget)
+	}
+	if media.EncodeBudget <= uploadTimeout {
+		t.Errorf("media.EncodeBudget is %v, no more than the %v a message's videos get", media.EncodeBudget, uploadTimeout)
+	}
+	post, link := h.api.replies[0], h.api.replies[1]
+	if left, ok := post.left(); !ok || left > postTimeout || left < postTimeout-slack {
+		t.Errorf("the video's post had %v (deadline: %v), want postTimeout (%v)", left, ok, postTimeout)
+	}
+	// A minute or so: more than any request gets, and no more than a message's videos get in all.
+	if postTimeout <= restTimeout || postTimeout > uploadTimeout {
+		t.Errorf("postTimeout is %v, want more than restTimeout (%v) and at most uploadTimeout (%v)", postTimeout, restTimeout, uploadTimeout)
+	}
+	// The post is held to that time and not to restTimeout; the link's reply is, like any request.
+	if !hasOwnTime(post.ctx) {
+		t.Error("the video's post isn't marked to take its own time: it would be cut at restTimeout")
+	}
+	if left, ok := link.left(); hasOwnTime(link.ctx) || !ok || left > replyTimeout {
+		t.Errorf("the link's reply had %v (deadline: %v), own time: %v; want replyTimeout at most, and restTimeout to hold", left, ok, hasOwnTime(link.ctx))
+	}
+}
+
+func TestEmbedFixVideoPostTakesItsOwnTime(t *testing.T) {
+	// A video that was fetched as it is: its post has what's left of the message's time for its
+	// videos, and isn't cut at restTimeout either.
+	h, _ := newUploadHarness(uploadPerms())
+	h.run("https://instagram.com/reel/AbC https://x.com/a/status/1", outcome{})
+	if got := replyTexts(t, h); len(got) != 2 || !strings.HasPrefix(got[0], "<v.mp4:") {
+		t.Fatalf("replies = %q, want the video and the other link", got)
+	}
+	post, link := h.api.replies[0], h.api.replies[1]
+	if left, ok := post.left(); !hasOwnTime(post.ctx) || !ok || left > uploadTimeout || left < uploadTimeout-10*time.Second {
+		t.Errorf("the video's post had %v (deadline: %v), own time: %v; want what's left of uploadTimeout, as its own", left, ok, hasOwnTime(post.ctx))
+	}
+	if hasOwnTime(link.ctx) {
+		t.Error("the link's reply is marked to take its own time, want restTimeout to hold it")
+	}
+}
+
+func TestEmbedFixFreesMemoryBeforeReencode(t *testing.T) {
+	// A fetch that ends in an offer may have downloaded files and dropped them. That memory goes
+	// back to the system before ffmpeg starts, not when the video is out.
+	h, v := newUploadHarness(uploadPerms())
+	freed, before := 0, -1
+	h.f.freeMemory = func() { freed++ }
+	v.errs = map[string]error{"https://instagram.com/reel/Big": &fakeOffer{cause: media.ErrNoH264, secs: 60, run: func(context.Context) (*media.Video, error) {
+		before = freed
+		return reencoded(), nil
+	}}}
+	h.run("https://instagram.com/reel/Big", outcome{})
+	if before != 1 || freed != 2 {
+		t.Errorf("memory was freed %d times before the re-encode and %d times in all, want once before it and once when the video is out", before, freed)
+	}
+	// A video that needs no re-encode: once, when it's out.
+	h, _ = newUploadHarness(uploadPerms())
+	freed = 0
+	h.f.freeMemory = func() { freed++ }
+	h.run("https://instagram.com/reel/AbC", outcome{})
+	if freed != 1 {
+		t.Errorf("memory was freed %d times for a video posted as it is, want once", freed)
 	}
 }
 

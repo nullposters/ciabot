@@ -31,8 +31,8 @@ const (
 	maxEncodeSide = 1920
 	// maxEncodeKbps caps the video's bitrate: a short video has room for more than 480p shows.
 	maxEncodeKbps = 2500
-	// encodeIOTimeout is ffmpeg's -rw_timeout for a source: one that stalls ends the encode instead
-	// of holding it for the whole budget.
+	// encodeIOTimeout is ffmpeg's and ffprobe's -rw_timeout for a source: one that stalls ends the
+	// encode instead of holding it for the whole budget.
 	encodeIOTimeout = 20 * time.Second
 )
 
@@ -127,7 +127,7 @@ func encodeSource(fs []format, s site, sizes map[string]int64, secs float64) (vi
 		}
 		return size <= maxEncodeSource
 	}
-	easy := func(f format) bool { return f.VCodec == nil || isH264(*f.VCodec) }
+	easy := func(f format) bool { c := f.vcodec(); return c == "" || isH264(c) }
 	best := func(kind func(format) bool) (format, bool) {
 		var out []format
 		for _, f := range fs {
@@ -180,7 +180,7 @@ func (f *Fetcher) offer(cause error, in *info, s site, sizes map[string]int64, s
 		// still find that it's too long, or that what fits isn't worth watching.
 		r := &reencode{cause: cause}
 		r.run = func(ctx context.Context) (*Video, error) {
-			secs, err := f.duration(ctx, video)
+			secs, err := f.probeDuration(ctx, sourceArgs(video)...)
 			if err != nil {
 				return nil, stopped(ctx, fmt.Errorf("re-encode: read the duration: %w", err))
 			}
@@ -211,6 +211,12 @@ func stopped(ctx context.Context, err error) error {
 	return err
 }
 
+// sourceArgs are inputArgs for a source that Run reads, for ffmpeg and for ffprobe: with the I/O
+// timeout, since Run has minutes where a fetch has one, and a source that stalls would take them all.
+func sourceArgs(fm format) []string {
+	return append([]string{"-rw_timeout", strconv.FormatInt(encodeIOTimeout.Microseconds(), 10)}, inputArgs(fm)...)
+}
+
 // encodeArgs are ffmpeg's arguments to re-encode video, with the sound of audio when that's a
 // separate track, into an H.264/AAC faststart MP4 at out. ffmpeg reads the source from its address,
 // so nothing of it is kept in memory or on disk, with one thread to decode and one to encode: the
@@ -218,9 +224,7 @@ func stopped(ctx context.Context, err error) error {
 // target's box whichever way up it is, never enlarged, with even sides and square pixels. -fs stops
 // ffmpeg at limit; what it leaves then is a cut video a little over limit, which encode refuses.
 func encodeArgs(video format, audio *format, to target, limit int64, out string) []string {
-	input := func(fm format) []string {
-		return append([]string{"-threads", "1", "-rw_timeout", strconv.FormatInt(encodeIOTimeout.Microseconds(), 10)}, inputArgs(fm)...)
-	}
+	input := func(fm format) []string { return append([]string{"-threads", "1"}, sourceArgs(fm)...) }
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y"}
 	args = append(args, input(video)...)
 	switch {
@@ -246,8 +250,10 @@ func encodeArgs(video format, audio *format, to target, limit int64, out string)
 
 // encode re-encodes video (with audio, when that's a separate track), secs long, to fit limit, and
 // returns the result. A file that comes out over limit, or shorter than the video, is never
-// returned: ffmpeg ends well either way when -fs stops it or its source ends early. Once ctx is
-// done, the error is the context's.
+// returned: ffmpeg ends well either way when -fs stops it or a source ends early or stalls. Made
+// from one file, the result ends where that file did, picture and sound alike, and its own length
+// shows it. Made from two, it's as long as the longer of them, so its picture and its sound are
+// each measured. Once ctx is done, the error is the context's.
 func (f *Fetcher) encode(ctx context.Context, video format, audio *format, secs float64, to target, name string, limit int64) (*Video, error) {
 	data, err := f.tempFile(func(out string) ([]byte, error) {
 		if _, err := f.run(ctx, f.ffmpeg, encodeArgs(video, audio, to, limit, out)...); err != nil {
@@ -260,12 +266,23 @@ func (f *Fetcher) encode(ctx context.Context, video format, audio *format, secs 
 		if st.Size() > limit {
 			return nil, fmt.Errorf("%w: the re-encode came out at %d bytes", ErrTooBig, st.Size())
 		}
-		got, err := f.probeDuration(ctx, "-i", out)
-		if err != nil {
-			return nil, stopped(ctx, fmt.Errorf("re-encode: read what came out: %w", err))
+		parts := []struct{ what, stream string }{{}}
+		if audio != nil {
+			parts = []struct{ what, stream string }{{"its picture is ", "v:0"}, {"its sound is ", "a:0"}}
 		}
-		if got < secs-max(2, 0.02*secs) {
-			return nil, fmt.Errorf("the re-encode came out cut short: %.1f s of %.1f", got, secs)
+		for _, p := range parts {
+			var got float64
+			if p.stream == "" {
+				got, err = f.probeDuration(ctx, "-i", out)
+			} else {
+				got, err = f.streamDuration(ctx, p.stream, out)
+			}
+			if err != nil {
+				return nil, stopped(ctx, fmt.Errorf("re-encode: read what came out: %w", err))
+			}
+			if got < secs-max(2, 0.02*secs) {
+				return nil, fmt.Errorf("the re-encode came out cut short: %s%.1f s of %.1f", p.what, got, secs)
+			}
 		}
 		return os.ReadFile(out)
 	})

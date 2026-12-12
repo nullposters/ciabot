@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,6 +21,14 @@ func offerOf(t *testing.T, err error) Reencoder {
 		t.Fatalf("Fetch() = %v, want an offer to re-encode", err)
 	}
 	return r
+}
+
+// must is v, for a call that can't fail here.
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
 }
 
 // noOffer fails the test if err offers a re-encode, or isn't an error at all.
@@ -148,6 +157,7 @@ func TestEncodeSource(t *testing.T) {
 	noted := func(f format, note string) format { f.Note = note; return f }
 	wide := func(f format, w, h int) format { f.Width, f.Height = w, h; return f }
 	ranked := func(f format, q float64) format { f.Quality = &q; return f }
+	called := func(f format, vcodec string) format { f.VCodec = &vcodec; return f }
 	sound := format{ID: "a", URL: "https://cdn.test/a", Protocol: "https", VCodec: str("none"), ACodec: str("mp4a.40.2"), TBR: 128}
 	music := format{ID: "a2", URL: "https://cdn.test/a2", Protocol: "https", VCodec: str("none"), ACodec: str("mp3"), TBR: 64}
 	pairing := site{noPairing: true}
@@ -164,6 +174,12 @@ func TestEncodeSource(t *testing.T) {
 			fs: []format{whole("hevc", "h265", 1080, 900), whole("lo", "h264", 540, 600), whole("hi", "avc1.64001f", 720, 1000)}, want: "hi"},
 		{name: "a file that names no codec counts as H.264",
 			fs: []format{whole("hevc", "hev1", 1080, 900), whole("0", "", 0, 0)}, want: "0"},
+		{name: "a site's own name for H.264 counts as H.264",
+			fs: []format{whole("hevc", "H.265", 1080, 900), whole("site", "H.264", 540, 600)}, want: "site"},
+		{name: "an empty name counts as none",
+			fs: []format{whole("hevc", "hev1", 1080, 900), called(whole("empty", "", 0, 0), "")}, want: "empty"},
+		{name: "and so does unknown",
+			fs: []format{whole("hevc", "hev1", 1080, 900), called(whole("who", "", 0, 0), "unknown")}, want: "who"},
 		{name: "any codec when that's all there is",
 			fs: []format{whole("vp9", "vp09.00.31.08", 720, 800), whole("av1", "av01.0.08M.08", 1080, 900)}, want: "av1"},
 		{name: "yt-dlp's ranking breaks a tie",
@@ -267,10 +283,11 @@ func TestReencodeArgs(t *testing.T) {
 	if filepath.Dir(out) != f.TempDir || !strings.HasPrefix(filepath.Base(out), "ciabot-video-") || !strings.HasSuffix(out, ".mp4") {
 		t.Errorf("re-encoded to %s, want a ciabot-video-*.mp4 in %s", out, f.TempDir)
 	}
-	// The source is read from its address, over https alone, with its cookies.
-	if in := inputArgs(source); !slices.Equal(in[:2], []string{"-protocol_whitelist", "https,tls,tcp"}) ||
+	// The source is read from its address, over https alone and from the server its certificate is
+	// for, with its cookies.
+	if in := inputArgs(source); !slices.Equal(in[:4], []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1"}) ||
 		!slices.Equal(in[len(in)-4:], []string{"-cookies", fixtureFFmpegCookies, "-i", fixtureCDN + "/h264_720p_1055599-0.mp4"}) {
-		t.Errorf("the source's options are %q, want https only, the cookies and the address", in)
+		t.Errorf("the source's options are %q, want https only, the certificate checked, the cookies and the address", in)
 	}
 	// What came out is measured as a file, without any of the options an address gets.
 	probe := tools.ran("ffprobe")
@@ -284,8 +301,8 @@ func TestReencodeArgs(t *testing.T) {
 	audio := format{ID: "a", URL: "https://cdn.test/a.mp4", Protocol: "https", VCodec: str("none"), ACodec: str("mp4a.40.2")}
 	args := encodeArgs(video, &audio, target{810, 96, 854, 480}, 20<<20, "out.mp4")
 	want = []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-		"-threads", "1", "-rw_timeout", "20000000", "-protocol_whitelist", "https,tls,tcp", "-i", "https://cdn.test/v.mp4",
-		"-threads", "1", "-rw_timeout", "20000000", "-protocol_whitelist", "https,tls,tcp", "-i", "https://cdn.test/a.mp4",
+		"-threads", "1", "-rw_timeout", "20000000", "-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-i", "https://cdn.test/v.mp4",
+		"-threads", "1", "-rw_timeout", "20000000", "-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-i", "https://cdn.test/a.mp4",
 		"-map", "0:v:0", "-map", "1:a:0",
 		"-vf", "scale=w='min(iw,if(gte(iw,ih),854,480))':h='min(ih,if(gte(iw,ih),480,854))':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bicubic,setsar=1,format=yuv420p",
 		"-filter_threads", "1", "-fpsmax", "30",
@@ -296,6 +313,16 @@ func TestReencodeArgs(t *testing.T) {
 	if !slices.Equal(args, want) {
 		t.Errorf("encodeArgs with an audio track =\n%q, want\n%q", args, want)
 	}
+	// Each of the two is sent its own cookies, right before its address.
+	video.Cookies, audio.Cookies = "pic=1; Domain=.cdn.test; Path=/v", fixtureCookies
+	args = encodeArgs(video, &audio, target{810, 96, 854, 480}, 20<<20, "out.mp4")
+	input := func(cookies, address string) []string {
+		return []string{"-threads", "1", "-rw_timeout", "20000000", "-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-cookies", cookies, "-i", address}
+	}
+	if want := slices.Concat(input("pic=1; path=/v; domain=.cdn.test;", "https://cdn.test/v.mp4"), input(fixtureFFmpegCookies, "https://cdn.test/a.mp4"), []string{"-map", "0:v:0", "-map", "1:a:0"}); !slices.Equal(args[5:5+len(want)], want) {
+		t.Errorf("encodeArgs with cookies on both inputs =\n%q, want after the first five\n%q", args, want)
+	}
+	video.Cookies, audio.Cookies = "", ""
 	// A rendition with no audio track to join maps no sound at all.
 	args = encodeArgs(video, nil, target{810, 96, 854, 480}, 20<<20, "out.mp4")
 	if i := slices.Index(args, "-map"); i < 0 || !slices.Equal(args[i:i+3], []string{"-map", "0:v:0", "-vf"}) {
@@ -490,6 +517,145 @@ func TestReencodeStopsOnCancel(t *testing.T) {
 	}
 }
 
+func TestReencodeStopsOnCancelWhileProbing(t *testing.T) {
+	// The same when the time runs out, or the bot stops, while ffprobe runs: before the encode, when
+	// nobody has said how long the video is, or after it, on what came out.
+	stopsWith := map[string]func() (context.Context, context.CancelFunc){
+		"its time runs out": func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 30*time.Millisecond)
+		},
+		"the bot shuts down": func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(30*time.Millisecond, cancel)
+			return ctx, cancel
+		},
+	}
+	wants := map[string]error{"its time runs out": context.DeadlineExceeded, "the bot shuts down": context.Canceled}
+	// stuck is an ffprobe that never answers, and says what a stopped tool says.
+	stuck := func(started chan struct{}) func(context.Context, []string) (string, error) {
+		return func(ctx context.Context, _ []string) (string, error) {
+			close(started)
+			select {
+			case <-ctx.Done():
+				return "", errors.New("ffprobe: signal: terminated: ")
+			case <-time.After(30 * time.Second):
+				return "", errors.New("ffprobe was never stopped")
+			}
+		}
+	}
+	for name, newCtx := range stopsWith {
+		t.Run("reading the source's length, "+name, func(t *testing.T) {
+			limit := int64(2_000_000)
+			srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1)})
+			started := make(chan struct{})
+			tools := &fakeTools{info: infoJSON(srv.URL, false), remuxed: []byte("re-encoded"), probeFn: stuck(started)}
+			f := newTestFetcher(t, tools, true)
+			_, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/AbC_1-x/", limit)
+			offer := offerOf(t, err)
+			ctx, cancel := newCtx()
+			defer cancel()
+			v, err := offer.Run(ctx)
+			select {
+			case <-started:
+			default:
+				t.Fatal("ffprobe never ran")
+			}
+			if v != nil || !errors.Is(err, wants[name]) {
+				t.Errorf("Run() = %v, %v; want %v", v, err, wants[name])
+			}
+			if len(tools.ran("ffmpeg")) != 0 {
+				t.Error("ffmpeg ran after the re-encode was stopped")
+			}
+		})
+		t.Run("reading what came out, "+name, func(t *testing.T) {
+			started := make(chan struct{})
+			tools := &fakeTools{remuxed: []byte("re-encoded"), probeFn: stuck(started)}
+			f, offer := tiktokOffer(t, tools)
+			ctx, cancel := newCtx()
+			defer cancel()
+			v, err := offer.Run(ctx)
+			select {
+			case <-started:
+			default:
+				t.Fatal("ffprobe never ran")
+			}
+			if v != nil || !errors.Is(err, wants[name]) {
+				t.Errorf("Run() = %v, %v; want %v", v, err, wants[name])
+			}
+			if len(tools.ran("ffmpeg")) != 1 || len(tools.ran("ffprobe")) != 1 {
+				t.Errorf("ran %q, want the encode and one ffprobe", tools.commands)
+			}
+			if left := tempFiles(t, f); len(left) != 0 {
+				t.Errorf("temp files left behind: %v", left)
+			}
+		})
+	}
+}
+
+func TestReencodeMeasuresPictureAndSound(t *testing.T) {
+	// A video made from a rendition and an audio track is as long as the longer of the two. When one
+	// of them ends early or stalls, ffmpeg still ends well, and the file's own length says nothing:
+	// the picture and the sound are each measured.
+	entry := func(id, vcodec, acodec string, tbr int) string {
+		return fmt.Sprintf(`{"format_id":%q,"url":"https://cdn.test/%s.mp4","protocol":"https","vcodec":%q,"acodec":%q,"tbr":%d}`, id, id, vcodec, acodec, tbr)
+	}
+	info := `{"id":"x","duration":30,"formats":[` + entry("hi", "vp09.00.31.08", "none", 900) + "," + entry("snd", "none", "mp4a.40.2", 128) + `]}`
+	for _, tt := range []struct {
+		name           string
+		picture, sound string // what ffprobe says of each in the file that came out
+		want           string // the error's words; "": the video is returned
+	}{
+		{"both whole", "30.000000\n", "29.98\n", ""},
+		{"both short by what lengths differ on their own", "28.0\n", "28.4\n", ""},
+		{"the picture ends early", "7.066667\n", "30.0\n", "the re-encode came out cut short: its picture is 7.1 s of 30.0"},
+		{"the picture is a little too short", "27.9\n", "30.0\n", "the re-encode came out cut short: its picture is 27.9 s of 30.0"},
+		{"the sound ends early", "30.0\n", "9.78\n", "the re-encode came out cut short: its sound is 9.8 s of 30.0"},
+		{"the picture has no length", "N/A\n", "30.0\n", "read what came out"},
+		{"the sound has no length", "30.0\n", "\n", "read what came out"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tools := &fakeTools{info: info, remuxed: []byte("re-encoded")}
+			tools.probe = func(args []string) string {
+				i := slices.Index(args, "-select_streams")
+				switch {
+				case i < 0:
+					return "30.0\n" // the file as a whole: its longer part
+				case args[i+1] == "v:0":
+					return tt.picture
+				case args[i+1] == "a:0":
+					return tt.sound
+				}
+				return "N/A\n"
+			}
+			f := newTestFetcher(t, tools, true)
+			f.http = nil
+			_, err := f.Fetch(context.Background(), "https://video.example/v/1", 20<<20)
+			v, err := offerOf(t, err).Run(context.Background())
+			if tt.want == "" {
+				if err != nil || string(v.Data) != "re-encoded" || v.Format != "hi+snd" {
+					t.Fatalf("Run() = %+v, %v; want the video", v, err)
+				}
+			} else if v != nil || err == nil || !strings.Contains(err.Error(), tt.want) || errors.Is(err, ErrTooBig) {
+				t.Fatalf("Run() = %+v, %v; want an error about %q", v, err, tt.want)
+			}
+			out := tools.ran("ffmpeg")[0]
+			stream := func(which string) []string {
+				return []string{"ffprobe", "-v", "error", "-select_streams", which, "-show_entries", "stream=duration", "-of", "csv=p=0", "-i", out[len(out)-1]}
+			}
+			probe := tools.ran("ffprobe")
+			if len(probe) == 0 || !slices.Equal(probe[0], stream("v:0")) || len(probe) > 1 && !slices.Equal(probe[1], stream("a:0")) || len(probe) > 2 {
+				t.Errorf("ffprobe ran as %q, want the picture's length asked for, then the sound's", probe)
+			}
+			if tt.want == "" && len(probe) != 2 {
+				t.Errorf("ffprobe ran %d times for a video that was returned, want both measured", len(probe))
+			}
+			if left := tempFiles(t, f); len(left) != 0 {
+				t.Errorf("temp files left behind: %v", left)
+			}
+		})
+	}
+}
+
 func TestFetchOffersReencode(t *testing.T) {
 	t.Run("a smaller version came out too big", func(t *testing.T) {
 		// Instagram's shape. ffprobe measured the 10 s for the smaller version, so the re-encode is
@@ -531,7 +697,7 @@ func TestFetchOffersReencode(t *testing.T) {
 		}
 		args := strings.Join(ff[1], " ")
 		for _, want := range []string{
-			"-threads 1 -rw_timeout 20000000 -protocol_whitelist https,tls,tcp -headers Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n -i " + srv.URL + "/prog.mp4 -map 0:v:0 -map 0:a:0? ",
+			"-threads 1 -rw_timeout 20000000 -protocol_whitelist https,tls,tcp -tls_verify 1 -headers Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n -i " + srv.URL + "/prog.mp4 -map 0:v:0 -map 0:a:0? ",
 			" -b:v 1465k -maxrate 1465k -bufsize 2930k ", " -b:a 96k ", " -fs 2000000 ", "),854,480))'",
 		} {
 			if !strings.Contains(args, want) {
@@ -582,8 +748,9 @@ func TestFetchOffersReencode(t *testing.T) {
 		// asks ffprobe first, and plans for what it measured as it is: 20 s, so 681 kbit/s.
 		limit := int64(2_000_000)
 		srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1)})
+		answer := infoJSON(srv.URL, false)
 		fetch := func(source string) (*fakeTools, Reencoder) {
-			tools := &fakeTools{info: infoJSON(srv.URL, false), remuxed: []byte("re-encoded"), probe: probing(source, "20.02\n")}
+			tools := &fakeTools{info: answer, remuxed: []byte("re-encoded"), probe: probing(source, "20.02\n")}
 			f := newTestFetcher(t, tools, true)
 			_, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/AbC_1-x/", limit)
 			if !errors.Is(err, ErrTooBig) || !strings.Contains(err.Error(), "no separate audio track") {
@@ -605,6 +772,36 @@ func TestFetchOffersReencode(t *testing.T) {
 		if len(probe) != 2 || probe[0][len(probe[0])-1] != srv.URL+"/prog.mp4" || !slices.Contains(probe[0], "-protocol_whitelist") {
 			t.Errorf("ffprobe ran as %q, want the source first, as an address, then what came out", probe)
 		}
+		// Run has minutes, so its ffprobe gets the I/O timeout a fetch's does without: a source that
+		// stalls ends it. The rest is what any network input gets.
+		const headers = "Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n"
+		asked := []string{"ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", "-rw_timeout", "20000000",
+			"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-headers", headers}
+		if want := append(slices.Clone(asked), "-i", srv.URL+"/prog.mp4"); !slices.Equal(probe[0], want) {
+			t.Errorf("ffprobe ran on the source as\n%q, want\n%q", probe[0], want)
+		}
+		// With the source's cookies, when it has any.
+		var withCookies map[string]any
+		if err := json.Unmarshal([]byte(answer), &withCookies); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range withCookies["formats"].([]any) {
+			f.(map[string]any)["cookies"] = fixtureCookies
+		}
+		plain := answer
+		answer = string(must(json.Marshal(withCookies)))
+		tools, offer = fetch("20.0\n")
+		if _, err := offer.Run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		probe = tools.ran("ffprobe")
+		if want := append(slices.Clone(asked), "-cookies", fixtureFFmpegCookies, "-i", srv.URL+"/prog.mp4"); len(probe) != 2 || !slices.Equal(probe[0], want) {
+			t.Errorf("ffprobe ran on a source with cookies as\n%q, want\n%q", probe, want)
+		}
+		if slices.Contains(probe[1], "-cookies") || slices.Contains(probe[1], "-headers") {
+			t.Errorf("ffprobe ran as %q on the file that came out, want no network options", probe[1])
+		}
+		answer = plain
 
 		// What it measures can still rule the re-encode out, or be unreadable.
 		for source, want := range map[string]string{
@@ -658,7 +855,7 @@ func TestFetchOffersReencode(t *testing.T) {
 			t.Fatalf("Run() = %+v, %v; want the best rendition with the audio track", v, err)
 		}
 		args := strings.Join(tools.ran("ffmpeg")[0], " ")
-		if !strings.Contains(args, "-i https://cdn.test/hi.mp4 -threads 1 -rw_timeout 20000000 -protocol_whitelist https,tls,tcp -i https://cdn.test/snd.mp4 -map 0:v:0 -map 1:a:0 -vf") {
+		if !strings.Contains(args, "-i https://cdn.test/hi.mp4 -threads 1 -rw_timeout 20000000 -protocol_whitelist https,tls,tcp -tls_verify 1 -i https://cdn.test/snd.mp4 -map 0:v:0 -map 1:a:0 -vf") {
 			t.Errorf("ffmpeg args lack the two inputs, mapped as picture and sound:\n%s", args)
 		}
 

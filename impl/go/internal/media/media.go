@@ -56,6 +56,10 @@ const Off = "off"
 // maxInfo caps yt-dlp's JSON answer. A post's is tens of KiB; a carousel's, a few hundred.
 const maxInfo = 16 << 20
 
+// maxStderr is how much of a tool's error output is kept, counted from its end: the error is its
+// last line. ffmpeg can complain about every frame of a broken file, for as long as it decodes one.
+const maxStderr = 64 << 10
+
 // stopGrace is how long a cancelled command gets to exit after SIGTERM before it's killed.
 const stopGrace = 5 * time.Second
 
@@ -153,8 +157,8 @@ func execRunner(ctx context.Context, name string, args ...string) ([]byte, error
 	stopGently(cmd)
 	cmd.WaitDelay = stopGrace
 	stdout := &cappedBuffer{max: maxInfo}
-	var stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = stdout, &stderr
+	stderr := &stderrTail{max: maxStderr}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	err := cmd.Run()
 	if ctx.Err() != nil {
 		killGroup(cmd) // anything that ignored SIGTERM
@@ -163,7 +167,7 @@ func execRunner(ctx context.Context, name string, args ...string) ([]byte, error
 		err = fmt.Errorf("more than %d bytes of output", maxInfo)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(name), err, lastLine(stderr.String()))
+		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(name), err, lastLine(stderr.text()))
 	}
 	return stdout.Bytes(), nil
 }
@@ -195,6 +199,59 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	return b.Buffer.Write(p)
+}
+
+// stderrTail keeps the end of what a tool writes to stderr, the last max bytes of it, in a few
+// times that much memory.
+type stderrTail struct {
+	buf []byte
+	max int
+	// mid: the start of the output is gone, and what's left starts inside a line. cookie: what's gone
+	// mentioned cookies.
+	mid, cookie bool
+}
+
+func (b *stderrTail) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		part := p[:min(len(p), b.max)]
+		b.buf, p = append(b.buf, part...), p[len(part):]
+		if len(b.buf) > 2*b.max {
+			b.drop(len(b.buf) - b.max)
+		}
+	}
+	return n, nil
+}
+
+// drop takes the first n bytes off, and notes whether they mentioned cookies: a mention that starts
+// in them may end past them.
+func (b *stderrTail) drop(n int) {
+	if n == 0 {
+		return
+	}
+	b.cookie = b.cookie || cookieRe.Match(b.buf[:min(n+len("cookie")-1, len(b.buf))])
+	b.mid = b.buf[n-1] != '\n'
+	b.buf = b.buf[:copy(b.buf, b.buf[n:])]
+}
+
+// text is the end of the output for lastLine, from the start of a line: an address cut in half
+// wouldn't be recognized as one. It is empty when what's gone mentioned cookies. lastLine ends the
+// output at the first mention, and after ffmpeg's come the cookies themselves, one to a line.
+func (b *stderrTail) text() string {
+	if len(b.buf) > b.max {
+		b.drop(len(b.buf) - b.max)
+	}
+	if b.mid {
+		rest := len(b.buf)
+		if i := bytes.IndexByte(b.buf, '\n'); i >= 0 {
+			rest = i + 1
+		}
+		b.drop(rest)
+	}
+	if b.cookie {
+		return ""
+	}
+	return string(b.buf)
 }
 
 // Version returns yt-dlp's version, to check at startup that it runs.
@@ -237,7 +294,7 @@ func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, e
 			data, err = f.download(ctx, got, limit) // the same file on another host
 		}
 		if err == nil {
-			if c.VCodec == nil {
+			if c.vcodec() == "" {
 				// yt-dlp named no codec, so the file's own header says. One that can't be read is
 				// taken to be H.264, as every such file was before.
 				if codec, ok := videoCodec(data); ok && !isH264(codec) {
@@ -361,9 +418,27 @@ func (f format) known() bool    { return f.VCodec != nil && f.ACodec != nil }
 // names both codecs is taken at its word.
 func (f format) videoOnly() bool { return f.known() && f.hasVideo() && !f.hasAudio() }
 
+// direct: the format is a file at an http(s) address. An address with white space or a control byte
+// in it isn't one: Go's request would send it mended, and a tool's error would quote it with only its
+// start recognized as an address (lastLine).
 func (f format) direct() bool {
 	return (f.Protocol == "https" || f.Protocol == "http") &&
-		(strings.HasPrefix(f.URL, "https://") || strings.HasPrefix(f.URL, "http://"))
+		(strings.HasPrefix(f.URL, "https://") || strings.HasPrefix(f.URL, "http://")) &&
+		!strings.ContainsFunc(f.URL, func(r rune) bool { return r <= ' ' || r == 0x7f })
+}
+
+// vcodec is the video codec yt-dlp names for the format, in lower case: "none" for a format without
+// a picture, and "" when it names none (no value, an empty one or "unknown"). The file's own header
+// has to say then.
+func (f format) vcodec() string {
+	if f.VCodec == nil {
+		return ""
+	}
+	c := strings.ToLower(strings.TrimSpace(*f.VCodec))
+	if c == "unknown" {
+		return ""
+	}
+	return c
 }
 
 type info struct {
@@ -392,11 +467,65 @@ func (f *Fetcher) resolve(ctx context.Context, target, extractors string) (*info
 	return parseInfo(out)
 }
 
+// rawInfo is info the way parseInfo reads it from yt-dlp's answer. What the bot can do without (a
+// format's cookies, note, size and ranking, and whether the post is on air) is read apart from the
+// rest, each value for itself: one of another type than expected counts as not given, and doesn't
+// cost the whole answer. Sites hand yt-dlp some of these as they have them, and it passes them on.
+type rawInfo struct {
+	info
+	Formats    []rawFormat     `json:"formats"`
+	Entries    []rawInfo       `json:"entries"`
+	IsLive     json.RawMessage `json:"is_live"`
+	LiveStatus json.RawMessage `json:"live_status"`
+}
+
+type rawFormat struct {
+	format
+	Cookies  json.RawMessage `json:"cookies"`
+	Note     json.RawMessage `json:"format_note"`
+	Filesize json.RawMessage `json:"filesize"`
+	Quality  json.RawMessage `json:"quality"`
+}
+
+// optional reads raw into v. v stays as it is when raw isn't there or isn't a T.
+func optional[T any](raw json.RawMessage, v *T) {
+	var got T
+	if len(raw) > 0 && json.Unmarshal(raw, &got) == nil {
+		*v = got
+	}
+}
+
+// plain is r as the rest of the package uses it.
+func (r rawInfo) plain() info {
+	in := r.info
+	optional(r.IsLive, &in.IsLive)
+	optional(r.LiveStatus, &in.LiveStatus)
+	if r.Formats != nil {
+		in.Formats = make([]format, len(r.Formats))
+	}
+	for i, f := range r.Formats {
+		fm := f.format
+		optional(f.Cookies, &fm.Cookies)
+		optional(f.Note, &fm.Note)
+		optional(f.Filesize, &fm.Filesize)
+		optional(f.Quality, &fm.Quality)
+		in.Formats[i] = fm
+	}
+	if r.Entries != nil {
+		in.Entries = make([]info, len(r.Entries))
+	}
+	for i, e := range r.Entries {
+		in.Entries[i] = e.plain()
+	}
+	return in
+}
+
 func parseInfo(data []byte) (*info, error) {
-	var in info
-	if err := json.Unmarshal(data, &in); err != nil {
+	var raw rawInfo
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, fmt.Errorf("read yt-dlp's answer: %w", err)
 	}
+	in := raw.plain()
 	post := &in
 	if !hasVideo(in.Formats) {
 		i := slices.IndexFunc(in.Entries, func(e info) bool { return hasVideo(e.Formats) })
@@ -421,10 +550,12 @@ func hasVideo(fs []format) bool {
 	return false
 }
 
-// isH264 reports whether a codec name, yt-dlp's ("h264", "avc1.64001f") or an MP4's own, is H.264.
+// isH264 reports whether a codec name, yt-dlp's or an MP4's own, is H.264. yt-dlp passes on what the
+// site calls it: "avc1.64001f", "h264", "H.264", "x264". No other codec's name starts with "avc" or
+// has "264" in it.
 func isH264(codec string) bool {
-	c := strings.ToLower(codec)
-	return strings.HasPrefix(c, "avc") || strings.HasPrefix(c, "h264")
+	c := strings.ToLower(strings.TrimSpace(codec))
+	return strings.HasPrefix(c, "avc") || strings.Contains(c, "264")
 }
 
 // single: the format is one file that holds the video with its sound.
@@ -433,9 +564,10 @@ func single(f format) bool {
 }
 
 // playable: the format isn't a watermarked copy and names no codec but H.264. A format that names
-// none (Instagram's) is taken to be H.264.
+// none (Instagram's) is taken to be H.264 until its file is there to say.
 func playable(f format) bool {
-	return !f.watermarked() && (f.VCodec == nil || isH264(*f.VCodec))
+	c := f.vcodec()
+	return !f.watermarked() && (c == "" || isH264(c))
 }
 
 // progressive returns the single-file formats worth posting, best first: the taller, then the
@@ -583,7 +715,9 @@ func (f *Fetcher) download(ctx context.Context, fm format, limit int64) ([]byte,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download: %s", resp.Status)
+		// The number and its usual name, not the server's own words for it: those can be anything,
+		// an address included, and as long as it likes.
+		return nil, fmt.Errorf("download: %s", strings.TrimSpace(strconv.Itoa(resp.StatusCode)+" "+http.StatusText(resp.StatusCode)))
 	}
 	if resp.ContentLength > limit {
 		return nil, &sizeError{resp.ContentLength}
@@ -642,12 +776,14 @@ func blankQuoted(s string) string {
 	}
 }
 
-// inputArgs are ffmpeg/ffprobe's options for one network input: https only, with yt-dlp's headers
-// and cookies. The cookies go in -cookies, never as a Cookie line in -headers: the tools send all of
-// -headers again wherever a redirect leads, and a cookie only to its own domain and path. A header
-// with a line break in it would add one of its own, so it's left out.
+// inputArgs are ffmpeg/ffprobe's options for one network input: https only, the server's certificate
+// checked, with yt-dlp's headers and cookies. Before version 8 the tools don't check the certificate
+// unless told to (-tls_verify), and would hand the signed address and the cookies to whoever answers.
+// The cookies go in -cookies, never as a Cookie line in -headers: the tools send all of -headers
+// again wherever a redirect leads, and a cookie only to its own domain and path. A header with a
+// line break in it would add one of its own, so it's left out.
 func inputArgs(fm format) []string {
-	args := []string{"-protocol_whitelist", "https,tls,tcp"}
+	args := []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1"}
 	keys := make([]string, 0, len(fm.Headers))
 	for k, v := range fm.Headers {
 		if !strings.EqualFold(k, "Cookie") && !strings.ContainsAny(k+v, "\r\n") {
@@ -679,7 +815,17 @@ func (f *Fetcher) duration(ctx context.Context, fm format) (float64, error) {
 // probeDuration asks ffprobe how many seconds an input lasts. input is its options, -i and the
 // input itself last.
 func (f *Fetcher) probeDuration(ctx context.Context, input ...string) (float64, error) {
-	args := append([]string{"-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"}, input...)
+	return f.probeSeconds(ctx, append([]string{"-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"}, input...)...)
+}
+
+// streamDuration asks ffprobe how many seconds one stream of the file at name lasts: "v:0" is its
+// picture, "a:0" its sound.
+func (f *Fetcher) streamDuration(ctx context.Context, stream, name string) (float64, error) {
+	return f.probeSeconds(ctx, "-v", "error", "-select_streams", stream, "-show_entries", "stream=duration", "-of", "csv=p=0", "-i", name)
+}
+
+// probeSeconds runs ffprobe with args, which ask it for one length in seconds.
+func (f *Fetcher) probeSeconds(ctx context.Context, args ...string) (float64, error) {
 	out, err := f.run(ctx, f.ffprobe, args...)
 	if err != nil {
 		return 0, err

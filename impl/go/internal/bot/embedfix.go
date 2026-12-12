@@ -39,7 +39,9 @@ const (
 	// re-encode isn't held to it: it gets media.EncodeBudget, and its video postTimeout.
 	uploadTimeout = 90 * time.Second
 	// postTimeout bounds posting a re-encoded video: the message's uploadTimeout is mostly gone by
-	// then.
+	// then. A video's post is held to its context alone (ownTime), not to the restTimeout every
+	// other request gets: a file made to fit the limit doesn't go up a slow line in that. In a
+	// minute, 20 MiB need about 2.8 Mbit/s and 50 MiB about 7.
 	postTimeout = time.Minute
 	// replyTimeout bounds the fixed-link reply and hiding previews after video replies, with a
 	// deadline of their own so slow videos never cost the links.
@@ -68,11 +70,12 @@ type embedFixer struct {
 	// limit is a server's upload limit in bytes (uploadLimit by its boost tier).
 	limit func(guildID snowflake.ID) int64
 	log   *slog.Logger
-	// uploadFor overrides uploadTimeout, encodeFor media.EncodeBudget and typingTick typingEvery,
-	// for tests.
+	// uploadFor overrides uploadTimeout, encodeFor media.EncodeBudget, typingTick typingEvery and
+	// freeMemory debug.FreeOSMemory, for tests.
 	uploadFor  time.Duration
 	encodeFor  time.Duration
 	typingTick time.Duration
+	freeMemory func()
 }
 
 // hook is the embed fixer's messageHook. It replies to the replay when the cover-up replaced the
@@ -219,7 +222,11 @@ func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, chan
 			return false
 		}
 	}
-	defer debug.FreeOSMemory() // give the video's memory back now, not at some later GC
+	free := f.freeMemory
+	if free == nil {
+		free = debug.FreeOSMemory
+	}
+	defer free() // give the video's memory back now, not at some later GC
 
 	start := time.Now()
 	fctx, cancel := context.WithTimeout(ctx, fetchTimeout)
@@ -235,6 +242,10 @@ func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, chan
 		if budget <= 0 {
 			budget = media.EncodeBudget
 		}
+		// The fetch may have downloaded files and dropped them, for their codec or their size. The
+		// encode allocates next to nothing here, so no collection would come by to give that memory
+		// back while ffmpeg needs it.
+		free()
 		began := time.Now()
 		ectx, cancel := context.WithTimeout(base, budget)
 		v, err = enc.Run(ectx)
@@ -260,7 +271,7 @@ func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, chan
 		Files:            []*discord.File{discord.NewFile(v.Name, "", bytes.NewReader(v.Data))},
 		MessageReference: ref,
 		AllowedMentions:  noMentions(),
-	}, rest.WithCtx(postCtx))
+	}, rest.WithCtx(ownTime(postCtx)))
 	if err != nil {
 		log.Error("embed fixes: video reply failed, posting the link",
 			slog.Int("bytes", len(v.Data)),

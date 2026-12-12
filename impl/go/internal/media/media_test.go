@@ -1,6 +1,7 @@
 package media
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,7 +14,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -67,6 +70,8 @@ type fakeTools struct {
 	// probe, when set, answers ffprobe in place of secs: a source and the file made from it can
 	// differ.
 	probe func(args []string) string
+	// probeFn, when set, is ffprobe: it can wait for ctx to end, or fail.
+	probeFn func(ctx context.Context, args []string) (string, error)
 	// ffmpegFn, when set, is ffmpeg: it can wait for ctx to end, fail, or write its output (the last
 	// of args) itself.
 	ffmpegFn func(ctx context.Context, args []string) error
@@ -82,6 +87,10 @@ func (f *fakeTools) run(ctx context.Context, name string, args ...string) ([]byt
 		}
 		return []byte(f.info), nil
 	case "ffprobe":
+		if f.probeFn != nil {
+			out, err := f.probeFn(ctx, args)
+			return []byte(out), err
+		}
 		if f.probe != nil {
 			return []byte(f.probe(args)), nil
 		}
@@ -347,6 +356,127 @@ func TestParseInfo(t *testing.T) {
 				t.Errorf("id = %q, want %q", in.ID, tt.wantID)
 			}
 		})
+	}
+}
+
+func TestParseInfoOddValues(t *testing.T) {
+	// What the bot can do without never costs the answer: a value of another type than expected
+	// reads as not given, and what's next to it as it is.
+	parse := func(inFormat, inPost map[string]any) (*info, error) {
+		f := map[string]any{"format_id": "0", "url": "https://cdn.test/v.mp4", "protocol": "https", "acodec": "none",
+			"cookies": "a=1", "format_note": "540p", "filesize": 12345, "quality": -2}
+		for k, v := range inFormat {
+			f[k] = v
+		}
+		post := map[string]any{"id": "a", "duration": 10, "formats": []any{f}, "is_live": false, "live_status": "not_live"}
+		for k, v := range inPost {
+			post[k] = v
+		}
+		data, err := json.Marshal(post)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return parseInfo(data)
+	}
+	type values struct {
+		cookies, note string
+		size          int64
+		quality       float64 // -99: none
+	}
+	given := values{"a=1", "540p", 12345, -2}
+	for _, tt := range []struct {
+		name string
+		odd  map[string]any
+		want values
+	}{
+		{"as expected", nil, given},
+		{"a number for a note", map[string]any{"format_note": 720}, values{"a=1", "", 12345, -2}},
+		{"a list for a note", map[string]any{"format_note": []string{"a"}}, values{"a=1", "", 12345, -2}},
+		{"a word for a ranking", map[string]any{"quality": "hd"}, values{"a=1", "540p", 12345, -99}},
+		{"a size in quotes", map[string]any{"filesize": "12345"}, values{"a=1", "540p", 0, -2}},
+		{"a size that's a flag", map[string]any{"filesize": true}, values{"a=1", "540p", 0, -2}},
+		{"an object for cookies", map[string]any{"cookies": map[string]any{}}, values{"", "540p", 12345, -2}},
+		{"a number for cookies", map[string]any{"cookies": 5}, values{"", "540p", 12345, -2}},
+		{"all four at once", map[string]any{"cookies": []int{1}, "format_note": 1, "filesize": "x", "quality": "sd"}, values{"", "", 0, -99}},
+		{"nothing for any of them", map[string]any{"cookies": nil, "format_note": nil, "filesize": nil, "quality": nil}, values{"", "", 0, -99}},
+		{"fractions", map[string]any{"filesize": 1500000.5, "quality": 2.5}, values{"a=1", "540p", 1500000, 2.5}},
+	} {
+		in, err := parse(tt.odd, nil)
+		if err != nil {
+			t.Errorf("%s: parseInfo = %v, want the answer read", tt.name, err)
+			continue
+		}
+		f := in.Formats[0]
+		got := values{f.Cookies, f.Note, f.size(), -99}
+		if f.Quality != nil {
+			got.quality = *f.Quality
+		}
+		if got != tt.want || in.ID != "a" || in.Duration != 10 || f.ID != "0" || f.URL != "https://cdn.test/v.mp4" {
+			t.Errorf("%s: read %+v of post %q, format %q; want %+v", tt.name, got, in.ID, f.ID, tt.want)
+		}
+	}
+	// Whether the post is on air: an odd value says nothing, and the other one still counts.
+	for _, tt := range []struct {
+		name string
+		odd  map[string]any
+		live bool
+	}{
+		{"a word for is_live", map[string]any{"is_live": "yes"}, false},
+		{"1 for is_live", map[string]any{"is_live": 1}, false},
+		{"0 for is_live", map[string]any{"is_live": 0}, false},
+		{"a number for live_status", map[string]any{"live_status": 1}, false},
+		{"a word for is_live, and live_status says on air", map[string]any{"is_live": "yes", "live_status": "is_live"}, true},
+		{"a number for live_status, and is_live says on air", map[string]any{"is_live": true, "live_status": 1}, true},
+	} {
+		in, err := parse(nil, tt.odd)
+		if tt.live && !errors.Is(err, ErrNoVideo) || !tt.live && (err != nil || in.ID != "a") {
+			t.Errorf("%s: parseInfo = %+v, %v; want on air: %v", tt.name, in, err, tt.live)
+		}
+	}
+	// In a carousel's entry too.
+	entry := `{"id":"v1","is_live":"no","formats":[{"format_id":"0","url":"https://cdn.test/v.mp4","protocol":"https","quality":"hd","filesize":"1"}]}`
+	if in, err := parseInfo([]byte(`{"id":"c","live_status":7,"entries":[{"id":"photo","formats":[]},` + entry + `]}`)); err != nil || in.ID != "v1" || in.Formats[0].Quality != nil {
+		t.Errorf("a carousel: parseInfo = %+v, %v; want its video", in, err)
+	}
+	// What the bot can't do without is still read as strictly as ever.
+	for name, odd := range map[string]map[string]any{
+		"a number for an address": {"url": 5},
+		"a word for a bitrate":    {"tbr": "fast"},
+		"a width in quotes":       {"width": "720"},
+		"a number for a codec":    {"vcodec": 264},
+		"a list for the headers":  {"http_headers": []string{"a"}},
+	} {
+		if _, err := parse(odd, nil); err == nil || !strings.Contains(err.Error(), "read yt-dlp's answer") {
+			t.Errorf("%s: parseInfo = %v, want the answer refused", name, err)
+		}
+	}
+	for name, odd := range map[string]map[string]any{"a length in quotes": {"duration": "10"}, "formats that aren't a list": {"formats": map[string]any{}}} {
+		if _, err := parse(nil, odd); err == nil || !strings.Contains(err.Error(), "read yt-dlp's answer") {
+			t.Errorf("%s: parseInfo = %v, want the answer refused", name, err)
+		}
+	}
+
+	// Every saved answer reads the same this way as field by field.
+	entries, err := os.ReadDir("testdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join("testdata", e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var strict info
+		var raw rawInfo
+		if err := json.Unmarshal(data, &strict); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if got := raw.plain(); !reflect.DeepEqual(got, strict) {
+			t.Errorf("%s reads as\n%+v, want\n%+v", e.Name(), got, strict)
+		}
 	}
 }
 
@@ -684,12 +814,77 @@ func TestFixturesHoldNoRealAddress(t *testing.T) {
 func TestIsH264(t *testing.T) {
 	for codec, want := range map[string]bool{
 		"h264": true, "H264": true, "avc1": true, "avc1.64001f": true, "avc3.4d401e": true, "AVC1.42E01E": true,
-		"h265": false, "hev1.1.6.L93.B0": false, "hvc1": false, "vp09.00.31.08": false, "vp9": false,
-		"av01.0.08M.08": false, "none": false, "": false,
+		// What a site calls it, which yt-dlp passes on as it is.
+		"H.264": true, "h.264": true, "x264": true, "libx264": true, "AVC": true, "h264 (High)": true,
+		" avc1.64001F": true, "H.264\n": true,
+		"h265": false, "H.265": false, "x265": false, "hevc": false, "hev1.1.6.L93.B0": false, "hvc1": false,
+		"vp09.00.31.08": false, "vp9": false, "av01.0.08M.08": false, "h263": false, "mp4v.20.3": false,
+		"none": false, "unknown": false, "": false,
 	} {
 		if got := isH264(codec); got != want {
 			t.Errorf("isH264(%q) = %v, want %v", codec, got, want)
 		}
+	}
+	// A name that says nothing is no name: the file's own header has to say.
+	for name, want := range map[string]string{
+		"": "", " ": "", "unknown": "", "Unknown": "", " UNKNOWN\n": "",
+		"none": "none", "H.264": "h.264", " avc1.64001F": "avc1.64001f", "vp09.00.31.08": "vp09.00.31.08",
+	} {
+		if got := (format{VCodec: str(name)}).vcodec(); got != want {
+			t.Errorf("vcodec() of %q = %q, want %q", name, got, want)
+		}
+	}
+	if got := (format{}).vcodec(); got != "" {
+		t.Errorf("vcodec() without a codec = %q, want none", got)
+	}
+}
+
+func TestFetchH264UnderAnotherName(t *testing.T) {
+	// A site's own spelling of the codec: a post whose one file names "H.264", next to streams that
+	// say avc1. It's 15 minutes long, so there's no re-encode to fall back on.
+	answer := func(base, vcodec string) string {
+		return `{"id":"x","duration":900,"formats":[` +
+			`{"format_id":"hls-1","url":"` + base + `/1.m3u8","protocol":"m3u8_native","vcodec":"avc1.4d401f","acodec":"mp4a.40.2","height":720},` +
+			`{"format_id":"http-main","url":"` + base + `/main.mp4","protocol":"https","vcodec":` + fmt.Sprintf("%q", vcodec) + `,"width":1280,"height":720}]}`
+	}
+	fetch := func(t *testing.T, vcodec string, file []byte) (*server, *fakeTools, *Video, error) {
+		srv := newServer(t, map[string][]byte{"/main.mp4": file})
+		tools := &fakeTools{info: answer(srv.URL, vcodec)}
+		f := newTestFetcher(t, tools, true)
+		v, err := f.Fetch(context.Background(), "https://video.example/v/1", 20<<20)
+		return srv, tools, v, err
+	}
+	for _, vcodec := range []string{"H.264", "h.264", "x264", "libx264", " avc1.64001F", "AVC"} {
+		// Named, so taken at its word: the file's header isn't what decides.
+		srv, tools, v, err := fetch(t, vcodec, mp4("hvc1"))
+		if err != nil || !bytes.Equal(v.Data, mp4("hvc1")) || v.How != "progressive" || v.Format != "http-main" {
+			t.Errorf("vcodec %q: Fetch() = %+v, %v; want the file", vcodec, v, err)
+		}
+		if want := []string{"/main.mp4"}; !slices.Equal(srv.paths, want) {
+			t.Errorf("vcodec %q: requests for %v, want %v", vcodec, srv.paths, want)
+		}
+		noTools(t, tools)
+	}
+	// An empty name or "unknown" names nothing: the file's own header says, as for Instagram's.
+	for _, vcodec := range []string{"", "unknown", "Unknown "} {
+		_, _, v, err := fetch(t, vcodec, mp4("avc1"))
+		if err != nil || !bytes.Equal(v.Data, mp4("avc1")) || v.How != "progressive" {
+			t.Errorf("vcodec %q, an H.264 file: Fetch() = %+v, %v; want the file", vcodec, v, err)
+		}
+		srv, tools, v, err := fetch(t, vcodec, mp4("hvc1"))
+		if v != nil || !errors.Is(err, ErrNoH264) {
+			t.Errorf("vcodec %q, an HEVC file: Fetch() = %+v, %v; want ErrNoH264", vcodec, v, err)
+		}
+		noOffer(t, err)
+		if want := []string{"/main.mp4"}; !slices.Equal(srv.paths, want) {
+			t.Errorf("vcodec %q: requests for %v, want %v", vcodec, srv.paths, want)
+		}
+		noTools(t, tools)
+	}
+	// Another codec by name still costs no request.
+	srv, _, v, err := fetch(t, "H.265", mp4("avc1"))
+	if v != nil || !errors.Is(err, ErrNoH264) || len(srv.paths) != 0 {
+		t.Errorf("vcodec H.265: Fetch() = %+v, %v, requests for %v; want ErrNoH264 and no request", v, err, srv.paths)
 	}
 }
 
@@ -1008,6 +1203,12 @@ func TestDashSkipsOtherCodecs(t *testing.T) {
 	if got, ok := pickRung(video, audio, 10, 10<<20); !ok || got.ID != "avc-hi" {
 		t.Errorf("pickRung = %q %v, want avc-hi", got.ID, ok)
 	}
+	// A site's own spelling of H.264 names it too. A rendition that names no codec isn't copied:
+	// there's no file whose header could say before it's joined.
+	video, _, refused = dash([]format{rung("site", "H.264", 500), rung("empty", "", 900), rung("unknown", "unknown", 800)})
+	if want := []string{"site"}; !slices.Equal(ids(video), want) || !refused {
+		t.Errorf("dash video = %v, refused = %v; want %v, and refused", ids(video), refused, want)
+	}
 }
 
 func TestFetchNoH264(t *testing.T) {
@@ -1051,6 +1252,7 @@ func TestFetchNoH264(t *testing.T) {
 func TestInstagramChoicesUnchanged(t *testing.T) {
 	// Instagram's answer has no codec on its whole files, no sizes, no notes and no cookies: what's
 	// tried, in which order and with which arguments must stay what it was before other sites came.
+	// One thing was added for every site: the tools are told to check the server's certificate.
 	limit := int64(2_000_000)
 	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1)})
 	answer := infoJSON(srv.URL, true)
@@ -1083,7 +1285,7 @@ func TestInstagramChoicesUnchanged(t *testing.T) {
 		}
 	}
 	input := func(file string) []string {
-		return []string{"-protocol_whitelist", "https,tls,tcp", "-headers", "Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n", "-i", srv.URL + file}
+		return []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-headers", "Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n", "-i", srv.URL + file}
 	}
 	want := [][]string{
 		{"yt-dlp", "-J", "--no-warnings", "--no-progress", "--ignore-config", "--no-cache-dir", "--socket-timeout", "20",
@@ -1162,18 +1364,18 @@ func TestInputArgsCookies(t *testing.T) {
 	const headers = "Referer: https://www.site.test/\r\nUser-Agent: ua\r\n"
 	fm := format{URL: "https://v.cdn.test/x.mp4?sig=s", Cookies: fixtureCookies,
 		Headers: map[string]string{"User-Agent": "ua", "Referer": "https://www.site.test/", "Cookie": "stale=1"}}
-	want := []string{"-protocol_whitelist", "https,tls,tcp", "-headers", headers, "-cookies", fixtureFFmpegCookies, "-i", fm.URL}
+	want := []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-headers", headers, "-cookies", fixtureFFmpegCookies, "-i", fm.URL}
 	if got := inputArgs(fm); !slices.Equal(got, want) {
 		t.Errorf("inputArgs =\n%q, want\n%q", got, want)
 	}
 	fm.Cookies = ""
-	want = []string{"-protocol_whitelist", "https,tls,tcp", "-headers", headers, "-i", fm.URL}
+	want = []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-headers", headers, "-i", fm.URL}
 	if got := inputArgs(fm); !slices.Equal(got, want) {
 		t.Errorf("inputArgs without cookies =\n%q, want\n%q", got, want)
 	}
 	// A cookie yt-dlp gave no domain is kept to the format's own host.
 	fm = format{URL: "https://V.CDN.test:8443/x.mp4", Cookies: "a=1"}
-	want = []string{"-protocol_whitelist", "https,tls,tcp", "-cookies", "a=1; path=/; domain=v.cdn.test;", "-i", fm.URL}
+	want = []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-cookies", "a=1; path=/; domain=v.cdn.test;", "-i", fm.URL}
 	if got := inputArgs(fm); !slices.Equal(got, want) {
 		t.Errorf("inputArgs =\n%q, want\n%q", got, want)
 	}
@@ -1264,13 +1466,13 @@ func TestInputArgsDropsHeaderInjection(t *testing.T) {
 		"COOKIE":       "a=1",
 		"X-Fine-Value": "kept, with: a colon",
 	}}
-	want := []string{"-protocol_whitelist", "https,tls,tcp", "-headers", "Referer: r\r\nX-Fine-Value: kept, with: a colon\r\n", "-i", fm.URL}
+	want := []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-headers", "Referer: r\r\nX-Fine-Value: kept, with: a colon\r\n", "-i", fm.URL}
 	if got := inputArgs(fm); !slices.Equal(got, want) {
 		t.Errorf("inputArgs =\n%q, want\n%q", got, want)
 	}
 	delete(fm.Headers, "Referer")
 	delete(fm.Headers, "X-Fine-Value")
-	want = []string{"-protocol_whitelist", "https,tls,tcp", "-i", fm.URL}
+	want = []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-i", fm.URL}
 	if got := inputArgs(fm); !slices.Equal(got, want) {
 		t.Errorf("inputArgs with nothing left to send =\n%q, want no -headers at all:\n%q", got, want)
 	}
@@ -1310,11 +1512,80 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 			t.Errorf("download error = %v, want the 403", err)
 		}
 	})
+	t.Run("a server with words of its own for its status", func(t *testing.T) {
+		// What follows the number is the server's to choose, and as long as it likes.
+		for status, want := range map[string]string{
+			"403 no: https://cdn.test/v.mp4?sig=made-up-signature " + strings.Repeat("x", 5000): "download: 403 Forbidden",
+			"599 sid=1%7Cabc%7Cdef": "download: 599",
+		} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, buf, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer conn.Close()
+				buf.WriteString("HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+				buf.Flush()
+			}))
+			_, err := New(Tools{}).download(context.Background(), signed(srv.URL), 100)
+			srv.Close()
+			cleanErr(t, err)
+			if err.Error() != want {
+				t.Errorf("download error = %.200q, want %q", err, want)
+			}
+		}
+	})
 	t.Run("network error", func(t *testing.T) {
 		srv := httptest.NewServer(http.NotFoundHandler())
 		srv.Close() // connection refused
 		_, err := New(Tools{}).download(context.Background(), signed(srv.URL), 100)
 		cleanErr(t, err)
+	})
+	t.Run("an address with white space in it", func(t *testing.T) {
+		// A tool's error ends with the address it couldn't open, and only what comes before the white
+		// space is recognized as one. Such an address isn't a file's: nothing is asked of it, by Go
+		// or by a tool. The tools here answer the way ffprobe does.
+		for _, path := range []string{
+			"/v.mp4?a=1 sig=made-up-signature", "/v 1.mp4?sig=made-up-signature", "/v.mp4?a=1\tsig=made-up-signature",
+			"/v.mp4?a=1\nsig=made-up-signature", "/v.mp4?a=1\rsig=made-up-signature", "/v.mp4?a=1\fsig=made-up-signature",
+			"/v.mp4?a=1\x00sig=made-up-signature", "/v.mp4?a=1\x7fsig=made-up-signature", "/v.mp4?sig=made-up-signature ",
+		} {
+			srv := newServer(t, nil)
+			rendition := map[string]any{"format_id": "v", "url": srv.URL + path, "protocol": "https", "vcodec": "avc1.64001f", "acodec": "none", "tbr": 500}
+			sound := map[string]any{"format_id": "a", "url": srv.URL + "/a.mp4", "protocol": "https", "vcodec": "none", "acodec": "mp4a.40.2", "tbr": 128}
+			for name, formats := range map[string][]any{"a rendition": {rendition, sound}, "a whole file": {map[string]any{"format_id": "w", "url": srv.URL + path, "protocol": "https"}}} {
+				answer, err := json.Marshal(map[string]any{"id": "x", "formats": formats})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tools := &fakeTools{info: string(answer)}
+				tools.probeFn = func(_ context.Context, args []string) (string, error) {
+					return "", errors.New("ffprobe: exit status 1: " + lastLine(args[len(args)-1]+": Server returned 403 Forbidden (access denied)\n"))
+				}
+				tools.ffmpegFn = func(_ context.Context, args []string) error {
+					return errors.New("ffmpeg: exit status 1: " + lastLine(strings.Join(args, " ")))
+				}
+				f := newTestFetcher(t, tools, true)
+				_, err = f.Fetch(context.Background(), "https://video.example/v/1", 20<<20)
+				cleanErr(t, err)
+				if !errors.Is(err, ErrNoVideo) {
+					t.Errorf("%s at %q: Fetch() = %v, want ErrNoVideo", name, path, err)
+				}
+				noTools(t, tools)
+				if len(srv.paths) != 0 {
+					t.Errorf("%s at %q: requests for %q, want none", name, path, srv.paths)
+				}
+			}
+		}
+		for addr, want := range map[string]bool{
+			"https://cdn.test/v.mp4?sig=s": true, "http://cdn.test/v.mp4": true, "https://cdn.test/v%201.mp4": true,
+			"https://cdn.test/v 1.mp4": false, "https://cdn.test/v.mp4\n": false, " https://cdn.test/v.mp4": false, "ftp://cdn.test/v.mp4": false,
+		} {
+			if got := (format{URL: addr, Protocol: "https"}).direct(); got != want {
+				t.Errorf("direct() of %q = %v, want %v", addr, got, want)
+			}
+		}
 	})
 	t.Run("cancelled", func(t *testing.T) {
 		srv := httptest.NewServer(http.NotFoundHandler())
@@ -1408,6 +1679,22 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 		if !strings.HasPrefix(got, "ERROR: [Instagram] AbC: Requested content is not available") || strings.Contains(got, "cookies") {
 			t.Errorf("lastLine = %q, want the error up to its talk of cookies", got)
 		}
+		// However much the tool goes on to say: only the end of its output is kept, and when the
+		// mention of the cookies isn't in it any more, nothing of the output is used.
+		for _, more := range []string{"", "\n" + strings.Repeat("[h264 @ 0x3] error while decoding MB 4 1\n", 4*maxStderr/40)} {
+			for _, stderr := range []string{
+				"[https @ 0x1] Error setting option cookies to value " + value + "." + more + "\n" + value + "\n",
+				strings.Repeat("x", maxStderr-10) + " Error setting option cookies to value " + value + "." + more + "\n" + value,
+			} {
+				tail := &stderrTail{max: maxStderr}
+				for len(stderr) > 0 { // in pieces, as a pipe hands it over
+					n := min(len(stderr), 4096)
+					tail.Write([]byte(stderr[:n]))
+					stderr = stderr[n:]
+				}
+				clean(t, lastLine(tail.text()))
+			}
+		}
 	})
 	t.Run("an offer to re-encode", func(t *testing.T) {
 		// The offer takes the source's signed address and its cookies to ffmpeg, and prints neither
@@ -1435,6 +1722,123 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 			t.Errorf("ffmpeg ran without the signed address or the cookies:\n%s", args)
 		}
 	})
+}
+
+func TestStderrTail(t *testing.T) {
+	write := func(max int, chunks ...string) *stderrTail {
+		t.Helper()
+		b := &stderrTail{max: max}
+		for _, c := range chunks {
+			if n, err := b.Write([]byte(c)); n != len(c) || err != nil {
+				t.Fatalf("Write = %d, %v; want all %d bytes taken", n, err, len(c))
+			}
+		}
+		return b
+	}
+	// What fits is kept whole.
+	if got := write(100, "frame=1\n", "boom\n").text(); got != "frame=1\nboom\n" {
+		t.Errorf("text = %q, want all of it", got)
+	}
+	if got := write(13, "frame=1\nboom\n").text(); got != "frame=1\nboom\n" {
+		t.Errorf("text = %q, want all of it: it's exactly what fits", got)
+	}
+	// Of more, the end is kept, from the start of a line, however it was written.
+	const line = "error while decoding MB\n" // 24 bytes
+	all := strings.Repeat(line, 100_000) + "the last line\n"
+	inPieces := func(size int) []string {
+		var out []string
+		for rest := all; len(rest) > 0; {
+			n := min(len(rest), size)
+			out, rest = append(out, rest[:n]), rest[n:]
+		}
+		return out
+	}
+	for name, chunks := range map[string][]string{"at once": {all}, "in pieces": inPieces(4096), "in odd pieces": inPieces(7)} {
+		b := write(1000, chunks...)
+		if cap(b.buf) > 8*1000 {
+			t.Errorf("%s: %d bytes are held for the last 1000 of %d", name, cap(b.buf), len(all))
+		}
+		got := b.text()
+		if len(got) > 1000 || len(got) < 1000-len(line) || !strings.HasPrefix(got, line) || !strings.HasSuffix(got, line+"the last line\n") {
+			t.Errorf("%s: text = %d bytes, %.40q ... %q; want the last whole lines that fit 1000", name, len(got), got, got[max(len(got)-40, 0):])
+		}
+		if got := lastLine(got); got != "the last line" {
+			t.Errorf("%s: lastLine = %q", name, got)
+		}
+	}
+	// A line that lost its start is left out: half an address isn't recognized as one.
+	const signed = "https://cdn.test/v.mp4?sig=made-up-signature-" // 45 bytes
+	if got := write(64, "x\n", signed+strings.Repeat("s", 30)+": Server returned 403\n", "Error opening input\n").text(); got != "Error opening input\n" {
+		t.Errorf("text = %q, want the whole lines only", got)
+	}
+	if got := write(40, signed+": Server returned 403 Forbidden\n").text(); got != "" {
+		t.Errorf("text = %q, want nothing of a line that doesn't fit", got)
+	}
+	if got := write(40, signed+": Server returned 403 Forbidden").text(); got != "" {
+		t.Errorf("text = %q, want nothing of a line that doesn't fit", got)
+	}
+
+	// lastLine ends the output where cookies are first mentioned. When that mention is gone, what
+	// comes after it may still be there, so none of the output is used. The mention may be in what
+	// was dropped, lie across the cut, or be in the line that lost its start.
+	const mention = "set option cookies to value\n" // 28 bytes
+	const secret = "sid=SECRET;\n"                  // 12 bytes
+	for max := len(secret); max < len(mention)+len(secret); max++ {
+		if got := write(max, mention, secret).text(); got != "" {
+			t.Errorf("max %d: text = %q, want nothing: the mention of cookies is cut off", max, got)
+		}
+		if got := write(max, "Set-COOKIE: a\n", strings.Repeat("x", 3*max)+"\n", secret).text(); got != "" {
+			t.Errorf("max %d: text = %q, want nothing: cookies were mentioned in what's gone", max, got)
+		}
+	}
+	// When it's still there, lastLine does its work.
+	if got := write(len(mention)+len(secret), "x\n", mention, secret).text(); got != mention+secret || lastLine(got) != "set option" {
+		t.Errorf("text = %q, lastLine = %q; want the mention kept, for lastLine to end the output at", got, lastLine(got))
+	}
+}
+
+func TestExecRunnerKeepsTheEndOfStderr(t *testing.T) {
+	// About 10 MB of complaints.
+	const lines = 200_000
+	if os.Getenv("CIABOT_TEST_STDERR") == "1" { // this test, run as the tool
+		w := bufio.NewWriter(os.Stderr)
+		fmt.Fprintln(w, os.Getenv("CIABOT_TEST_STDERR_FIRST"))
+		for i := 0; i < lines; i++ {
+			fmt.Fprintln(w, "[h264 @ 0x1] error while decoding MB 12 7, bytestream -5")
+		}
+		fmt.Fprintln(w, os.Getenv("CIABOT_TEST_STDERR_LAST"))
+		w.Flush()
+		os.Exit(3)
+	}
+	run := func(first, last string) (error, uint64) {
+		t.Setenv("CIABOT_TEST_STDERR", "1")
+		t.Setenv("CIABOT_TEST_STDERR_FIRST", first)
+		t.Setenv("CIABOT_TEST_STDERR_LAST", last)
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		_, err := execRunner(context.Background(), os.Args[0], "-test.run=^TestExecRunnerKeepsTheEndOfStderr$")
+		runtime.ReadMemStats(&after)
+		return err, after.TotalAlloc - before.TotalAlloc
+	}
+	// A tool that complains about every frame: its last line is the error, and its megabytes of
+	// output aren't kept to find it.
+	err, allocated := run("frame=1", "Conversion failed!")
+	if err == nil || !strings.HasSuffix(err.Error(), "exit status 3: Conversion failed!") {
+		t.Errorf("execRunner = %v, want the tool's exit status and its last line", err)
+	}
+	if allocated > 4<<20 {
+		t.Errorf("%d bytes were allocated to run a tool that wrote %d lines to stderr, want its end kept and no more", allocated, lines)
+	}
+	// One whose output began with its cookies and ends with one: nothing of what it said is used.
+	err, _ = run("[https @ 0x1] Error setting option cookies to value "+fixtureFFmpegCookies+".", "chain=aB/cD+eF==; path=/; domain=.cdn.test;")
+	if err == nil || !strings.HasSuffix(err.Error(), "exit status 3: ") {
+		t.Errorf("execRunner = %v, want the tool's exit status and none of its output", err)
+	}
+	for _, secret := range cookieValues {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("execRunner's error %q holds the cookie %q", err, secret)
+		}
+	}
 }
 
 func TestWithoutURL(t *testing.T) {
