@@ -55,9 +55,12 @@ package enum Redaction {
         to text: String,
         using matcher: Matcher,
         chances: Chances = Chances(),
+        randomChance: Int = 0,
+        randomWordChance: Int = 800,
         styles: [String] = []
     ) -> Result {
-        apply(to: text, using: matcher, chances: chances, styles: styles) { upperBound in
+        apply(to: text, using: matcher, chances: chances, randomChance: randomChance,
+              randomWordChance: randomWordChance, styles: styles) { upperBound in
             Int.random(in: 0 ..< upperBound)
         }
     }
@@ -67,38 +70,42 @@ package enum Redaction {
         to text: String,
         using matcher: Matcher,
         chances: Chances = Chances(),
+        randomChance: Int = 0,
+        randomWordChance: Int = 800,
         styles: [String] = [],
         draw: (_ upperBound: Int) throws -> Int
     ) rethrows -> Result {
         let occurrences = matcher.matches(in: text)
         let styles = styles.isEmpty ? defaultStyles : styles
+        var replacements: [(ScalarSpan, String)] = []
+        if !occurrences.isEmpty {
+            for (index, occurrence) in occurrences.enumerated() {
+                guard try draw(100) < chances.percent(at: index) else { continue }
+                replacements.append((occurrence.span, styles[try draw(styles.count)]))
+            }
+        } else if randomChance > 0, try draw(10_000) < randomChance {
+            let words = MessageSpans.words(in: text)
+            var selected = try words.filter { _ in try draw(10_000) < randomWordChance }
+            if selected.isEmpty, !words.isEmpty { selected = [words[try draw(words.count)]] }
+            for span in selected { replacements.append((span, styles[try draw(styles.count)])) }
+        }
+        guard !replacements.isEmpty else { return Result(text: text, found: occurrences.count, redacted: 0) }
         let source = text.unicodeScalars
         var output = ""
         var cursor = source.startIndex
-        var redacted = 0
-
-        for (index, occurrence) in occurrences.enumerated() {
-            guard try draw(100) < chances.percent(at: index) else { continue }
-            let style = clean(styles[try draw(styles.count)])
-            let span = occurrence.span
-
+        for (span, style) in replacements {
             output.unicodeScalars.append(contentsOf: source[cursor ..< span.lowerBound])
             if output.unicodeScalars.last == "`" {
                 output.unicodeScalars.append(zeroWidthSpace)
             }
-            output.append("`\(style)`")
+            output.append("`\(clean(style))`")
             if span.upperBound < source.endIndex, source[span.upperBound] == "`" {
                 output.unicodeScalars.append(zeroWidthSpace)
             }
             cursor = span.upperBound
-            redacted += 1
-        }
-
-        guard redacted > 0 else {
-            return Result(text: text, found: occurrences.count, redacted: 0)
         }
         output.unicodeScalars.append(contentsOf: source[cursor...])
-        return Result(text: output, found: occurrences.count, redacted: redacted)
+        return Result(text: output, found: occurrences.count, redacted: replacements.count)
     }
 
     private static func clean(_ style: String) -> String {

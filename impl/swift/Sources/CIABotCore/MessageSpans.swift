@@ -3,6 +3,25 @@
 package typealias ScalarSpan = Range<String.Index>
 
 package enum MessageSpans {
+    /// Maximal non-whitespace runs outside the masks. Punctuation and emoji belong to their run.
+    package static func words(in text: String) -> [ScalarSpan] {
+        let scalars = text.unicodeScalars
+        var cursor = scalars.startIndex
+        var words: [ScalarSpan] = []
+        for mask in masked(in: text) + [scalars.endIndex..<scalars.endIndex] {
+            while cursor < mask.lowerBound {
+                let start = cursor
+                while cursor < mask.lowerBound, !scalars[cursor].properties.isWhitespace {
+                    scalars.formIndex(after: &cursor)
+                }
+                if start < cursor { words.append(start..<cursor) }
+                if cursor < mask.lowerBound { scalars.formIndex(after: &cursor) }
+            }
+            cursor = mask.upperBound
+        }
+        return words
+    }
+
     /// Returns code spans in source order, including opening and closing backticks.
     package static func code(in text: String) -> [ScalarSpan] {
         let scalars = text.unicodeScalars

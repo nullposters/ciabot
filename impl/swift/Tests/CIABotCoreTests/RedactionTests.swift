@@ -2,7 +2,7 @@ import Testing
 
 @testable import CIABotCore
 
-private struct RedactionFixture: Decodable {
+struct RedactionFixture: Decodable {
     struct Chances: Decodable, Sendable {
         let base: Int
         let escalation: Int
@@ -91,6 +91,7 @@ private func sharedRedactionMessage(_ fixture: RedactionFixture.MessageCase) thr
         to: fixture.text,
         using: matcher,
         chances: fixture.chances?.settings ?? Redaction.Chances(),
+        randomChance: 0,
         styles: fixture.styles ?? []
     ) { upperBound in
         let next = draws.next()
