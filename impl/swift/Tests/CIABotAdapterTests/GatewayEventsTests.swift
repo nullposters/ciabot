@@ -6,6 +6,165 @@ import Testing
 @testable import CIABot
 
 private typealias JSON = [String: Any]
+
+private struct UnexpectedVideoFetch: VideoFetcher {
+    func fetch(_ url: String, limit: Int) async throws -> Video {
+        Issue.record("A queued original that was edited or deleted attempted a video fetch.")
+        throw URLError(.cancelled)
+    }
+}
+
+private final class RecordedScoring: @unchecked Sendable {
+    private let lock = NSLock()
+    private var inputs: [String] = []
+    func score(_ text: String, examples: [String]) -> [Double] {
+        lock.withLock { inputs.append(text) }
+        return examples.map { _ in 0.5 }
+    }
+    var texts: [String] { lock.withLock { inputs } }
+}
+
+@Test("Queued edits and deletes respect the original thread parent, author and scope", arguments: [ChannelsCover.redaction, .everything])
+private func queuedThreadPolicy(scope: ChannelsCover) async throws {
+    let config = try StartupSettings(environment: ["DISCORD_TOKEN":"dummy","CIABOT_DB":":memory:","CIABOT_DEV_GUILD_ID":"42"])
+    let store = try await GuildStore.open(settings: config)
+    let client = RecordingDiscordClient()
+    let commands = DiscordCommands(client: client, settings: config, store: store)
+    let scores = RecordedScoring()
+    let diagnostics: @Sendable (String) -> Void = { Issue.record("\($0)") }
+    let pipeline = MessagePipeline(store: store, effects: DiscordMessageEffects(client: client, diagnostic: diagnostics),
+        replay: { source, _ in Issue.record("Stale source was replayed"); return .sourceChanged(originalID: source.messageID) },
+        diagnostic: diagnostics, fetcher: UnexpectedVideoFetch(), topicModel: TopicScoring(state: { .ready }, similarities: scores.score),
+        draw: { _ in Issue.record("Unexpected random draw"); return 0 })
+    let (entered, started) = AsyncStream<Void>.makeStream()
+    let (released, release) = AsyncStream<Void>.makeStream()
+    let (drained, drain) = AsyncStream<Void>.makeStream()
+    let received = ReceivedMessages()
+    let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands, diagnostic: diagnostics) { event, settings, policy in
+        if event.messageID == 1 {
+            started.finish()
+            for await _ in released {}
+        } else if event.messageID == 99 {
+            drain.finish()
+        } else {
+            #expect(!event.isCurrent())
+            await received.receive(event, settings, policy)
+            await pipeline.handle(event, settings: settings, eligibility: policy)
+        }
+    }
+    let deadline = Task {
+        do { try await Task.sleep(for: .seconds(10)) } catch { return }
+        Issue.record("Timed out waiting for queued thread policy")
+        started.finish()
+        release.finish()
+        drain.finish()
+    }
+    defer { deadline.cancel() }
+    do {
+        let parent: [JSON] = [["id":"10","type":0], ["id":"20","type":0], ["id":"90","type":0]]
+        let threads: [JSON] = [["id":"50","type":11,"parent_id":"10"], ["id":"51","type":11,"parent_id":"20"]]
+        try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, guild(channels: parent, threads: threads))))
+        try await store.updateSettings(for: 42) {
+            $0.channelsCover = scope
+            $0.channelMode = .deny
+            $0.channels = [10]
+            $0.dossiersEnabled = true
+            $0.baseChance = 100
+            $0.maxChance = 100
+            $0.words = [MatchTerm(text: "original")]
+        }
+        let now = Date(timeIntervalSince1970: 1767323045)
+        _ = try await store.enlist(for: 42, user: 4194304, at: now) { _ in true }
+        try await store.createTally(TallyDefinition(name:"original", words:[MatchTerm(text:"original")], reaction:"📁"), for:42)
+        func create(_ id: String, _ channel: String, _ text: String) throws -> Gateway.Event.Payload {
+            .messageCreate(try decode(Gateway.MessageCreate.self, message(["id":id,"channel_id":channel,"content":text,"member":["roles":[]]])))
+        }
+        let batch: [Gateway.Event.Payload] = try [
+            create("1","90","start"), create("2","50","original denied https://instagram.com/p/denied"),
+            create("3","51","original allowed https://instagram.com/p/allowed"),
+            .messageUpdate(decode(DiscordChannel.PartialMessage.self, ["id":"2","channel_id":"50","content":"changed"])),
+            .messageDelete(decode(Gateway.MessageDelete.self, ["id":"3","channel_id":"51","guild_id":"42"])),
+            create("99","90","finish"),
+        ]
+        let inputs = PendingInputs(batch, entered: entered, release: release, drained: drained)
+        try await gateway.run(AsyncStream(unfolding: { await inputs.next() }))
+        let expectedIDs: [UInt64] = scope == .redaction ? [2,3] : [3]
+        let observed = await received.entries
+        #expect(observed.map { $0.0.messageID } == expectedIDs)
+        #expect(observed.map { $0.0.parentID } == (scope == .redaction ? [10,20] : [20]))
+        #expect(observed.allSatisfy { $0.0.authorID == 4194304 })
+        let board = try await store.leaderboard("original", for:42)
+        #expect(board.entries.map(\.userID) == [4194304] && board.entries.first?.count == UInt64(expectedIDs.count))
+        let snapshot = try #require(try await store.dossier(for:42, user:4194304, now:now))
+        let totals = try #require(snapshot.days.values.first)
+        #expect(totals.channels == (scope == .redaction ? ["10":1,"20":1] : ["20":1]))
+        #expect(totals.scored == expectedIDs.count && scores.texts.count == expectedIDs.count)
+        #expect(!scores.texts.contains("changed") && scores.texts.contains(where: { $0.contains("original allowed") }))
+        #expect(await client.calls.isEmpty)
+        try await store.close()
+    } catch { try? await store.close(); throw error }
+}
+
+@Test("A denied thread under redaction-only scope keeps independent effects after role resolution")
+private func redactionScopeAndAuthorRoles() async throws {
+    let config = try StartupSettings(environment: ["DISCORD_TOKEN":"dummy","CIABOT_DB":":memory:","CIABOT_DEV_GUILD_ID":"42"])
+    let store = try await GuildStore.open(settings: config)
+    let client = RecordingDiscordClient([.init(204), .init(json: #"{"roles":[]}"#), .init(204), .init(204), .init(503), .init(204)])
+    let commands = DiscordCommands(client: client, settings: config, store: store)
+    let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100) { Issue.record("\($0)") }
+    let received = ReceivedMessages()
+    await confirmation("Only the failed original-author role lookup logs a diagnostic", expectedCount: 1) { logged in
+        let gateway = GatewayEvents(client: client, botID: 100, store: store, commands: commands, diagnostic: { detail in
+            #expect(detail.contains("resolve author roles") && detail.contains("42"))
+            logged()
+        }) { event, settings, policy in
+            await received.receive(event, settings, policy)
+            await pipeline.handle(event, settings: settings, eligibility: policy)
+        }
+        do {
+            var server = guild(channels: [["id":"10","type":0]], threads: [["id":"50","type":11,"parent_id":"10"]])
+            server["owner_id"] = "100"
+            try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, server)))
+            try await store.updateSettings(for: 42) {
+                $0.channelsCover = .redaction
+                $0.channelMode = .deny
+                $0.channels = [10]
+                $0.baseChance = 100
+                $0.maxChance = 100
+                $0.words = [MatchTerm(text:"term")]
+                $0.exclusions = [Exclusion(target:.role(77), features:[.tallies])]
+                $0.reactions = [try UserReactionRule(userID:4194304, reaction:"🔥", chance:100)]
+            }
+            try await store.createTally(TallyDefinition(name:"term", words:[MatchTerm(text:"term")], reaction:"🍵"), for:42)
+            for (id, member): (Int, JSON) in [(2, ["roles":["77"]]), (3, ["nick":"unresolved"]), (4, [:])] {
+                try await gateway.handle(.messageCreate(decode(Gateway.MessageCreate.self, message(["id":String(id),"member":member,"content":"term"]))))
+            }
+            let entries = await received.entries
+            #expect(entries.map { $0.1.canTally } == [false,true,false])
+            #expect(entries.allSatisfy { !$0.1.canRedact && $0.1.canReact && $0.0.parentID == 10 && $0.0.authorID == 4194304 })
+            let saved = try await store.leaderboard("term", for:42)
+            #expect(saved.entries.count == 1 && saved.entries.first?.userID == 4194304 && saved.entries.first?.count == 1)
+            let calls = await client.calls
+            try #require(calls.count == 6)
+            for index in [1,4] {
+                guard case let .api(.getGuildMember(guild, user)) = calls[index].request.endpoint else {
+                    Issue.record("Expected an original-author member lookup")
+                    return
+                }
+                #expect(guild.rawValue == "42" && user.rawValue == "4194304")
+            }
+            for (index, message, value) in [(0,"2","🔥"),(2,"3","🍵"),(3,"3","🔥"),(5,"4","🔥")] {
+                guard case let .api(.addMessageReaction(channel, target, emoji)) = calls[index].request.endpoint else {
+                    Issue.record("Expected a reaction on the surviving original")
+                    return
+                }
+                #expect(channel.rawValue == "50" && target.rawValue == message && emoji == value)
+            }
+        } catch { Issue.record(error) }
+    }
+    try await store.close()
+}
+
 private let timestamp = "2026-01-02T03:04:05.000000+00:00"
 private var bot: JSON { ["id": "100", "username": "bot", "discriminator": "0", "bot": true] }
 private var author: JSON {
