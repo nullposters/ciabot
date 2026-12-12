@@ -16,10 +16,12 @@ import (
 
 	"github.com/disgoorg/disgo"
 
+	"github.com/nullposters/ciabot/impl/go/deploy"
 	"github.com/nullposters/ciabot/impl/go/internal/bot"
 	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/media"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
+	"github.com/nullposters/ciabot/impl/go/internal/updater"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -96,6 +98,7 @@ func fetchVideo(ctx context.Context, w io.Writer, f interface {
 }
 
 func run() int {
+	started := time.Now()
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	slog.SetDefault(log)
 
@@ -126,10 +129,36 @@ func run() int {
 		stop()
 	}()
 
-	if err := bot.Run(ctx, cfg, st, log); err != nil {
+	if err := bot.Run(ctx, cfg, st, log, checkBuild(started, log)); err != nil {
 		log.Error("bot stopped with an error", slog.Any("err", err))
 		return 1
 	}
 	log.Info("bye")
 	return 0
+}
+
+// checkBuild describes the running binary for the new-build announcement, checking whether it is
+// a signed release against the key built in from deploy/minisign.pub.
+func checkBuild(started time.Time, log *slog.Logger) bot.Build {
+	b := bot.Build{Version: version, Started: started}
+	signed, err := checkSigned()
+	if err != nil {
+		log.Info("unsigned build", slog.String("version", version), slog.String("reason", err.Error()))
+		return b
+	}
+	b.Signed, b.KeyID = true, signed.KeyID
+	log.Info("signed release", slog.String("tag", signed.Tag), slog.String("key_id", signed.KeyID))
+	return b
+}
+
+func checkSigned() (updater.SignedBuild, error) {
+	pk, err := updater.ParsePublicKey(deploy.PublicKey)
+	if err != nil {
+		return updater.SignedBuild{}, err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return updater.SignedBuild{}, err
+	}
+	return updater.CheckSelf(exe, pk, version)
 }

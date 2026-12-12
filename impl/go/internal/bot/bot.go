@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/disgoorg/disgo"
@@ -35,8 +37,9 @@ const closeTimeout = 10 * time.Second
 // cancelled, then closes the gateway. Cancellation is a clean exit (nil error).
 // It returns an error if the gateway closes for good on its own, e.g. close code
 // 4014 when the Message Content intent isn't enabled in the Developer Portal.
-// The caller owns st and closes it after Run returns.
-func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logger) error {
+// The caller owns st and closes it after Run returns. build is the running binary, for the
+// new-build announcement (cfg.AnnounceChannelID).
+func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logger, build Build) error {
 	fatal := make(chan error, 1)
 	var client *disgobot.Client
 	client, err := disgo.New(cfg.Token,
@@ -85,6 +88,20 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 			disgobot.NewListenerFunc(func(e *events.GuildReady) { stale.check(ctx, e.GuildID) }),
 			disgobot.NewListenerFunc(func(e *events.GuildJoin) { stale.check(ctx, e.GuildID) }),
 		)
+	}
+	if cfg.AnnounceChannelID != 0 {
+		a := &announcer{
+			api:     client.Rest,
+			channel: cfg.AnnounceChannelID,
+			build:   build,
+			file:    filepath.Join(filepath.Dir(cfg.DBPath), announcedFile),
+			log:     log,
+		}
+		// Ready comes again after a reconnect that can't resume; announce once per process.
+		var once sync.Once
+		client.AddEventListeners(disgobot.NewListenerFunc(func(*events.Ready) {
+			once.Do(func() { go a.run(ctx) })
+		}))
 	}
 	stopPipeline := startPipeline(ctx, client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log)
 	defer func() {
