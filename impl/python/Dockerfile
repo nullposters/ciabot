@@ -40,6 +40,7 @@ RUN useradd --system --uid 10001 --home-dir /app ciabot \
     && mkdir /data \
     && chown ciabot:ciabot /data
 
+# With ciabot/build-info.txt, when deploy/build-info.sh wrote it: the commits the bot announces.
 COPY ciabot ./ciabot
 
 USER ciabot

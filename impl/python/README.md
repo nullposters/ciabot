@@ -250,14 +250,15 @@ The bot only makes outgoing connections, so the machine needs no open ports (oth
 
 ### On a server: Oracle Cloud, a Raspberry Pi or any VPS
 
-`deploy/setup-server.sh` (in this folder, `impl/python`) sets up a Linux machine, and it's safe to run again. It does six things:
+`deploy/setup-server.sh` (in this folder, `impl/python`) sets up a Linux machine, and it's safe to run again. It does seven things:
 
 - installs Docker and starts it at boot;
 - adds a swap file on machines with under 2 GB of RAM;
 - creates `.env` the first time;
+- installs GitHub's signing key, so updates deploy only what was merged on GitHub (see below);
 - builds the image from your checkout and starts the bot;
 - limits the bot's network access (see below);
-- adds a cron job that pulls new commits every 10 minutes and rebuilds and restarts the bot only when `impl/python` changed.
+- adds a cron job that fetches new commits every 10 minutes and rebuilds and restarts the bot only when `impl/python` changed.
 
 ```sh
 git clone https://github.com/nullposters/ciabot.git ~/ciabot
@@ -275,7 +276,25 @@ cd ~/ciabot/impl/python && docker compose logs -f
 
 If bad code ever reached the bot, the worst it could do is misuse the Discord token: reset it in the Developer Portal and redeploy. The setup script checks that Discord stays reachable and turns the rules off again, with a warning, if it doesn't. Set `CIABOT_SKIP_EGRESS=1` to skip them altogether.
 
-**Updates.** Nothing is published: the server builds the image from its own checkout. `deploy/update.sh` (run by cron) fast-forwards the checkout and rebuilds only when something under `impl/python` changed, so the server runs whatever was last merged into the branch it follows. Merges to `main` need a human approval and a code owner's review. To approve each update by hand instead, pin a commit with `git checkout <commit>`: on a detached checkout the cron job does nothing, and you update with `git checkout <newer commit> && docker compose up --detach --build`.
+**Updates.** Nothing is published: the server builds the image from its own checkout. `deploy/update.sh` (run by cron) fast-forwards the checkout and rebuilds only when something under `impl/python` changed, so the server runs whatever was last merged into the branch it follows. Merges to `main` need a human approval and a code owner's review.
+
+**Only what GitHub merged.** Every pull request merged on GitHub becomes a commit that GitHub signs with its own key; a commit pushed straight to the branch from anywhere else isn't signed by it. Before checking anything out, `update.sh` checks that every new commit on the branch's first-parent history (the merges, not the commits inside each pull request) carries GitHub's signature, and deploys nothing otherwise. So stolen push access, or a branch rule left off, can't get code onto the server without going through a pull request on GitHub.
+
+- `setup-server.sh` installs the key with `deploy/signatures.sh install`: it downloads [github.com/web-flow.gpg](https://github.com/web-flow.gpg) and keeps it only if it's the key pinned in the script (`968479A1AFF927E37D1A566BB5690EEEBB952194`, GitHub's since January 2024). It lives in `~/.config/ciabot/github-gnupg`, outside the checkout, so no commit can swap it. Set `CIABOT_SKIP_SIGNATURES=1` to leave this out; without the key, updates aren't checked.
+- On a server set up before this, run `deploy/setup-server.sh` again (or just `deploy/signatures.sh install`).
+- `deploy/signatures.sh status` says whether updates are checked and whether the checked-out commit is signed.
+- A refused update is logged once in `~/ciabot-update.log`, naming the commit, and the bot keeps running the last build. Look at it with `git show <commit>`. If it's fine, deploy it by hand: `git merge --ff-only '@{upstream}' && deploy/build-info.sh && docker compose up --detach --build`. Updates after it are checked as usual.
+- If GitHub ever changes its key, updates stop the same way. Check the new key against GitHub's announcement, put its fingerprint in `deploy/signatures.sh`, and run `deploy/signatures.sh install` again. To approve each update by hand instead, pin a commit with `git checkout <commit>`: on a detached checkout the cron job does nothing, and you update with `git checkout <newer commit> && deploy/build-info.sh && docker compose up --detach --build`.
+
+**Announcing updates.** Set `CIABOT_ANNOUNCE_CHANNEL_ID` to a channel's ID, and the first time the bot comes up on a new build it posts there once, without pinging anyone:
+
+- the build: the newest commit that changed `impl/python`, linked;
+- the build it last announced;
+- the pull requests merged into `impl/python` in between, each linked with its title (as many as fit in one message);
+- whether GitHub signed the build, when the server has GitHub's key (see above);
+- when it came up.
+
+Restarts on the same build post nothing, and neither do merges that don't touch `impl/python`. The last build announced is kept in `announced-version` next to the database, written only once the post is up: if the post fails, the bot logs why and tries again at its next start. The bot needs View Channel and Send Messages in that channel. The history comes from your checkout: `deploy/build-info.sh` writes it into the image before each build (`update.sh` and `setup-server.sh` run it), and an image built without it runs as usual and doesn't announce. `docker compose exec ciabot python -m ciabot build` shows the build and the message the bot would post for it. The Go version announces its releases the same way.
 
 **A dev bot next to the real one.** Clone the repo a second time into another folder, for example `~/ciabot-dev`, and run its setup script. In that folder's `.env`, set:
 
@@ -395,6 +414,7 @@ Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_N
 | `CIABOT_TOPIC_MODEL` | no | `off` turns the topic model off. Otherwise a [fastembed](https://github.com/qdrant/fastembed) model name; the default, `sentence-transformers/all-MiniLM-L6-v2`, is built into the image |
 | `CIABOT_OPENROUTER_KEY` | no | An [OpenRouter](https://openrouter.ai) key, so mods can have a model [write dossier assessments](#written-by-a-model). Off when unset. OpenRouter bills it for every assessment written |
 | `CIABOT_OPENROUTER_MODELS` | no | The OpenRouter models mods may pick, separated by commas, like `meta-llama/llama-3.3-70b-instruct,mistralai/mistral-small-3.2-24b-instruct`. Empty: any model OpenRouter lists |
+| `CIABOT_ANNOUNCE_CHANNEL_ID` | no | A channel ID: when the bot comes up on a new build, it [posts there once](#on-a-server-oracle-cloud-a-raspberry-pi-or-any-vps) with the commit and the pull requests merged since the last build it announced. The bot needs View Channel and Send Messages there |
 | `CIABOT_MODEL_DIR` | no | Where the model's files are kept; the image sets `/app/models`, and outside Docker it's `data/models` |
 
 To copy a user, server or channel ID, turn on **Developer Mode** in Discord (User Settings, then Advanced), then right-click it and choose **Copy ID**.
@@ -426,7 +446,7 @@ exclusions, dossiers and topics (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 
 
 | Spec | This bot |
 | --- | --- |
-| 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT` |
+| 2.1: the token is `DISCORD_TOKEN`; `CIABOT_DB` defaults to `$STATE_DIRECTORY/ciabot.db` or `./ciabot.db` | Also reads `CIABOT_TOKEN`; the database defaults to `data/ciabot.db`. Extra variables: `IS_PRODUCTION`, `DEBUG_CHANNEL_ID`, `LOG_DESTINATION`, `LOG_PORT`, `CIABOT_ANNOUNCE_CHANNEL_ID` |
 | 6: the commands in the table | Extra commands: `/cia help` and `/cia-admin styles reset`; `/cia status` also shows the embeds mode, whether the tracking sticker is on and the channel list; a tally reaction can be typed as a plain word (`bad` for 🇧🇦🇩) |
 | 9.1: a server starts with no reaction rules | Servers this bot stored before reactions to people existed start with the 🇱🇮🇧 rule it used to have built in, so nothing changes for them |
 

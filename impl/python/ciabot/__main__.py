@@ -10,8 +10,9 @@ import sys
 import discord
 from dotenv import load_dotenv
 
+from .announce import build_command
 from .bot import CiaBot
-from .config import Config, ConfigError
+from .config import Config, ConfigError, db_path_from_env
 from .logging_setup import setup_logging
 from .media import video_command
 from .store import Store
@@ -44,6 +45,9 @@ def main() -> int:
     if sys.argv[1:2] == ["video"]:
         # python -m ciabot video [--limit MiB] <link>: checks a link's video upload without Discord.
         return video_command(sys.argv[2:])
+    if sys.argv[1:] == ["build"]:
+        # python -m ciabot build: the build this is, and what the bot would announce for it.
+        return build_command(db_path_from_env())
     try:
         config = Config.from_env()
     except ConfigError as e:
