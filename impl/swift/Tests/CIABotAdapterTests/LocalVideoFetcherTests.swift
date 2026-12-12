@@ -27,6 +27,17 @@ private func localVideoFetcherCarousel() async throws {
     #expect((0...3).map(Video.limit) == [20, 20, 50, 100].map { $0 << 20 })
 }
 
+@Test("An unsupported first carousel video never selects a different post")
+private func localVideoFetcherFirstVideo() async throws {
+    let fetcher = LocalVideoFetcher { arguments, _, _ in
+        #expect(arguments.contains("-J"))
+        return Data(#"{"entries":[{"formats":[{"protocol":"m3u8_native","format_id":"hls","ext":"mp4","vcodec":"h264"}]},{"formats":[{"protocol":"https","format_id":"later","ext":"mp4"}]}]}"#.utf8)
+    }
+    await #expect(throws: LocalVideoFetcher.Failure.noVideo) {
+        try await fetcher.fetch("https://example.test/reel/1", limit: 1024)
+    }
+}
+
 @Test("LocalVideoFetcher limits actual process output, cancellation, timeout and unsuccessful exit")
 private func localVideoFetcherProcess() async throws {
     func run(_ command: String, _ args: [String], _ seconds: Double = 1) async throws -> Data {
@@ -40,6 +51,27 @@ private func localVideoFetcherProcess() async throws {
     try await Task.sleep(for: .milliseconds(50))
     sleeping.cancel()
     await #expect(throws: CancellationError.self) { try await sleeping.value }
+}
+
+@Test("Downloader cleanup receives TERM and has bounded time to exit")
+private func localVideoFetcherShutdown() async throws {
+    let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: marker) }
+    // Print past the size cap only after the signal handler is in place.
+    let handlesTerm = #"trap 'printf clean > "$1"; exit 0' TERM; printf 12345; while :; do :; done"#
+    await #expect(throws: LocalVideoFetcher.Failure.tooLarge) {
+        try await LocalVideoFetcher.output("/bin/sh", arguments: ["-c", handlesTerm, "launcher", marker.path],
+                                           limit: 4, deadline: .now + .seconds(2))
+    }
+    #expect(try String(contentsOf: marker, encoding: .utf8) == "clean")
+
+    let start = ContinuousClock.now
+    await #expect(throws: LocalVideoFetcher.Failure.tooLarge) {
+        try await LocalVideoFetcher.output("/bin/sh", arguments: ["-c", "trap '' TERM; printf 12345; exec /bin/sleep 10"],
+                                           limit: 4, deadline: .now + .seconds(2), stopGrace: .milliseconds(100))
+    }
+    let elapsed = start.duration(to: .now)
+    #expect(elapsed >= .milliseconds(100) && elapsed < .seconds(5))
 }
 
 @Test("Video replies carry one attachment, a survivor reference, no text and no pings")

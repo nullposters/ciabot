@@ -47,13 +47,14 @@ struct LocalVideoFetcher: VideoFetcher {
         for (offset, entry) in (post.entries ?? [post]).enumerated() {
             guard let entry else { continue }
             let videos = (entry.formats ?? []).filter {
-                $0.vcodec != "none" && $0.transport == "https"
+                $0.vcodec != "none"
                     && !["jpg", "jpeg", "png", "webp", "avif"].contains($0.ext ?? "")
             }
             guard !videos.isEmpty else { continue }
-            // Never skip ahead to another video if the first requires muxing or is too large.
+            // Commit to the carousel's first video before checking transport or muxing.
             guard let format = videos.last(where: {
-                $0.ext == "mp4" && !$0.format_id.hasPrefix("dash-") && ($0.vcodec == nil || $0.acodec != "none")
+                $0.transport == "https" && $0.ext == "mp4" && !$0.format_id.hasPrefix("dash-")
+                    && ($0.vcodec == nil || $0.acodec != "none")
             }), format.format_id.wholeMatch(of: #/[A-Za-z0-9._-]+/#) != nil else { throw Failure.noVideo }
             let args = common + ["--playlist-items", String(entry.playlist_index ?? (offset + 1)),
                                  "--max-filesize", String(limit), "--fixup", "never", "--downloader", "native",
@@ -67,7 +68,8 @@ struct LocalVideoFetcher: VideoFetcher {
     }
 
     /// Poll nonblocking stdout to keep cancellation and the deadline effective even on a silent child.
-    static func output(_ path: String, arguments: [String], limit: Int, deadline: ContinuousClock.Instant) async throws -> Data {
+    static func output(_ path: String, arguments: [String], limit: Int, deadline: ContinuousClock.Instant,
+                       stopGrace: Duration = .seconds(5)) async throws -> Data {
         try Task.checkCancellation()
         let child = Process()
         child.executableURL = URL(fileURLWithPath: path)
@@ -82,13 +84,32 @@ struct LocalVideoFetcher: VideoFetcher {
         let fd = handle.fileDescriptor
         guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { throw Failure.failed }
         try child.run()
-        defer {
+        defer { child.waitUntilExit() }
+        do {
+            return try await readOutput(child, fd: fd, limit: limit, deadline: deadline)
+        } catch {
+            // The standalone yt-dlp launcher needs SIGTERM to remove its temporary runtime.
+            // An independent task gives it the same grace period even on caller cancellation.
             if child.isRunning {
                 let pid = child.processIdentifier
-                _ = kill(getpgid(pid) == pid ? -pid : pid, SIGKILL)
+                let target = getpgid(pid) == pid ? -pid : pid
+                _ = kill(target, SIGTERM)
+                await Task {
+                    let end = ContinuousClock.now + stopGrace
+                    while child.isRunning || (target < 0 && kill(target, 0) == 0) {
+                        if ContinuousClock.now >= end {
+                            _ = kill(target, SIGKILL)
+                            break
+                        }
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                }.value
             }
-            child.waitUntilExit()
+            throw error
         }
+    }
+
+    private static func readOutput(_ child: Process, fd: Int32, limit: Int, deadline: ContinuousClock.Instant) async throws -> Data {
         var result = Data()
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
