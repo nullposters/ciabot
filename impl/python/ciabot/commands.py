@@ -14,12 +14,13 @@ user gets a short apology. No reply ever pings anyone.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
@@ -219,13 +220,13 @@ def parse_words(text: str) -> list[Term]:
 
 @dataclass(frozen=True)
 class TallyFields:
-    """The edit form's fields, as text."""
+    """The fields of /cia-admin tally edit's form: text, and whether messages with links are skipped."""
 
     words: str
     reaction: str
     header: str
     cooldown: str
-    topic: str
+    skip_urls: bool
 
     @classmethod
     def of(cls, t: Tally) -> TallyFields:
@@ -234,8 +235,28 @@ class TallyFields:
             reaction=t.reaction,
             header=t.header,
             cooldown=show_duration(t.cooldown_s) if t.cooldown_s else "",
-            topic=", ".join(t.topic),
+            skip_urls=t.skip_links,
         )
+
+
+@dataclass(frozen=True)
+class TopicFields:
+    """The fields of /cia-admin tally edit-topic's form, as text."""
+
+    examples: str
+    threshold: str
+
+    @classmethod
+    def of(cls, t: Tally) -> TopicFields:
+        return cls(examples=", ".join(t.topic), threshold=str(t.topic_threshold))
+
+
+def parse_threshold(text: str) -> int:
+    """A topic threshold: a whole percent from 1 to 100, with or without the %."""
+    text = text.strip().removesuffix("%").strip()
+    if not text.isdigit() or not 1 <= int(text) <= 100:
+        raise UserError("The threshold must be a whole percent from 1 to 100, like `40`.")
+    return int(text)
 
 
 def describe_items(what: str, before: list[str], after: list[str]) -> str | None:
@@ -279,14 +300,33 @@ def edit_tally(t: Tally, shown: TallyFields, sent: TallyFields) -> list[str]:
             was = show_duration(t.cooldown_s) if t.cooldown_s else "off"
             changes.append(f"Cooldown: {was} → {show_duration(seconds) if seconds else 'off'}")
             t.cooldown_s = seconds
-    if sent.topic.strip() != shown.topic.strip():
-        topic = parse_topic(sent.topic) if sent.topic.strip() else []
-        line = describe_items("Topic", t.topic, topic)
-        t.topic = topic
-        if line:
-            changes.append(line)
+    if sent.skip_urls != shown.skip_urls and sent.skip_urls != t.skip_links:
+        how = {False: "count", True: "don't count"}
+        changes.append(f"Messages with links: {how[t.skip_links]} → {how[sent.skip_urls]}")
+        t.skip_links = sent.skip_urls
     if not t.terms and not t.topic:
         raise UserError("A tally needs words or a topic. Nothing was changed.")
+    return changes
+
+
+def edit_topic(t: Tally, shown: TopicFields, sent: TopicFields) -> list[str]:
+    """Like edit_tally, for the topic form: applies the examples or threshold a mod changed to t."""
+    changes = []
+    examples_changed = sent.examples.strip() != shown.examples.strip()
+    if examples_changed:
+        topic = parse_topic(sent.examples) if sent.examples.strip() else []
+        if line := describe_items("Topic", t.topic, topic):
+            changes.append(line)
+        t.topic = topic
+    if sent.threshold.strip() != shown.threshold.strip():
+        threshold = parse_threshold(sent.threshold)
+        if threshold != t.topic_threshold:
+            if not t.topic and not examples_changed:
+                raise UserError(f"`{t.name}` has no topic yet: add examples too. Nothing was changed.")
+            changes.append(f"Threshold: {t.topic_threshold}% → {threshold}%")
+            t.topic_threshold = threshold
+    if not t.terms and not t.topic:
+        raise UserError(f"`{t.name}` has no words, so it can't lose its topic. Nothing was changed.")
     return changes
 
 
@@ -599,14 +639,41 @@ async def reply(interaction: discord.Interaction, text: str, *, public: bool = F
         await send(text, ephemeral=not public, allowed_mentions=mentions)
 
 
-class TallyForm(discord.ui.Modal):
-    """The edit form of /cia-admin tally edit, prefilled with the tally's settings. submit gets
-    what was shown and what was sent, and returns the reply."""
+class _Form(discord.ui.Modal):
+    """A form whose submit gets what was shown and what was sent, and returns the reply."""
 
-    def __init__(self, t: Tally, submit: Callable[[TallyFields, TallyFields], str]):
-        super().__init__(title=f"Edit the {t.name} tally"[:45])
-        self.shown = TallyFields.of(t)
+    shown: Any
+
+    def __init__(self, title: str, submit: Callable[..., Awaitable[str]]):
+        super().__init__(title=title[:45])
         self.submit = submit
+
+    def add_field(self, text: str, description: str, field_: discord.ui.Item) -> None:
+        self.add_item(discord.ui.Label(text=text, description=description, component=field_))
+
+    def sent(self) -> tuple:
+        raise NotImplementedError
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            text = await self.submit(self.shown, *self.sent())
+        except UserError as e:
+            text = str(e)
+        await reply(interaction, text)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        logger.error("A tally form failed", exc_info=error)
+        text = "Something went wrong; nothing was changed. The details are in the bot's logs."
+        if not interaction.response.is_done():
+            await interaction.response.send_message(text, ephemeral=True)
+
+
+class TallyForm(_Form):
+    """The form of /cia-admin tally edit, prefilled with the tally's settings but its topic."""
+
+    def __init__(self, t: Tally, submit: Callable[[TallyFields, TallyFields], Awaitable[str]]):
+        super().__init__(f"Edit the {t.name} tally", submit)
+        self.shown = TallyFields.of(t)
         self.words = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
             default=self.shown.words,
@@ -619,43 +686,64 @@ class TallyForm(discord.ui.Modal):
         self.cooldown = discord.ui.TextInput(
             default=self.shown.cooldown, placeholder="off", required=False, max_length=30
         )
-        self.topic = discord.ui.TextInput(
+        self.links = discord.ui.Select(
+            options=[
+                discord.SelectOption(label="Count them", value="count", default=not t.skip_links),
+                discord.SelectOption(
+                    label="Don't count them",
+                    value="skip",
+                    description="So a link to a .js file isn't js",
+                    default=t.skip_links,
+                ),
+            ]
+        )
+        self.add_field(
+            "Words", "Separated by commas. Add (substring) after one to match it inside other words.", self.words
+        )
+        self.add_field(
+            "Reaction", "An emoji, a custom emoji, or a short word spelled in letters, like bad", self.reaction
+        )
+        self.add_field("Leaderboard header", "Shown above the leaderboard. Empty: none", self.header)
+        self.add_field(
+            "Cooldown",
+            "Counts each person at most once per this long, like 30m or 1d (at most 1w). Empty: none",
+            self.cooldown,
+        )
+        self.add_field("Messages with links", "Whether a message with a link counts for this tally", self.links)
+
+    def sent(self) -> tuple[TallyFields]:
+        skip = self.links.values[0] == "skip" if self.links.values else self.shown.skip_urls
+        return (TallyFields(self.words.value, self.reaction.value, self.header.value, self.cooldown.value, skip),)
+
+
+class TopicForm(_Form):
+    """The form of /cia-admin tally edit-topic: the examples and threshold, and a message to try."""
+
+    def __init__(self, t: Tally, submit: Callable[[TopicFields, TopicFields, str], Awaitable[str]]):
+        super().__init__(f"Edit the {t.name} topic", submit)
+        self.shown = TopicFields.of(t)
+        self.examples = discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
-            default=self.shown.topic,
+            default=self.shown.examples,
             placeholder="cat, dog, vet",
             required=False,
             max_length=MAX_FIELD_LENGTH,
         )
-        for text, description, field_ in (
-            ("Words", "Separated by commas. Add (substring) after one to match it inside other words.", self.words),
-            ("Reaction", "An emoji, a custom emoji, or a short word spelled in letters, like bad", self.reaction),
-            ("Leaderboard header", "Shown above the leaderboard. Empty: none", self.header),
-            (
-                "Cooldown",
-                "Counts each person at most once per this long, like 30m or 1d (at most 1w). Empty: none",
-                self.cooldown,
-            ),
-            ("Topic", "Examples of the topic, separated by commas. Empty: no topic", self.topic),
-        ):
-            self.add_item(discord.ui.Label(text=text, description=description, component=field_))
-
-    def sent(self) -> TallyFields:
-        return TallyFields(
-            self.words.value, self.reaction.value, self.header.value, self.cooldown.value, self.topic.value
+        self.threshold = discord.ui.TextInput(default=self.shown.threshold, placeholder="35", max_length=4)
+        self.sample = discord.ui.TextInput(
+            style=discord.TextStyle.paragraph,
+            placeholder="my kitten keeps biting me",
+            required=False,
+            max_length=2000,
         )
+        self.add_field(
+            "Examples", "Words or phrases the topic is about, separated by commas. Empty: no topic", self.examples
+        )
+        self.add_field("Threshold (%)", "How close to an example a message must be to count, 1 to 100", self.threshold)
+        self.add_field("Try a message", "Optional: the reply shows how it scores with these settings", self.sample)
 
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        try:
-            text = self.submit(self.shown, self.sent())
-        except UserError as e:
-            text = str(e)
-        await reply(interaction, text)
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
-        logger.error("The tally form failed", exc_info=error)
-        text = "Something went wrong; nothing was changed. The details are in the bot's logs."
-        if not interaction.response.is_done():
-            await interaction.response.send_message(text, ephemeral=True)
+    def sent(self) -> tuple[TopicFields, str]:
+        return TopicFields(self.examples.value, self.threshold.value), self.sample.value
 
 
 def register_commands(
@@ -1901,7 +1989,9 @@ def register_commands(
         how = "Messages with a link don't count" if enabled else "Messages with a link count too"
         await reply(interaction, f"{how} for `{t.name}`.")
 
-    @tally.command(name="edit", description="Opens a form with a tally's words, reaction, header, cooldown and topic")
+    @tally.command(
+        name="edit", description="Opens a form with a tally's words, reaction, header, cooldown and links setting"
+    )
     @app_commands.autocomplete(name=tally_names)
     async def tally_edit(interaction: discord.Interaction, name: str):
         t = get_tally(interaction, name)
@@ -1912,18 +2002,57 @@ def register_commands(
             )
         server = guild_id(interaction)
 
-        def submit(shown: TallyFields, sent: TallyFields) -> str:
-            # The tally as it is now: another mod may have changed it while the form was open.
-            latest = store.tally(server, t.name)
-            if latest is None:
-                raise UserError(f"`{t.name}` was deleted while the form was open. Nothing was changed.")
-            changes = edit_tally(latest, shown, sent)
-            if not changes:
-                return f"Nothing changed in `{t.name}`."
-            save_tally(latest)
-            return f"Changed `{t.name}`:\n" + "\n".join(f"- {c}" for c in changes)
+        async def submit(shown: TallyFields, sent: TallyFields) -> str:
+            latest = latest_tally(server, t.name)
+            return describe_changes(latest, edit_tally(latest, shown, sent))
 
         await interaction.response.send_modal(TallyForm(t, submit))
+
+    @tally.command(name="edit-topic", description="Opens a form with a tally's topic and threshold, to try messages on")
+    @app_commands.autocomplete(name=tally_names)
+    async def tally_edit_topic(interaction: discord.Interaction, name: str):
+        t = get_tally(interaction, name)
+        server = guild_id(interaction)
+
+        async def submit(shown: TopicFields, sent: TopicFields, sample: str) -> str:
+            latest = latest_tally(server, t.name)
+            changes = edit_topic(latest, shown, sent)
+            text = describe_changes(latest, changes)
+            if changes and latest.topic and topics()[1] != "ready":
+                state = TOPIC_STATES[topics()[1]]
+                text += f"\nThe topic model is {state}, so `{t.name}` counts only its words until it's ready."
+            if sample.strip():
+                text += "\n" + await try_message(latest, sample)
+            return text
+
+        await interaction.response.send_modal(TopicForm(t, submit))
+
+    def latest_tally(server: int, name: str) -> Tally:
+        # The tally as it is now: another mod may have changed it while the form was open.
+        latest = store.tally(server, name)
+        if latest is None:
+            raise UserError(f"`{name}` was deleted while the form was open. Nothing was changed.")
+        return latest
+
+    def describe_changes(t: Tally, changes: list[str]) -> str:
+        """Saves t when anything changed, and says what did."""
+        if not changes:
+            return f"Nothing changed in `{t.name}`."
+        save_tally(t)
+        return f"Changed `{t.name}`:\n" + "\n".join(f"- {c}" for c in changes)
+
+    async def try_message(t: Tally, sample: str) -> str:
+        """How a message scores on t's topic, for the topic form."""
+        if not t.topic:
+            return f"`{t.name}` has no topic to try the message on."
+        model, state = topics()
+        if model is None:
+            return f"The topic model is {TOPIC_STATES[state]}, so the message couldn't be tried."
+        scores = await asyncio.to_thread(model.scores, sample, [t.topic])
+        if scores is None:
+            return "The message is too short to score: messages need at least two words."
+        verdict = "counts" if scores[0] * 100 >= t.topic_threshold else "doesn't count"
+        return f"The message scores {round(scores[0] * 100)}%: it {verdict} (from {t.topic_threshold}%)."
 
     @tally.command(name="cooldown", description="Counts each person at most once per this long (off: no cooldown)")
     @app_commands.describe(duration="Like 30m, 1h or 1d, at most 1w; off turns the cooldown off")

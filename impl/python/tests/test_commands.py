@@ -759,16 +759,23 @@ def js(store):
     store.ensure_guild(GUILD_ID)
 
 
-def open_form(tree, name="js"):
+def open_form(tree, name="js", path="cia-admin tally edit"):
     interaction = make_interaction(manage_messages=True)
     interaction.response.send_modal = AsyncMock()
-    run(command(tree, "cia-admin tally edit").callback(interaction, name))
+    run(command(tree, path).callback(interaction, name))
     return interaction.response.send_modal.call_args.args[0]
+
+
+def open_topic_form(tree, name="js"):
+    return open_form(tree, name, "cia-admin tally edit-topic")
 
 
 def submit(form, **fields):
     for key, value in fields.items():
-        getattr(form, key)._value = value
+        if key == "links":
+            form.links._values = [value]
+        else:
+            getattr(form, key)._value = value
     interaction = make_interaction(manage_messages=True)
     run(form.on_submit(interaction))
     return interaction.response.send_message.call_args.args[0]
@@ -789,43 +796,38 @@ def test_edit_form_is_prefilled(tree, store, js):
         "🇧🇦🇩",
         "Biggest JS enjoyers",
     )
-    assert (form.cooldown.value, form.topic.value) == ("", "")
+    assert form.cooldown.value == ""
+    assert [(o.value, o.default) for o in form.links.options] == [("count", False), ("skip", True)]
     assert call(tree, "cia-admin tally edit", "nope").startswith("ERROR: There's no tally called `nope`")
 
 
 def test_edit_form_saves_every_change_at_once(tree, store, js):
     form = open_form(tree)
-    text = submit(
-        form,
-        words="js, typescript (substring)",
-        reaction="bad",
-        header="",
-        cooldown="1h",
-        topic="javascript, node",
-    )
+    text = submit(form, words="js, typescript (substring)", reaction="bad", header="", cooldown="1h", links="count")
     assert text.splitlines() == [
         "Changed `js`:",
         "- Words: added js, typescript (substring); removed js (substring)",
         "- Header: `Biggest JS enjoyers` → `none`",
         "- Cooldown: off → 1h",
-        "- Topic: added javascript, node",
+        "- Messages with links: don't count → count",
     ]
     t = store.tally(GUILD_ID, "js")
     assert t.terms == [Term("js"), Term("typescript", "substring")]
-    assert (t.header, t.cooldown_s, t.topic) == ("", 3600, ["javascript", "node"])
+    assert (t.header, t.cooldown_s, t.skip_links) == ("", 3600, False)
     # bad is the reaction it already had, spelled in letters, so it isn't a change.
     assert t.reaction == "🇧🇦🇩"
-    assert submit(open_form(tree)) == "Nothing changed in `js`."
+    assert submit(open_form(tree), links="count") == "Nothing changed in `js`."
 
 
 def test_edit_form_keeps_changes_made_meanwhile(tree, store, js):
     form = open_form(tree)
     t = store.tally(GUILD_ID, "js")
-    t.reaction, t.header = "🐍", "Snakes"
+    t.reaction, t.header, t.skip_links = "🐍", "Snakes", False
     store.save_tally(t)
-    assert submit(form, cooldown="30m") == "Changed `js`:\n- Cooldown: off → 30m"
+    # The links setting is sent as it was shown, so it doesn't undo the change either.
+    assert submit(form, cooldown="30m", links="skip") == "Changed `js`:\n- Cooldown: off → 30m"
     t = store.tally(GUILD_ID, "js")
-    assert (t.reaction, t.header, t.cooldown_s) == ("🐍", "Snakes", 1800)
+    assert (t.reaction, t.header, t.cooldown_s, t.skip_links) == ("🐍", "Snakes", 1800, False)
 
 
 def test_edit_form_refuses_bad_input_and_changes_nothing(tree, store, js):
@@ -834,12 +836,55 @@ def test_edit_form_refuses_bad_input_and_changes_nothing(tree, store, js):
     assert "couldn't read" in submit(open_form(tree), words="node", cooldown="soon")
     assert "at most 7 days" in submit(open_form(tree), cooldown="2w")
     assert submit(open_form(tree), reaction="not an emoji").startswith("The reaction must be")
-    assert "at most 20 examples" in submit(open_form(tree), topic=", ".join(f"e{i}" for i in range(21)))
     assert "at most 50 words" in submit(open_form(tree), words=", ".join(f"w{i}" for i in range(51)))
     assert store.tally(GUILD_ID, "js") == before
     form = open_form(tree)
     store.delete_tally(GUILD_ID, "js")
     assert "was deleted while the form was open" in submit(form, header="x")
+
+
+def test_topic_form(topic_bot, store, js):
+    tree = topic_bot.tree
+    form = open_topic_form(tree)
+    assert (form.examples.value, form.threshold.value, form.sample.value) == ("", "35", "")
+    assert "has no topic yet: add examples too" in submit(form, threshold="50")
+    text = submit(open_topic_form(tree), examples="pets, dog", threshold="50%")
+    assert text == "Changed `js`:\n- Topic: added pets, dog\n- Threshold: 35% → 50%"
+    t = store.tally(GUILD_ID, "js")
+    assert (t.topic, t.topic_threshold) == (["pets", "dog"], 50)
+
+    form = open_topic_form(tree)
+    assert (form.examples.value, form.threshold.value) == ("pets, dog", "50")
+    text = submit(form, sample="so my cat knocked the coffee over")
+    assert text.startswith("Nothing changed in `js`.\nThe message scores ")
+    assert text.endswith("%: it counts (from 50%).")
+    text = submit(open_topic_form(tree), threshold="99", sample="so my cat knocked the coffee over")
+    assert text.endswith("%: it doesn't count (from 99%).") and "- Threshold: 50% → 99%" in text
+    assert submit(open_topic_form(tree), sample="cat").endswith("too short to score: messages need at least two words.")
+
+    assert "whole percent from 1 to 100" in submit(open_topic_form(tree), threshold="0")
+    assert "whole percent from 1 to 100" in submit(open_topic_form(tree), threshold="lots")
+    assert "at most 20 examples" in submit(open_topic_form(tree), examples=", ".join(f"e{i}" for i in range(21)))
+    assert submit(open_topic_form(tree), examples="") == "Changed `js`:\n- Topic: removed pets, dog"
+    assert store.tally(GUILD_ID, "js").topic_threshold == 99
+
+
+def test_topic_form_keeps_a_tally_with_no_words(topic_bot, store):
+    tree = topic_bot.tree
+    call(tree, "cia-admin tally create", "pets", "🐾", topic="pets")
+    assert "has no words, so it can't lose its topic" in submit(open_topic_form(tree, "pets"), examples="")
+    assert store.tally(GUILD_ID, "pets").topic == ["pets"]
+
+
+def test_topic_form_without_the_model(tree, store, js):
+    text = submit(open_topic_form(tree), examples="pets", sample="my kitten bit me")
+    assert text.splitlines() == [
+        "Changed `js`:",
+        "- Topic: added pets",
+        "The topic model is off (CIABOT_TOPIC_MODEL is off), so `js` counts only its words until it's ready.",
+        "The topic model is off (CIABOT_TOPIC_MODEL is off), so the message couldn't be tried.",
+    ]
+    assert "has no topic to try the message on" in submit(open_topic_form(tree), examples="", sample="hi there")
 
 
 def test_header_can_be_cleared_and_skip_urls_set(tree, store, js):
