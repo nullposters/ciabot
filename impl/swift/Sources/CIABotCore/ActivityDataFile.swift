@@ -21,35 +21,10 @@ package struct ActivityDataFile: Sendable {
             throw Invalid(problems: ["Data file must be UTF-8 JSON."])
         }
         let raw = bytes.starts(with: [0xef, 0xbb, 0xbf]) ? Data(bytes.dropFirst(3)) : bytes
-        guard !hasTrailingComma(raw), let object = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+        guard let object = try? JSONSerialization.jsonObject(with: ActivityKeys.read(raw)) as? [String: Any] else {
             throw Invalid(problems: ["Expected a JSON object."])
         }
         return try ActivityReader().read(object)
-    }
-
-    /// Foundation accepts trailing commas even with JSON5 disabled. A comma inside a quoted value is ordinary text.
-    private static func hasTrailingComma(_ bytes: Data) -> Bool {
-        var quoted = false
-        var escaped = false
-        var afterComma = false
-        for byte in bytes {
-            if quoted {
-                if escaped { escaped = false }
-                else if byte == 0x5c { escaped = true }
-                else if byte == 0x22 { quoted = false }
-                continue
-            }
-            switch byte {
-            case 9, 10, 13, 32: continue
-            case 0x2c: afterComma = true
-            case 0x5d, 0x7d:
-                if afterComma { return true }
-            default:
-                afterComma = false
-                quoted = byte == 0x22
-            }
-        }
-        return false
     }
 
     package func encode() throws -> Data {
@@ -71,16 +46,84 @@ package struct ActivityDataFile: Sendable {
         if let dossiers {
             object["dossiers"] = dossiers.sorted { $0.key < $1.key }.map { user, file -> [String: Any] in
                 let days = file.days.sorted { $0.key < $1.key }.map { day, t -> [String: Any] in
+                    let interests = Dictionary(uniqueKeysWithValues: t.interests.counts.map {
+                        (ActivityKeys.protect(String(decoding: $0.key, as: UTF8.self)), $0.value)
+                    })
                     let totals: [String: Any] = ["messages": t.messages, "scored": t.scored, "redactions": t.redactions,
-                                                 "hours": t.hours, "interests": t.interests, "channels": t.channels, "replies": t.replies]
+                                                 "hours": t.hours, "interests": interests, "channels": t.channels, "replies": t.replies]
                     return ["day": day, "totals": totals]
                 }
                 return ["user": String(user), "enlisted": file.enlistedAt.timeIntervalSince1970, "days": days]
             }
         }
-        let bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let bytes = try ActivityKeys.write(object)
         guard bytes.count <= Self.maxBytes else { throw Invalid(problems: ["Data export exceeds 8 MiB (\(bytes.count) bytes)."]) }
         return bytes
+    }
+}
+
+/// Foundation merges canonically equivalent object keys. Give non-ASCII keys a reversible
+/// ASCII spelling only while JSONSerialization owns the object. Escape the marker itself
+/// as well, so an ordinary interest can never impersonate an encoded one.
+private enum ActivityKeys {
+    static func protect(_ name: String) -> String {
+        guard name.utf8.first == 0x7e || name.utf8.contains(where: { $0 >= 128 }) else { return name }
+        return "~" + Data(name.utf8).base64EncodedString()
+    }
+
+    static func restore(_ key: String) -> String {
+        guard key.utf8.first == 0x7e, let bytes = Data(base64Encoded: String(key.dropFirst())) else { return key }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    static func read(_ raw: Data) throws -> Data {
+        try rewrite(raw, transform: protect)
+    }
+
+    static func write(_ object: [String: Any]) throws -> Data {
+        let bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes])
+        guard bytes.contains(0x7e) else { return bytes }
+        return try rewrite(bytes, transform: restore)
+    }
+
+    /// Locate quoted object keys. Foundation still decodes the string escapes, validates
+    /// the entire document and reads all values. It otherwise accepts trailing commas.
+    private static func rewrite(_ data: Data, transform: (String) -> String) throws -> Data {
+        let bytes = Array(data)
+        var result = Data()
+        var start = 0, copied = 0
+        var quoted = false, escaped = false, special = false, afterComma = false
+        let decoder = JSONDecoder(), encoder = JSONEncoder()
+        for (index, byte) in bytes.enumerated() {
+            if quoted {
+                if escaped { escaped = false }
+                else if byte == 0x5c { escaped = true; special = true }
+                else if byte == 0x22 {
+                    quoted = false
+                    guard special else { continue }
+                    var next = index + 1
+                    while next < bytes.count, [9, 10, 13, 32].contains(bytes[next]) { next += 1 }
+                    guard next < bytes.count, bytes[next] == 0x3a else { continue }
+                    let key = try decoder.decode(String.self, from: Data(bytes[start...index]))
+                    result.append(contentsOf: bytes[copied..<start])
+                    result.append(try encoder.encode(transform(key)))
+                    copied = index + 1
+                } else if byte >= 128 || byte == 0x7e { special = true }
+                continue
+            }
+            switch byte {
+            case 9, 10, 13, 32: continue
+            case 0x2c: afterComma = true
+            case 0x5d, 0x7d:
+                if afterComma { throw ActivityDataFile.Invalid(problems: ["Trailing comma in JSON."]) }
+            default:
+                afterComma = false
+                if byte == 0x22 { quoted = true; special = false; start = index }
+            }
+        }
+        guard copied != 0 else { return data }
+        result.append(contentsOf: bytes[copied...])
+        return result
     }
 }
 
@@ -146,7 +189,8 @@ private final class ActivityReader {
 
     private func unknown(_ object: Object, path: String, keys: Set<String>) {
         for key in object.keys.sorted() where !keys.contains(key) {
-            ignored.append(path.isEmpty ? key : path + "." + key)
+            let name = ActivityKeys.restore(key)
+            ignored.append(path.isEmpty ? name : path + "." + name)
         }
     }
 
@@ -205,14 +249,22 @@ private final class ActivityReader {
                 t.hours = values.enumerated().compactMap { whole($0.element, at: "\(path).hours[\($0.offset)]") }
             } else { problems.append("\(path).hours needs exactly 24 integers.") }
         }
-        for (key, field) in [("channels", \DossierTotals.channels), ("replies", \.replies), ("interests", \.interests)] {
+        if let raw = object["interests"] {
+            if let map = raw as? Object {
+                for key in map.keys.sorted() {
+                    let label = ActivityKeys.restore(key)
+                    t.interests[label] = whole(map[key], at: "\(path).interests.\(label)", positive: true)
+                }
+            } else { problems.append("\(path).interests must be an object.") }
+        }
+        for (key, field) in [("channels", \DossierTotals.channels), ("replies", \.replies)] {
             guard let raw = object[key] else { continue }
             let mp = "\(path).\(key)"
             guard let map = raw as? Object else { problems.append("\(mp) must be an object."); continue }
             var counts = [String: Int]()
             for label in map.keys.sorted() {
                 let n = whole(map[label], at: "\(mp).\(label)", positive: true)
-                let normalized = key == "interests" ? label : id(label, at: "\(mp).\(label)").map(String.init)
+                let normalized = id(label, at: "\(mp).\(label)").map(String.init)
                 if let normalized, let n {
                     if counts.updateValue(n, forKey: normalized) != nil { problems.append("\(mp) repeats ID \(normalized).") }
                 }

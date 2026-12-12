@@ -48,9 +48,13 @@ package enum DossierInterests {
     }
 
     package static func closest(_ names: [String], scores: [String: Double]) -> String? {
+        closest(names.compactMap { name in scores[name].map { (name, $0) } })
+    }
+
+    private static func closest(_ scores: [(String, Double)]) -> String? {
         var best: (name: String, score: Double)?
-        for name in names {
-            if let score = scores[name], score >= 0.35, score > (best?.score ?? -.infinity) {
+        for (name, score) in scores {
+            if score >= 0.35, score > (best?.score ?? -.infinity) {
                 best = (name, score)
             }
         }
@@ -59,7 +63,7 @@ package enum DossierInterests {
 
     package static func classify(_ text: TopicText, custom: [String], model: TopicScoring) -> (scored: Bool, interest: String?) {
         let topics = all(custom)
-        guard let scores = model.scores(for: text, topics: topics) else { return (false, nil) }
-        return (true, closest(topics.map(\.name), scores: scores))
+        guard let scores = model.orderedScores(for: text, topics: topics) else { return (false, nil) }
+        return (true, closest(scores))
     }
 }

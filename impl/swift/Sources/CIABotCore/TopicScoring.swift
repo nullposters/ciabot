@@ -61,16 +61,22 @@ package struct TopicScoring: Sendable {
 
     /// Nil means the message could not be scored. The entire batch uses one message embedding.
     package func scores(for text: TopicText, topics: [ScoringTopic]) -> [String: Double]? {
+        guard let scores = orderedScores(for: text, topics: topics) else { return nil }
+        return Dictionary(scores, uniquingKeysWith: { _, latest in latest })
+    }
+
+    /// Keep separate entries for dossier names whose Unicode spellings compare equal in Swift.
+    func orderedScores(for text: TopicText, topics: [ScoringTopic]) -> [(String, Double)]? {
         guard state == .ready, text.wordCount >= 2 else { return nil }
         let examples = topics.flatMap(\.examples)
-        guard !examples.isEmpty else { return [:] }
+        guard !examples.isEmpty else { return [] }
         guard let scores = similarities(text.plainText, examples), scores.count == examples.count,
               scores.allSatisfy(\.isFinite) else { return nil }
         var offset = 0
-        var best: [String: Double] = [:]
+        var best: [(String, Double)] = []
         for topic in topics {
             let end = offset + topic.examples.count
-            best[topic.name] = scores[offset..<end].max()
+            if let score = scores[offset..<end].max() { best.append((topic.name, score)) }
             offset = end
         }
         return best

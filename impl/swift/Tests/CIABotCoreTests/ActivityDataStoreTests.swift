@@ -81,6 +81,53 @@ import Testing
 }
 
 extension ActivityDataStoreTests {
+    @Test func exactInterestNamesSurviveImportRestartAndExport() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let raw = #"""
+        {"ciabot_data":1,"dossiers":[{"user":"8","enlisted":0,"days":[{"day":0,
+        "totals":{"messages":12,"scored":12,"inter\u0065sts":{"café":3,"cafe\u0301":9,"~Y2Fmw6k=":1,"a\"b":2}}}]}]}
+        """#
+        let composed = "caf\u{e9}", decomposed = "cafe\u{301}"
+        let input = try ActivityDataFile.decode(Data(raw.utf8))
+        let now = Date(timeIntervalSince1970: 600)
+        try await db.withStore { store in
+            try await store.observe(11)
+            let preview = try await store.importActivity(input, for: 11, now: now, apply: false)
+            #expect(preview.changed)
+            #expect(try await store.dossier(for: 11, user: 8, now: now) == nil)
+            let saved = try await store.importActivity(input, for: 11, now: now, apply: true)
+            #expect(saved.changes == preview.changes)
+        }
+        try await db.withStore { store in
+            let file = try await store.activityData(for: 11, includeDossiers: true, now: now)
+            let totals = try #require(file.dossiers?[8]?.days[0])
+            #expect(totals.interests[composed] == 3 && totals.interests[decomposed] == 9)
+            #expect(totals.interests["~Y2Fmw6k="] == 1 && totals.interests["a\"b"] == 2)
+            let output = try file.encode()
+            #expect(try ActivityDataFile.decode(output).dossiers == input.dossiers)
+            let text = String(decoding: output, as: UTF8.self)
+            #expect(text.utf8.contains(Array("\"\(composed)\":3".utf8)))
+            #expect(text.utf8.contains(Array("\"\(decomposed)\":9".utf8)))
+            let rendered = DossierRenderer.render(userID: 8, displayName: "test", daysEnlisted: 1, totals: totals,
+                                                   interests: [composed, decomposed], state: .ready)
+            #expect(rendered.utf8.contains(Array("\(decomposed) 75% · \(composed) 25%".utf8)))
+            let unchanged = try await store.importActivity(input, for: 11, now: now, apply: true)
+            #expect(!unchanged.changed)
+        }
+    }
+
+    @Test func legacyInterestCountsAndExactNamesDuringScoring() throws {
+        let prior = try JSONDecoder().decode(InterestCounts.self, from: Data(#"{"pets":3}"#.utf8))
+        #expect(prior["pets"] == 3)
+        let names = ["caf\u{e9}", "cafe\u{301}"]
+        let model = TopicScoring(state: { .ready }, similarities: { _, examples in
+            Array(repeating: 0.0, count: examples.count - 2) + [0.41, 0.95]
+        })
+        let result = DossierInterests.classify(TopicText("coffee shop"), custom: names, model: model)
+        #expect(result.interest?.utf8.elementsEqual(names[1].utf8) == true)
+    }
+
     @Test func fractionalTimesAndRollbackAfterPreview() async throws {
         let db = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: db.directory) }

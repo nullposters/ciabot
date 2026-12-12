@@ -5,7 +5,8 @@ package enum DossierRenderer {
     private struct Window {
         var messages: Decimal = 0, scored: Decimal = 0, redactions: Decimal = 0
         var hours = Array(repeating: Decimal.zero, count: 24)
-        var interests: [String: Decimal] = [:], channels: [String: Decimal] = [:], replies: [String: Decimal] = [:]
+        var interests: [Data: Decimal] = [:]
+        var channels: [String: Decimal] = [:], replies: [String: Decimal] = [:]
 
         init(_ days: [DossierTotals]) {
             for day in days {
@@ -13,7 +14,7 @@ package enum DossierRenderer {
                 scored += Decimal(day.scored)
                 redactions += Decimal(day.redactions)
                 for (hour, count) in day.hours.prefix(24).enumerated() { hours[hour] += Decimal(count) }
-                for (key, count) in day.interests { interests[key, default: 0] += Decimal(count) }
+                for (key, count) in day.interests.counts { interests[key, default: 0] += Decimal(count) }
                 for (key, count) in day.channels { channels[key, default: 0] += Decimal(count) }
                 for (key, count) in day.replies { replies[key, default: 0] += Decimal(count) }
             }
@@ -37,8 +38,9 @@ package enum DossierRenderer {
         guard window.messages > 0 else {
             return (lines + ["No activity on file yet. The agency is patient.", "Threat level: **GREEN**"]).joined(separator: "\n")
         }
-        let allowed = Set(DossierInterests.all(interests).map(\.name))
-        let shown = top(window.interests.filter { allowed.contains($0.key) })
+        let shown = top(DossierInterests.all(interests).compactMap { topic in
+            window.interests[Data(topic.name.utf8)].map { (key: topic.name, value: $0) }
+        })
         let start: String
         if window.scored == 0, case let .unavailable(reason) = state {
             start = "not assessed (the topic model is \(reason))"
@@ -107,7 +109,7 @@ package enum DossierRenderer {
         return ("most active " + range(peak) + " · quietest " + range(quiet), trait)
     }
 
-    private static func top(_ counts: [String: Decimal]) -> ArraySlice<(key: String, value: Decimal)> {
+    private static func top(_ counts: some Sequence<(key: String, value: Decimal)>) -> ArraySlice<(key: String, value: Decimal)> {
         counts.filter { $0.value > 0 }.sorted {
             $0.value == $1.value ? $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) : $0.value > $1.value
         }.prefix(4)

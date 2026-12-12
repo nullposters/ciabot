@@ -1,10 +1,55 @@
 import Foundation
 import SQLiteNIO
 
+/// Swift String equality folds canonical equivalents. Interest names are identified
+/// by their exact Unicode scalar sequences, including across SQLite round trips.
+package struct InterestCounts: Codable, Equatable, Sendable, ExpressibleByDictionaryLiteral {
+    var counts: [Data: Int] = [:]
+
+    init(_ entries: [String: Int]) {
+        for (name, count) in entries { self[name] = count }
+    }
+
+    package init(dictionaryLiteral entries: (String, Int)...) {
+        for (name, count) in entries { self[name] = count }
+    }
+
+    package subscript(_ name: String) -> Int? {
+        get { counts[Data(name.utf8)] }
+        set { counts[Data(name.utf8)] = newValue }
+    }
+
+    private struct Entry: Codable {
+        let name: String
+        let count: Int
+    }
+
+    package init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        // Older rows stored a JSON object. Use name/value pairs for new rows so
+        // decoding a dictionary can't merge two different names.
+        if let legacy = try? container.decode([String: Int].self) {
+            self.init(legacy)
+        } else {
+            self.init([:])
+            for entry in try container.decode([Entry].self) {
+                guard self[entry.name] == nil else { throw GuildStore.StoreError.invalidStoredValue }
+                self[entry.name] = entry.count
+            }
+        }
+    }
+
+    package func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(counts.map { Entry(name: String(decoding: $0.key, as: UTF8.self), count: $0.value) })
+    }
+}
+
 package struct DossierTotals: Codable, Equatable, Sendable {
     package var messages, scored, redactions: Int
     package var hours: [Int]
-    package var interests, channels, replies: [String: Int]
+    package var interests: InterestCounts
+    package var channels, replies: [String: Int]
 
     package init(messages: Int = 0, scored: Int = 0, redactions: Int = 0,
                  hours: [Int] = Array(repeating: 0, count: 24),
@@ -13,14 +58,14 @@ package struct DossierTotals: Codable, Equatable, Sendable {
         self.scored = scored
         self.redactions = redactions
         self.hours = hours
-        self.interests = interests
+        self.interests = InterestCounts(interests)
         self.channels = channels
         self.replies = replies
     }
 
     func validate() throws {
         guard messages >= 0, scored >= 0, redactions >= 0, hours.count == 24, hours.allSatisfy({ $0 >= 0 }),
-              interests.values.allSatisfy({ $0 > 0 }) else { throw GuildStore.StoreError.invalidStoredValue }
+              interests.counts.values.allSatisfy({ $0 > 0 }) else { throw GuildStore.StoreError.invalidStoredValue }
         for map in [channels, replies] {
             for (key, value) in map {
                 guard value > 0, let id = UInt64(key), id > 0, String(id) == key else {
@@ -216,7 +261,7 @@ extension GuildStore {
             if redacted { try increment(&totals.redactions) }
             if scored {
                 try increment(&totals.scored)
-                if let interest { try increment(&totals.interests[interest, default: 0]) }
+                if let interest { try increment(&totals.interests.counts[Data(interest.utf8), default: 0]) }
             }
             try await saveDay(guild: token.guild, user: token.user, day: day, totals: totals)
             return true
