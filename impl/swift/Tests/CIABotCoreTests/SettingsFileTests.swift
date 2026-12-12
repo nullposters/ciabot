@@ -78,6 +78,10 @@ private struct PortableCase: Decodable, Sendable, CustomTestStringConvertible {
         #expect(try document.array(forKey: "styles").string(atIndex: 0) == settings.styles[0])
         settings.trackingSticker = .max
         #expect(throws: TransferError.self) { try SettingsFile.encode(settings, .defaults) }
+        settings.trackingSticker = nil
+        settings.words = (0..<1_000).map { MatchTerm(text: String(repeating: "💡", count: 90) + String($0)) }
+        let tooLarge = try #require(throws: TransferError.self) { try SettingsFile.encode(settings, .defaults) }
+        #expect(tooLarge.description.contains("bytes") && tooLarge.description.contains("262144"))
         var data = Data("format = 1\n#".utf8)
         data.append(Data(repeating: 32, count: SettingsFile.limit - data.count))
         _ = try SettingsImport(data)

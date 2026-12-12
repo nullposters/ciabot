@@ -46,7 +46,10 @@ struct LocalVideoFetcher: VideoFetcher {
         let post = try JSONDecoder().decode(Info.self, from: metadata)
         for (offset, entry) in (post.entries ?? [post]).enumerated() {
             guard let entry else { continue }
-            let videos = (entry.formats ?? []).filter { $0.vcodec != "none" && $0.transport == "https" }
+            let videos = (entry.formats ?? []).filter {
+                $0.vcodec != "none" && $0.transport == "https"
+                    && !["jpg", "jpeg", "png", "webp", "avif"].contains($0.ext ?? "")
+            }
             guard !videos.isEmpty else { continue }
             // Never skip ahead to another video if the first requires muxing or is too large.
             guard let format = videos.last(where: {

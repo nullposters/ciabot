@@ -11,7 +11,7 @@ private func localVideoFetcherCarousel() async throws {
     let fetcher = LocalVideoFetcher { arguments, _, _ in
         #expect(arguments.suffix(2) == ["--", url])
         if arguments.contains("-J") {
-            return Data(#"{"entries":[{"formats":[]},{"formats":[{"protocol":"https","format_id":"first","ext":"mp4"}]},{"formats":[{"protocol":"https","format_id":"last","ext":"mp4"}]}]}"#.utf8)
+            return Data(#"{"entries":[{"formats":[{"protocol":"https","format_id":"image","ext":"jpg"}]},{"formats":[{"protocol":"https","format_id":"first","ext":"mp4"}]},{"formats":[{"protocol":"https","format_id":"last","ext":"mp4"}]}]}"#.utf8)
         }
         #expect(arguments.contains("first") && !arguments.contains("last"))
         #expect(arguments.contains("2") && arguments.contains("--no-cache-dir"))

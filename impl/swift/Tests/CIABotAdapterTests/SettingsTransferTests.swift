@@ -72,6 +72,49 @@ private func buttons(_ call: Call) throws -> [String] {
 }
 
 @Suite struct SettingsTransferTests {
+    @Test func moveBetweenBots() async throws {
+        var exported = [Data]()
+        try await withTransfer(callbacks) { commands, client, store in
+            try await store.observe(42)
+            try await store.updateSettings(for: 42) {
+                $0.dossiersEnabled = true
+                $0.pausedForever = true
+                $0.words = (1...250).map { MatchTerm(text: "long trigger \($0)") }
+            }
+            let now = Date()
+            _ = try await store.enlist(for: 42, user: 5, at: now) { _ in true }
+            _ = try await store.recordMatch("js", for: 42, originalAuthorID: 5, at: now)
+            await commands.handle(try interaction("export", options: ["dossiers": true]))
+            let files = try #require(await client.calls.last?.files)
+            exported = files.map { Data($0.data.readableBytesView) }
+        }
+        try #require(exported.count == 2)
+        let data = exported[1]
+        try await withTransfer(inventory + inventory, bytes: exported[0]) { commands, client, store in
+            await commands.handle(try interaction("import"))
+            let preview = try #require(await client.calls.last)
+            #expect(preview.files.map(\.filename) == ["import-summary.txt"])
+            let confirm = try buttons(preview)[0]
+            await commands.handle(try interaction(confirm))
+            let settings = try await store.settings(for: 42)
+            #expect(settings.words.count == 250 && settings.dossiersEnabled && !settings.pausedForever)
+            #expect(try await store.enlistedCount(for: 42) == 0)
+
+            let activityClient = RecordingDiscordClient(callbacks + callbacks)
+            let startup = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_COMMAND_NAME": "fbi"])
+            let activity = DiscordCommands(client: activityClient, settings: startup, store: store, download: { _ in data })
+            await activity.handle(try interaction("import"))
+            let activityPreview = try #require(await activityClient.calls.last)
+            let content = try #require(try activityPreview.json(as: Object.self)["content"] as? String)
+            #expect(content.contains("dossier") && content.contains("counts"))
+            let confirmActivity = try buttons(activityPreview)[0]
+            await activity.handle(try interaction(confirmActivity))
+            #expect(try await store.settings(for: 42).pausedForever)
+            #expect(try await store.enlistedCount(for: 42) == 1)
+            #expect(try await store.leaderboard("js", for: 42).entries.first?.userID == 5)
+        }
+    }
+
     @Test func exportOptions() async throws {
         try await withTransfer(callbacks + callbacks + callbacks) { commands, client, store in
             try await store.observe(42)

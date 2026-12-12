@@ -262,3 +262,62 @@ private func gatewayRandomRedactionDelivery() async throws {
         #expect(draws.bounds == [10_000, 10_000, 1, 100, 100])
     }
 }
+
+private final class DeliveryVersion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current = true
+    func invalidate() { lock.withLock { current = false } }
+    func valid() -> Bool { lock.withLock { current } }
+}
+
+@Test("A change while fetching prevents upload, fallback and follow-up requests on either survivor",
+      arguments: [false, true])
+private func gatewayInvalidatedVideo(replaced: Bool) async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.embedsMode = .reply
+        settings.randomChance = replaced ? 10_000 : 0
+        settings.randomWordChance = 10_000
+        settings.styles = ["X"]
+        settings.trackingSticker = 99
+        settings.reactions = [try .init(userID: 44, reaction: "👀", chance: 100)]
+        let version = DeliveryVersion()
+        let fetcher = Fetches { version.invalidate() }
+        let client = RecordingDiscordClient()
+        let pipeline = MessagePipeline(store: store, effects: DiscordMessageEffects(client: client), replay: { _, _ in
+            #expect(replaced)
+            return .replaced(messageID: 88)
+        }, diagnostic: { _ in }, fetcher: fetcher, draw: { _ in 0 })
+        let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44,
+            content: "hello https://instagram.com/a?t=z", boostTier: 2,
+            permissions: .init(manageMessages: true, sendMessages: true, embedLinks: true, addReactions: true, attachFiles: true),
+            replayIsPresent: { $0 == 88 && version.valid() }, isCurrent: { replaced || version.valid() })
+        let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
+        await pipeline.handle(message, settings: settings, eligibility: eligibility)
+        #expect(await fetcher.urls == ["https://instagram.com/a"])
+        #expect(await client.calls.isEmpty)
+    }
+}
+
+@Test("A video-only fix suppresses previews before its sticker, with no empty text reply")
+private func gatewayVideoOnly() async throws {
+    try await withDeliveryStore { store in
+        var settings = try await store.observe(10)
+        settings.embedsMode = .reply
+        settings.randomChance = 0
+        settings.trackingSticker = 99
+        let client = RecordingDiscordClient([.init(), .init(), .init()])
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: 100,
+                                                  fetcher: Fetches(), draw: { _ in 0 }, diagnostic: { _ in })
+        let message = GatewayMessage(guildID: 10, channelID: 22, messageID: 33, authorID: 44,
+            content: "https://instagram.com/a?junk", boostTier: 2,
+            permissions: .init(manageMessages: true, sendMessages: true, embedLinks: true, attachFiles: true))
+        let eligibility = try #require(MessageEligibility.evaluate(message, settings: settings, now: Date()))
+        await pipeline.handle(message, settings: settings, eligibility: eligibility)
+        let calls = await client.calls
+        try #require(calls.count == 3)
+        #expect(calls[0].files.count == 1)
+        #expect(try calls[1].json(as: [String: Int].self)["flags"] == 4)
+        #expect(try calls[2].json(as: [String: Any].self)["sticker_ids"] as? [String] == ["99"])
+    }
+}
