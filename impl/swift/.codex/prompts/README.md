@@ -16,6 +16,18 @@ Each stage folder contains a README and one file per assignment. Numeric filenam
 | [6. Durable guild state](stage-6/README.md) | Integrated stages 1–5. |
 | [7. Slash commands and registration](stage-7/README.md) | Integrated stages 1 and 6, including the rules used by the store. |
 | [8. Gateway delivery and conformance](stage-8/README.md) | Integrated stages 1–7. |
+| [9. Command migration, FBI command names and word edits](stage-9/README.md) | Merged Swift base. Start with 9a and 9b. |
+| [10. Feature switches, exclusions and reactions](stage-10/README.md) | Policy and reaction selection can start on the merged base. Command wiring needs 9a. |
+| [11. Random-word redaction](stage-11/README.md) | Word selection can start on the merged base. Delivery needs 10c. |
+| [12. Video uploads and tracking stickers](stage-12/README.md) | Link and fetch work can start early. Delivery needs 10c. |
+| [13. Topics and keyword redaction](stage-13/README.md) | Scoring contracts can start early. Plain text needs 11a and keyword delivery needs 11c. |
+| [14. Topic tallies](stage-14/README.md) | Tally editing builds on stage 9. Counting and diagnostics use stage 13 scoring. |
+| [15. Opt-in dossiers](stage-15/README.md) | Storage can start early. Recording and viewing need policy and model contracts from stages 10 and 13. |
+| [16. Portable settings (TOML)](stage-16/README.md) | Codec and component design can start early. Full import and export need the settings and definitions from stages 9–15. |
+| [17. Portable activity data (JSON)](stage-17/README.md) | Codec work needs the dossier schema. Apply and delivery build on stages 15 and 16. |
+| [18. Integrated conformance](stage-18/README.md) | Register fixture coverage as features land. Close after stages 9–17 integrate. |
+
+For stages 9–18, use the [extension plan](../implementation-plan-extensions.md) and the prerequisites in each stage README. Record the exact revision containing the prerequisites before dispatch.
 
 ## Dispatch
 
@@ -28,7 +40,11 @@ Record the base from the integration branch and check that `git show <base>:impl
     APIs consumed or provided, including side effects:
     Spec sections, fixture sections and acceptance checks:
 
-Use one lead and at most two active writers, three active agents total including any reviewer or researcher. During stages 1 and 2, give one writer each stage. They can continue in their own worktrees. Later, two writers may take independent assignments within the active stage as shown below. Designate one owner for each shared file. In particular, 2a owns the fixture loader, 1b owns the startup entry point initially, 8a takes it for gateway wiring, and any manifest or lockfile edit has one named owner. See [AGENTS.md](../../AGENTS.md) for the local worktree, tool and publication rules.
+Use one lead and at most two active writers, three active agents total including any reviewer or researcher. Designate one owner for each shared file. See [AGENTS.md](../../AGENTS.md) for the local worktree, tool and publication rules.
+
+### Dispatch order for stages 1–8
+
+During stages 1 and 2, give one writer each stage. They can continue in their own worktrees. Later, two writers may take independent assignments within the active stage as shown below. The 2a writer owns the fixture loader, 1b owns the startup entry point initially, 8a takes it for gateway wiring, and any manifest or lockfile edit has one named owner.
 
 | Stage | Dispatch order |
 | --- | --- |
