@@ -16,6 +16,7 @@ import discord
 from discord import app_commands
 from discord.http import handle_message_parameters
 
+from .announce import ANNOUNCED_FILE, BUILD_INFO, announcement, read_announced, read_build_info, write_announced
 from .assessor import Assessor
 from .commands import register_commands
 from .config import Config
@@ -43,6 +44,8 @@ WARNING_INTERVAL = 3600
 PRUNE_INTERVAL = 3600
 # Discord error code: the bot has no access to that server (not in it, or no applications.commands scope).
 MISSING_ACCESS = 50001
+# Bounds the new-build announcement's post.
+ANNOUNCE_TIMEOUT = 30
 
 
 def reaction_emoji(reaction: str) -> list[str | discord.PartialEmoji]:
@@ -205,6 +208,11 @@ class CiaBot(discord.Client):
             assessor = Assessor(config.openrouter_key, config.openrouter_models)
         self.assessor = assessor
         register_commands(self.tree, store, config, lambda: (self.topics, self.topics_state), assessor)
+        # The new-build announcement (announce.py): when this process started, and whether it has
+        # tried yet. Ready comes again after a reconnect that can't resume; it announces once.
+        self.started = time.time()
+        self.build_info_path = BUILD_INFO
+        self._announce_tried = False
 
     async def setup_hook(self) -> None:
         if self.config.topic_model:
@@ -306,6 +314,47 @@ class CiaBot(discord.Client):
             self.store.ensure_guild(guild.id)
             self.clear_stale_commands(guild)
         logger.info("Logged in as %s (ID: %s) in %d servers", self.user, self.user and self.user.id, len(self.guilds))
+        if self.config.announce_channel_id and not self._announce_tried:
+            self._announce_tried = True
+            self.in_background(self.announce_build(self.config.announce_channel_id))
+
+    async def announce_build(self, channel_id: int) -> None:
+        """Posts the new-build announcement unless this build was announced already. The build is
+        recorded only once the post is up, so a failed post is tried again on the next start.
+        Failures are logged; they never stop the bot."""
+        build = read_build_info(self.build_info_path)
+        if build is None:
+            logger.warning(
+                "CIABOT_ANNOUNCE_CHANNEL_ID is set, but there's no build info (%s), so no announcement: "
+                "deploy/build-info.sh writes it before the image is built",
+                self.build_info_path,
+            )
+            return
+        file = self.config.db_path.parent / ANNOUNCED_FILE
+        previous = read_announced(file)
+        if previous == build.version:
+            logger.info("Build %s already announced", build.version[:7])
+            return
+        text = announcement(build, previous, self.started)
+        try:
+            async with asyncio.timeout(ANNOUNCE_TIMEOUT):
+                channel = self.get_partial_messageable(channel_id)
+                await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+        except (discord.HTTPException, TimeoutError) as e:
+            hint = " The bot needs View Channel and Send Messages there." if isinstance(e, discord.Forbidden) else ""
+            logger.warning("Couldn't announce the new build in channel %s: %s.%s", channel_id, e, hint)
+            return
+        try:
+            write_announced(file, build.version)
+        except OSError as e:
+            logger.error(
+                "Announced the new build but couldn't record it in %s; it will be announced again: %s",
+                file,
+                e,
+            )
+            return
+        shown = previous[:7] or "-"
+        logger.info("Announced build %s (previous: %s) in channel %s", build.version[:7], shown, channel_id)
 
     async def on_guild_join(self, guild: discord.Guild) -> None:
         self.store.ensure_guild(guild.id)

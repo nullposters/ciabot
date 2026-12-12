@@ -70,6 +70,10 @@ def _openrouter_models() -> tuple[str, ...]:
     return models
 
 
+def db_path_from_env() -> Path:
+    return Path(os.getenv("CIABOT_DB") or "data/ciabot.db")
+
+
 def _bool(name: str, default: bool) -> bool:
     raw = os.getenv(name, "").strip().lower()
     if not raw:
@@ -100,6 +104,8 @@ class Config:
     # operator's key ("" for off), and the models mods may pick (empty: any).
     openrouter_key: str = field(default="", repr=False)
     openrouter_models: tuple[str, ...] = ()
+    # Where the bot says so when it starts on a build it hasn't announced (announce.py), or None.
+    announce_channel_id: int | None = None
 
     @classmethod
     def from_env(cls) -> Config:
@@ -116,12 +122,16 @@ class Config:
                 "a non-production bot only acts in that channel"
             )
 
+        announce_channel_id = _optional_int("CIABOT_ANNOUNCE_CHANNEL_ID")
+        if announce_channel_id is not None and announce_channel_id <= 0:
+            raise ConfigError(f"CIABOT_ANNOUNCE_CHANNEL_ID must be a channel ID, got {announce_channel_id}")
+
         return cls(
             token=token.strip(),
             guild_id=_guild_id(),
             is_production=is_production,
             debug_channel_id=debug_channel_id,
-            db_path=Path(os.getenv("CIABOT_DB") or "data/ciabot.db"),
+            db_path=db_path_from_env(),
             log_destination=os.getenv("LOG_DESTINATION") or None,
             log_port=_optional_int("LOG_PORT") or 514,
             command_name=_command_name(),
@@ -130,4 +140,5 @@ class Config:
             ytdlp=os.getenv("CIABOT_YTDLP", "").strip(),
             openrouter_key=os.getenv("CIABOT_OPENROUTER_KEY", "").strip(),
             openrouter_models=_openrouter_models(),
+            announce_channel_id=announce_channel_id,
         )

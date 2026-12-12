@@ -29,3 +29,4 @@ __pycache__/
 /impl/python/data/
 /impl/elide/.dev
 /impl/elide/data/
+/impl/python/ciabot/build-info.txt

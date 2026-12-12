@@ -54,6 +54,7 @@ fi
 
 # 4. Build the image from this checkout and start the bot.
 say "Building and starting the bot"
+deploy/build-info.sh || rm -f ciabot/build-info.txt
 $DOCKER compose up --detach --build --remove-orphans
 
 # 5. Limit where the bot's container can connect (see deploy/egress-rules.sh).

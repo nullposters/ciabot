@@ -12,5 +12,7 @@ if ! git pull --ff-only --quiet; then
 fi
 git diff --quiet "$before" HEAD -- . && exit 0
 echo "$(date -Is) Updating to $(git rev-parse --short HEAD)"
+# The commits the bot announces (CIABOT_ANNOUNCE_CHANNEL_ID). Without them it just doesn't announce.
+deploy/build-info.sh || rm -f ciabot/build-info.txt
 docker compose up --detach --build --remove-orphans
 docker image prune --force > /dev/null
