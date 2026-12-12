@@ -176,6 +176,89 @@ private func replayFallback() async throws {
     }
 }
 
+@Test("Oversized fixer-host expansions split at link boundaries and only complete deliveries suppress previews",
+      arguments: [false, true])
+private func splitFixedReplies(failFirst: Bool) async throws {
+    let host = "https://fxtwitter.com/"
+    let first = String(repeating: "a", count: 1000 - host.count)
+    let second = String(repeating: "b", count: 999 - host.count)
+    let original = [first, second, "c"].map { "https://x.com/" + $0 }.joined(separator: " ")
+    #expect(original.count <= ReplayText.maxLength)
+    let batch = Effect.reply(3, host + first + "\n" + host + second)
+    let recorder = DeliveryRecorder(failing: failFirst ? [batch] : [])
+    try await runPipeline(message(original), recorder: recorder)
+    let replies = [batch, .reply(3, host + "c")]
+    #expect(await recorder.events == (failFirst ? replies : replies + [.suppress(3, 16)]))
+}
+
+@Test("One oversized fixed link does not hide previews or prevent delivering other links")
+private func oversizedSingleLink() async throws {
+    let original = "https://x.com/" + String(repeating: "a", count: 1967) + " https://x.com/c"
+    #expect(original.count <= ReplayText.maxLength)
+    let recorder = DeliveryRecorder()
+    try await runPipeline(message(original), recorder: recorder, edit: {
+        $0.embedFixes = [try EmbedRule(site: "x.com", host: "expanded-fixer.example.com")]
+    })
+    #expect(await recorder.events == [.reply(3, "https://expanded-fixer.example.com/c")])
+}
+
+private struct StickerVideo: VideoFetcher {
+    func fetch(_ url: String, limit: Int) async throws -> Video { Video(bytes: Data([1])) }
+}
+
+@Test("A delayed sticker checks the closest success even when a later one supersedes it",
+      arguments: [[], [-2], [2], [5]])
+private func deferredStickerCooldown(neighbors: [Int]) async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { store in
+        var settings = try await store.observe(1)
+        settings.embedsMode = .reply
+        settings.enabled = false
+        settings.talliesEnabled = false
+        settings.trackingSticker = 9
+        settings.trackingStickerCooldown = 5
+        let recorder = DeliveryRecorder()
+        let pipeline = MessagePipeline(store: store, effects: recorder, replay: { await recorder.deliver($0, body: $1) },
+                                       diagnostic: { Issue.record("\($0)") }, fetcher: StickerVideo(), draw: { _ in 0 })
+        let (jobs, input) = AsyncStream<VideoDelivery.Job>.makeStream()
+        for offset in (neighbors + [0, 10]).sorted() {
+            let message = GatewayMessage(
+                guildID: 1, channelID: 2, messageID: UInt64(100 + offset), authorID: 4,
+                content: "https://instagram.com/p/1?t=a",
+                videoDelivery: offset == 0 ? .deferred { input.yield($0) } : .inline,
+                timestamp: pipelineTime.addingTimeInterval(Double(offset)),
+                permissions: .init(manageMessages: true, sendMessages: true, embedLinks: true, attachFiles: true)
+            )
+            let eligible = try #require(MessageEligibility.evaluate(message, settings: settings, now: message.timestamp))
+            await pipeline.handle(message, settings: settings, eligibility: eligible)
+        }
+        input.finish()
+        var iterator = jobs.makeAsyncIterator()
+        let job = try #require(await iterator.next())
+        await job()
+        let events = await recorder.events
+        #expect(events.contains(.sticker(110, 9)))
+        #expect(events.contains(.sticker(100, 9)) == (neighbors.isEmpty || neighbors == [5]))
+    }
+}
+
+@Test("In-flight stickers block only nearby messages and failed sends do not advance the cooldown")
+private func concurrentStickerCooldown() async throws {
+    func post(_ time: UInt64) -> GatewayMessage {
+        GatewayMessage(guildID: 1, channelID: 2, messageID: time, authorID: 4, content: link,
+                       timestamp: pipelineTime.addingTimeInterval(Double(time)))
+    }
+    let history = StickerHistory()
+    #expect(await history.reserve(post(10), cooldown: 5))
+    #expect(await history.reserve(post(5), cooldown: 5))
+    #expect(await !history.reserve(post(11), cooldown: 5))
+    await history.complete(post(10), sent: true)
+    await history.complete(post(5), sent: false)
+    #expect(await history.reserve(post(4), cooldown: 5))
+    #expect(await !history.reserve(post(14), cooldown: 5))
+}
+
 @Test("An unconfirmed survivor stops delivery after recording the tally")
 private func terminalReplayFailure() async throws {
     let outcomes: [ReplayOutcome] = [

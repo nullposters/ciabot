@@ -79,7 +79,13 @@ package struct MessagePipeline: Sendable {
         if case let .deferred(schedule) = message.videoDelivery, settings.embedsMode == .reply,
            message.canSendReplies, message.permissions.embedLinks, message.permissions.attachFiles,
            fetcher != nil, delivery.reply?.candidates.contains(where: { $0.fetchURL != nil }) == true {
-            schedule { await finish(delivery, message: message, settings: settings, eligibility: eligibility, tallies: tallies) }
+            let watch = delivery.reply?.hasTrackingJunk == true && settings.trackingSticker != nil
+                && settings.trackingStickerCooldown > 0
+            if watch { await stickers.watch(message, cooldown: settings.trackingStickerCooldown) }
+            schedule {
+                await finish(delivery, message: message, settings: settings, eligibility: eligibility, tallies: tallies)
+                if watch { await stickers.unwatch(message) }
+            }
         } else {
             await finish(delivery, message: message, settings: settings, eligibility: eligibility, tallies: tallies)
         }
@@ -217,7 +223,8 @@ package struct MessagePipeline: Sendable {
             return
         }
         let limit = Video.limit(boostTier: message.boostTier)
-        var remaining: [String] = []
+        var replies = [String]()
+        var complete = true
         var delivered = false
         for candidate in fix.candidates {
             guard message.canTarget(target), !Task.isCancelled else { return }
@@ -240,19 +247,29 @@ package struct MessagePipeline: Sendable {
                     }
                 }
             }
-            remaining.append(candidate.fallback)
+            let link = candidate.fallback
+            let length = link.unicodeScalars.count
+            guard length <= ReplayText.maxLength else {
+                diagnostic("Fixed link for message \(target) exceeded the character limit.")
+                complete = false
+                continue
+            }
+            if let last = replies.last, last.unicodeScalars.count + 1 + length <= ReplayText.maxLength {
+                replies[replies.count - 1] += "\n" + link
+            } else {
+                replies.append(link)
+            }
         }
 
-        guard message.canTarget(target), !Task.isCancelled else { return }
-        var complete = remaining.isEmpty
-        if !remaining.isEmpty {
+        // Each batch keeps whole links in source order. Only hide previews if every fix went out.
+        for reply in replies {
+            guard message.canTarget(target), !Task.isCancelled else { return }
             do {
-                try await effects.reply(channelID: message.channelID, messageID: target, content: remaining.joined(separator: "\n"))
+                try await effects.reply(channelID: message.channelID, messageID: target, content: reply)
                 delivered = true
-                complete = true
-            } catch { /* A video may still have gone out. */ }
+            } catch { complete = false }
         }
-        guard delivered, message.canTarget(target) else { return }
+        guard delivered, message.canTarget(target), !Task.isCancelled else { return }
         if complete && fix.suppressPreviews {
             if message.permissions.manageMessages {
                 let flags = target == message.messageID ? message.flags : 0
@@ -286,27 +303,52 @@ package struct MessagePipeline: Sendable {
 }
 
 /// A slow video can finish while another message from this author is sending a sticker.
-private actor StickerHistory {
+actor StickerHistory {
     private struct Key: Hashable { let guild, author: UInt64 }
     private var dates: [Key: Date] = [:]
     private var lastPrune: Date?
 
-    private var sending: [Key: Int] = [:]
+    private var sending: [Key: [UInt64: Date]] = [:]
+    private struct Window {
+        let key: Key
+        let time: Date
+        let cooldown: Int
+        var blocked = false
+
+        func contains(_ date: Date) -> Bool { abs(time.timeIntervalSince(date)) < Double(cooldown) }
+    }
+    // Keep only one window per deferred video. A newer success may otherwise replace
+    // a nearby sticker time before the delayed message gets its turn.
+    private var waiting: [UInt64: Window] = [:]
+
+    func watch(_ message: GatewayMessage, cooldown: Int) {
+        let key = Key(guild: message.guildID, author: message.authorID)
+        var window = Window(key: key, time: message.timestamp, cooldown: cooldown)
+        if let last = dates[key] { window.blocked = window.contains(last) }
+        waiting[message.messageID] = window
+    }
+
+    func unwatch(_ message: GatewayMessage) { waiting[message.messageID] = nil }
 
     func reserve(_ message: GatewayMessage, cooldown: Int) -> Bool {
         let key = Key(guild: message.guildID, author: message.authorID)
         if cooldown > 0 {
-            guard sending[key] == nil else { return false }
-            if let last = dates[key], message.timestamp.timeIntervalSince(last) < Double(cooldown) { return false }
+            let window = waiting[message.messageID] ?? Window(key: key, time: message.timestamp, cooldown: cooldown)
+            guard !window.blocked, sending[key]?.values.contains(where: window.contains) != true else { return false }
+            if let last = dates[key], window.contains(last) { return false }
         }
-        sending[key, default: 0] += 1
+        sending[key, default: [:]][message.messageID] = message.timestamp
         return true
     }
 
     func complete(_ message: GatewayMessage, sent: Bool) {
         let key = Key(guild: message.guildID, author: message.authorID)
-        if let count = sending[key] { sending[key] = count == 1 ? nil : count - 1 }
+        sending[key]?[message.messageID] = nil
+        if sending[key]?.isEmpty == true { sending[key] = nil }
         guard sent else { return }
+        for (id, window) in waiting where window.key == key && window.contains(message.timestamp) {
+            waiting[id]?.blocked = true
+        }
         if lastPrune.map({ message.timestamp.timeIntervalSince($0) >= 86400 }) ?? true {
             dates = dates.filter { message.timestamp.timeIntervalSince($0.value) < 7 * 86400 }
             lastPrune = message.timestamp
