@@ -1,18 +1,20 @@
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import discord
 import pytest
 from discord import app_commands
 
 from ciabot.bot import CiaBot
-from ciabot.commands import UserError, check_reaction, parse_pause, parse_terms
+from ciabot.commands import UserError, check_reaction, parse_pause, parse_terms, show_duration
 from ciabot.embeds import Rule
 from ciabot.matching import Term
 from ciabot.store import FOREVER
 from ciabot.tallies import show_reaction
+from ciabot.topics import Topics
 
-from .conftest import GUILD_ID, make_config, make_interaction, run
+from .conftest import GUILD_ID, fake_embed, make_config, make_interaction, run
 
 A, B, C = 123456789012345678, 223456789012345678, 323456789012345678
 
@@ -51,14 +53,18 @@ def channel(channel_id):
 def test_command_names(tree):
     names = {c.qualified_name for c in tree.walk_commands() if isinstance(c, app_commands.Command)}
     assert {"cia status", "cia help", "cia leaderboard"} <= names
-    assert {"cia-admin pause", "cia-admin resume", "cia-admin set"} <= names
+    assert {"cia-admin pause", "cia-admin resume", "cia-admin set", "cia-admin export", "cia-admin import"} <= names
+    assert "cia-admin words add-bulk" in names
     assert {f"cia-admin embeds {c}" for c in ("add", "remove", "list", "sticker")} <= names
     for group in ("words", "styles", "channels"):
         assert {f"cia-admin {group} list"} <= names
     assert {"cia-admin channels allow", "cia-admin channels deny", "cia-admin channels clear"} <= names
     assert {"cia-admin tally create", "cia-admin tally words-add", "cia-admin tally cooldown"} <= names
-    # Spec 6: /cia has nothing that changes settings.
-    assert {n for n in names if n.startswith("cia ")} == {"cia status", "cia help", "cia leaderboard"}
+    # Spec 6: /cia has nothing that changes settings. Dossiers (spec 10) are each person's
+    # own business.
+    dossier = {f"cia dossier {c}" for c in ("enlist", "forget", "view")}
+    assert {n for n in names if n.startswith("cia ")} == {"cia status", "cia help", "cia leaderboard", *dossier}
+    assert {f"cia-admin dossiers {c}" for c in ("add-interest", "remove-interest", "interests")} <= names
     # Everything sits under the two groups: one for anyone, one for mods.
     assert {c.name for c in tree.get_commands()} == {"cia", "cia-admin"}
 
@@ -206,17 +212,29 @@ def test_tallies(tree, store):
         tree,
         "cia-admin tally create",
         "DotNet",
-        ".net, dotnet",
         "<:dotnet:123456789012345678>",
+        ".net, dotnet",
         header="Kings of Microsoft",
     )
     t = store.tally(GUILD_ID, "dotnet")
     assert t.terms == [Term(".net"), Term("dotnet")] and t.header == "Kings of Microsoft"
-    assert call(tree, "cia-admin tally create", "dotnet", "x", "bad").startswith("ERROR")
-    assert call(tree, "cia-admin tally words-add", "dotnet", "DOTNET").startswith("ERROR: Already in")
-    call(tree, "cia-admin tally words-add", "dotnet", "csharp")
-    call(tree, "cia-admin tally cooldown", "dotnet", 60)
-    assert store.tally(GUILD_ID, "dotnet").cooldown_s == 60
+    assert call(tree, "cia-admin tally create", "dotnet", "bad", "x").startswith("ERROR")
+    assert call(tree, "cia-admin tally words-add", "dotnet", "DOTNET, .NET") == (
+        "ERROR: All of those are already in `dotnet`: DOTNET, .NET."
+    )
+    assert call(tree, "cia-admin tally words-add", "dotnet", "csharp, DotNet") == (
+        "`dotnet` words: .net, dotnet, csharp\nSkipped, already in it: DotNet."
+    )
+    assert store.tally(GUILD_ID, "dotnet").terms == [Term(".net"), Term("dotnet"), Term("csharp")]
+    got = call(tree, "cia-admin tally cooldown", "dotnet", "1h 30m")
+    assert got == "`dotnet` cooldown: each person counts at most once every 1h30m."
+    assert store.tally(GUILD_ID, "dotnet").cooldown_s == 5400
+    assert "(cooldown 1h30m)" in call(tree, "cia-admin tally list")
+    assert call(tree, "cia-admin tally cooldown", "dotnet", "8d").startswith("ERROR: A cooldown can be")
+    assert call(tree, "cia-admin tally cooldown", "dotnet", "60").startswith("ERROR: I couldn't read")
+    assert call(tree, "cia-admin tally cooldown", "dotnet", "OFF") == "`dotnet` cooldown: off."
+    assert store.tally(GUILD_ID, "dotnet").cooldown_s == 0
+    call(tree, "cia-admin tally cooldown", "dotnet", "1m")
     store.count(store.tally(GUILD_ID, "dotnet"), 5)
     board, kwargs = call_full(tree, "cia leaderboard", "dotnet")
     assert board.startswith("Kings of Microsoft") and "<@5>: 1" in board
@@ -260,17 +278,27 @@ def test_parsers():
 def test_embeds(tree, store):
     assert "Embed fixes: 6 sites" in call(tree, "cia status")
     listed = call(tree, "cia-admin embeds list")
-    assert "- instagram.com → kkinstagram.com (fakes the query)" in listed and "x.com → fxtwitter.com" in listed
+    assert "- instagram.com → kkinstagram.com (fakes the query, uploads videos)" in listed
+    assert "x.com → fxtwitter.com" in listed
     # A pasted link works for the site; an existing site's rule is replaced.
     text = call(tree, "cia-admin embeds add", "https://www.instagram.com/reel/x/", " https://InstagramFix.com/ ")
     assert text == "Embed fix for instagram.com: kkinstagram.com → instagramfix.com"
-    assert store.guild(GUILD_ID).embed_fixes[0] == Rule("instagram.com", "instagramfix.com")
+    # Left out, upload keeps the site's setting; a new site starts without it.
+    assert store.guild(GUILD_ID).embed_fixes[0] == Rule("instagram.com", "instagramfix.com", upload=True)
     assert call(tree, "cia-admin embeds add", "youtube.com", "yt.example", keep_query=True) == (
         "Added the embed fix youtube.com → yt.example (keeps the query)."
+    )
+    assert call(tree, "cia-admin embeds add", "instagram.com", "instagramfix.com", upload=False) == (
+        "Embed fix for instagram.com: instagramfix.com (fakes the query, uploads videos) → "
+        "instagramfix.com (fakes the query)"
+    )
+    assert call(tree, "cia-admin embeds add", "x.com", "fxtwitter.com", upload=True) == (
+        "Embed fix for x.com: fxtwitter.com (fakes the query) → fxtwitter.com (fakes the query, uploads videos)"
     )
     assert "isn't a domain" in call(tree, "cia-admin embeds add", "not a site", "kk.com")
     assert "not a fixer" in call(tree, "cia-admin embeds add", "instagram.com", "m.instagram.com")
     assert len(store.guild(GUILD_ID).embed_fixes) == 7
+    assert [r.site for r in store.guild(GUILD_ID).embed_fixes if r.upload] == ["x.com"]
     assert call(tree, "cia-admin embeds remove", "WWW.TikTok.com") == "Links to tiktok.com aren't fixed anymore."
     assert "has no embed fix" in call(tree, "cia-admin embeds remove", "tiktok.com")
     assert [r.site for r in store.guild(GUILD_ID).embed_fixes] == [
@@ -401,7 +429,7 @@ def test_embeds_sticker(tree, store):
     stickers = [(11, "Tracking Junk"), (22, "other")]
     assert "tracking sticker off" in call(tree, "cia status")
     got = call_sticker(tree, sticker_interaction(*stickers), "tracking junk")
-    assert got == "Links with tracking junk now get the **Tracking Junk** sticker."
+    assert got == "Links with tracking junk get the **Tracking Junk** sticker every time."
     assert store.guild(GUILD_ID).tracking_sticker == 11
     assert "tracking sticker on" in call(tree, "cia status")
     call_sticker(tree, sticker_interaction(*stickers), "22")  # by ID, as autocomplete gives it
@@ -418,3 +446,297 @@ def test_embeds_sticker_autocomplete(tree):
     interaction = sticker_interaction((11, "Tracking Junk"), (22, "other"))
     choices = run(command(tree, "cia-admin embeds sticker")._params["sticker"].autocomplete(interaction, "TRACK"))
     assert [(c.name, c.value) for c in choices] == [("Tracking Junk", "11")]
+
+
+def test_random_chances_keep_two_decimals(tree, store):
+    text = call(tree, "cia-admin set", random_chance=1.234, random_word_chance=12.5)
+    assert text == "Random chance: 0.5% → 1.23%\nRandom word chance: 8% → 12.5%"
+    assert store.guild(GUILD_ID).chances.random == 123
+    assert store.guild(GUILD_ID).chances.random_word == 1250
+    assert "Random chance: 1.23% → 0%" in call(tree, "cia-admin set", random_chance=0.004)
+    assert store.guild(GUILD_ID).chances.random == 0
+
+
+def test_embeds_sticker_chance_and_cooldown(tree, store):
+    stickers = [(11, "Tracking Junk")]
+    got = call_sticker(tree, sticker_interaction(*stickers), None, 50)
+    assert got == "No tracking sticker is picked yet, so nothing is sent. Once one is, it goes out 50% of the time."
+    got = call_sticker(tree, sticker_interaction(*stickers), "11", None, "1h30m")
+    assert (
+        got
+        == "Links with tracking junk get the **Tracking Junk** sticker 50% of the time, at most every 1h30m per person."
+    )
+    s = store.guild(GUILD_ID)
+    assert (s.tracking_sticker, s.tracking_sticker_chance, s.tracking_sticker_cooldown) == (11, 50, 5400)
+    assert "tracking sticker on (50% of the time, at most every 1h30m per person)" in call(tree, "cia status")
+    assert call_sticker(tree, sticker_interaction(*stickers), None, None, "8d").startswith("ERROR: A cooldown can be")
+    assert call_sticker(tree, sticker_interaction(*stickers), None, None, "soon").startswith("ERROR: I couldn't read")
+    got = call_sticker(tree, sticker_interaction(*stickers), None, 100, "off")
+    assert got == "Links with tracking junk get the **Tracking Junk** sticker every time."
+    assert call_sticker(tree, sticker_interaction(*stickers)) == "No more tracking sticker."
+    s = store.guild(GUILD_ID)
+    assert (s.tracking_sticker, s.tracking_sticker_chance) == (None, 100)  # off; the chance stays
+
+
+def test_show_duration():
+    assert [show_duration(n) for n in (0, 59, 5400, 86400 + 60, 7 * 86400)] == ["0s", "59s", "1h30m", "1d1m", "1w"]
+
+
+# Topics (spec 11)
+
+
+@pytest.fixture
+def topic_bot(tmp_path, store):
+    bot = CiaBot(make_config(tmp_path), store)
+    bot.topics, bot.topics_state = Topics(fake_embed), "ready"
+    return bot
+
+
+def test_topic_tallies_commands(topic_bot, store):
+    tree = topic_bot.tree
+    assert call(tree, "cia-admin tally create", "pets", "🐾") == "ERROR: A tally needs `words`, a `topic`, or both."
+    call(tree, "cia-admin tally create", "pets", "🐾", topic="pets, dog,, dog ")
+    t = store.tally(GUILD_ID, "pets")
+    assert (t.terms, t.topic, t.topic_threshold) == ([], ["pets", "dog"], 35)
+    assert "**pets** 🐾: topic pets, dog (from 35%)" in call(tree, "cia-admin tally list")
+    assert call(tree, "cia-admin tally topic", "pets", None, 60) == "`pets`: topic pets, dog (from 60%)."
+    assert call(tree, "cia-admin tally topic", "pets").startswith("ERROR: `pets` has no words")
+    call(tree, "cia-admin tally words-add", "pets", "vet")
+    call(tree, "cia-admin tally words-remove", "pets", "vet")  # the topic keeps it going
+    assert store.tally(GUILD_ID, "pets").terms == []
+    call(tree, "cia-admin tally words-add", "pets", "vet")
+    assert call(tree, "cia-admin tally topic", "pets") == "`pets` has no topic now."
+    assert store.tally(GUILD_ID, "pets").topic == []
+    assert call(tree, "cia-admin tally words-remove", "pets", "vet").startswith("ERROR: A tally needs words or a topic")
+
+
+def test_tally_test_shows_keywords_and_scores(topic_bot, store):
+    tree = topic_bot.tree
+    call(tree, "cia-admin tally create", "pets", "🐾", topic="pets, dog", threshold=50)
+    call(tree, "cia-admin tally create", "food", "🍕", topic="food")
+    got = call(tree, "cia-admin tally test", "so my cat knocked the coffee over")
+    lines = got.split("\n")
+    assert lines[0].startswith("Key words: cat, ")
+    assert lines[1].startswith("- `pets`: ") and lines[1].endswith("(counts; from 50%)")
+    assert lines[2] == "- `food`: 0% (doesn't count; from 35%)"
+    assert "Too short" in call(tree, "cia-admin tally test", "cat")
+
+
+def test_topic_commands_without_the_model(tree, store):
+    assert call(tree, "cia-admin tally test", "my cat").startswith("ERROR: The topic model is off")
+    got = call(tree, "cia-admin set", random_mode="keywords")
+    assert got.startswith("Random redaction picks: words → keywords\nThe topic model is off")
+    assert "Topic model: off" in call(tree, "cia status")
+    assert "then its key word goes" in call(tree, "cia status")
+
+
+def test_words_add_bulk(tree, store):
+    call(tree, "cia-admin words add", "glow")
+    text = call(tree, "cia-admin words add-bulk", " nuke,, dirty   bomb ,GLOW, Nuke\nblack site," + "x" * 101 + ",")
+    assert text == (
+        "Added 3 trigger words (whole word). Trigger words: 4 of 1000.\n"
+        "Last word added: **black site**.\n"
+        "Skipped 1 already listed, 1 listed twice, 1 over 100 characters."
+    )
+    triggers = store.guild(GUILD_ID).triggers
+    assert triggers == [Term("glow"), Term("nuke"), Term("dirty bomb"), Term("black site")]
+    assert "(substring)" in call(tree, "cia-admin words add-bulk", "js", match="substring")
+    assert call(tree, "cia-admin words add-bulk", " , ,").startswith("ERROR: I couldn't find any words")
+
+
+def test_words_add_bulk_cuts_off_at_the_limit(tree, store):
+    call(tree, "cia-admin words add-bulk", ", ".join(f"w{i}" for i in range(995)))
+    text = call(tree, "cia-admin words add-bulk", "a, b, c, d, e, f, g, a")
+    assert text == (
+        "Added 5 trigger words (whole word). Trigger words: 1000 of 1000.\n"
+        "Last word added: **e**.\n"
+        "2 cut off: the limit is 1000 trigger words.\n"
+        "Skipped 1 listed twice."
+    )
+    assert call(tree, "cia-admin words add-bulk", "w1, zz").startswith(
+        "Added no trigger words (whole word). Trigger words: 1000 of 1000.\n1 cut off"
+    )
+
+
+def guild_interaction(channels=(), stickers=(), roles=()):
+    interaction = make_interaction()
+    interaction.guild = SimpleNamespace(
+        name="Spooks",
+        channels=[SimpleNamespace(id=c) for c in channels],
+        stickers=[SimpleNamespace(id=s) for s in stickers],
+        roles=[SimpleNamespace(id=r) for r in roles],
+    )
+    interaction.response.edit_message = AsyncMock()
+    interaction.edit_original_response = AsyncMock()
+    return interaction
+
+
+def attachment(text, filename="ciabot-settings.toml"):
+    data = text.encode()
+    return SimpleNamespace(filename=filename, size=len(data), read=AsyncMock(return_value=data))
+
+
+def run_command(tree, path, interaction, *args):
+    try:
+        run(command(tree, path).callback(interaction, *args))
+    except UserError as e:
+        return f"ERROR: {e}", {}
+    sent = interaction.response.send_message.call_args
+    return sent.args[0], sent.kwargs
+
+
+def press(view, label):
+    button = next(item for item in view.children if item.label == label)
+    pressed = guild_interaction()
+    run(button.callback(pressed))
+    return pressed.response.edit_message.call_args.kwargs["content"]
+
+
+def test_export(tree, store):
+    call(tree, "cia-admin words add", "nuke")
+    text, kwargs = run_command(tree, "cia-admin export", guild_interaction())
+    assert "load it with `/cia-admin import`" in text and kwargs["ephemeral"]
+    [file] = kwargs["files"]
+    assert file.filename == "cia-settings.toml"
+    content = file.fp.read().decode()
+    assert content.startswith("# CIABot settings for Spooks, exported ")
+    assert 'word = [\n    "nuke",\n]' in content and 'name = "js"' in content
+
+
+def test_import_previews_then_saves(tree, store):
+    store.ensure_guild(GUILD_ID)
+    store.count(store.tally(GUILD_ID, "js"), 7)
+    file = attachment(
+        "format = 1\nbase_chance = 30\ncolour = 1\nwords = { word = ['nuke', 'black site'] }\n"
+        "[[tallies]]\nname = 'pets'\nreaction = '🐾'\nwords = { word = ['cat'] }\n"
+    )
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(), file)
+    assert text == (
+        "Importing **ciabot-settings.toml** would change:\n"
+        "- `base_chance`: 20 → 30\n"
+        "- Trigger words: 0 → 2 (2 added)\n"
+        "- New tally **pets**\n"
+        "- Deleted tally **js**, with its counts\n"
+        "Ignored, as this bot doesn't know them: `colour`.\n"
+        "Press **Import** to save all of it, or **Cancel**."
+    )
+    # Nothing changes until Import is pressed.
+    assert store.guild(GUILD_ID).base_chance == 0.2
+    done = press(kwargs["view"], "Import")
+    assert done.startswith("Imported **ciabot-settings.toml**:\n- `base_chance`: 20 → 30\n")
+    assert store.guild(GUILD_ID).base_chance == 0.3
+    assert [t.name for t in store.tallies(GUILD_ID)] == ["pets"]
+    assert store.guild(GUILD_ID).triggers == [Term("nuke"), Term("black site")]
+
+
+def test_import_can_be_cancelled_or_time_out(tree, store):
+    file = attachment("format = 1\nenabled = false\n")
+    interaction = guild_interaction()
+    _, kwargs = run_command(tree, "cia-admin import", interaction, file)
+    assert press(kwargs["view"], "Cancel") == "Not imported. Nothing changed."
+    assert store.guild(GUILD_ID).enabled
+    run(kwargs["view"].on_timeout())
+    assert "nobody pressed Import" in interaction.edit_original_response.call_args.kwargs["content"]
+
+
+def test_import_applies_to_the_latest_settings(tree, store):
+    _, kwargs = run_command(tree, "cia-admin import", guild_interaction(), attachment("format = 1\nenabled = false\n"))
+    call(tree, "cia-admin words add", "added meanwhile")
+    press(kwargs["view"], "Import")
+    s = store.guild(GUILD_ID)
+    assert not s.enabled and s.triggers == [Term("added meanwhile")]
+
+
+def test_import_leaves_out_what_this_server_lacks(tree, store):
+    file = attachment("format = 1\nchannel_mode = 'allow'\nchannels = [1, 2]\ntracking_sticker = 9\n")
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(channels=[2], stickers=[]), file)
+    assert "- Channel list: everywhere → only in <#2>" in text
+    assert "Left out 1 channel this server doesn't have." in text
+    assert "Left out the tracking sticker" in text
+    press(kwargs["view"], "Import")
+    s = store.guild(GUILD_ID)
+    assert (s.channel_mode, s.channels, s.tracking_sticker) == ("allow", {2}, None)
+    text, _ = run_command(tree, "cia-admin import", guild_interaction(), file)
+    assert "which empties the channel list: the bot works everywhere" in text
+
+
+def test_import_errors_and_no_ops(tree, store):
+    bad = run_command(tree, "cia-admin import", guild_interaction(), attachment("format = 1\nbase_chance = 'x'\n"))
+    assert bad[0] == "ERROR: Not imported: `base_chance` must be a whole percent."
+    assert "isn't valid TOML" in run_command(tree, "cia-admin import", guild_interaction(), attachment("x ="))[0]
+    same = run_command(tree, "cia-admin import", guild_interaction(), attachment("format = 1\nenabled = true\n"))
+    assert same[0] == "**ciabot-settings.toml** matches this server's settings. Nothing to import."
+    assert "view" not in same[1]
+
+
+def role(role_id):
+    r = discord.Role.__new__(discord.Role)
+    r.id = role_id
+    return r
+
+
+def test_exclude_add_remove_list(tree, store):
+    assert call(tree, "cia-admin exclude add", channel(A)) == f"<@{A}> is now left out of everything."
+    assert "already left out of tallies" in call(tree, "cia-admin exclude add", channel(A), "tallies")
+    assert call(tree, "cia-admin exclude add", role(B), "tallies") == f"<@&{B}> is now left out of tallies."
+    assert call(tree, "cia-admin exclude add", role(B), "embeds") == f"<@&{B}> is now left out of tallies and embeds."
+    assert call(tree, "cia-admin exclude list") == (f"2 left out:\n- <@{A}>: everything\n- <@&{B}>: tallies and embeds")
+    assert "Left out of some features: 1 user and 1 role." in call(tree, "cia status")
+    assert call(tree, "cia-admin exclude remove", channel(A), "redaction") == (
+        f"<@{A}> is back in redaction, and still left out of tallies, embeds, reactions and dossiers."
+    )
+    assert "isn't left out of redaction" in call(tree, "cia-admin exclude remove", channel(A), "redaction")
+    assert call(tree, "cia-admin exclude remove", role(B)) == f"<@&{B}> is back in everything."
+    assert "isn't left out of anything" in call(tree, "cia-admin exclude remove", role(B))
+    assert [e.id for e in store.guild(GUILD_ID).exclusions] == [A]
+    call(tree, "cia-admin exclude remove", channel(A))
+    assert call(tree, "cia-admin exclude list").startswith("Nobody is left out.")
+    assert "That's @everyone" in call(tree, "cia-admin exclude add", role(GUILD_ID))
+
+
+def leaderboard_with(tree, store, members=None):
+    store.ensure_guild(GUILD_ID)
+    js = store.tally(GUILD_ID, "js")
+    for user, times in ((A, 3), (B, 2), (C, 1)):
+        for i in range(times):
+            store.count(js, user, now=1000 + i)
+    interaction = make_interaction()
+    interaction.response.defer = AsyncMock()
+    interaction.followup = SimpleNamespace(send=AsyncMock())
+    deferred = []
+    interaction.response.defer.side_effect = lambda **k: deferred.append(True)
+    interaction.response.is_done = lambda: bool(deferred)
+
+    async def fetch_member(user_id):
+        if user_id not in (members or {}):
+            raise discord.NotFound(SimpleNamespace(status=404, reason="gone"), "Unknown Member")
+        return SimpleNamespace(roles=[SimpleNamespace(id=r) for r in members[user_id]])
+
+    interaction.guild = SimpleNamespace(id=GUILD_ID, get_member=lambda user_id: None, fetch_member=fetch_member)
+    run(command(tree, "cia leaderboard").callback(interaction, "js"))
+    sent = interaction.followup.send if deferred else interaction.response.send_message
+    return sent.call_args.args[0]
+
+
+def test_leaderboard_leaves_out_excluded_users_and_keeps_their_counts(tree, store):
+    call(tree, "cia-admin exclude add", channel(A), "tallies")
+    assert leaderboard_with(tree, store).split("\n")[1:] == [f"1. <@{B}>: 2", f"2. <@{C}>: 1"]
+    call(tree, "cia-admin exclude remove", channel(A))
+    assert f"1. <@{A}>: 3" in call(tree, "cia leaderboard", "js")
+
+
+def test_leaderboard_leaves_out_excluded_roles(tree, store):
+    call(tree, "cia-admin exclude add", role(55), "tallies")
+    call(tree, "cia-admin exclude add", role(66), "embeds")  # other features don't hide anyone
+    text = leaderboard_with(tree, store, members={A: [55], B: [66]})
+    # C has left the server: no roles, so shown.
+    assert text.split("\n")[1:] == [f"1. <@{B}>: 2", f"2. <@{C}>: 1"]
+
+
+def test_import_leaves_out_roles_this_server_lacks(tree, store):
+    file = attachment("format = 1\nexclusions = [{ role = 1 }, { role = 2 }, { user = 3 }]\n")
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(roles=[2]), file)
+    assert "- Users and roles left out: 0 → 2 (2 added)" in text
+    assert "Left out 1 excluded role this server doesn't have." in text
+    press(kwargs["view"], "Import")
+    assert [(e.kind, e.id) for e in store.guild(GUILD_ID).exclusions] == [("role", 2), ("user", 3)]

@@ -15,6 +15,7 @@ type caseRule struct {
 	Site      string `json:"site"`
 	Host      string `json:"host"`
 	KeepQuery bool   `json:"keep_query"`
+	Upload    bool   `json:"upload"`
 }
 
 type caseFile struct {
@@ -26,6 +27,7 @@ type caseFile struct {
 		Text         string      `json:"text"`
 		Want         *[]string   `json:"want"`
 		HidePreviews *bool       `json:"hide_previews"`
+		Upload       *[]string   `json:"upload"`
 	} `json:"cases"`
 	Sites []struct {
 		Name    string  `json:"name"`
@@ -114,6 +116,18 @@ func TestSharedCases(t *testing.T) {
 			}
 			if got.HidePreviews != *c.HidePreviews {
 				t.Errorf("Find(%q).HidePreviews = %v, want %v", c.Text, got.HidePreviews, *c.HidePreviews)
+			}
+			if c.Upload != nil {
+				sources := []string{}
+				for _, u := range got.Uploads {
+					sources = append(sources, u.Source)
+					if u.Index < 0 || u.Index >= len(got.Links) {
+						t.Errorf("Find(%q): upload %q has index %d, outside the %d links", c.Text, u.Source, u.Index, len(got.Links))
+					}
+				}
+				if !slices.Equal(sources, *c.Upload) {
+					t.Errorf("Find(%q) uploads = %q, want %q", c.Text, sources, *c.Upload)
+				}
 			}
 		})
 	}

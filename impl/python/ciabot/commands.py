@@ -1,10 +1,10 @@
 """Slash commands (spec/SPEC.md section 6).
 
-- /cia: for anyone (status, help, leaderboard).
+- /cia: for anyone (status, help, leaderboard, and dossiers: spec section 10).
 - /cia-admin: settings and tallies, for mods (spec 6.1).
 
-The spec has tallies and the leaderboard as their own top-level commands, /tally and /leaderboard;
-here they sit under /cia-admin and /cia, so each audience has one command.
+Tallies sit under /cia-admin and the leaderboard under /cia (spec 6), so each audience has one
+command.
 
 Who counts as a mod is Discord's call: /cia-admin sets default_member_permissions to
 Manage Messages, so server admins can hand them to other roles or people in Server Settings →
@@ -14,48 +14,80 @@ user gets a short apology. No reply ever pings anyone.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import logging
 import re
 import time
 from collections.abc import Callable
-from typing import Literal
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any, Literal, TypeVar
 
 import discord
 from discord import app_commands
 
+from . import data_file
+from .assessor import MAX_MODEL_LENGTH, Assessor
 from .config import Config
+from .dossiers import (
+    INTERESTS,
+    MAX_INTEREST_LENGTH,
+    WINDOW_DAYS,
+    File,
+    describe_interests,
+    facts,
+    interests,
+    render,
+)
 from .embeds import Rule, parse_host, parse_site
 from .matching import Term
 from .reactions import ReactionRule
 from .redaction import DEFAULT_STYLES
 from .replay import MAX_MESSAGE_LENGTH
+from .settings_file import FileError, Loaded, as_data, dump, load, read
 from .store import (
+    DEFAULT_TOPIC_THRESHOLD,
+    FEATURES,
     FOREVER,
     MAX_BYPASS_PREFIX,
     MAX_COOLDOWN,
     MAX_HEADER_LENGTH,
     MAX_STYLE_LENGTH,
     MAX_TERM_LENGTH,
+    MAX_TERMS,
+    MAX_TOPIC_EXAMPLES,
+    TALLY_NAME,
     TALLY_NAME_LENGTH,
     ChannelsCover,
     EmbedsMode,
+    Exclusion,
     GuildSettings,
+    RandomMode,
     Store,
     Tally,
     ValidationError,
 )
 from .tallies import parse_reaction, show_reaction, spell
+from .topics import Topics
 
 logger = logging.getLogger(__name__)
+_Result = TypeVar("_Result")
 
-TALLY_NAME = re.compile(rf"[a-z0-9_-]{{1,{TALLY_NAME_LENGTH}}}")
 PAUSE_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
 MAX_PAUSE = 100 * 365 * 86400
+# The longest text Discord takes in a string option.
+MAX_OPTION_LENGTH = 6000
+LEADERBOARD_SIZE = 10
+# How many more people the leaderboard looks at when it has to check roles to leave some out.
+LEADERBOARD_ROLE_CHECKS = 20
+# How long the Import and Cancel buttons wait.
+IMPORT_TIMEOUT = 600
 
 Percent = app_commands.Range[float, 0.0, 100.0]
 WholePercent = app_commands.Range[int, 0, 100]
 MatchMode = Literal["word", "substring"]
+FeatureChoice = Literal["everything", "redaction", "tallies", "embeds", "reactions", "dossiers"]
 # The channels the allow and deny lists take: anything people post in, except threads.
 ListChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.ForumChannel
 
@@ -102,6 +134,59 @@ def parse_pause(text: str, resume: str = "/cia-admin resume") -> float | None:
     return float(seconds)
 
 
+def parse_cooldown(text: str) -> int:
+    """Seconds from "off", "0", or a duration as for pauses, at most 7 days (spec 6.2)."""
+    text = text.strip().lower()
+    if text in ("off", "0"):
+        return 0
+    parts = re.findall(r"(\d+)([smhdw])", text)
+    if not parts or re.sub(r"\d+[smhdw]| ", "", text):
+        raise UserError(
+            f"I couldn't read “{discord.utils.escape_markdown(text)}” as a cooldown. "
+            "Use something like `30m`, `2h`, `1d`, or `off`."
+        )
+    seconds = sum(int(n) * PAUSE_UNITS[unit] for n, unit in parts)
+    if seconds > MAX_COOLDOWN:
+        raise UserError("A cooldown can be at most 7 days (`1w`).")
+    return seconds
+
+
+def show_duration(seconds: int) -> str:
+    """Like "1h30m": the units parse_pause and parse_cooldown read."""
+    parts = []
+    for unit, size in sorted(PAUSE_UNITS.items(), key=lambda u: -u[1]):
+        if seconds >= size:
+            parts.append(f"{seconds // size}{unit}")
+            seconds %= size
+    return "".join(parts) or "0s"
+
+
+def describe_sticker_rate(s: GuildSettings) -> str:
+    """How often the tracking sticker goes out, like "50% of the time, at most every 1h per person"."""
+    how = "every time" if s.tracking_sticker_chance == 100 else f"{s.tracking_sticker_chance}% of the time"
+    if s.tracking_sticker_cooldown:
+        how += f", at most every {show_duration(s.tracking_sticker_cooldown)} per person"
+    return how
+
+
+def parse_topic(text: str) -> list[str]:
+    """Topic examples from a comma-separated list: trimmed, inner whitespace collapsed, repeats and
+    empty entries dropped."""
+    examples = list(dict.fromkeys(" ".join(e.split()) for e in text.split(",")))
+    examples = [e for e in examples if e]
+    if not examples:
+        raise UserError("I couldn't find any examples in that. Separate them with commas, like `cat, dog, vet`.")
+    if len(examples) > MAX_TOPIC_EXAMPLES:
+        raise UserError(f"A topic can have at most {MAX_TOPIC_EXAMPLES} examples.")
+    if any(len(e) > MAX_TERM_LENGTH for e in examples):
+        raise UserError(f"Topic examples can be at most {MAX_TERM_LENGTH} characters.")
+    return examples
+
+
+def describe_topic(t: Tally) -> str:
+    return f"topic {', '.join(t.topic)} (from {t.topic_threshold}%)"
+
+
 def check_reaction(reaction: str) -> str:
     """A reaction as stored (spec 5.5). A plain word like `bad` is taken as its letter emoji, since
     those are awkward to type."""
@@ -145,8 +230,8 @@ def describe_state(s: GuildSettings) -> str:
 
 
 def describe_change(old: Rule, new: Rule) -> str:
-    """What changed in a site's embed fix, mentioning the query only if that changed."""
-    if old.keep_query == new.keep_query:
+    """What changed in a site's embed fix, mentioning the query and uploads only if one changed."""
+    if (old.keep_query, old.upload) == (new.keep_query, new.upload):
         return "no change" if old.host == new.host else f"{old.host} → {new.host}"
     return f"{old.fixer} → {new.fixer}"
 
@@ -170,37 +255,275 @@ def describe_scope(s: GuildSettings) -> str:
     return f"Redacting {where}. Tallies, embed fixes and reactions work everywhere."
 
 
+# How a dossier says why it can't show interests, by the topic model's state.
+DOSSIER_TOPICS = {"off": "off", "loading": "still loading", "failed": "not available"}
+
+TOPIC_STATES = {
+    "off": "off (CIABOT_TOPIC_MODEL is off)",
+    "loading": "loading",
+    "ready": "ready",
+    "failed": "not available (not installed, or it failed to load; see the logs)",
+}
+
+
+def describe_random_pick(s: GuildSettings) -> str:
+    if s.random_mode == "keywords":
+        return f"then its key word goes, and each next most important one with {pct(s.random_word_chance)}."
+    return f"then each word with {pct(s.random_word_chance)}."
+
+
+def describe_dossier_model(s: GuildSettings, assessor: Assessor | None) -> str:
+    if not s.dossier_model:
+        return ""
+    if assessor is None:
+        return f" · assessments by the template (`{s.dossier_model}` is picked, but OpenRouter isn't set up)"
+    return f" · assessments by `{s.dossier_model}`"
+
+
 def on_off(value: bool) -> str:
     return "on" if value else "off"
+
+
+def sticker_status(s: GuildSettings) -> str:
+    if s.tracking_sticker is None:
+        return "off"
+    return (
+        "on"
+        if s.tracking_sticker_chance == 100 and not s.tracking_sticker_cooldown
+        else f"on ({describe_sticker_rate(s)})"
+    )
+
+
+@dataclass
+class BulkAdd:
+    """What /cia-admin words add-bulk did with each entry of its list."""
+
+    added: list[Term] = field(default_factory=list)
+    listed: int = 0
+    repeated: int = 0
+    too_long: int = 0
+    cut: int = 0
+
+
+def bulk_entries(text: str, mode: str = "word") -> list[Term]:
+    """The words of a comma-separated list, each read like a single word; empty entries dropped.
+    Newlines separate too, for lists pasted one per line."""
+    return [t for t in (Term.parse(part, mode) for part in re.split(r"[,\n]", text)) if t]
+
+
+def bulk_add(triggers: list[Term], entries: list[Term]) -> BulkAdd:
+    """Adds entries to triggers in order, skipping words already listed, repeats within the list and
+    words over the length limit, and cutting off whole words once the list is full (#103)."""
+    result = BulkAdd()
+    known = {t.key for t in triggers}
+    seen: set[str] = set()
+    for term in entries:
+        if len(term.text) > MAX_TERM_LENGTH:
+            result.too_long += 1
+        elif term.key in seen:
+            result.repeated += 1
+        elif term.key in known:
+            result.listed += 1
+        elif len(triggers) >= MAX_TERMS:
+            result.cut += 1
+        else:
+            triggers.append(term)
+            result.added.append(term)
+        seen.add(term.key)
+    return result
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def describe_bulk_add(result: BulkAdd, mode: str, total: int) -> str:
+    how = "whole word" if mode == "word" else "substring"
+    added = plural(len(result.added), "trigger word") if result.added else "no trigger words"
+    lines = [f"Added {added} ({how}). Trigger words: {total} of {MAX_TERMS}."]
+    if result.added:
+        lines.append(f"Last word added: **{discord.utils.escape_markdown(result.added[-1].text)}**.")
+    if result.cut:
+        lines.append(f"{result.cut} cut off: the limit is {MAX_TERMS} trigger words.")
+    skipped = [
+        f"{n} {what}"
+        for n, what in (
+            (result.listed, "already listed"),
+            (result.repeated, "listed twice"),
+            (result.too_long, f"over {MAX_TERM_LENGTH} characters"),
+        )
+        if n
+    ]
+    if skipped:
+        lines.append(f"Skipped {', '.join(skipped)}.")
+    return "\n".join(lines)
+
+
+def show_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return f"`{value}`" if isinstance(value, str) else str(value)
+
+
+def describe_list_change(what: str, before: list, after: list) -> str | None:
+    if before == after:
+        return None
+    added = sum(item not in before for item in after)
+    removed = sum(item not in after for item in before)
+    if not added and not removed:
+        return f"{what}: same ones, new order"
+    parts = [f"{n} {how}" for n, how in ((added, "added"), (removed, "removed")) if n]
+    return f"{what}: {len(before)} → {len(after)} ({', '.join(parts)})"
+
+
+def describe_import(old: GuildSettings, old_tallies: list[Tally], loaded: Loaded) -> list[str]:
+    """Each change an import makes, in plain words, in the file's order."""
+    before = as_data(old, old_tallies)
+    after = as_data(loaded.settings, old_tallies if loaded.tallies is None else loaded.tallies)
+    lines: list[str | None] = []
+    for key, value in after.items():
+        was = before[key]
+        # The channel list gets one line below, for its mode and channels together.
+        if was == value or key in ("format", "channel_mode", "channels"):
+            continue
+        if key == "words":
+            terms = [(mode, t.lower()) for mode, texts in was.items() for t in texts]
+            new_terms = [(mode, t.lower()) for mode, texts in value.items() for t in texts]
+            lines.append(describe_list_change("Trigger words", terms, new_terms) or "Trigger words: new spelling")
+        elif key == "styles":
+            lines.append(describe_list_change("Styles", was, value))
+        elif key == "embed_fixes":
+            old_rules = {r.site: r for r in old.embed_fixes}
+            new_rules = {r.site: r for r in loaded.settings.embed_fixes}
+            for site, rule in new_rules.items():
+                if site not in old_rules:
+                    lines.append(f"New embed fix: {rule}")
+                elif old_rules[site] != rule:
+                    lines.append(f"Embed fix for {site}: {describe_change(old_rules[site], rule)}")
+            lines += [f"No more embed fix for {site}" for site in old_rules if site not in new_rules]
+            if list(old_rules) != list(new_rules) and old_rules.keys() == new_rules.keys():
+                lines.append("Embed fixes: new order")
+        elif key == "reactions":
+            lines.append(describe_list_change("Reactions to people", was, value))
+        elif key == "exclusions":
+            lines.append(describe_list_change("Users and roles left out", was, value))
+        elif key == "tallies":
+            old_by_name = {t.name: t for t in old_tallies}
+            new_names = {t.name for t in loaded.tallies or []}
+            for t in loaded.tallies or []:
+                if t.name not in old_by_name:
+                    lines.append(f"New tally **{t.name}**")
+                elif old_by_name[t.name] != t:
+                    lines.append(f"Changed tally **{t.name}** (its counts stay)")
+            lines += [f"Deleted tally **{name}**, with its counts" for name in old_by_name if name not in new_names]
+        else:
+            lines.append(f"`{key}`: {show_value(was)} → {show_value(value)}")
+    if (old.channel_mode, old.channels) != (loaded.settings.channel_mode, loaded.settings.channels):
+        lines.append(f"Channel list: {describe_channels(old)} → {describe_channels(loaded.settings)}")
+    return [line for line in lines if line]
+
+
+class ImportView(discord.ui.View):
+    """The Import and Cancel buttons under an import's preview. apply does the import and returns
+    the reply; it runs against the settings as they are when Import is pressed."""
+
+    def __init__(self, apply: Callable[[], str], preview: discord.Interaction):
+        super().__init__(timeout=IMPORT_TIMEOUT)
+        self.apply = apply
+        self.preview = preview
+
+    @discord.ui.button(label="Import", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.stop()
+        try:
+            text = self.apply()
+        except UserError as e:
+            text = str(e)
+        await interaction.response.edit_message(content=text, view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.stop()
+        await interaction.response.edit_message(content="Not imported. Nothing changed.", view=None)
+
+    async def on_timeout(self) -> None:
+        with contextlib.suppress(discord.HTTPException):
+            await self.preview.edit_original_response(
+                content=f"Not imported: nobody pressed Import within {IMPORT_TIMEOUT // 60} minutes.", view=None
+            )
+
+
+def fit(lines: list[str], limit: int) -> list[str]:
+    """As many lines as fit in limit characters, with a note for the rest."""
+    kept, size = [], 0
+    for i, line in enumerate(lines):
+        if size + len(line) + 1 > limit - 40:
+            return [*kept, f"…and {len(lines) - i} more."]
+        kept.append(line)
+        size += len(line) + 1
+    return kept
+
+
+def describe_features(features: frozenset[str] | set[str]) -> str:
+    if set(features) >= set(FEATURES):
+        return "everything"
+    names = [f for f in FEATURES if f in features]
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def mention(e: Exclusion) -> str:
+    return f"<@&{e.id}>" if e.kind == "role" else f"<@{e.id}>"
+
+
+def describe_exclusions(s: GuildSettings) -> str | None:
+    users = sum(e.kind == "user" for e in s.exclusions)
+    roles = len(s.exclusions) - users
+    parts = [plural(n, what) for n, what in ((users, "user"), (roles, "role")) if n]
+    return f"Left out of some features: {' and '.join(parts)}." if parts else None
 
 
 async def reply(interaction: discord.Interaction, text: str, *, public: bool = False, filename: str = "") -> None:
     """Sends text, or, when it doesn't fit in one message, its first line with the rest attached
     as a text file (spec 6.1)."""
-    kwargs = dict(ephemeral=not public, allowed_mentions=discord.AllowedMentions.none())
+    mentions = discord.AllowedMentions.none()
+    # After a defer, the answer goes out as a follow-up.
+    send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
     if len(text) > MAX_MESSAGE_LENGTH:
         first = text.split("\n", 1)[0][: MAX_MESSAGE_LENGTH - 40]
         file = discord.File(io.BytesIO(text.encode()), filename=filename or "list.txt")
-        await interaction.response.send_message(f"{first}\n(The full list is attached.)", file=file, **kwargs)
+        await send(f"{first}\n(The full list is attached.)", file=file, ephemeral=not public, allowed_mentions=mentions)
     else:
-        await interaction.response.send_message(text, **kwargs)
+        await send(text, ephemeral=not public, allowed_mentions=mentions)
 
 
-def register_commands(tree: app_commands.CommandTree, store: Store, config: Config) -> None:
+def register_commands(
+    tree: app_commands.CommandTree,
+    store: Store,
+    config: Config,
+    topics: Callable[[], tuple[Topics | None, str]] = lambda: (None, "off"),
+    assessor: Assessor | None = None,
+) -> None:
+    """topics gives the topic model, if loaded, and its state: off, loading, ready or failed.
+    assessor writes dossier assessments with OpenRouter, when the operator set it up."""
     # The bot's own commands are /<name> and /<name>-admin (spec 2.1, CIABOT_COMMAND_NAME).
     user_name = config.command_name
     admin_name = f"{user_name}-admin"
 
-    def update(interaction: discord.Interaction, change: Callable[[GuildSettings], str | None]) -> str | None:
+    def guild_id(interaction: discord.Interaction) -> int:
+        if interaction.guild_id is None:
+            raise UserError("This command requires a server.")
+        return interaction.guild_id
+
+    def update(interaction: discord.Interaction, change: Callable[[GuildSettings], _Result]) -> _Result:
         """Applies change to the latest saved settings. Nothing is saved if it raises or if the
         result breaks a rule. Returns what change returned."""
-        result = []
+        result: list[_Result] = []
 
         def apply(s: GuildSettings) -> None:
             result.append(change(s))
 
         try:
-            store.update_guild(interaction.guild_id, apply)
+            store.update_guild(guild_id(interaction), apply)
         except ValidationError as e:
             raise UserError(f"Not saved: {e}.") from e
         logger.info(
@@ -209,7 +532,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         return result[0]
 
     def get_tally(interaction: discord.Interaction, name: str) -> Tally:
-        tally = store.tally(interaction.guild_id, tally_name(name))
+        tally = store.tally(guild_id(interaction), tally_name(name))
         if tally is None:
             raise UserError(f"There's no tally called `{name}`. `/{admin_name} tally list` shows them all.")
         return tally
@@ -221,16 +544,50 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             raise UserError(f"Not saved: {e}.") from e
 
     async def tally_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        names = [t.name for t in store.tallies(interaction.guild_id) if current.lower() in t.name]
+        names = [t.name for t in store.tallies(guild_id(interaction)) if current.lower() in t.name]
         return [app_commands.Choice(name=n, value=n) for n in names[:25]]
 
     async def style_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        styles = [s for s in store.guild(interaction.guild_id).styles if current.lower() in s.lower()]
+        styles = [s for s in store.guild(guild_id(interaction)).styles if current.lower() in s.lower()]
         return [app_commands.Choice(name=s[:100], value=s[:100]) for s in styles[:25]]
 
     async def word_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        words = [t.text for t in store.guild(interaction.guild_id).triggers if current.lower() in t.text.lower()]
+        words = [t.text for t in store.guild(guild_id(interaction)).triggers if current.lower() in t.text.lower()]
         return [app_commands.Choice(name=w[:100], value=w[:100]) for w in words[:25]]
+
+    async def leaderboard_rows(interaction: discord.Interaction, t: Tally) -> list[tuple[int, int]]:
+        """The top of a tally, leaving out people excluded from tallies. Their counts are kept, so
+        they're back once the exclusion goes. A role's members are looked up only when a role is
+        excluded, among the next few places."""
+        s = store.guild(t.guild_id)
+        users = {e.id for e in s.exclusions if e.kind == "user" and "tallies" in e.features}
+        roles = {e.id for e in s.exclusions if e.kind == "role" and "tallies" in e.features}
+        extra = len(users) + (LEADERBOARD_ROLE_CHECKS if roles else 0)
+        rows = store.leaderboard(t.guild_id, t.name, LEADERBOARD_SIZE + extra)
+        if roles:
+            await interaction.response.defer(thinking=True)
+        shown = []
+        for user_id, count in rows:
+            if user_id in users or (roles and await has_role(interaction.guild, user_id, roles)):
+                continue
+            shown.append((user_id, count))
+            if len(shown) == LEADERBOARD_SIZE:
+                break
+        return shown
+
+    async def has_role(guild: discord.Guild | None, user_id: int, roles: set[int]) -> bool:
+        if guild is None:
+            return False
+        member = guild.get_member(user_id)
+        if member is None:
+            try:
+                member = await guild.fetch_member(user_id)
+            except discord.NotFound:
+                return False  # not in the server any more: no roles
+            except discord.HTTPException:
+                logger.warning("Couldn't look up member %s of server %s for a leaderboard", user_id, guild.id)
+                return False
+        return any(role.id in roles for role in member.roles)
 
     @tree.error
     async def on_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
@@ -242,11 +599,11 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 "Command %s failed", interaction.command and interaction.command.qualified_name, exc_info=original
             )
             text = "Something went wrong; nothing was changed. The details are in the bot's logs."
-        kwargs = dict(ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        mentions = discord.AllowedMentions.none()
         if interaction.response.is_done():
-            await interaction.followup.send(text, **kwargs)
+            await interaction.followup.send(text, ephemeral=True, allowed_mentions=mentions)
         else:
-            await interaction.response.send_message(text, **kwargs)
+            await interaction.response.send_message(text, ephemeral=True, allowed_mentions=mentions)
 
     # /cia: for anyone
 
@@ -254,21 +611,27 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     @cia.command(name="status", description="Shows what the agency is up to in this server")
     async def status(interaction: discord.Interaction):
-        s = store.guild(interaction.guild_id)
+        s = store.guild(guild_id(interaction))
         lines = [
             f"The agency is **{describe_state(s)}**.",
             f"Trigger words are redacted with {pct(s.base_chance)} for the first, "
             f"+{pct(s.escalation)} for each next one, up to {pct(s.max_chance)}.",
-            f"Other messages are picked {pct(s.random_chance)} of the time; "
-            f"then each word with {pct(s.random_word_chance)}.",
+            f"Other messages are picked {pct(s.random_chance)} of the time; " + describe_random_pick(s),
             f"Trigger words: {len(s.triggers)} · Styles: {len(s.styles)} · "
             f"Bypass prefix: {bypass_text(s.bypass_prefix)}",
             f"Tallies: {len(store.tallies(s.guild_id))}, {on_off(s.tallies_enabled)} · "
             f"Embed fixes: {len(s.embed_fixes)} sites, {on_off(s.embeds_enabled)}, by {s.embeds_mode}, "
-            f"tracking sticker {on_off(s.tracking_sticker is not None)} · "
+            f"tracking sticker {sticker_status(s)} · "
             f"Reactions: {len(s.reactions)}, {on_off(s.reactions_enabled)}",
             describe_scope(s),
+            f"Dossiers: {on_off(s.dossiers_enabled)}, {len(store.agents(s.guild_id))} enlisted"
+            + describe_dossier_model(s, assessor),
         ]
+        if excluded := describe_exclusions(s):
+            lines.append(excluded)
+        state = topics()[1]
+        if state != "off" or s.random_mode == "keywords":
+            lines.append(f"Topic model: {TOPIC_STATES[state]}.")
         if not config.is_production:
             lines.append(f"Test instance: only acting in <#{config.debug_channel_id}>.")
         elif config.debug_channel_id:
@@ -277,7 +640,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     @cia.command(name="help", description="Shows how to use the bot")
     async def help_command(interaction: discord.Interaction):
-        prefix = store.guild(interaction.guild_id).bypass_prefix
+        prefix = store.guild(guild_id(interaction)).bypass_prefix
         lines = []
         if prefix:
             lines += [
@@ -299,12 +662,90 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     @app_commands.autocomplete(tally=tally_names)
     async def leaderboard(interaction: discord.Interaction, tally: str):
         t = get_tally(interaction, tally)
-        rows = store.leaderboard(t.guild_id, t.name)
+        rows = await leaderboard_rows(interaction, t)
         lines = [t.header or f"**{t.name}** leaderboard"]
         lines += [f"{i}. <@{user_id}>: {count}" for i, (user_id, count) in enumerate(rows, start=1)]
         if not rows:
             lines.append("Nobody yet.")
         await reply(interaction, "\n".join(lines), public=True)
+
+    dossier = app_commands.Group(
+        name="dossier", description="Your file at the agency, if you enlist (opt-in)", parent=cia
+    )
+
+    def dossiers_on(interaction: discord.Interaction) -> GuildSettings:
+        s = store.guild(guild_id(interaction))
+        if not s.dossiers_enabled:
+            raise UserError(f"Dossiers are off in this server. Mods can switch them on with `/{admin_name} set`.")
+        return s
+
+    def left_out(s: GuildSettings, who: discord.Member | discord.User) -> bool:
+        roles = [r.id for r in getattr(who, "roles", ())]
+        return "dossiers" in s.excluded_from(who.id, roles)
+
+    @dossier.command(name="enlist", description="Lets the agency keep a file on you in this server (opt-in)")
+    async def dossier_enlist(interaction: discord.Interaction):
+        s = dossiers_on(interaction)
+        if left_out(s, interaction.user):
+            raise UserError("The mods have left you out of dossiers in this server.")
+        if not store.enlist(s.guild_id, interaction.user.id):
+            raise UserError(
+                f"You're already enlisted. `/{user_name} dossier view` shows your file; "
+                f"`/{user_name} dossier forget` deletes it."
+            )
+        logger.info("%s enlisted for a dossier in server %s", interaction.user.id, s.guild_id)
+        await reply(
+            interaction,
+            "You're enlisted. From now on the agency keeps a file on you in this server: for each day, how "
+            "many messages you sent, at what hours, in which channels, who you replied to, how many got "
+            "redacted, and which interest each message was closest to. No message text is kept, and days "
+            f"older than {WINDOW_DAYS} are deleted.\n"
+            f"Anyone here can read your file with `/{user_name} dossier view`, and if this server moves to another "
+            "bot account, mods can move your file with it. "
+            f"`/{user_name} dossier forget` deletes it and takes you off the list.",
+        )
+
+    @dossier.command(name="forget", description="Deletes your file and takes you off the list")
+    async def dossier_forget(interaction: discord.Interaction):
+        # Works even with dossiers off, so nobody is stuck with a file.
+        if not store.forget(guild_id(interaction), interaction.user.id):
+            raise UserError("You don't have a file here. Nothing to delete.")
+        logger.info("%s deleted their dossier in server %s", interaction.user.id, interaction.guild_id)
+        await reply(interaction, "Your file is deleted and you're off the list. The agency has no memory of you.")
+
+    @dossier.command(name="view", description="Shows someone's file, or yours")
+    @app_commands.describe(
+        agent="Whose file (default: yours)", share="Post it in the channel (default: only you see it)"
+    )
+    async def dossier_view(
+        interaction: discord.Interaction, agent: discord.Member | discord.User | None = None, share: bool = False
+    ):
+        s = dossiers_on(interaction)
+        who = agent or interaction.user
+        yours = who.id == interaction.user.id
+        enlisted = store.enlisted_at(s.guild_id, who.id)
+        if enlisted is None or left_out(s, who):
+            if yours:
+                raise UserError(f"You don't have a file. `/{user_name} dossier enlist` opens one.")
+            raise UserError(f"{who.mention} has no file. Files are only kept on people who enlist.")
+        now = time.time()
+        excluded = s.excluded_from(who.id, [r.id for r in getattr(who, "roles", ())])
+        state = topics()[1]
+        file = File(
+            name=discord.utils.escape_markdown(who.display_name),
+            user_id=who.id,
+            days_enlisted=int((now - enlisted) // 86400),
+            totals=store.dossier(s.guild_id, who.id, int(now // 86400)),
+            known_interests=list(interests(s.dossier_interests)),
+            topics_missing=DOSSIER_TOPICS.get(state),
+            top_tally=None if "tallies" in excluded else store.top_tally(s.guild_id, who.id),
+        )
+        written = None
+        if assessor and s.dossier_model and file.totals.messages:
+            # The model can take a few seconds; Discord wants an answer within three.
+            await interaction.response.defer(ephemeral=not share, thinking=True)
+            written = await assessor.assess(s.dossier_model, facts(file))
+        await reply(interaction, render(file, written), public=share)
 
     tree.add_command(cia)
 
@@ -324,6 +765,12 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     )
     reactions_group = app_commands.Group(
         name="reactions", description="Reactions to people: react to someone's messages now and then", parent=admin
+    )
+    exclude = app_commands.Group(
+        name="exclude", description="Leave people out: the bot ignores their messages for some features", parent=admin
+    )
+    dossiers_group = app_commands.Group(
+        name="dossiers", description="Dossiers: the interests files are sorted into, and who writes them", parent=admin
     )
 
     @admin.command(name="pause", description="Pauses redaction in this server (tallies keep counting)")
@@ -349,6 +796,162 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         was_paused = update(interaction, change)
         await reply(interaction, "The agency is back at work." if was_paused else "Redaction wasn't paused.")
 
+    @admin.command(name="export", description="Sends this server's settings and tallies as a file to edit or import")
+    @app_commands.describe(
+        data="Also send the data: the pause and tally counts, to move the server to another bot account",
+        dossiers="Also send the dossiers with the data (only to move them to another bot run for this server)",
+    )
+    async def export(interaction: discord.Interaction, data: bool = False, dossiers: bool = False):
+        server_id = guild_id(interaction)
+        settings, tallies = store.guild(server_id), store.tallies(server_id)
+        server = interaction.guild.name if interaction.guild else str(server_id)
+        header = (
+            f"CIABot settings for {server}, exported {datetime.now(UTC):%Y-%m-%d %H:%M} UTC.\n"
+            f"Load them with /{admin_name} import, in this server or another. A key you leave out keeps its\n"
+            "current value; a key that's here replaces it whole (all trigger words, all tallies...).\n"
+            "Chances are whole percents, random chances hundredths of a percent (50 is 0.5%), cooldowns\n"
+            "seconds; tracking_sticker 0 means none. Tally counts aren't in this file: export data:true\n"
+            "sends them, with the pause, in a data file."
+        )
+        files = [
+            discord.File(io.BytesIO(dump(settings, tallies, header).encode()), filename=f"{user_name}-settings.toml")
+        ]
+        text = (
+            f"This server's settings and tallies. Edit the file if you like, and load it with `/{admin_name} import`."
+        )
+        if data or dossiers:
+            content = data_file.dump(store, server_id, dossiers=dossiers, now=time.time()).encode()
+            if len(content) > data_file.MAX_DATA_SIZE:
+                mb = data_file.MAX_DATA_SIZE // (1024 * 1024)
+                raise UserError(f"The data file would be over {mb} MB, more than an import takes.")
+            files.append(discord.File(io.BytesIO(content), filename=f"{user_name}-data.json"))
+            held = "the pause, tally counts and dossiers" if dossiers else "the pause and tally counts"
+            text = (
+                f"This server's settings and tallies, and its data: {held}. To move the server to another bot "
+                f"account, import the settings file there first, then the data file, each with `/{admin_name} import`."
+            )
+            if dossiers:
+                text += " The dossiers are people's activity: only give them to someone running the bot here."
+        await interaction.response.send_message(
+            text, files=files, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+        )
+
+    def prepare_import(interaction: discord.Interaction, raw: dict[str, Any]) -> tuple[Loaded, list[str]]:
+        """The file applied over the server's latest settings, and notes on what was left out."""
+        server_id = guild_id(interaction)
+        try:
+            loaded = load(raw, store.guild(server_id), store.tallies(server_id))
+        except FileError as e:
+            raise UserError(f"Not imported: {e}.") from e
+        notes = []
+        if loaded.ignored:
+            notes.append(f"Ignored, as this bot doesn't know them: {', '.join(f'`{k}`' for k in loaded.ignored)}.")
+        guild, s = interaction.guild, loaded.settings
+        if guild is not None and "channels" in raw:
+            known = {c.id for c in guild.channels}
+            missing = s.channels - known
+            if missing:
+                s.channels -= missing
+                note = f"Left out {plural(len(missing), 'channel')} this server doesn't have"
+                if not s.channels and s.channel_mode != "all":
+                    s.channel_mode = "all"
+                    note += ", which empties the channel list: the bot works everywhere"
+                notes.append(note + ".")
+        if guild is not None and "exclusions" in raw:
+            roles = {r.id for r in guild.roles}
+            missing = [e for e in s.exclusions if e.kind == "role" and e.id not in roles]
+            if missing:
+                s.exclusions = [e for e in s.exclusions if e not in missing]
+                notes.append(f"Left out {plural(len(missing), 'excluded role')} this server doesn't have.")
+        stickers = {x.id for x in guild.stickers} if guild is not None else set()
+        if guild is not None and "tracking_sticker" in raw and s.tracking_sticker not in {None, *stickers}:
+            s.tracking_sticker = None
+            notes.append("Left out the tracking sticker: it isn't one of this server's stickers.")
+        return loaded, notes
+
+    @admin.command(name="import", description="Loads settings and tallies, or data, after showing what changes")
+    @app_commands.describe(file=f"A settings (.toml) or data (.json) file from /{admin_name} export")
+    async def import_settings(interaction: discord.Interaction, file: discord.Attachment):
+        if file.size > data_file.MAX_DATA_SIZE:
+            raise UserError(f"Not imported: the file is over {data_file.MAX_DATA_SIZE // (1024 * 1024)} MB.")
+        content = await file.read()
+        name = discord.utils.escape_markdown(file.filename)
+        if data_file.is_data(content):
+            await import_data(interaction, content, name)
+            return
+        try:
+            raw = read(content)
+        except FileError as e:
+            raise UserError(f"Not imported: {e}.") from e
+        loaded, notes = prepare_import(interaction, raw)
+        server_id = loaded.settings.guild_id
+        changes = describe_import(store.guild(server_id), store.tallies(server_id), loaded)
+        if not changes:
+            same = f"**{name}** matches this server's settings. Nothing to import."
+            await reply(interaction, "\n".join([same, *notes]))
+            return
+
+        def apply() -> str:
+            latest, latest_notes = prepare_import(interaction, raw)
+            done = describe_import(store.guild(server_id), store.tallies(server_id), latest)
+            try:
+                store.import_settings(latest.settings, latest.tallies)
+            except ValidationError as e:
+                raise UserError(f"Not imported: {e}.") from e
+            logger.info(
+                "%s (%s) imported settings into server %s",
+                interaction.user,
+                interaction.user.id,
+                server_id,
+            )
+            lines = [f"Imported **{name}**:", *(f"- {line}" for line in done), *latest_notes]
+            return "\n".join(fit(lines, MAX_MESSAGE_LENGTH))
+
+        await preview_import(interaction, name, changes, notes, apply)
+
+    async def preview_import(
+        interaction: discord.Interaction, name: str, changes: list[str], notes: list[str], apply: Callable[[], str]
+    ) -> None:
+        lines = [
+            f"Importing **{name}** would change:",
+            *(f"- {line}" for line in changes),
+            *notes,
+            "Press **Import** to save all of it, or **Cancel**.",
+        ]
+        text = "\n".join([*fit(lines[:-1], MAX_MESSAGE_LENGTH - 60), lines[-1]])
+        await interaction.response.send_message(
+            text,
+            view=ImportView(apply, interaction),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    async def import_data(interaction: discord.Interaction, content: bytes, name: str) -> None:
+        server_id = guild_id(interaction)
+
+        def prepare() -> tuple[data_file.Data, list[str], list[str]]:
+            now = time.time()
+            try:
+                data = data_file.load(content, today=int(now // 86400))
+            except data_file.DataError as e:
+                raise UserError(f"Not imported: {e}.") from e
+            return data, *data_file.describe(store, server_id, data, now)
+
+        data, changes, notes = prepare()
+        if not changes:
+            same = f"**{name}** matches this server's data. Nothing to import."
+            await reply(interaction, "\n".join([same, *notes]))
+            return
+
+        def apply() -> str:
+            latest, done, latest_notes = prepare()
+            data_file.apply(store, server_id, latest)
+            logger.info("%s (%s) imported data into server %s", interaction.user, interaction.user.id, server_id)
+            lines = [f"Imported **{name}**:", *(f"- {line}" for line in done or ["nothing changed"]), *latest_notes]
+            return "\n".join(fit(lines, MAX_MESSAGE_LENGTH))
+
+        await preview_import(interaction, name, changes, notes, apply)
+
     @admin.command(name="set", description="Changes chances, the bypass prefix, or switches features on or off")
     @app_commands.describe(
         enabled="Switch redaction on or off",
@@ -356,12 +959,14 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         embeds="Switch embed fixes on or off (the sites are kept)",
         embeds_mode="replace: repost the message with fixed links (fakes tracking); reply: reply with them",
         reactions="Switch reactions to people on or off (the rules are kept)",
+        dossiers="Switch dossiers on or off: files on people who enlist (off keeps the files, but stops them)",
         bypass_prefix="The bot ignores messages starting with this; off turns it off",
         base_chance="% chance the first trigger word in a message is redacted",
         escalation="% added for each further trigger word in the same message",
         max_chance="The most any trigger word's chance can reach, in %",
-        random_chance="% chance a message without trigger words is picked (0 turns this off)",
-        random_word_chance="% chance each word of a picked message is redacted",
+        random_chance="% chance a message without trigger words is picked, like 0.5 (0 turns this off)",
+        random_word_chance="% chance each word of a picked message is redacted, like 8",
+        random_mode="words: random ones; keywords: the message's key word (needs the topic model)",
     )
     async def set_command(
         interaction: discord.Interaction,
@@ -370,12 +975,14 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         embeds: bool | None = None,
         embeds_mode: EmbedsMode | None = None,
         reactions: bool | None = None,
+        dossiers: bool | None = None,
         bypass_prefix: app_commands.Range[str, 1, MAX_BYPASS_PREFIX] | None = None,
         base_chance: WholePercent | None = None,
         escalation: WholePercent | None = None,
         max_chance: WholePercent | None = None,
         random_chance: Percent | None = None,
         random_word_chance: Percent | None = None,
+        random_mode: RandomMode | None = None,
     ):
         if bypass_prefix is not None:
             bypass_prefix = bypass_prefix.strip()
@@ -387,12 +994,14 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             "embeds_enabled": embeds,
             "embeds_mode": embeds_mode,
             "reactions_enabled": reactions,
+            "dossiers_enabled": dossiers,
             "bypass_prefix": bypass_prefix,
             "base_chance": base_chance,
             "escalation": escalation,
             "max_chance": max_chance,
             "random_chance": random_chance,
             "random_word_chance": random_word_chance,
+            "random_mode": random_mode,
         }
         changes = {k: v for k, v in changes.items() if v is not None}
         if not changes:
@@ -404,12 +1013,14 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             "embeds_enabled": "Embed fixes",
             "embeds_mode": "Embed fixes by",
             "reactions_enabled": "Reactions",
+            "dossiers_enabled": "Dossiers",
+            "random_mode": "Random redaction picks",
         }
 
         def show(key, value):
             if key == "bypass_prefix":
                 return bypass_text(value)
-            if key == "embeds_mode":
+            if key in ("embeds_mode", "random_mode"):
                 return value
             if key in labels:
                 return on_off(value)
@@ -419,13 +1030,23 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             lines = []
             for key, value in changes.items():
                 old = getattr(s, key)
-                new = value / 100 if key.endswith("chance") or key == "escalation" else value
+                if key == "random_mode":
+                    new = value
+                elif isinstance(value, (int, float)) and key.startswith("random_"):
+                    new = round(value * 100) / 10000  # kept in hundredths of a percent (spec 4.6)
+                elif isinstance(value, (int, float)) and (key.endswith("chance") or key == "escalation"):
+                    new = value / 100
+                else:
+                    new = value
                 setattr(s, key, new)
                 label = labels.get(key) or key.replace("_", " ").capitalize()
                 lines.append(f"{label}: {show(key, old)} → {show(key, new)}")
             return "\n".join(lines)
 
-        await reply(interaction, update(interaction, change))
+        text = update(interaction, change)
+        if random_mode == "keywords" and topics()[1] != "ready":
+            text += f"\nThe topic model is {TOPIC_STATES[topics()[1]]}, so random words are picked until it's ready."
+        await reply(interaction, text)
 
     def read_domain(parse, *args) -> str:
         try:
@@ -434,7 +1055,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
             raise UserError(f"{str(e)[0].upper()}{str(e)[1:]}.") from e
 
     async def embed_sites(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        sites = [r.site for r in store.guild(interaction.guild_id).embed_fixes if current.lower() in r.site]
+        sites = [r.site for r in store.guild(guild_id(interaction)).embed_fixes if current.lower() in r.site]
         return [app_commands.Choice(name=site, value=site) for site in sites[:25]]
 
     @embeds.command(name="add", description="Fixes a site's links with an embed fixer, or changes its fixer")
@@ -442,18 +1063,24 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         site="The site whose links to fix, like instagram.com (a pasted link works too)",
         host="The embed fixer, like kkinstagram.com",
         keep_query="Keep what comes after ? in links (default: no, it's usually tracking, so it's faked)",
+        upload="Post the video itself when it can, the link if not (default: keep as is; off for a new site)",
     )
     async def embeds_add(
         interaction: discord.Interaction,
         site: app_commands.Range[str, 1, 300],
         host: app_commands.Range[str, 1, 300],
         keep_query: bool = False,
+        upload: bool | None = None,
     ):
         site = read_domain(parse_site, site)
-        rule = Rule(site, read_domain(parse_host, host, site), keep_query)
+        host = read_domain(parse_host, host, site)
+        rule = Rule(site, host, keep_query, bool(upload))
 
         def change(s):
+            nonlocal rule
             old = next((r for r in s.embed_fixes if r.site == site), None)
+            if old and upload is None:
+                rule = Rule(site, host, keep_query, old.upload)
             if old:
                 s.embed_fixes = [rule if r.site == site else r for r in s.embed_fixes]
             else:
@@ -482,7 +1109,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     @embeds.command(name="list", description="Lists the embed fixes")
     async def embeds_list(interaction: discord.Interaction):
-        rules = store.guild(interaction.guild_id).embed_fixes
+        rules = store.guild(guild_id(interaction)).embed_fixes
         if not rules:
             await reply(interaction, f"No embed fixes. Add one with `/{admin_name} embeds add`.")
             return
@@ -503,18 +1130,52 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
                 return t
         raise UserError(f"This server has no sticker called {discord.utils.escape_markdown(given)}.")
 
-    @embeds.command(name="sticker", description="Picks the sticker for links with tracking junk, or turns it off")
-    @app_commands.describe(sticker="One of the server's stickers; leave it out to turn the sticker off")
+    def sticker_name(interaction: discord.Interaction, sticker_id: int) -> str:
+        stickers = interaction.guild.stickers if interaction.guild else ()
+        found = next((t for t in stickers if t.id == sticker_id), None)
+        return f"**{discord.utils.escape_markdown(found.name)}**" if found else f"`{sticker_id}`"
+
+    @embeds.command(
+        name="sticker", description="Picks the sticker for links with tracking junk and how often it's sent"
+    )
+    @app_commands.describe(
+        sticker="One of the server's stickers (leave every option out to turn the sticker off)",
+        chance="% of the links with tracking junk that get it (default 100)",
+        cooldown="How long before the same person can get it again, like 1h or 1d (off: no cooldown)",
+    )
     @app_commands.autocomplete(sticker=sticker_names)
-    async def embeds_sticker(interaction: discord.Interaction, sticker: app_commands.Range[str, 1, 100] | None = None):
-        if sticker is None:
+    async def embeds_sticker(
+        interaction: discord.Interaction,
+        sticker: app_commands.Range[str, 1, 100] | None = None,
+        chance: app_commands.Range[int, 1, 100] | None = None,
+        cooldown: app_commands.Range[str, 1, 30] | None = None,
+    ):
+        if sticker is None and chance is None and cooldown is None:
             update(interaction, lambda s: setattr(s, "tracking_sticker", None))
             await reply(interaction, "No more tracking sticker.")
             return
-        found = find_sticker(interaction, sticker)
-        update(interaction, lambda s: setattr(s, "tracking_sticker", found.id))
-        name = discord.utils.escape_markdown(found.name)
-        await reply(interaction, f"Links with tracking junk now get the **{name}** sticker.")
+        found = find_sticker(interaction, sticker) if sticker is not None else None
+        seconds = parse_cooldown(cooldown) if cooldown is not None else None
+
+        def change(s):
+            if found is not None:
+                s.tracking_sticker = found.id
+            if chance is not None:
+                s.tracking_sticker_chance = chance
+            if seconds is not None:
+                s.tracking_sticker_cooldown = seconds
+            return s
+
+        s = update(interaction, change)
+        if s.tracking_sticker is None:
+            text = (
+                f"No tracking sticker is picked yet, so nothing is sent. Once one is, it goes out "
+                f"{describe_sticker_rate(s)}."
+            )
+        else:
+            name = sticker_name(interaction, s.tracking_sticker)
+            text = f"Links with tracking junk get the {name} sticker {describe_sticker_rate(s)}."
+        await reply(interaction, text)
 
     def describe_rule(r: ReactionRule) -> str:
         return f"<@{r.user_id}> gets {show_reaction(r.reaction)} {r.chance}% of the time"
@@ -563,12 +1224,153 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     @reactions_group.command(name="list", description="Lists the reactions to people")
     async def reactions_list(interaction: discord.Interaction):
-        rules = store.guild(interaction.guild_id).reactions
+        rules = store.guild(guild_id(interaction)).reactions
         if not rules:
             await reply(interaction, f"No reactions to people yet: `/{admin_name} reactions add`.")
             return
         lines = [f"{len(rules)} reactions:"] + [f"- {describe_rule(r)}" for r in rules]
         await reply(interaction, "\n".join(lines), filename="reactions.txt")
+
+    def exclusion_target(interaction: discord.Interaction, who) -> tuple[Literal["user", "role"], int]:
+        if isinstance(who, discord.Role):
+            if who.id == interaction.guild_id:
+                raise UserError(f"That's @everyone. To switch a feature off for everyone, use `/{admin_name} set`.")
+            return "role", who.id
+        return "user", who.id
+
+    @exclude.command(name="add", description="Leaves a user's or role's messages out of some features, or all")
+    @app_commands.describe(
+        who="A user, or a role: everyone with it is left out",
+        features="What to leave them out of (default: everything). Add again for more",
+    )
+    async def exclude_add(
+        interaction: discord.Interaction,
+        who: discord.Member | discord.User | discord.Role,
+        features: FeatureChoice = "everything",
+    ):
+        kind, target = exclusion_target(interaction, who)
+        adding = frozenset(FEATURES if features == "everything" else (features,))
+
+        def change(s):
+            for i, e in enumerate(s.exclusions):
+                if (e.kind, e.id) == (kind, target):
+                    if adding <= e.features:
+                        raise UserError(f"{mention(e)} is already left out of {describe_features(adding)}.")
+                    s.exclusions[i] = Exclusion(kind, target, e.features | adding)
+                    return s.exclusions[i]
+            s.exclusions.append(Exclusion(kind, target, adding))
+            return s.exclusions[-1]
+
+        e = update(interaction, change)
+        await reply(interaction, f"{mention(e)} is now left out of {describe_features(e.features)}.")
+
+    @exclude.command(name="remove", description="Lets a user's or role's messages back into some features, or all")
+    @app_commands.describe(who="A user or role", features="What to let them back into (default: everything)")
+    async def exclude_remove(
+        interaction: discord.Interaction,
+        who: discord.Member | discord.User | discord.Role,
+        features: FeatureChoice = "everything",
+    ):
+        kind, target = exclusion_target(interaction, who)
+        removing = frozenset(FEATURES if features == "everything" else (features,))
+        shown = f"<@&{target}>" if kind == "role" else f"<@{target}>"
+
+        def change(s):
+            for i, e in enumerate(s.exclusions):
+                if (e.kind, e.id) != (kind, target):
+                    continue
+                if not removing & e.features:
+                    raise UserError(f"{shown} isn't left out of {describe_features(removing)}.")
+                left = e.features - removing
+                if left:
+                    s.exclusions[i] = Exclusion(kind, target, left)
+                    back = describe_features(removing & e.features)
+                    return f"{shown} is back in {back}, and still left out of {describe_features(left)}."
+                del s.exclusions[i]
+                return f"{shown} is back in everything."
+            raise UserError(f"{shown} isn't left out of anything. `/{admin_name} exclude list` shows who is.")
+
+        await reply(interaction, update(interaction, change))
+
+    @exclude.command(name="list", description="Lists the users and roles left out of features")
+    async def exclude_list(interaction: discord.Interaction):
+        s = store.guild(guild_id(interaction))
+        if not s.exclusions:
+            await reply(interaction, f"Nobody is left out. Add someone with `/{admin_name} exclude add`.")
+            return
+        lines = [f"{len(s.exclusions)} left out:"]
+        lines += [f"- {mention(e)}: {describe_features(e.features)}" for e in s.exclusions]
+        await reply(interaction, "\n".join(lines), filename="exclusions.txt")
+
+    async def interest_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        own = [i for i in store.guild(guild_id(interaction)).dossier_interests if current.lower() in i.lower()]
+        return [app_commands.Choice(name=i, value=i) for i in own[:25]]
+
+    @dossiers_group.command(name="add-interest", description="Adds an interest, like a game's name")
+    @app_commands.describe(text="A word or short phrase; the topic model compares messages with it")
+    async def dossiers_add_interest(
+        interaction: discord.Interaction, text: app_commands.Range[str, 1, MAX_INTEREST_LENGTH]
+    ):
+        text = text.strip()
+
+        def change(s):
+            if text.lower() in {i.lower() for i in (*INTERESTS, *s.dossier_interests)}:
+                raise UserError(f"`{text}` is already an interest.")
+            s.dossier_interests.append(text)
+
+        update(interaction, change)
+        await reply(interaction, f"Added the interest `{text}`. Messages from now on can count toward it.")
+
+    @dossiers_group.command(name="remove-interest", description="Removes an interest this server added")
+    @app_commands.autocomplete(text=interest_names)
+    async def dossiers_remove_interest(interaction: discord.Interaction, text: str):
+        def change(s):
+            found = next((i for i in s.dossier_interests if i.lower() == text.strip().lower()), None)
+            if found is None:
+                if text.strip().lower() in {i.lower() for i in INTERESTS}:
+                    raise UserError(f"`{text}` is built in, so it can't be removed.")
+                raise UserError(f"`{text}` isn't one of this server's interests.")
+            s.dossier_interests.remove(found)
+            return found
+
+        removed = update(interaction, change)
+        await reply(interaction, f"Removed the interest `{removed}`. Files stop showing it.")
+
+    async def model_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        names = await assessor.choices(current) if assessor else []
+        return [app_commands.Choice(name=n, value=n) for n in names]
+
+    @dossiers_group.command(name="model", description="Has a language model write files' assessments, or stops")
+    @app_commands.describe(model="An OpenRouter model; leave it out to go back to the template")
+    @app_commands.autocomplete(model=model_names)
+    async def dossiers_model(
+        interaction: discord.Interaction, model: app_commands.Range[str, 1, MAX_MODEL_LENGTH] | None = None
+    ):
+        model = (model or "").strip()
+        if model:
+            if assessor is None:
+                raise UserError("The bot's operator hasn't set up OpenRouter, so files use the template's assessment.")
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            if problem := await assessor.check(model):
+                raise UserError(problem)
+
+        def change(s):
+            was, s.dossier_model = s.dossier_model, model
+            return was
+
+        was = update(interaction, change)
+        if not model:
+            text = "Files use the template's assessment." if was else "Files already use the template's assessment."
+        else:
+            text = (
+                f"Files' assessments are now written by `{model}` through OpenRouter. It only gets each file's "
+                "totals: never messages, names or IDs. If it fails, a file shows the template's assessment."
+            )
+        await reply(interaction, text)
+
+    @dossiers_group.command(name="interests", description="Lists the interests files are sorted into")
+    async def dossiers_interests(interaction: discord.Interaction):
+        await reply(interaction, describe_interests(store.guild(guild_id(interaction)).dossier_interests))
 
     @words.command(name="add", description="Adds a trigger word or phrase")
     @app_commands.describe(
@@ -583,8 +1385,10 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         if term is None:
             raise UserError("The word can't be empty.")
 
+        key = term.key
+
         def change(s):
-            listed = next((t for t in s.triggers if t.key == term.key), None)
+            listed = next((t for t in s.triggers if t.key == key), None)
             if listed:
                 raise UserError(f"**{discord.utils.escape_markdown(listed.text)}** is already a trigger word.")
             s.triggers.append(term)
@@ -592,6 +1396,26 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
         count = update(interaction, change)
         await reply(interaction, f"Added **{discord.utils.escape_markdown(str(term))}**. Trigger words: {count}.")
+
+    @words.command(name="add-bulk", description="Adds many trigger words or phrases at once, separated by commas")
+    @app_commands.describe(
+        words="Separated by commas, like: nuke, dirty bomb, black site",
+        match="Whole words only (default) or anywhere, inside other words",
+    )
+    async def words_add_bulk(
+        interaction: discord.Interaction,
+        words: app_commands.Range[str, 1, MAX_OPTION_LENGTH],
+        match: MatchMode = "word",
+    ):
+        entries = bulk_entries(words, match)
+        if not entries:
+            raise UserError("I couldn't find any words in that. Separate words or phrases with commas.")
+
+        def change(s):
+            return bulk_add(s.triggers, entries), len(s.triggers)
+
+        result, total = update(interaction, change)
+        await reply(interaction, describe_bulk_add(result, match, total))
 
     @words.command(name="remove", description="Removes a trigger word or phrase")
     @app_commands.autocomplete(text=word_names)
@@ -614,7 +1438,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     @words.command(name="list", description="Lists the trigger words")
     async def words_list(interaction: discord.Interaction):
-        terms = store.guild(interaction.guild_id).triggers
+        terms = store.guild(guild_id(interaction)).triggers
         if not terms:
             await reply(interaction, f"No trigger words yet. Add one with `/{admin_name} words add`.")
             return
@@ -652,7 +1476,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     @styles.command(name="list", description="Lists the replacement styles")
     async def styles_list(interaction: discord.Interaction):
-        current = store.guild(interaction.guild_id).styles
+        current = store.guild(guild_id(interaction)).styles
         lines = [f"{len(current)} styles:"] + [f"- `{s}`" for s in current]
         await reply(interaction, "\n".join(lines), filename="styles.txt")
 
@@ -718,7 +1542,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     @channels.command(name="list", description="Shows where the agency works")
     async def channels_list(interaction: discord.Interaction):
-        s = store.guild(interaction.guild_id)
+        s = store.guild(guild_id(interaction))
         if s.channel_mode == "all":
             await reply(interaction, "Working everywhere: the channel list is empty.")
             return
@@ -738,21 +1562,30 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
     @tally.command(name="create", description="Creates a tally")
     @app_commands.describe(
         name="Short name, e.g. dotnet",
-        words="Separated by commas, e.g. .net, dotnet",
         reaction="An emoji, a custom emoji, or a short word spelled in letters (bad)",
+        words="Separated by commas, e.g. .net, dotnet (words, a topic, or both)",
         match="word (default) or substring",
         header="Shown above the leaderboard",
+        topic="Examples of the topic, separated by commas, e.g. cat, dog, vet",
+        threshold=f"How close to the topic a message must be, in % (default {DEFAULT_TOPIC_THRESHOLD})",
     )
     async def tally_create(
         interaction: discord.Interaction,
         name: str,
-        words: str,
         reaction: str,
+        words: str | None = None,
         match: MatchMode = "word",
         header: app_commands.Range[str, 1, MAX_HEADER_LENGTH] | None = None,
+        topic: str | None = None,
+        threshold: app_commands.Range[int, 1, 100] = DEFAULT_TOPIC_THRESHOLD,
     ):
-        new = Tally(interaction.guild_id, tally_name(name), parse_terms(words, match), check_reaction(reaction))
+        if words is None and topic is None:
+            raise UserError("A tally needs `words`, a `topic`, or both.")
+        terms = parse_terms(words, match) if words is not None else []
+        new = Tally(guild_id(interaction), tally_name(name), terms, check_reaction(reaction))
         new.header = header or ""
+        new.topic = parse_topic(topic) if topic is not None else []
+        new.topic_threshold = threshold
         save_tally(new, new=True)
         await reply(interaction, f"Created the `{new.name}` tally.")
 
@@ -772,7 +1605,7 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
 
     @tally.command(name="list", description="Lists the tallies")
     async def tally_list(interaction: discord.Interaction):
-        tallies = store.tallies(interaction.guild_id)
+        tallies = store.tallies(guild_id(interaction))
         if not tallies:
             await reply(interaction, f"No tallies yet: `/{admin_name} tally create`.")
             return
@@ -780,11 +1613,13 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         for t in tallies:
             extras = []
             if t.cooldown_s:
-                extras.append(f"cooldown {t.cooldown_s}s")
+                extras.append(f"cooldown {show_duration(t.cooldown_s)}")
             if t.skip_links:
                 extras.append("ignores messages with links")
             suffix = f" ({', '.join(extras)})" if extras else ""
-            lines.append(f"**{t.name}** {show_reaction(t.reaction)}: {', '.join(map(str, t.terms))}{suffix}")
+            matches = [", ".join(map(str, t.terms))] if t.terms else []
+            matches += [describe_topic(t)] if t.topic else []
+            lines.append(f"**{t.name}** {show_reaction(t.reaction)}: {'; '.join(matches)}{suffix}")
         await reply(interaction, "\n".join(lines), filename="tallies.txt")
 
     @tally.command(name="words-add", description="Adds words to a tally")
@@ -794,12 +1629,17 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         t = get_tally(interaction, name)
         new = parse_terms(words, match)
         listed = {term.key for term in t.terms}
+        # Words already in the tally are skipped, and the rest added (spec 6.2).
         dupes = [term.text for term in new if term.key in listed]
-        if dupes:
-            raise UserError(f"Already in `{t.name}`: {', '.join(dupes)}")
-        t.terms += new
+        added = [term for term in new if term.key not in listed]
+        if not added:
+            raise UserError(f"All of those are already in `{t.name}`: {', '.join(dupes)}.")
+        t.terms += added
         save_tally(t)
-        await reply(interaction, f"`{t.name}` words: {', '.join(map(str, t.terms))}")
+        text = f"`{t.name}` words: {', '.join(map(str, t.terms))}"
+        if dupes:
+            text += f"\nSkipped, already in it: {', '.join(dupes)}."
+        await reply(interaction, text)
 
     @tally.command(name="words-remove", description="Removes words from a tally")
     @app_commands.autocomplete(name=tally_names)
@@ -807,11 +1647,68 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         t = get_tally(interaction, name)
         gone = {term.key for term in parse_terms(words)}
         remaining = [term for term in t.terms if term.key not in gone]
-        if not remaining:
-            raise UserError(f"A tally needs at least one word. `/{admin_name} tally delete` removes the whole tally.")
+        if not remaining and not t.topic:
+            raise UserError(
+                f"A tally needs words or a topic. `/{admin_name} tally delete` removes the whole tally, "
+                f"and `/{admin_name} tally topic` gives it a topic."
+            )
         t.terms = remaining
         save_tally(t)
         await reply(interaction, f"`{t.name}` words: {', '.join(map(str, t.terms))}")
+
+    @tally.command(name="topic", description="Counts messages about a topic, or stops")
+    @app_commands.describe(
+        examples="Examples of the topic, separated by commas, e.g. cat, dog, vet (leave out to remove the topic)",
+        threshold="How close to the topic a message must be, in %; try /cia-admin tally test to pick one",
+    )
+    @app_commands.autocomplete(name=tally_names)
+    async def tally_topic(
+        interaction: discord.Interaction,
+        name: str,
+        examples: str | None = None,
+        threshold: app_commands.Range[int, 1, 100] | None = None,
+    ):
+        t = get_tally(interaction, name)
+        if examples is None and threshold is None:
+            if not t.terms:
+                raise UserError(f"`{t.name}` has no words, so it needs its topic. Add words first.")
+            t.topic = []
+            save_tally(t)
+            await reply(interaction, f"`{t.name}` has no topic now.")
+            return
+        if examples is not None:
+            t.topic = parse_topic(examples)
+        if threshold is not None:
+            t.topic_threshold = threshold
+        if not t.topic:
+            raise UserError(f"`{t.name}` has no topic yet: give `examples` too.")
+        save_tally(t)
+        text = f"`{t.name}`: {describe_topic(t)}."
+        if topics()[1] != "ready":
+            text += f" The topic model is {TOPIC_STATES[topics()[1]]}, so it counts only its words until it's ready."
+        await reply(interaction, text)
+
+    @tally.command(name="test", description="Shows a message's key words and how it scores on topics")
+    @app_commands.describe(text="A message to try")
+    async def tally_test(interaction: discord.Interaction, text: app_commands.Range[str, 1, 2000]):
+        model, state = topics()
+        if model is None:
+            raise UserError(f"The topic model is {TOPIC_STATES[state]}.")
+        tallies = [t for t in store.tallies(guild_id(interaction)) if t.topic]
+        keywords = [text[start:end] for start, end in (spans[0] for spans in model.keywords(text))][:5]
+        lines = [f"Key words: {', '.join(keywords) if keywords else 'none'}"]
+        if not tallies:
+            lines.append(f"No tally has a topic yet: `/{admin_name} tally topic`.")
+        else:
+            scores = model.scores(text, [t.topic for t in tallies])
+            if scores is None:
+                lines.append("Too short to score on topics: messages need at least two words.")
+            else:
+                for t, score in sorted(zip(tallies, scores, strict=True), key=lambda pair: -pair[1]):
+                    percent = round(score * 100)
+                    verdict = "counts" if score * 100 >= t.topic_threshold else "doesn't count"
+                    lines.append(f"- `{t.name}`: {percent}% ({verdict}; from {t.topic_threshold}%)")
+        await reply(interaction, "\n".join(lines))
 
     @tally.command(name="reaction", description="Changes a tally's reaction")
     @app_commands.autocomplete(name=tally_names)
@@ -831,14 +1728,14 @@ def register_commands(tree: app_commands.CommandTree, store: Store, config: Conf
         save_tally(t)
         await reply(interaction, f"`{t.name}` header: {text}")
 
-    @tally.command(name="cooldown", description="Counts each person at most once per this many seconds (0: off)")
+    @tally.command(name="cooldown", description="Counts each person at most once per this long (off: no cooldown)")
+    @app_commands.describe(duration="Like 30m, 1h or 1d, at most 1w; off turns the cooldown off")
     @app_commands.autocomplete(name=tally_names)
-    async def tally_cooldown(
-        interaction: discord.Interaction, name: str, seconds: app_commands.Range[int, 0, MAX_COOLDOWN]
-    ):
+    async def tally_cooldown(interaction: discord.Interaction, name: str, duration: app_commands.Range[str, 1, 30]):
         t = get_tally(interaction, name)
-        t.cooldown_s = seconds
+        t.cooldown_s = seconds = parse_cooldown(duration)
         save_tally(t)
-        await reply(interaction, f"`{t.name}` cooldown: {seconds} seconds.")
+        how = f"each person counts at most once every {show_duration(seconds)}" if seconds else "off"
+        await reply(interaction, f"`{t.name}` cooldown: {how}.")
 
     tree.add_command(admin)

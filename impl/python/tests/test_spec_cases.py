@@ -5,18 +5,26 @@ A missing or unreadable case file fails the run; it is never skipped.
 
 import json
 import random
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
+from ciabot import data_file
+from ciabot.commands import bulk_add, bulk_entries
+from ciabot.dossiers import File, Totals, closest, interest_problems, interests, render
 from ciabot.embeds import DEFAULT_RULES, Rule, fake_query, find_fixes, fix_text, has_tracking, parse_host, parse_site
 from ciabot.matching import MODES, Term, find, has_link
 from ciabot.reactions import ReactionRule, drawn
 from ciabot.reactions import rule_problems as reaction_problems
-from ciabot.redaction import DEFAULT_STYLES, Chances, redact_triggers
+from ciabot.redaction import DEFAULT_STYLES, Chances, redact, redact_triggers
 from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
-from ciabot.store import Tally, default_tallies
+from ciabot.settings_file import FileError, as_data
+from ciabot.settings_file import load as load_settings
+from ciabot.settings_file import read as read_settings
+from ciabot.store import DEFAULT_TOPIC_THRESHOLD, MAX_TERMS, Exclusion, GuildSettings, Store, Tally, default_tallies
 from ciabot.tallies import counted, parse_reaction
+from ciabot.topics import STOPWORDS, candidates, plain_text, scorable
 
 CASES = Path(__file__).resolve().parents[3] / "spec" / "cases"
 
@@ -39,6 +47,16 @@ EMBED = load("embed.json", ("cases", "sites", "hosts"))
 EMBED_REPLACE = load("embed_replace.json", ("cases", "tracking"))
 REACTIONS = load("reactions.json", ("cases", "invalid"))
 FAKE_QUERY = load("fake_query.json")
+RANDOM_REDACT = load("random_redact.json")
+BULK_WORDS = load("bulk_words.json")
+SETTINGS_FILE = load("settings_file.json")
+DATA_FILE = load("data_file.json", sections=("imports", "invalid"))
+EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
+DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests"))
+TOPICS = load(
+    "topics.json",
+    ("plain_text", "candidates", "keyword_redact", "counting", "invalid_tallies", "valid_tallies", "settings_files"),
+)
 
 
 def terms(raw):
@@ -110,6 +128,25 @@ def test_redact(case):
     assert rng.used == len(rng.draws), f"used {rng.used} of {len(rng.draws)} draws"
 
 
+def random_chances(raw):
+    raw = raw or RANDOM_REDACT["default_chances"]
+    assert set(raw) == {"random", "random_word"}, f"chances need random and random_word: {raw}"
+    return Chances(**{**vars(chances(None)), "random": raw["random"], "random_word": raw["random_word"]})
+
+
+def test_random_defaults_match_the_spec():
+    assert random_chances(None) == Chances()
+
+
+@pytest.mark.parametrize("case", RANDOM_REDACT["cases"], ids=lambda c: c["name"])
+def test_random_redact(case):
+    rng = Draws(case["draws"])
+    styles = case.get("styles", REDACT["default_styles"])
+    triggers = terms(case.get("triggers", []))
+    assert redact(case["text"], triggers, random_chances(case.get("chances")), styles, rng) == case["want"]
+    assert rng.used == len(rng.draws), f"used {rng.used} of {len(rng.draws)} draws"
+
+
 def test_replay_limit_matches_the_spec():
     assert REPLAY["max_length"] == MAX_MESSAGE_LENGTH
 
@@ -173,7 +210,7 @@ def test_tally_reaction(case):
 
 
 def rules(raw):
-    return [Rule(r["site"], r["host"], r.get("keep_query", False)) for r in raw]
+    return [Rule(r["site"], r["host"], r.get("keep_query", False), r.get("upload", False)) for r in raw]
 
 
 def test_default_embed_rules():
@@ -185,6 +222,8 @@ def test_embed_fixes(case):
     got = find_fixes(case["text"], rules(case.get("rules", EMBED["default_rules"])))
     assert got.links == case["want"]
     assert got.hide_previews is case["hide_previews"]
+    if "upload" in case:
+        assert [u.source for u in got.uploads] == case["upload"]
 
 
 def read(parse, case):
@@ -249,13 +288,82 @@ def test_reactions(case):
         assert draws, "more draws than the case gives"
         return draws.pop(0)
 
-    assert drawn(reaction_rules(case["rules"]), int(case["author"]), draw) == case["want"]
+    got = drawn(reaction_rules(case["rules"]), int(case["author"]), draw, case.get("tallies", []))
+    assert got == case["want"]
     assert draws == [], "fewer draws than the case gives"
 
 
 @pytest.mark.parametrize("case", REACTIONS["invalid"], ids=lambda c: c["name"])
 def test_invalid_reaction_rules(case):
     assert reaction_problems(reaction_rules(case["rules"]))
+
+
+def test_bulk_words_limit():
+    assert BULK_WORDS["max_words"] == MAX_TERMS
+
+
+@pytest.mark.parametrize("case", BULK_WORDS["cases"], ids=lambda c: c["name"])
+def test_bulk_words(case):
+    triggers = terms(case.get("words", [])) + [Term(f"w{i}") for i in range(case.get("fill", 0))]
+    result = bulk_add(triggers, bulk_entries(case["input"], case.get("match", "word")))
+    want = case["want"]
+    got = {
+        "added": len(result.added),
+        "already_listed": result.listed,
+        "repeated": result.repeated,
+        "too_long": result.too_long,
+        "cut": result.cut,
+        "last": result.added[-1].text if result.added else None,
+    }
+    assert got == {k: want[k] for k in got}
+    if "words" in want:
+        assert triggers == terms(want["words"])
+    if "count" in want:
+        assert len(triggers) == want["count"]
+
+
+@pytest.mark.parametrize("case", SETTINGS_FILE["cases"] + TOPICS["settings_files"], ids=lambda c: c["name"])
+def test_settings_file(case):
+    assert ("want" in case) != ("invalid" in case), "need exactly one of want, invalid"
+    tallies = default_tallies(1)
+
+    def apply():
+        return load_settings(read_settings(case["file"].encode()), GuildSettings(1), tallies)
+
+    if "invalid" in case:
+        assert case["invalid"] is True
+        with pytest.raises(FileError):
+            apply()
+        return
+    loaded, want = apply(), case["want"]
+    got = as_data(loaded.settings, tallies if loaded.tallies is None else loaded.tallies)
+    assert {k: got[k] for k in want.get("settings", {})} == want.get("settings", {})
+    if "tallies" in want:
+        assert got["tallies"] == want["tallies"]
+    assert sorted(loaded.ignored) == want["ignored"]
+
+
+def exclusion_settings(raw):
+    s = GuildSettings(1, exclusions=[Exclusion.from_json(e) for e in raw])
+    s.validate()
+    return s
+
+
+@pytest.mark.parametrize("case", EXCLUSIONS["cases"], ids=lambda c: c["name"])
+def test_exclusions(case):
+    s = exclusion_settings(case["exclusions"])
+    assert sorted(s.excluded_from(int(case["author"]), [int(r) for r in case["roles"]])) == case["want"]
+
+
+@pytest.mark.parametrize("case", EXCLUSIONS["invalid"], ids=lambda c: c["name"])
+def test_invalid_exclusions(case):
+    with pytest.raises(ValueError):
+        exclusion_settings(case["exclusions"])
+
+
+@pytest.mark.parametrize("case", EXCLUSIONS["valid"], ids=lambda c: c["name"])
+def test_valid_exclusions(case):
+    exclusion_settings(case["exclusions"])
 
 
 def test_every_case_file_is_run():
@@ -269,5 +377,208 @@ def test_every_case_file_is_run():
         "embed.json",
         "embed_replace.json",
         "fake_query.json",
+        "random_redact.json",
         "reactions.json",
+        "bulk_words.json",
+        "settings_file.json",
+        "exclusions.json",
+        "dossiers.json",
+        "data_file.json",
+        "topics.json",
     }
+
+
+def dossier_totals(raw):
+    hours = [0] * 24
+    for hour, n in raw.get("hours", {}).items():
+        hours[int(hour)] = n
+    return Totals(
+        messages=raw.get("messages", 0),
+        scored=raw.get("scored", 0),
+        redactions=raw.get("redactions", 0),
+        hours=hours,
+        interests=Counter(raw.get("interests", {})),
+        channels=Counter({int(k): v for k, v in raw.get("channels", {}).items()}),
+        replies=Counter({int(k): v for k, v in raw.get("replies", {}).items()}),
+    )
+
+
+@pytest.mark.parametrize("case", DOSSIERS["files"], ids=lambda c: c["name"])
+def test_dossier_files(case):
+    top_tally = case.get("top_tally")
+    f = File(
+        name=case["display_name"],
+        user_id=int(case["agent"]),
+        days_enlisted=case["days_enlisted"],
+        totals=dossier_totals(case["totals"]),
+        known_interests=list(interests(case.get("interests", []))),
+        topics_missing=case.get("topic_model"),
+        top_tally=(top_tally[0], top_tally[1]) if top_tally else None,
+    )
+    assert render(f) == case["want"]
+
+
+@pytest.mark.parametrize("case", DOSSIERS["closest"], ids=lambda c: c["name"])
+def test_dossier_closest_interest(case):
+    assert closest(case["interests"], case["scores"]) == case["want"]
+
+
+@pytest.mark.parametrize("case", DOSSIERS["invalid_interests"], ids=lambda c: c["name"])
+def test_invalid_dossier_interests(case):
+    assert interest_problems(case["interests"])
+
+
+@pytest.mark.parametrize("case", DOSSIERS["valid_interests"], ids=lambda c: c["name"])
+def test_valid_dossier_interests(case):
+    assert not interest_problems(case["interests"])
+
+
+def test_built_in_interests():
+    want = [(i["interest"], tuple(i["examples"])) for i in DOSSIERS["built_in_interests"]]
+    assert list(interests().items()) == want
+
+
+DAY = 86400
+DATA_NOW = 1765000000
+
+
+def data_server(before, now):
+    store = Store(":memory:")
+    store.ensure_guild(1)
+    for t in list(store.tallies(1)):
+        store.delete_tally(1, t.name)
+    for name in before.get("tallies", {}):
+        store.save_tally(Tally(1, name, [Term(name)], "👀"), new=True)
+    raw = {"ciabot_data": 1, "pause": before.get("pause")}
+    raw["tallies"] = [{"name": k, "counts": v} for k, v in before.get("tallies", {}).items()]
+    if "dossiers" in before:
+        raw["dossiers"] = before["dossiers"]
+    data_file.apply(store, 1, data_file.load(json.dumps(raw).encode(), today=now // DAY))
+    return store
+
+
+def by(rows, key):
+    return sorted(rows, key=lambda r: r[key])
+
+
+def full_day(raw):
+    totals = {"messages": 0, "scored": 0, "redactions": 0, "hours": [0] * 24}
+    totals |= {"interests": {}, "channels": {}, "replies": {}}
+    return {"day": raw["day"], "totals": totals | raw["totals"]}
+
+
+def dossier_rows(rows):
+    return [dict(d, days=by([full_day(day) for day in d["days"]], "day")) for d in by(rows, "user")]
+
+
+@pytest.mark.parametrize("case", DATA_FILE["imports"], ids=lambda c: c["name"])
+def test_data_file_import(case):
+    now, want = case["now"], case["want"]
+    store = data_server(case["before"], now)
+    data = data_file.load(json.dumps(case["file"]).encode(), today=now // DAY)
+    data_file.apply(store, 1, data)
+    got = json.loads(data_file.dump(store, 1, dossiers=True, now=now))
+    assert got["pause"] == want["pause"]
+    assert {t["name"]: by(t["counts"], "user") for t in got["tallies"]} == {
+        name: by(counts, "user") for name, counts in want["tallies"].items()
+    }
+    assert dossier_rows(got["dossiers"]) == dossier_rows(want["dossiers"])
+    assert sorted(n for n in data.counts if store.tally(1, n) is None) == want["skipped"]
+    assert sorted(data.ignored) == sorted(want["ignored"])
+
+
+@pytest.mark.parametrize("case", DATA_FILE["invalid"], ids=lambda c: c["name"])
+def test_invalid_data_file(case):
+    text = case["text"] if "text" in case else json.dumps(case["file"])
+    with pytest.raises(data_file.DataError):
+        data_file.load(text.encode(), today=DATA_NOW // DAY)
+
+
+# Topics (spec 11).
+
+
+def test_stopwords_match_the_spec():
+    assert set(TOPICS["stopwords"]) == STOPWORDS and len(TOPICS["stopwords"]) == len(STOPWORDS)
+
+
+def test_default_topic_threshold():
+    assert TOPICS["default_threshold"] == DEFAULT_TOPIC_THRESHOLD
+
+
+@pytest.mark.parametrize("case", TOPICS["plain_text"], ids=lambda c: c["name"])
+def test_plain_text(case):
+    assert plain_text(case["text"]) == case["want"]
+    assert scorable(case["text"]) is case["scored"]
+
+
+@pytest.mark.parametrize("case", TOPICS["candidates"], ids=lambda c: c["name"])
+def test_candidates(case):
+    text = case["text"]
+    got = [{"key": key, "spans": [text[a:b] for a, b in spans]} for key, spans in candidates(text).items()]
+    assert got == case["want"]
+
+
+def ranked_keywords(ranking):
+    """A stand-in for the model's ranking: the case's order of the candidates' keys."""
+
+    def keywords(text):
+        found = candidates(text)
+        assert sorted(ranking) == sorted(found), f"ranking {ranking} isn't the candidates {list(found)}"
+        return [found[key] for key in ranking]
+
+    return keywords
+
+
+@pytest.mark.parametrize("case", TOPICS["keyword_redact"], ids=lambda c: c["name"])
+def test_keyword_redact(case):
+    rng = Draws(case["draws"])
+    styles = case.get("styles", REDACT["default_styles"])
+    triggers = terms(case.get("triggers", []))
+    ranking = case["ranking"]
+    keywords = ranked_keywords(ranking) if ranking is not None else None
+    got = redact(case["text"], triggers, random_chances(case.get("chances")), styles, rng, keywords)
+    assert got == case["want"]
+    assert rng.used == len(rng.draws), f"used {rng.used} of {len(rng.draws)} draws"
+
+
+def topic_tally(raw):
+    return Tally(
+        1,
+        raw["name"],
+        terms(raw.get("words", [])),
+        "😀",
+        skip_links=raw.get("skip_urls", False),
+        topic=raw.get("topic", []),
+        topic_threshold=raw.get("threshold", DEFAULT_TOPIC_THRESHOLD),
+    )
+
+
+@pytest.mark.parametrize("case", TOPICS["counting"], ids=lambda c: c["name"])
+def test_topic_counting(case):
+    tallies = [topic_tally(raw) for raw in case["tallies"]]
+    given = case["scores"]
+    asked = []
+
+    def scores(text, topics):
+        # The model's scores, as the case gives them; like the model, too short a message isn't scored.
+        if not scorable(text):
+            return None
+        names = [next(t.name for t in tallies if t.topic == topic) for topic in topics]
+        asked.extend(names)
+        return [given[name] for name in names]
+
+    got = counted(case["text"], tallies, scores if given is not None else None)
+    assert [t.name for t in got] == case["want"]
+    if given is not None and scorable(case["text"]):
+        assert sorted(asked) == sorted(given), "the model was asked about other tallies than the case scores"
+
+
+@pytest.mark.parametrize("case", TOPICS["invalid_tallies"], ids=lambda c: c["name"])
+def test_invalid_topic_tallies(case):
+    with pytest.raises(ValueError):
+        topic_tally(case["tally"]).validate()
+
+
+@pytest.mark.parametrize("case", TOPICS["valid_tallies"], ids=lambda c: c["name"])
+def test_valid_topic_tallies(case):
+    topic_tally(case["tally"]).validate()

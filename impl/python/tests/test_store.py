@@ -5,7 +5,7 @@ import pytest
 from ciabot.embeds import DEFAULT_RULES, Rule
 from ciabot.matching import Term
 from ciabot.reactions import ReactionRule
-from ciabot.store import MAX_TALLIES, GuildSettings, Store, Tally, ValidationError
+from ciabot.store import FEATURES, MAX_TALLIES, Exclusion, GuildSettings, Store, Tally, ValidationError
 
 
 def test_new_server_gets_defaults_and_js_tally(store):
@@ -161,13 +161,21 @@ def test_embed_fixes_setting(store):
     assert GuildSettings.from_json(1, {"embed_fixes": []}).embed_fixes == []
     # The first version stored {"instagram": host}; a missing key meant off.
     old = GuildSettings.from_json(1, {"embed_fixes": {"instagram": "instagramfix.com"}}).embed_fixes
-    assert old[0] == Rule("instagram.com", "instagramfix.com") and old[1:] == list(DEFAULT_RULES[1:])
+    assert old[0] == Rule("instagram.com", "instagramfix.com", upload=True) and old[1:] == list(DEFAULT_RULES[1:])
     assert GuildSettings.from_json(1, {"embed_fixes": {}}).embed_fixes == list(DEFAULT_RULES[1:])
     # Settings round-trip, and bad stored rules are dropped.
     s = GuildSettings(1)
     assert GuildSettings.from_json(1, s.to_json()).embed_fixes == s.embed_fixes
     raw = [{"site": "x.com", "host": "x.com"}, {"site": "bsky.app", "host": "bskx.app", "keep_query": True}]
     assert GuildSettings.from_json(1, {"embed_fixes": raw}).embed_fixes == [Rule("bsky.app", "bskx.app", True)]
+    # Rules stored before upload existed get their site's default (spec 8.1); a stored value wins.
+    raw = [{"site": "instagram.com", "host": "kk.com"}, {"site": "x.com", "host": "fx.com"}]
+    assert [r.upload for r in GuildSettings.from_json(1, {"embed_fixes": raw}).embed_fixes] == [True, False]
+    raw = [
+        {"site": "instagram.com", "host": "kk.com", "upload": False},
+        {"site": "x.com", "host": "fx.com", "upload": True},
+    ]
+    assert [r.upload for r in GuildSettings.from_json(1, {"embed_fixes": raw}).embed_fixes] == [False, True]
     bad_lists = (
         [Rule("instagram.com", "instagram.com")],
         [Rule("instagram.com", "KK.com")],
@@ -221,3 +229,95 @@ def test_tracking_sticker_setting(store):
     with pytest.raises(ValueError):
         store.update_guild(1, lambda s: setattr(s, "tracking_sticker", 0))
     assert store.guild(1).tracking_sticker == 987654321098765432
+
+
+def test_tracking_sticker_chance_and_cooldown(store):
+    s = store.ensure_guild(1)
+    assert (s.tracking_sticker_chance, s.tracking_sticker_cooldown) == (100, 0)
+
+    def change(s):
+        s.tracking_sticker_chance, s.tracking_sticker_cooldown = 25, 60
+
+    store.update_guild(1, change)
+    assert (store.guild(1).tracking_sticker_chance, store.guild(1).tracking_sticker_cooldown) == (25, 60)
+    bad = [("tracking_sticker_chance", 0), ("tracking_sticker_chance", 101), ("tracking_sticker_cooldown", 8 * 86400)]
+    for name, value in bad:
+        with pytest.raises(ValidationError):
+            store.update_guild(1, lambda s, name=name, value=value: setattr(s, name, value))
+    assert store.guild(1).tracking_sticker_chance == 25
+
+
+def test_topic_tallies(store):
+    store.ensure_guild(1)
+    t = Tally(1, "pets", [], "🐾", topic=["cat", "dog"], topic_threshold=40)
+    store.save_tally(t, new=True)
+    assert store.tally(1, "pets").topic == ["cat", "dog"]
+    assert store.tally(1, "pets").topic_threshold == 40
+    for bad in (
+        Tally(1, "empty", [], "🐾"),
+        Tally(1, "big", [], "🐾", topic=["x"] * 21),
+        Tally(1, "blank", [], "🐾", topic=[" "]),
+        Tally(1, "zero", [], "🐾", topic=["cat"], topic_threshold=0),
+    ):
+        with pytest.raises(ValidationError):
+            store.save_tally(bad, new=True)
+
+
+def test_databases_from_before_topics_are_upgraded(tmp_path):
+    from ciabot.store import MIGRATIONS
+
+    path = tmp_path / "db.sqlite"
+    db = sqlite3.connect(path)
+    db.executescript(MIGRATIONS[0])
+    db.execute("INSERT INTO tallies (guild_id, name, words, reaction) VALUES (1, 'old', '[{\"text\": \"x\"}]', '👍')")
+    db.execute("PRAGMA user_version = 1")
+    db.commit()
+    db.close()
+    store = Store(path)
+    old = store.tally(1, "old")
+    assert (old.topic, old.topic_threshold) == ([], 35)
+    store.close()
+
+
+def test_random_mode_setting(store):
+    assert store.ensure_guild(1).random_mode == "words"
+    store.update_guild(1, lambda s: setattr(s, "random_mode", "keywords"))
+    assert store.guild(1).random_mode == "keywords"
+    with pytest.raises(ValidationError):
+        store.update_guild(1, lambda s: setattr(s, "random_mode", "vibes"))
+    assert GuildSettings.from_json(1, {"random_mode": "vibes"}).random_mode == "words"
+
+
+def test_exclusions_round_trip_and_rules(tmp_path):
+    path = tmp_path / "db.sqlite"
+    store = Store(path)
+    both = Exclusion("user", 7, frozenset({"tallies", "redaction"}))
+    store.update_guild(1, lambda s: s.exclusions.extend([both, Exclusion("role", 8, frozenset(FEATURES))]))
+    store.close()
+    s = Store(path).guild(1)
+    assert s.exclusions == [both, Exclusion("role", 8, frozenset(FEATURES))]
+    assert s.to_json()["exclusions"][0] == {"user": "7", "features": ["redaction", "tallies"]}
+    assert s.excluded_from(7) == {"redaction", "tallies"}
+    assert s.excluded_from(9, [8]) == set(FEATURES)
+    assert s.excluded_from(9, [1]) == set()
+
+
+@pytest.mark.parametrize(
+    "exclusions, problem",
+    [
+        ([Exclusion("user", 0, frozenset({"tallies"}))], "0 isn't a user or role ID"),
+        ([Exclusion("user", 7, frozenset())], "features must be some of"),
+        ([Exclusion("role", 7, frozenset({"tallies", "dancing"}))], "features must be some of"),
+        ([Exclusion("user", 7, frozenset({"tallies"}))] * 2, "excluded twice"),
+        ([Exclusion("user", i, frozenset({"tallies"})) for i in range(1, 502)], "at most 500"),
+    ],
+)
+def test_exclusion_rules(store, exclusions, problem):
+    with pytest.raises(ValidationError, match=problem):
+        store.update_guild(1, lambda s: setattr(s, "exclusions", exclusions))
+
+
+def test_unreadable_stored_exclusions_are_skipped():
+    stored = [{"user": "7", "features": ["nope"]}, {"role": "8", "features": ["embeds"]}]
+    s = GuildSettings.from_json(1, {"exclusions": stored})
+    assert s.exclusions == [Exclusion("role", 8, frozenset({"embeds"}))]

@@ -76,7 +76,11 @@ func adminCommand(st *store.Store, log *slog.Logger) slashCommand {
 			}))
 			r.Command("/channels/list", a.view("channels list", channelsList))
 			r.Command("/embeds/add", a.mutate("embeds add", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
-				return addEmbedFix(d.String("site"), d.String("host"), d.Bool("keep_query"))
+				var upload *bool
+				if v, ok := d.OptBool("upload"); ok {
+					upload = &v
+				}
+				return addEmbedFix(d.String("site"), d.String("host"), d.Bool("keep_query"), upload)
 			}))
 			r.Command("/embeds/remove", a.mutate("embeds remove", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
 				return removeEmbedFix(d.String("site"))
@@ -170,7 +174,8 @@ func adminCommandCreate() discord.SlashCommandCreate {
 					sub("add", "Fix a site's links with an embed fixer, or change its fixer",
 						str("site", "The site whose links to fix, like instagram.com (a pasted link works too)", true, maxDomainInput),
 						str("host", "The embed fixer, like kkinstagram.com", true, maxDomainInput),
-						discord.ApplicationCommandOptionBool{Name: "keep_query", Description: "Keep what comes after ? in links (default: no, it's usually tracking)"}),
+						discord.ApplicationCommandOptionBool{Name: "keep_query", Description: "Keep what comes after ? in links (default: no, it's usually tracking)"},
+						discord.ApplicationCommandOptionBool{Name: "upload", Description: "Post the video itself when it can, the link if not (default: keep as is; off for a new site)"}),
 					sub("remove", "Stop fixing a site's links",
 						discord.ApplicationCommandOptionString{
 							Name: "site", Description: "The site", Required: true, Autocomplete: true,

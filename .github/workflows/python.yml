@@ -39,6 +39,9 @@ jobs:
         run: |
           ruff check .
           ruff format --check .
+      # The bot package only: the tests' Discord test doubles don't type-check, and don't need to.
+      - name: Type-check
+        run: ty check ciabot
       - name: Unit tests and shared spec cases
         run: pytest -q
       # Builds the image people run on their own servers, so a broken Dockerfile fails here.

@@ -12,7 +12,9 @@ them updates this file.
 
 CIABot is a joke Discord bot. It watches messages for trigger words, and every so often "the
 government" deletes a message and replays a censored copy under the author's name and avatar. It
-also keeps per-word reaction tallies with leaderboards. Everything is configurable per server.
+also keeps per-word reaction tallies with leaderboards, and joke files on people who ask for one.
+An optional local language model lets it tell what a message is about (section 11).
+Everything is configurable per server.
 
 Out of scope for this spec: storage engine, logging format, process supervision, deployment.
 
@@ -64,24 +66,159 @@ is re-seeded, so a deleted default tally stays deleted.
 | `base_chance` | int % | `20` | 0–100. |
 | `escalation` | int % | `15` | 0–100. |
 | `max_chance` | int % | `90` | 0–100, and not below `base_chance`. |
+| `random_chance` | int, hundredths of a percent | `50` (0.5%) | **planned (#119)**. 0–10000. The chance that a message without trigger words gets words redacted anyway (section 4.6). 0 turns that off. |
+| `random_word_chance` | int, hundredths of a percent | `800` (8%) | **planned (#119)**. 0–10000. The chance that each word of such a message is redacted (section 4.6). |
+| `random_mode` | `words` / `keywords` | `words` | **planned (#156)**. What random redaction picks: random words, or the message's key words when the topic model is ready (sections 4.6 and 11). |
 | `bypass_prefix` | string | `>>` | At most 10 runes, no leading or trailing whitespace. A message starting with it is left alone entirely (section 4.1, item 3). Empty turns the bypass off. |
-| `words` | list of terms | empty | Trigger words. At most 200, each at most 100 runes, not blank, no leading or trailing whitespace, mode `word` or `substring`, no duplicates compared case-insensitively. |
+| `words` | list of terms | empty | Trigger words. At most 1000 (**planned, #103**: it was 200), each at most 100 runes, not blank, no leading or trailing whitespace, mode `word` or `substring`, no duplicates compared case-insensitively. |
 | `styles` | list of strings | the 15 default styles (section 4.4) | 1–50 entries, each at most 100 runes, not blank, no backtick, no exact duplicates. |
 | `channel_mode` | `all` / `allow` / `deny` | `all` | `all` ignores the channel list. |
 | `channels` | list of channel IDs | empty | At most 500, no zero IDs, no duplicates. |
+| `channels_cover` | `redaction` / `everything` | `redaction` | **planned (#119)**. What the channel list covers: redaction only, or everything the bot does (section 4.1, item 6). |
 | `paused_until` | timestamp | none | Redaction paused until then. |
 | `paused_forever` | bool | `false` | Redaction paused until resumed. |
+| `tallies_enabled` | bool | `true` | **planned (#119)**. Off: tallies don't count and don't react (section 5.3); tallies and counts are kept. Independent of `enabled`. |
 | `embeds_enabled` | bool | `true` | Off: no embed fixes (section 8); the rules are kept. Independent of `enabled`. |
 | `embeds_mode` | `reply` / `replace` | `replace` | **planned (#110)**. How embed fixes are delivered: a reply with the fixed links (section 8.3), or a replay of the message with its links fixed (section 8.5). A server whose settings were stored before this setting existed gets `reply`. |
 | `tracking_sticker` | sticker ID | none | **planned (#114)**. One of the server's stickers, sent when a fixed link had tracking junk (section 8.6). None turns that off. |
+| `tracking_sticker_chance` | int % | `100` | **planned (#123)**. 1–100. The chance that a message with tracking junk gets the sticker (section 8.6). |
+| `tracking_sticker_cooldown` | whole seconds | `0` | **planned (#123)**. 0 (off) to 7 days. How long after getting the sticker a person can't get it again (section 8.6). |
 | `embed_fixes` | list of rules | the default rules (section 8.1) | The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
 | `reactions` | list of rules | empty | **planned (#99)**. The reaction rules of section 9.1: at most 25, no two with the same user and reaction. |
+| `reactions_enabled` | bool | `true` | **planned (#119)**. Off: no reactions to people (section 9); the rules are kept. Independent of `enabled`. |
+| `exclusions` | list of entries | empty | **planned (#135)**. Users and roles left out of features (section 2.4). At most 500. Each is a user ID or a role ID (not zero, and not the server's own ID, which is its @everyone role) with a non-empty set of features from `redaction`, `tallies`, `embeds`, `reactions` and `dossiers` (planned, #146). No two entries for the same user, or for the same role. |
+| `dossiers_enabled` | bool | `false` | **planned (#146)**. On: people can enlist for dossiers, and enlisted people's messages are recorded (section 10). Off: neither, and files can't be viewed; they are kept. |
+| `dossier_interests` | list of strings | empty | **planned (#146)**. The server's own dossier interests (section 10.3), after the built-in ones. At most 20, each 1 to 40 runes, no leading or trailing whitespace, no duplicates and none equal to a built-in interest, compared case-insensitively. |
 
 A change that breaks any rule MUST be rejected as a whole; nothing is saved. Two concurrent changes
 to one server's settings MUST NOT overwrite each other (each applies to the latest saved state).
 There are no default trigger words: mods add their own.
 
 Redaction is **paused** at time `now` when `paused_forever` is true or `now < paused_until`.
+
+### 2.3 Settings files
+
+**Planned (#131).** `/cia-admin export` and `/cia-admin import` (section 6.1) move a server's
+settings and tallies through a file: a UTF-8 [TOML 1.0](https://toml.io/en/v1.0.0) document of at
+most 256 KiB. Its top-level keys:
+
+| Key | TOML type | Holds |
+|---|---|---|
+| `format` | integer | `1`. Required. |
+| each setting of section 2.2 except `words`, `paused_until` and `paused_forever` | as below | The setting, under its own name and in its own unit. |
+| `words` | table | The trigger words: `word` and `substring`, each an array of strings, the words in that match mode. |
+| `tallies` | array of tables | The tallies (section 5.1), one table each. |
+
+Settings are booleans, integers (whole percents, hundredths of a percent, whole seconds, as section
+2.2 gives each) or strings, as section 2.2 types them, with these exceptions: `channels` is an array
+of integer IDs; `tracking_sticker` is an integer ID, with `0` meaning none; `styles` is an array of
+strings. `embed_fixes` is an array of tables with `site` and `host` (strings, read as in section
+8.4), and `keep_query` and `upload` (booleans, default `false`). `reactions` is an array of tables
+with `user` (integer ID), `reaction` (string, read as in section 5.5) and `chance` (integer, default
+`100`). `exclusions` (planned, #135) is an array of tables, each with one of `user` or `role` (an
+integer ID) and `features` (an array of feature names, default all of them). `dossier_interests`
+(planned, #146) is an array of strings. A tally's table has `name`
+(string, read as in section 6.2), `reaction` (string), `header` (string, default empty), `cooldown`
+(integer seconds, default `0`), `skip_urls` (boolean, default `false`), `words` (a table as
+above, default empty), and (planned, #156) `topic` (an array of strings, default empty) and
+`topic_threshold` (integer percent, default `35`). A tally's `topic` examples are read as section
+6.2 reads them, except that a blank example refuses the file.
+
+**Exporting** writes every key above with the server's current values, lists in their stored order
+(`channels` ascending, an exclusion's `features` in the order `redaction`, `tallies`, `embeds`,
+`reactions`, `dossiers`), every table key included. It MAY start with comment lines. While dossiers
+are planned (#146), an export MAY leave out `dossiers_enabled` and `dossier_interests` when they
+have their defaults, and the `features` of an exclusion that has every feature, so the file loads in
+implementations without dossiers. Likewise, while topics are planned (#156), an export MAY leave
+out `random_mode` when it is `words`, and a tally's `topic` and `topic_threshold` when it has no
+topic. Tally counts, the pause and
+anything not in the table above are never written.
+
+**Importing** applies a file to the server's latest saved settings:
+
+1. A key left out keeps its value. A key that's there replaces that setting whole: `words` replaces
+   every trigger word (a mode left out of the table has none), `styles` every style, and so on.
+2. `tallies` makes the server's tallies exactly those listed, matched by name: a listed tally that
+   exists keeps its counts, even if its settings change; a tally not listed is deleted with its
+   counts. Without `tallies`, the tallies stay as they are.
+3. A table in `embed_fixes`, `reactions` or `tallies` is complete: its keys left out take the
+   defaults above. `site` and `host`, `user` and `reaction`, and a tally's `name` and `reaction`
+   are required.
+4. Keys the implementation doesn't know, at any level, are ignored and listed in the reply by their
+   path, like `tallies[2].colour`. So a file from a newer version, or with an implementation's own
+   extra keys, still loads. A `format` above the implementation's is refused.
+5. A value of the wrong type, `channels` with `channel_mode` `all`, and anything that breaks the
+   rules of sections 2.2 and 5.1 (25 tallies at most, unique names) refuse the whole file, and the
+   reply lists every problem. An empty `channels` sets `channel_mode` to `all`, as
+   `channels clear` does.
+6. Channels the server doesn't have are left out of `channels`, `exclusions` entries for roles it
+   doesn't have are left out, and a `tracking_sticker` that isn't one of the server's stickers
+   becomes none; the reply says so. If that empties the channel list,
+   `channel_mode` becomes `all`.
+
+The settings and the tallies are saved together, in one change.
+
+### 2.4 Exclusions
+
+**Planned (#135).** Mods can leave people out of some of the bot's features. The author of a
+message is **excluded from** a feature when an `exclusions` entry for their user ID, or for one of
+the roles they have in the server, has that feature. Excluded from:
+
+- `redaction`: their messages are never redacted, randomly or not (section 4.1, item 9);
+- `tallies`: their messages don't count and get no tally reaction (section 5.3), and leaderboards
+  leave them out (section 5.4);
+- `embeds`: their messages get no embed fix of any kind: no reply, no replacement, no sticker, no
+  upload (section 8.3);
+- `reactions`: their messages get no reactions to people (section 9.2), whatever the rules say;
+- `dossiers` (planned, #146): they can't enlist, and if they did, their messages aren't recorded and
+  their file can't be viewed (section 10). Their file is kept, and still loses its old days.
+
+An exclusion changes nothing else: the person's counts and reaction rules are kept, and they can
+use every command as before.
+
+### 2.5 Data files
+
+**Planned (#150).** A settings file leaves out the pause and everything the bot records. To move a
+server to a bot account run by someone else, `/cia-admin export data:true` (section 6.1) also sends
+a **data file**: a UTF-8 JSON object of at most 8 MiB. Its keys:
+
+| Key | JSON type | Holds |
+|---|---|---|
+| `ciabot_data` | number | `1`. Required. |
+| `pause` | `null`, `"forever"` or number | The pause: none, until resumed (`paused_forever`), or `paused_until` in Unix seconds. |
+| `tallies` | array of objects | Each with `name` (string, a tally name as in section 5.1) and `counts`: an array of objects with `user` (a user ID as a decimal string), `count` (an integer, at least 1) and `last` (the time of their last counted message, section 5.3, in Unix seconds). |
+| `dossiers` | array of objects | Each with `user` (a user ID as a decimal string), `enlisted` (when they enlisted, in Unix seconds) and `days`: an array of objects with `day` (an integer, section 10.2) and `totals`. |
+
+A day's `totals` is an object with `messages`, `scored` and `redactions` (integers, at least 0),
+`hours` (24 integers, at least 0, hour 0 first), and `interests`, `channels` and `replies` (objects
+mapping an interest, or a channel or user ID as a decimal string, to an integer, at least 1), as
+section 10.2 counts them. Keys left out are zero or empty. Times are numbers and MAY have fractions.
+
+**Exporting** writes `ciabot_data`, `pause` (`null` when not paused), and `tallies` with every
+tally of the server and all its counts. Only when asked to (`dossiers:true`) does it write
+`dossiers`: every person enlisted in the server, with or without recorded days, and their days in
+the window. Nothing else is written: no webhooks, and nothing an implementation only keeps in
+memory.
+
+**Importing** applies a data file to the server's latest saved state:
+
+1. `pause`, when it's there, replaces the pause.
+2. Each tally in `tallies` that the server has gets exactly the file's counts: the server's own
+   counts for that tally are replaced, so importing a file twice changes nothing the second time. A
+   tally the server doesn't have is skipped and listed in the reply (import the settings file
+   first). Tallies not in the file keep their counts.
+3. Each person in `dossiers` is enlisted with the file's `enlisted` time and gets exactly the file's
+   days; days before the window are dropped. People not in it keep their files, and without
+   `dossiers` no file changes. An implementation without dossiers (section 10) ignores the key and
+   lists it.
+4. Keys the implementation doesn't know, at any level, are ignored and listed by their path, like
+   `tallies[0].colour`. A `ciabot_data` above the implementation's is refused.
+5. A missing key in an object of `tallies`, `counts`, `dossiers` or `days` (all their keys are
+   required), a value of the wrong type or range, a tally listed twice, a user counted twice in one tally, a
+   person with two dossiers, or a day listed twice in one dossier refuses the whole file, and the
+   reply lists every problem.
+
+Everything the file changes is saved together, in one change.
 
 ## 3. Matching
 
@@ -194,15 +331,18 @@ A message is never redacted when any of these hold:
 5. the server has `enabled` off, or redaction is paused (section 2.2);
 6. `channel_mode` is `allow` and the channel is not in `channels`, or `channel_mode` is `deny` and
    the channel is in `channels`. A thread counts as listed when the thread itself or its parent
-   channel is listed;
+   channel is listed. With `channels_cover` `everything` (planned, #119), such a message is left
+   alone entirely, like item 3, whatever `enabled` and the pause say;
 7. the message is the opening message of a post in a forum or media channel (deleting it would
    leave the post without its opening message);
-8. the message is not in a server (DMs).
+8. the message is not in a server (DMs);
+9. the author is excluded from `redaction` (section 2.4; planned, #135).
 
 Text inside masked syntax (section 3.5) is never matched, so it is never redacted. Edited
 messages are not looked at again.
 
-These skips apply to redaction only. Tallies have their own rules (section 5).
+These skips apply to redaction only, except items 3 and, with `channels_cover` `everything`, 6.
+Tallies have their own rules (section 5).
 
 ### 4.2 Chances
 
@@ -214,7 +354,8 @@ chance(n) = clamp(min(base_chance + n × escalation, max_chance), 0, 100)
 ```
 
 With defaults, a message with 3 occurrences rolls 20%, 35%, 50%; from the 6th occurrence on, 90%.
-Not every occurrence is redacted, and zero redactions is a normal outcome.
+Not every occurrence is redacted, and zero redactions is a normal outcome. A message without any
+occurrence can still be redacted at random (section 4.6).
 
 ### 4.3 Draw order
 
@@ -223,8 +364,9 @@ For each occurrence in order:
 1. draw `roll = IntN(100)`; the occurrence is redacted when `roll < chance(n)`;
 2. only if redacted, draw `IntN(len(styles))` to pick its style.
 
-No other draws happen. With no occurrences, the random source is not used at all. Shared cases fix
-the draws; see [`spec/cases/README.md`](cases/README.md).
+No other draws happen. With no occurrences, these draws don't happen, and section 4.6 decides
+whether the message is redacted at random; with `random_chance` 0 it isn't, and the random source
+is not used at all. Shared cases fix the draws; see [`spec/cases/README.md`](cases/README.md).
 
 ### 4.4 Building the censored text
 
@@ -306,6 +448,43 @@ retries the replay once. The webhook token is a secret and MUST NOT be logged.
 parent for threads), it leaves the message alone and logs which permission is missing. Errors
 never reach the channel.
 
+### 4.6 Random redaction
+
+**planned (#119)**
+
+So that no message is ever quite safe, a considered message (section 4.1) with no trigger
+occurrence at all can be redacted anyway. A message with occurrences never is, even when none of
+them was redacted. Chances are in hundredths of a percent:
+
+1. If `random_chance` is 0, stop: the message is left alone, and nothing is drawn.
+2. Draw `roll = IntN(10000)`. Unless `roll < random_chance`, stop.
+3. Find the message's **words**: the maximal runs of runes that are neither whitespace (section
+   3.1) nor masked (section 3.5). So punctuation stays with its word (`bomb!` is one word), and
+   code, links, mentions, timestamps and custom emoji are never redacted. With no words, stop.
+4. For each word in order, draw `IntN(10000)`; the word is picked when the draw is below
+   `random_word_chance`.
+5. If no word was picked, draw `IntN(len(words))` and pick that word.
+6. For each picked word in order, draw `IntN(len(styles))` for its style.
+
+The picked words are replaced as in section 4.4, and the message is replayed as in section 4.5.
+With the defaults, 1 message in 200 without trigger words is picked, and then about 1 word in 12
+is redacted, at least one. Shared cases: [`cases/random_redact.json`](cases/random_redact.json).
+
+**Key words** (planned, #156). With `random_mode` `keywords`, a topic model that is ready (section
+11.1) and at least one candidate word in the message (section 11.3), steps 3 to 6 are replaced by:
+
+1. Rank the candidate words (section 11.3). The first is picked.
+2. For each next candidate in rank order, draw `IntN(10000)`; the candidate is picked when the draw
+   is below `random_word_chance`.
+3. Every span of every picked candidate is redacted. For each span in message order, draw
+   `IntN(len(styles))` for its style.
+
+So a message loses its key word everywhere it appears, and with the defaults about 1 in 12 of its
+other candidates. Spans leave out the punctuation around a word, so `bomb!` becomes
+`` `[REDACTED]`! ``. A message without candidate words, or any message while the model isn't ready,
+goes through steps 3 to 6. Shared cases: the `keyword_redact` section of
+[`cases/topics.json`](cases/topics.json).
+
 ## 5. Tallies and leaderboards
 
 ### 5.1 Tallies
@@ -315,11 +494,13 @@ A tally is a named counter in one server:
 | Field | Rules |
 |---|---|
 | name | 1–32 chars of `a-z`, `0-9`, `-`, `_`. Unique per server; can't be renamed. |
-| words | 1–50 terms, same rules and match modes as trigger words. |
+| words | 0–50 terms, same rules and match modes as trigger words. A tally needs at least one word or a topic (planned, #156; until then, 1–50 words). |
 | reaction | Not blank, at most 100 runes. One unicode emoji, one custom server emoji, or a short word spelled in regional-indicator letters (e.g. 🇧🇦🇩, added as one reaction per letter, in order). See 5.5. |
 | header | At most 200 runes, surrounding whitespace trimmed; shown above the leaderboard as written (Markdown and custom emoji work, nobody is pinged). Empty by default. |
 | cooldown | Whole seconds, 0 (off, the default) to 7 days. |
 | skip URLs | Messages containing a URL (section 3.6) don't count. |
+| topic | **planned (#156)**. 0–20 examples, each 1–100 runes, not blank, no leading or trailing whitespace, no exact duplicates. Messages close to one of them count (section 5.3). None by default. |
+| topic threshold | **planned (#156)**. Whole percent, 1–100, default 35. How close a message must be to the topic to count. |
 
 A server has at most 25 tallies. Deleting a tally deletes its counts. Resetting clears the counts
 and keeps the configuration.
@@ -342,7 +523,12 @@ Messages with a URL are skipped so links to `.js` files don't count.
 
 ### 5.3 Counting
 
-For each message and each tally whose words match the message (section 3):
+For each message and each tally the message **counts for**: the tally's words match the message
+(section 3), or (planned, #156) the tally has a topic and the message's score for it (section 11.2)
+is at least the tally's topic threshold, as a percentage (`score × 100 ≥ threshold`). Topics are
+scored only for tallies whose words don't match and that don't skip the message for its URL, all
+at once; while the topic model isn't ready (section 11.1), or for a message too short to score,
+tallies count by their words only.
 
 1. If the tally skips URLs and the message contains one, do nothing for that tally.
 2. Add 1 to the author's count for that tally: **once per message**, however many times its words
@@ -358,15 +544,23 @@ Words are matched against the message text as sent, with the matcher of section 
 mentions and URLs never matches). Tallies are independent of redaction: the pause, `enabled`, the
 channel lists and attachments stop redaction, not tallies. Messages the pipeline doesn't look at
 (section 4.1, items 1, 2, 3 and 8: bots, webhooks including the bot's own replays, system messages,
-forwards, the bypass prefix (planned, #108), DMs) are not counted. Edited messages are not looked at
-again. A failure to count or react is logged and never shown in the channel. Shared cases:
-[`cases/tally.json`](cases/tally.json).
+forwards, the bypass prefix (planned, #108), DMs) are not counted, and neither is any message while
+`tallies_enabled` is off or, with `channels_cover` `everything`, outside the channel list (item 6;
+both planned, #119). Nor is a message whose author is excluded from `tallies` (section 2.4; planned,
+#135), and it gets no tally reaction. Edited messages are not looked at again. A failure to count or
+react is logged and never shown in the channel. Shared cases:
+[`cases/tally.json`](cases/tally.json), and for topics the `counting` section of
+[`cases/topics.json`](cases/topics.json).
 
 ### 5.4 Leaderboard
 
 The leaderboard of a tally is its top 10 users by count (users with count 0 are not listed), under
 the tally's header, or `<name> leaderboard` when the header is empty. Ties go to the user whose last
-counted message is earlier, then to the lower user ID. Users are shown as mentions (so their names
+counted message is earlier, then to the lower user ID. Users excluded from `tallies` (section 2.4;
+planned, #135) are left out and the next ones move up; their counts are kept. Finding who has an
+excluded role may need a lookup per user: an implementation MAY look at only the 20 users after the
+top 10 (not counting users excluded by their own entry), showing fewer than 10 when more are left
+out. A user who left the server has no roles. Users are shown as mentions (so their names
 show), but the leaderboard MUST NOT ping them. With no counts yet it says so. Unlike other command
 replies, the leaderboard is visible to the whole channel.
 
@@ -394,36 +588,47 @@ All commands are slash commands, usable in servers only (not in DMs). **Mods** a
 Discord's Manage Messages permission: mod commands set `default_member_permissions` to Manage
 Messages, so server admins can re-assign them per role in Server Settings → Integrations. Discord
 applies permissions per top-level command, so commands for anyone and mod commands are separate
-top-level commands: `/cia` and `/leaderboard` for anyone, `/cia-admin` and `/tally` for mods. `/cia`
-and `/cia-admin` are the default names: with `CIABOT_COMMAND_NAME` (section 2.1, planned #94) they
-are `/<name>` and `/<name>-admin`, everywhere this document says `/cia` and `/cia-admin`, including
-where a reply or help text names a command. Registering the commands replaces the ones registered
-before, so a renamed command doesn't linger under its old name. Replies are ephemeral unless noted,
-never ping anyone, and on failure show a short friendly message (details go to the log, never to the
-user).
+top-level commands: `/cia` for anyone and `/cia-admin` for mods, each with subcommands. Tallies are
+`/cia-admin tally …` and the leaderboard is `/cia leaderboard` (planned, #121: they used to be the
+top-level commands `/tally` and `/leaderboard`). `/cia` and `/cia-admin` are the default names: with
+`CIABOT_COMMAND_NAME` (section 2.1, planned #94) they are `/<name>` and `/<name>-admin`, everywhere
+this document says `/cia` and `/cia-admin`, including where a reply or help text names a command.
+Registering the commands replaces the ones registered before, so a renamed command doesn't linger
+under its old name. Replies are ephemeral unless noted, never ping anyone, and on failure show a
+short friendly message (details go to the log, never to the user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|
-| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances, number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on. |
+| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances (with the random chances, planned #119), number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on (and whether tallies and reactions are on, planned #119), and whether dossiers are on with how many people enlisted (planned, #146), and (planned, #156) the topic model's state (section 11.1) when the implementation has a model or `random_mode` is `keywords`. |
 | `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
 | `/cia-admin resume` | mods | built | End a pause. |
+| `/cia-admin export [data:] [dossiers:]` | mods | planned (#131; `data` and `dossiers` #150) | Send the server's settings and tallies as a settings file (section 2.3), and with `data` or `dossiers` its data file (section 2.5). |
+| `/cia-admin import file:` | mods | planned (#131; data files #150) | Load a settings file or a data file, after showing what would change. |
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
+| `/cia-admin words add-bulk words: [match:]` | mods | planned (#103) | Add many trigger words at once, comma-separated. |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
-| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110). |
+| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110), the random chances, tallies and reactions (planned, #119), dossiers (planned, #146) and the random mode (planned, #156). |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
+| `/cia-admin channels scope covers:` | mods | planned (#119) | Choose whether the channel list covers redaction only or everything. |
 | `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
-| `/cia-admin embeds sticker [sticker:]` | mods | planned (#114) | Pick the sticker for links with tracking junk (section 8.6), or turn it off. |
+| `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | planned (#114, #123) | Pick the sticker for links with tracking junk (section 8.6), how often it's sent, or turn it off. |
 | `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
-| `/tally create name: words: reaction: [match:]` | mods | built | Create a tally; `words` comma-separated; `match:substring` opt-in. |
-| `/tally words-add\|words-remove` | mods | built | Edit a tally's words. |
-| `/tally reaction` | mods | built | Change the reaction. |
-| `/tally header [text:]` | mods | built | Change the leaderboard header; no text clears it. |
-| `/tally cooldown duration:` | mods | built | Set the per-user cooldown, or `off`. |
-| `/tally skip-urls enabled:` | mods | built | Choose whether messages with a URL count. |
-| `/tally delete` | mods | built | Delete the tally and its counts. |
-| `/tally reset` | mods | built | Clear counts, keep configuration. |
-| `/tally list` | mods | built | List the server's tallies. |
-| `/leaderboard tally:` | anyone | built | Show the leaderboard (section 5.4), visible to the channel. |
+| `/cia-admin exclude add\|remove\|list` | mods | planned (#135) | Leave users and roles out of features (section 2.4). |
+| `/cia-admin dossiers add-interest\|remove-interest\|interests` | mods | planned (#146) | Edit the server's own dossier interests (section 10.3); `interests` lists the built-in ones and the server's. |
+| `/cia-admin tally create name: words: reaction: [match:]` | mods | built, moving (#121) | Create a tally; `words` comma-separated; `match:substring` opt-in. With topics (planned, #156), `words` is optional and `[topic:] [threshold:]` are added. |
+| `/cia-admin tally topic tally: [examples:] [threshold:]` | mods | planned (#156) | Give a tally a topic, change it or its threshold, or remove it. |
+| `/cia-admin tally test text:` | mods | planned (#156) | Show a message's key words and how it scores on each tally's topic. |
+| `/cia-admin tally words-add\|words-remove` | mods | built, moving (#121) | Edit a tally's words. |
+| `/cia-admin tally reaction` | mods | built, moving (#121) | Change the reaction. |
+| `/cia-admin tally header [text:]` | mods | built, moving (#121) | Change the leaderboard header; no text clears it. |
+| `/cia-admin tally cooldown duration:` | mods | built, moving (#121) | Set the per-user cooldown, or `off`. |
+| `/cia-admin tally skip-urls enabled:` | mods | built, moving (#121) | Choose whether messages with a URL count. |
+| `/cia-admin tally delete` | mods | built, moving (#121) | Delete the tally and its counts. |
+| `/cia-admin tally reset` | mods | built, moving (#121) | Clear counts, keep configuration. |
+| `/cia-admin tally list` | mods | built, moving (#121) | List the server's tallies. |
+| `/cia leaderboard tally:` | anyone | built, moving (#121) | Show the leaderboard (section 5.4), visible to the channel. |
+| `/cia dossier enlist\|forget` | anyone | planned (#146) | Open or delete your own file (section 10.1). |
+| `/cia dossier view [agent:] [share:]` | anyone | planned (#146) | Show your file or someone's (section 10.4), visible to the channel with `share:true`. |
 
 Tally name options autocomplete from the server's tallies. Settings changes follow the rules in
 section 2.2 and section 5.1; a rejected change says what was wrong in plain words.
@@ -443,20 +648,34 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
 - **`words add text: [match:]`** trims the text and collapses inner whitespace to single spaces.
   `match` is `word` (default) or `substring`. A word already listed (case-insensitive) is refused.
   **`words remove text:`** removes the listed word equal to the text, compared the same way.
+- **`words add-bulk words: [match:]`** (planned, #103) takes up to 6000 characters (Discord's limit
+  for a text option): words or phrases separated by commas, each read like `words add`'s text,
+  empty entries dropped, all with the `match` mode. In order, each word is skipped if it's over 100
+  runes, repeats an earlier entry of the list, or is already listed (compared as for `words add`);
+  otherwise it is added, unless the list is full (`words` at its limit), in which case it is cut
+  off. Whole words only: nothing is cut in the middle. All the additions are one change. The reply
+  says how many words were added (with the match mode) and how many the list now has, the last
+  word added, how many were cut off and why, and how many were skipped for each reason.
 - **`styles add text:` / `styles remove text:`** trim the text; styles compare exactly. Removing the
   last style is refused.
 - **`set`** takes any of `base_chance`, `escalation`, `max_chance` (0–100), `bypass_prefix`,
   `enabled`, `embeds` (sets `embeds_enabled`) and `embeds_mode` (`reply` or `replace`; planned,
-  #110); at least one is required. `bypass_prefix:off`
-  (any case) turns the bypass off. The reply lists each old and new value.
+  #110), and (planned, #119) `random_chance` and `random_word_chance` (percentages from 0 to 100
+  with up to two decimals, like `0.5`, stored in hundredths of a percent), `tallies` (sets
+  `tallies_enabled`) and `reactions` (sets `reactions_enabled`), and `random_mode` (`words` or
+  `keywords`; planned, #156); at least one is required. Setting `random_mode` to `keywords` while the
+  topic model isn't ready is allowed, and the reply says that random words are picked until it is.
+  `bypass_prefix:off` (any case) turns the bypass off. The reply lists each old and new value.
 - **`channels allow channel:` / `channels deny channel:`** add the channel to the list and set
   `channel_mode` to `allow` or `deny`. Adding to the other mode while the list is non-empty is
   refused (clear the list first), as is adding a listed channel. Threads can't be picked.
   **`channels clear [channel:]`** removes that channel, or empties the list when no channel is
   given; an empty list sets `channel_mode` back to `all`. **`channels list`** shows the mode and the
-  channels.
-- **`embeds add site: host: [keep_query:]`** reads `site` and `host` as in section
-  8.4; `keep_query` defaults to `false`. If the site already has a rule, the new one replaces it
+  channels. **`channels scope covers:`** (planned, #119) sets `channels_cover` to `redaction` or
+  `everything`, and the reply says where the bot now works.
+- **`embeds add site: host: [keep_query:] [upload:]`** reads `site` and `host` as in section
+  8.4; `keep_query` defaults to `false`. `upload` left out keeps the site's current value, or
+  `false` for a new site. If the site already has a rule, the new one replaces it
   and the reply shows the old and new rule; otherwise it is added. **`embeds remove site:`** removes
   the site's rule (`site` read the same way); a site without one is refused. **`embeds list`** shows
   the rules in order.
@@ -467,15 +686,49 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   that reaction, or all of the user's rules when no reaction is given; a user without such a rule
   is refused. **`reactions list`** shows the rules in order. Users are shown as mentions, never
   pinged.
-- **`embeds sticker [sticker:]`** (planned, #114) sets `tracking_sticker` to one of the server's
-  stickers, given by ID or by name (case-insensitive), and offers them as autocomplete. A sticker
-  the server doesn't have is refused. Leaving `sticker` out turns it off.
+- **`embeds sticker [sticker:] [chance:] [cooldown:]`** (planned, #114 and #123) sets
+  `tracking_sticker` to one of the server's stickers, given by ID or by name (case-insensitive), and
+  offers them as autocomplete. A sticker the server doesn't have is refused. `chance` (1–100) sets
+  `tracking_sticker_chance`; `cooldown` sets `tracking_sticker_cooldown`, read like a tally's
+  cooldown (section 6.2). Options left out keep their values; with no options at all, the sticker
+  is turned off (`tracking_sticker` none, the chance and cooldown kept). The reply shows the
+  sticker, its chance and its cooldown.
+- **`exclude add who: [features:]`** (planned, #135) `who` is a user or a role (a mentionable
+  option); the server's @everyone role is refused. `features` is `redaction`, `tallies`, `embeds`,
+  `reactions`, `dossiers` (planned, #146) or `everything` (default). It adds those features to the user's or role's entry, or
+  adds an entry at the end; when the entry already has all of them, it is refused.
+  **`exclude remove who: [features:]`** takes those features (default: all) off the entry, and
+  removes the entry when none are left; a user or role without the feature, or without an entry,
+  is refused. **`exclude list`** shows the entries in order, users and roles as mentions (never
+  pinging), each with its features, or `everything` when it has all of them. Replies say what the
+  user or role is now left out of.
+- **`dossiers add-interest text:`** (planned, #146) adds an interest to `dossier_interests`,
+  surrounding whitespace trimmed; one already there or built in (compared case-insensitively) is
+  refused. **`dossiers remove-interest text:`** removes one, compared case-insensitively, and offers
+  them as autocomplete; a built-in interest, or one the server doesn't have, is refused.
+  **`dossiers interests`** lists the built-in interests and the server's own.
+- **`export [data:] [dossiers:]`** (planned, #131) replies with the server's settings file (section
+  2.3) attached. It MAY be named `<command name>-settings.toml`, like `cia-settings.toml`. With
+  `data:true` (planned, #150) the server's data file (section 2.5) is attached too, without
+  dossiers; with `dossiers:true` it is attached with them. It MAY be named `<command
+  name>-data.json`. The reply then says to import the settings file first and the data file after,
+  and with dossiers, that they are people's activity, to be given only to whoever runs the bot for
+  the server. A data file over 8 MiB is refused.
+- **`import file:`** (planned, #131) reads the attached file as section 2.3 says, or, when its first
+  character after an optional byte order mark and whitespace is `{` (planned, #150), as a data file
+  (section 2.5). Both kinds then work the same way. A file that can't
+  be read, or that breaks a rule, is refused with every problem listed; nothing is saved. Otherwise
+  the reply lists each change it would make (deleted tallies included), the keys it ignores and
+  what it leaves out, with a button to confirm and one to cancel, and nothing is saved yet. On
+  confirm, the file is applied again to the latest saved settings (which may have changed since)
+  and saved, and the reply lists the changes made. The buttons MAY expire. A file that changes
+  nothing says so, with no buttons.
 - Lists too long for one message (2000 characters) are sent as an attached text file.
 
 ### 6.2 Tally commands
 
-Every `/tally` change applies to the tally's latest saved state and is checked against section 5.1
-as a whole; if any rule fails, nothing is saved and the reply lists each problem.
+Every `/cia-admin tally` change applies to the tally's latest saved state and is checked against
+section 5.1 as a whole; if any rule fails, nothing is saved and the reply lists each problem.
 
 - Tally names typed in options are read with surrounding whitespace trimmed and lower-cased. A name
   that doesn't exist is refused (it doesn't create one).
@@ -483,10 +736,26 @@ as a whole; if any rule fails, nothing is saved and the reply lists each problem
   inner whitespace collapsed, and empty entries are dropped. All words get the `match` mode: `word`
   (default) or `substring`. The reaction follows section 5.5. Creating a tally whose name exists, or
   a 26th tally, is refused. New tallies have no header, no cooldown and count messages with URLs.
+  With topics (planned, #156) it also takes `topic:`, the topic's examples, and `threshold:` (1–100,
+  default 35), and `words` becomes optional; a tally needs `words`, `topic` or both.
+- **Topic examples** (planned, #156) are typed comma-separated, like `cat, dog, vet`: each is trimmed
+  with inner whitespace collapsed, and empty entries and exact repeats are dropped. A list with no
+  example left is refused.
 - **`words-add tally: words: [match:]`** adds the words (comma-separated, same rules) with the
-  `match` mode; a word already in the tally (case-insensitive) is refused.
+  `match` mode. A word already in the tally (case-insensitive) is skipped and named in the reply
+  (planned, #140: it used to refuse the command); when every word is, the command is refused.
   **`words-remove tally: words:`** removes them; a word not in the tally is refused, and so is
-  removing the last word (delete the tally instead).
+  removing the last word (delete the tally instead) unless the tally has a topic (planned, #156).
+- **`topic tally: [examples:] [threshold:]`** (planned, #156) with `examples` replaces the tally's
+  topic, and with `threshold` (1–100) its threshold. A threshold alone needs a tally that has a
+  topic. With neither option, the topic is removed (the threshold is kept); a tally without words
+  can't lose its topic. When the topic model isn't ready, the reply says the tally counts by its
+  words only until it is.
+- **`test text:`** (planned, #156) shows the message's first five key words in rank order (section
+  11.3), each as its first span is written, or that it has none, and, for each tally with a topic,
+  its score as a whole percent (rounded), whether that counts, and its threshold, highest score
+  first. A message too short to score (section 11.2) says so. With no topic model ready, it is
+  refused, with the model's state.
 - **`reaction tally: reaction:`** sets the reaction (section 5.5).
 - **`header tally: [text:]`** sets the header, trimmed; leaving `text` out clears it.
 - **`cooldown tally: duration:`** `off` or `0` turns it off; otherwise whole numbers with units as
@@ -494,7 +763,8 @@ as a whole; if any rule fails, nothing is saved and the reply lists each problem
 - **`skip-urls tally: enabled:`** sets the skip-URLs flag.
 - **`delete tally:`** deletes the tally and its counts; **`reset tally:`** clears its counts and
   keeps its configuration. **`list`** shows each tally with its reaction, words (substring ones
-  marked) and, when set, cooldown and URL skipping.
+  marked), its topic's examples and threshold (planned, #156) and, when set, cooldown and URL
+  skipping.
 
 ## 7. Discord permissions and intents
 
@@ -511,6 +781,7 @@ Bot permissions needed:
 | Add Reactions | tally reactions |
 | Use External Emojis | custom emoji reactions |
 | Embed Links | embed-fix replies show a preview (section 8) |
+| Attach Files | embed-fix replies carry uploaded videos (section 8.8) |
 
 Administrator also works but is not needed and not recommended: a leaked token for an Administrator
 bot hands over the whole server. Implementations MUST check for the specific permissions rather
@@ -525,7 +796,8 @@ with the message.
 Some sites' links show little or no preview in Discord. Embed-fixer services serve the same post at
 another domain, with a preview Discord can show. Mods list rules in the server's `embed_fixes`
 (section 2.2); the bot replies to messages linking to a listed site with the fixed links, and hides
-the original message's preview. Shared cases: [`cases/embed.json`](cases/embed.json).
+the original message's preview. For sites whose rule says so, it posts the post's video itself
+instead (section 8.8). Shared cases: [`cases/embed.json`](cases/embed.json).
 
 ### 8.1 Rules
 
@@ -536,18 +808,22 @@ A rule has:
 | `site` | The domain whose links are fixed, like `instagram.com`. It also covers every subdomain (`www.instagram.com`, `m.instagram.com`). |
 | `host` | The fixer's domain, like `kkinstagram.com`. |
 | `keep_query` | Whether the fixed link keeps the link's query string (`?...`). Default `false`: on the sites fixers cover, the post is in the path and the query is tracking (`?igsh=...`, `?s=20`), which the bot swaps for a fake (section 8.7). Set it for sites that need the query. |
+| `upload` | Whether the bot tries to post the linked post's video itself, with the fixed link as the fallback (section 8.8). Default `false`. |
 
 Every site is handled the same way; none is built in. A new server starts with these rules, all
 not keeping the query. They are ordinary rules that mods can change or remove:
 
-| Site | `site` | `host` |
-|---|---|---|
-| Instagram | `instagram.com` | `kkinstagram.com` |
-| Twitter | `twitter.com` | `fxtwitter.com` |
-| Twitter (its newer domain) | `x.com` | `fxtwitter.com` |
-| TikTok | `tiktok.com` | `tnktok.com` |
-| Reddit | `reddit.com` | `rxddit.com` |
-| Bluesky | `bsky.app` | `bskx.app` |
+| Site | `site` | `host` | `upload` |
+|---|---|---|---|
+| Instagram | `instagram.com` | `kkinstagram.com` | `true` |
+| Twitter | `twitter.com` | `fxtwitter.com` | `false` |
+| Twitter (its newer domain) | `x.com` | `fxtwitter.com` | `false` |
+| TikTok | `tiktok.com` | `tnktok.com` | `false` |
+| Reddit | `reddit.com` | `rxddit.com` | `false` |
+| Bluesky | `bsky.app` | `bskx.app` | `false` |
+
+A rule stored before `upload` existed gets the value its site has in this table: `true` for
+`instagram.com`, `false` for any other site.
 
 Fixer services come and go; when one stops working, mods replace its host with `embeds add`.
 
@@ -582,8 +858,10 @@ Each remaining link is fixed like this:
 
 Messages the pipeline doesn't look at (section 4.1, items 1, 2, 3 and 8: bots, webhooks including
 the bot's own replays, system messages, forwards, the bypass prefix (planned, #108), DMs) are left
-alone, and so is every message while `embeds_enabled` is off. Otherwise embed fixes are independent
-of redaction: `enabled`, the pause and the channel lists don't affect them. Edited messages are not
+alone, and so is every message while `embeds_enabled` is off or, with `channels_cover` `everything`,
+outside the channel list (item 6; planned, #119), and every message whose author is excluded from
+`embeds` (section 2.4; planned, #135). Otherwise embed fixes are independent of
+redaction: `enabled`, the pause and the channel lists don't affect them. Edited messages are not
 looked at again.
 
 With `embeds_mode` `replace`, the bot replaces the message instead (section 8.5), and only falls
@@ -596,10 +874,12 @@ back to the steps below when it can't. With `reply`:
    the problem is logged, never shown in the channel.
 3. Reply to the message with the fixed links, one per line and nothing else, without pinging
    anyone (the author included). If the cover-up replaced the message (section 4.5), reply to the
-   replay instead, since the original is gone.
+   replay instead, since the original is gone. When some links' rules upload, section 8.8 posts
+   their videos first, and this reply holds only the links that weren't uploaded; with none left,
+   it is skipped.
 4. If every link that can show a preview was fixed, hide the previews of the message replied to
-   (suppress its embeds; needs Manage Messages). Links that can show a preview are all links
-   except those in code spans or preceded by `<`; spoilered links count. A link left out by the
+   (suppress its embeds; needs Manage Messages). An uploaded link counts as fixed. Links that can
+   show a preview are all links except those in code spans or preceded by `<`; spoilered links count. A link left out by the
    limit of 5 counts as not fixed. Suppressing removes all of a message's previews, so a message
    that also links elsewhere keeps them. If hiding fails, log it and keep the reply.
 
@@ -652,12 +932,22 @@ character after the `?`, and the rule matching it doesn't keep the query. Links 
 skips don't count.
 
 When `tracking_sticker` is set and a message has a link with tracking junk, then after its embed
-fix went out (the reply of section 8.3, or the replay of section 8.5), the bot replies with the
-sticker and nothing else, without pinging anyone. It replies to the message the fix went to: the
-replay if there is one, else the original. It sends the sticker at most once per message, and not at
-all when the fix didn't go out. If sending fails (say the sticker was deleted), the bot logs it and
-nothing is shown in the channel. Shared cases: the `tracking` section of
-[`cases/embed_replace.json`](cases/embed_replace.json).
+fix went out (the reply of section 8.3, or the replay of section 8.5):
+
+1. **Cooldown** (planned, #123). If `tracking_sticker_cooldown` isn't 0 and the message's author
+   got the sticker in this server less than that many seconds before this message's time, stop.
+   Nothing is drawn.
+2. **Chance** (planned, #123). Draw `roll = IntN(100)`; unless `roll < tracking_sticker_chance`,
+   stop. A chance of 100 still draws. Like the draws of section 9.2, this one is separate from the
+   others; it comes after the message's redaction draws.
+3. The bot replies with the sticker and nothing else, without pinging anyone. It replies to the
+   message the fix went to: the replay if there is one, else the original. If sending fails (say
+   the sticker was deleted), the bot logs it and nothing is shown in the channel. If it succeeds,
+   the author's last sticker time in this server becomes this message's time.
+
+A message gets the sticker at most once, and never when its fix didn't go out. The last sticker
+times MAY be kept in memory only: after a restart, everyone can get the sticker again. Shared
+cases: the `tracking` section of [`cases/embed_replace.json`](cases/embed_replace.json).
 
 ### 8.7 Fake tracking tokens
 
@@ -683,6 +973,33 @@ words are redacted; they should come from the operating system's random source, 
 predicted. Links whose rule keeps the query are never faked. Shared cases:
 [`cases/fake_query.json`](cases/fake_query.json).
 
+### 8.8 Uploading videos
+
+Fixer previews are flaky: sometimes only a thumbnail shows, sometimes nothing. For links whose rule
+has `upload` on, the bot posts the post's video itself, so Discord plays it like any upload. The
+fixed link is the fallback whenever that doesn't work.
+
+1. **Which links.** The fixed links of section 8.3, step 1 (so at most 5, without repeats) whose
+   rule has `upload` on. Only with `embeds_mode` `reply`: with `replace` (section 8.5) nothing is
+   uploaded, and the replay's fixed links preview as usual. Without Attach Files in the channel,
+   nothing is uploaded; that is logged, never shown in the channel.
+2. **Fetching.** For each of those links, the bot fetches the post at the link on its own site:
+   `https://` + the link's host (lowercased) + the path, + the query only if the rule keeps it,
+   built from the parts of section 8.2, step 2. So a tracking query is never sent. How the video is
+   fetched is up to the implementation, but it MUST NOT keep the video once it's posted (no cache,
+   no archive). A carousel's first video is taken. While fetching, the bot MAY show the typing
+   indicator. A link is not uploaded when its post has no video (a photo), when the fetch fails
+   (the site wants a login, limits the rate, or changed), or when the video doesn't fit the upload
+   limit.
+3. **Upload limit.** 20 MiB per file; 50 MiB in a server at Boost Level 2 and 100 MiB at Level 3.
+   An implementation MAY use a lower limit (to bound its memory), and MAY pick or make a smaller
+   version of the video to fit.
+4. **Posting.** Each fetched video, in the order of its link, goes out as its own reply to the
+   message of section 8.3, step 3 (the replay if the cover-up replaced the message), with the video
+   attached, no text and no pings. Then the reply of section 8.3, step 3 goes out with the fixed
+   links that weren't uploaded, including any whose video reply failed; with none, it is skipped.
+5. **Previews** are hidden after all the replies, as in section 8.3, step 4.
+
 ## 9. Reactions to people
 
 **planned (#99)**
@@ -706,13 +1023,19 @@ stored) are not allowed; one user can have several rules with different reaction
 ### 9.2 Reacting
 
 Messages the pipeline doesn't look at (section 4.1, items 1, 2, 3 and 8: including those starting
-with the bypass prefix) are left alone. Otherwise, like tallies, reactions are independent of
-redaction: the pause, `enabled`, the channel lists and attachments don't affect them. For each rule
-whose user is the message's author, in rule order:
+with the bypass prefix) are left alone, and so is every message while `reactions_enabled` is off or,
+with `channels_cover` `everything`, outside the channel list (item 6; both planned, #119), and
+every message whose author is excluded from `reactions` (section 2.4; planned, #135). Otherwise,
+like tallies, reactions are independent of redaction: the pause, `enabled`, the channel
+lists and attachments don't affect them. For each rule whose user is the message's author, in rule
+order:
 
 1. draw `roll = IntN(100)`;
-2. when `roll < chance`, react with the rule's reaction.
+2. when `roll < chance`, react with the rule's reaction, unless it is a spelled word (section 5.5)
+   and the message already gets one, from a tally or an earlier rule: then it is left out.
 
+Two spelled words side by side would read as one word, or lose a letter they share (Discord adds
+each reaction once), so a message gets at most one from these rules, and a tally's comes first.
 No other draws happen, and these are separate from the redaction draws of section 4.3 (an
 implementation may use one random source for both, as long as each part's draws are in the order
 given). A chance of 100 still draws. Reactions are added after the message's tally reactions, and
@@ -720,7 +1043,228 @@ follow the same rules as section 5.3, step 4: on the replay if the cover-up repl
 letters of a spelled word in order, the rest of a word skipped if one letter fails. A failure is
 logged and never shown in the channel.
 
-## 10. Changing the spec
+## 10. Dossiers
+
+**planned (#146)**
+
+The agency can keep a file on each person who asks for one: a joke profile built from totals, never
+from what anyone wrote. A server turns dossiers on with `dossiers_enabled` (section 2.2); then each
+person decides for themselves. Shared cases: [`cases/dossiers.json`](cases/dossiers.json).
+
+### 10.1 Enlisting
+
+A person **enlists** in one server with `/cia dossier enlist` and from then has a file there, with
+the time they enlisted. Their **days enlisted** are the whole days (86400 seconds) since then.
+
+- `enlist` is refused while `dossiers_enabled` is off, for a person excluded from `dossiers`
+  (section 2.4), and for a person who already enlisted. Its reply MUST say what is kept (section
+  10.2), that no message text is kept, that days older than 90 are deleted, that anyone in the
+  server can read the file, that mods can move it with the server to another bot account (section
+  2.5, planned #150), and how to delete it.
+- `/cia dossier forget` deletes the person's file and everything in it, and takes them off the
+  list. It works while `dossiers_enabled` is off. Without a file, it is refused.
+- `/cia dossier view [agent:] [share:]` shows the file of `agent` (a user; default: the person
+  asking), rendered as section 10.4 says. It is refused while `dossiers_enabled` is off, and for a
+  person who hasn't enlisted or is excluded from `dossiers`; the reply doesn't say which. With
+  `share:true` the reply is visible to the channel. Like every reply, it never pings anyone.
+
+Turning `dossiers_enabled` off stops recording and viewing; files are kept, and still lose their old
+days (section 10.2). Excluding someone from `dossiers` does the same for their file.
+
+### 10.2 Recording
+
+Each message that tallies would look at (section 5.3: not the messages of section 4.1, items 1, 2,
+3 and 8, nor any outside the channel list with `channels_cover` `everything`), in a server with
+`dossiers_enabled` on, from an author who enlisted there and isn't excluded from `dossiers`, adds
+to the author's totals for its **day**: its Discord timestamp in whole days since the Unix epoch
+(UTC). Like tallies, recording ignores the pause, `enabled` and the other switches. A day's totals:
+
+| Total | What one message adds |
+|---|---|
+| messages | 1. |
+| hours | 1 to the hour (UTC, 0–23) of its timestamp. |
+| channels | 1 to its channel; a thread's message counts toward the thread's parent channel. |
+| replies | 1 to the author of the message it replies to, when that is known, isn't a webhook, and isn't the author. |
+| redactions | 1 when the cover-up replaced it (section 4.5). |
+| scored | 1 when it was scored for interests (section 10.3). |
+| interests | 1 to its interest, when it has one (section 10.3). |
+
+Message text MUST NOT be kept, nor anything else about a message. A file covers the **window**: the
+90 days up to and including today. Days before it MUST be deleted at least once a day, in every
+server, whether `dossiers_enabled` is on or off. A failure to record is logged and never shown.
+
+### 10.3 Interests
+
+A server's **interests** are the built-in ones below, in this order, then its `dossier_interests`
+in their order. Each has examples; a server's own interest is its only example.
+
+| Interest | Examples |
+|---|---|
+| gaming | video games, playing games, gaming, boss fight |
+| music | music, songs and albums, concerts |
+| movies and TV | movies, tv shows, watching a series |
+| anime | anime, manga |
+| books | books, reading a novel |
+| food | food, eating, restaurants, pasta and pizza |
+| cooking | cooking, recipes, baking, made dinner from scratch |
+| sports | sports, football match, basketball game |
+| fitness | working out, gym, running |
+| programming | programming, code, software bugs |
+| tech | computers, phones and gadgets, technology, internet and vpn |
+| AI | artificial intelligence, chatbots, machine learning |
+| crypto | crypto, bitcoin, blockchain |
+| money | money, stocks and investing, prices |
+| work | work, my job, boss and coworkers |
+| school | school, homework, exams |
+| politics | politics, elections, government, senate passed a bill |
+| news | news, current events |
+| science | science, physics, biology |
+| space | space, rockets, planets |
+| conspiracy theories | conspiracy theories, cover-up, aliens |
+| weather | weather, rain, forecast |
+| travel | travel, vacation, flights |
+| cars | cars, driving |
+| pets | pets, cats, dogs |
+| memes | memes, jokes |
+| art | art, drawing, design |
+| health | health, doctor, sleep, feeling tired or sick |
+| dating | dating, relationships |
+| languages | languages, grammar, translation |
+| history | history, ancient times, wars |
+
+Messages are scored against interests with the topic model (section 11), each interest a topic:
+a scored message gets a score from -1 to 1 for each interest, its best match among the interest's
+examples (section 11.2). Its **interest** is the one with the highest score, the first listed on a
+tie, when that score is at least 0.35; below that it has none. A message the model can't score
+(one of fewer than two words) isn't scored. While the model isn't ready, no message is scored.
+
+### 10.4 The file
+
+A file is rendered from the person's totals summed over the window, with no language model. Its
+lines, joined with `\n`:
+
+1. `**FILE #<number> — <NAME>** · Clearance: <clearance>`. `<number>` is the user ID modulo 10000,
+   as 4 digits with leading zeros. `<NAME>` is the person's display name in the server, with
+   Markdown escaped, in upper case letter by letter (a letter whose upper case is more than one
+   letter, like `ß`, stays). `<clearance>` is `PROVISIONAL` under 14 days enlisted, `RESTRICTED`
+   under 60, else `COMPARTMENTED`.
+
+With no messages in the window, the file is that line, then `No activity on file yet. The agency is
+patient.`, then `Threat level: **GREEN**`. Otherwise these lines follow:
+
+2. `• Interests: ` and one of:
+   - `not assessed (the topic model is <state>)`, when no message in the window was scored and the
+     implementation has no model ready; `<state>` says why, like `off`;
+   - `none established yet`, when no message counts toward one of the server's interests now
+     (counts toward interests the server dropped are not shown);
+   - the top 4 interests by count, each `<interest> <share>`, joined with ` · `, where each share
+     is of the scored messages.
+3. `• Activity: <messages> messages in 90 days` (`message` for 1), then, with at least 20 messages,
+   ` · ` and the pattern below.
+4. `• Channels: ` and the top 4 channels, each `<#id> <share>` of all messages, joined with ` · `.
+5. Only when there are replies: `• Known associates: ` and the top 4, each `<@id> (<count>)`,
+   joined with ` · `.
+6. `• Redactions: <redactions>`, then, when the person has a count in a tally and isn't excluded
+   from `tallies`, ` · top tally: <name> (<count>)` for their highest count (ties: the tally name
+   first in byte order).
+7. `Assessment: <assessment> Threat level: **<level>**`.
+
+Numbers of 1000 or more have commas between groups of three digits (`1,204`). A **share** is the
+whole percent rounded half up, `(200 × count + total) div (2 × total)`, then `%`. **Top** means
+highest count first, ties by the key's text in byte order (an ID as its decimal digits).
+
+**Pattern.** For each starting hour `s` (0–23), its window's count is the sum of the hours `s` to
+`s + 3`, wrapping past midnight. The **peak** is the first `s` with the highest count and the
+**quiet** the first with the lowest. When `2 × peak count ≤ 3 × quiet count`, the pattern is
+`spread across the day, no quiet period` and its phrase `no observable rest period`. Otherwise it is
+`most active <peak window> · quietest <quiet window>`, each window written `HH:00–HH:00 UTC` (start
+and start + 4, modulo 24); its phrase depends on the peak's middle hour `m = (peak + 2) mod 24`:
+`nocturnal activity` when `m ≥ 22` or `m < 4`, `early-morning activity` when `m < 9`, else
+`regular daytime activity`.
+
+**Assessment.** Traits, in this order, where `d` is the days enlisted, at least 1 and at most 90:
+
+- `high-volume output` when `messages ≥ 25 × d`, else `low-volume output` when `messages < 2 × d`;
+- the pattern's phrase, when there is a pattern;
+- when interests are shown (line 2, third case): `a persistent interest in <interest>` for the top
+  one when `10 × its count ≥ 3 × scored`, else `broad interests`.
+
+With traits, the assessment is `Subject exhibits <traits>.`, the traits joined with `, ` and the
+last with ` and `. Without, it is `Subject's profile is unremarkable, which is itself remarkable.`
+With replies, ` Frequent contact with <@id> noted.` follows, for the top associate.
+
+**Threat level**, from the redactions: `GREEN` with none, `YELLOW` when `100 × redactions < 5 ×
+messages`, `ORANGE` when `100 × redactions < 15 × messages`, else `RED`.
+
+## 11. Topics
+
+**planned (#156)**
+
+A topic model tells what a message is about. Keyword redaction (section 4.6), topic tallies
+(section 5.3) and dossier interests (section 10.3) use it. Shared cases:
+[`cases/topics.json`](cases/topics.json).
+
+### 11.1 The model
+
+An implementation MAY have a **topic model**: a text-embedding model running on the bot's own
+machine. Messages MUST NOT be sent anywhere else for it. The model turns a text into a vector, and
+the **similarity** of two texts is the cosine of the angle between their vectors, from -1 to 1. The
+default thresholds (a tally's topic threshold, section 5.1, and 0.35 in section 10.3) are tuned for
+`sentence-transformers/all-MiniLM-L6-v2`, so an implementation SHOULD use that model, or one whose
+similarities read the same way. How the model is chosen, installed or turned off is up to the
+implementation, and it MAY load after the bot has started.
+
+The model is **ready** once it's loaded. Until then, and for good when there is none, it has a
+**state** that says why, like `off`, `loading` or `not available`. While it isn't ready, keyword
+redaction picks random words, topic tallies count by their words and no dossier message is
+scored; nothing is looked at again once it's ready.
+
+### 11.2 Scoring
+
+A message's **plain text** is its words (section 4.6, step 3) joined by single spaces: no code,
+links, mentions, timestamps or custom emoji. A message with fewer than two words isn't scored:
+`lol` or `same` says nothing about a topic. Otherwise, a **topic** (a list of examples) gets a
+**score** for the message: the highest similarity between the plain text and any of its examples.
+
+### 11.3 Key words
+
+A message's **candidate words** are found without the model:
+
+1. Take the message's words (section 4.6, step 3) and trim the non-word runes (section 3.2) off
+   both ends of each; what's left is a **span**, and a word with nothing left is dropped. So
+   `(pizza!)` gives `pizza`, and `cat's` stays whole.
+2. A span's **key** is its text lowercased (section 3.3), with each `’` (U+2019) replaced by `'`.
+3. A span is dropped when its key has fewer than 3 letters (category L) or is a stopword (below).
+4. Spans with the same key are one candidate, which appears at each of them. Candidates are in the
+   order of their first span.
+
+With a ready model, the candidates are **ranked**: by the similarity between each candidate's key
+and the message's plain text (section 11.2), highest first, the one whose first span comes first
+on a tie. The first is the message's **key word**. A message of one word can have key words,
+though it can't be scored.
+
+**Stopwords**, compared with keys:
+
+```
+a about above after again against all also am an and any are aren't as at be because been before
+being below between both but by can can't cannot could couldn't did didn't do does doesn't doing
+don't down during each few for from further get gets getting got gonna gotta had hadn't has hasn't
+have haven't having he he'd he'll he's her here here's hers herself him himself his how how's i i'd
+i'll i'm i've if in into is isn't it it's its itself just let's like me more most much must mustn't
+my myself no nor not now of off on once only or other ought our ours ourselves out over own same
+shan't she she'd she'll she's should shouldn't so some such than that that's the their theirs them
+themselves then there there's these they they'd they'll they're they've this those through to too
+under until up us very was wasn't we we'd we'll we're we've were weren't what what's when when's
+where where's which while who who's whom why why's will with won't would wouldn't you you'd you'll
+you're you've your yours yourself yourselves yeah yes yep nope nah okay ok lol lmao lmfao rofl omg
+wtf idk imo imho tbh ngl fr btw rn smh haha hahaha hehe uh um hmm oh ah wow really actually
+literally thing things stuff something anything everything nothing someone anyone everyone guys dude
+bro one two still even ever never always maybe probably though thanks thank please sure right well
+good bad new old know think want wanna need make made say said see saw look going come came today
+tomorrow yesterday tonight time day week year im ive dont cant wont didnt doesnt isnt thats
+```
+
+## 12. Changing the spec
 
 A PR that changes behavior updates this file and adds or adjusts cases in `spec/cases/` in the same
 PR. A PR that builds a **planned** section removes its marker and adds cases for it. When an

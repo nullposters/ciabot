@@ -52,3 +52,24 @@ def test_command_name(monkeypatch):
         monkeypatch.setenv("CIABOT_COMMAND_NAME", bad)
         with pytest.raises(ConfigError, match="CIABOT_COMMAND_NAME"):
             Config.from_env()
+
+
+def test_ytdlp(monkeypatch):
+    monkeypatch.setenv("CIABOT_TOKEN", "t")
+    monkeypatch.delenv("CIABOT_YTDLP", raising=False)
+    assert Config.from_env().ytdlp == ""  # look for it
+    monkeypatch.setenv("CIABOT_YTDLP", " off ")
+    assert Config.from_env().ytdlp == "off"
+
+
+def test_topic_model(monkeypatch):
+    monkeypatch.setenv("CIABOT_TOKEN", "t")
+    monkeypatch.delenv("CIABOT_TOPIC_MODEL", raising=False)
+    monkeypatch.delenv("CIABOT_MODEL_DIR", raising=False)
+    config = Config.from_env()
+    assert config.topic_model == "sentence-transformers/all-MiniLM-L6-v2"
+    assert str(config.model_dir) == "data/models"
+    monkeypatch.setenv("CIABOT_TOPIC_MODEL", "Off")
+    monkeypatch.setenv("CIABOT_MODEL_DIR", "/app/models")
+    config = Config.from_env()
+    assert config.topic_model is None and str(config.model_dir) == "/app/models"

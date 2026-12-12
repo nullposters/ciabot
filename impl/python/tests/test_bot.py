@@ -1,17 +1,21 @@
 import asyncio
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
 
-from ciabot.bot import CiaBot, reaction_emoji, webhook_username
+from ciabot.bot import CiaBot, reaction_emoji, upload_limit, video_fetcher, webhook_username
+from ciabot.embeds import Rule
 from ciabot.matching import Term
+from ciabot.media import MediaError, NoVideo, TooBig, Video
 from ciabot.reactions import ReactionRule
+from ciabot.store import FEATURES, Exclusion, Tally
+from ciabot.topics import Topics
 
-from .conftest import GUILD_ID, make_channel, make_config, make_message, make_thread, run
+from .conftest import GUILD_ID, fake_embed, make_channel, make_config, make_message, make_thread, run, sent_message
 
 
 @pytest.fixture
@@ -145,6 +149,7 @@ def test_without_manage_webhooks_posts_as_bot(bot, store):
     msg = make_message("secret", channel=channel)
     run(bot.on_message(msg))
     channel.send.assert_awaited_once()
+    assert channel.send.call_args.kwargs.get("reference") is None
     assert channel.send.call_args.args[0].startswith("<@100>:\n")
     msg.delete.assert_awaited_once()
 
@@ -318,6 +323,19 @@ def test_reactions_follow_tallies_and_ignore_redaction_settings(bot, store):
     msg = make_message("nodejs")
     run(bot.on_message(msg))
     assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "🇩", "👀"]
+
+
+def test_a_persons_word_never_runs_into_a_tallys(bot, store):
+    # The default js tally spells 🇧🇦🇩; a second word after it would read as one (spec 9.2).
+    never_redact(store)
+    give_reactions(store, ReactionRule(100, "🇱🇮🇧", 100), ReactionRule(100, "👀", 100))
+    msg = make_message("nodejs")
+    run(bot.on_message(msg))
+    assert [c.args[0] for c in msg.add_reaction.call_args_list] == ["🇧", "🇦", "🇩", "👀"]
+    # Without a tally's word, the person's word goes on.
+    other = make_message("anything")
+    run(bot.on_message(other))
+    assert [c.args[0] for c in other.add_reaction.call_args_list] == ["🇱", "🇮", "🇧", "👀"]
 
 
 def test_reactions_go_on_the_replacement(bot, store):
@@ -747,3 +765,398 @@ def test_failed_tracking_sticker_is_only_logged(replacer, store, caplog):
     msg = make_message(REEL, channel=channel)
     run(replacer.on_message(msg))
     assert "Could not send the tracking sticker" in caplog.text
+
+
+def sticker_settings(store, **changes):
+    def change(s):
+        s.tracking_sticker = STICKER
+        for key, value in changes.items():
+            setattr(s, f"tracking_sticker_{key}", value)
+
+    store.update_guild(GUILD_ID, change)
+
+
+class Rolls:
+    """Hands out the given draws in order; asking for more fails the test."""
+
+    def __init__(self, *rolls):
+        self.rolls = list(rolls)
+
+    def randrange(self, stop):
+        assert self.rolls, "no draw was expected"
+        value = self.rolls.pop(0)
+        assert 0 <= value < stop
+        return value
+
+
+def tracked(minutes, author_id=100):
+    sent = datetime(2026, 12, 11, tzinfo=UTC) + timedelta(minutes=minutes)
+    return make_message(REEL, author_id=author_id, channel=make_channel(perms=CAN_FIX), created_at=sent)
+
+
+@pytest.mark.parametrize(("roll", "sent"), [(49, True), (50, False)])
+def test_tracking_sticker_chance(fixer, store, roll, sent):
+    never_redact(store)
+    sticker_settings(store, chance=50)
+    fixer.rng = Rolls(roll)
+    msg = tracked(0)
+    run(fixer.on_message(msg))
+    assert bool(sticker_sends(msg.channel)) is sent
+    assert fixer.rng.rolls == []
+
+
+def test_tracking_sticker_cooldown_is_per_person(fixer, store):
+    never_redact(store)
+    sticker_settings(store, cooldown=3600)
+    fixer.rng = Rolls(0, 0, 0)  # one draw per sticker sent: none during a cooldown
+    got = []
+    for minutes, author in [(0, 100), (30, 100), (30, 200), (59, 100), (60, 100)]:
+        msg = tracked(minutes, author)
+        run(fixer.on_message(msg))
+        got.append(bool(sticker_sends(msg.channel)))
+    assert got == [True, False, True, False, True]
+    assert fixer.rng.rolls == []
+
+
+def test_a_failed_sticker_starts_no_cooldown(fixer, store):
+    never_redact(store)
+    sticker_settings(store, cooldown=3600)
+    first = tracked(0)
+
+    async def send(content=None, **kwargs):
+        if "stickers" in kwargs:
+            raise discord.HTTPException(SimpleNamespace(status=400, reason="Unknown Sticker"), "Unknown Sticker")
+        return sent_message(content)
+
+    first.channel.send = AsyncMock(side_effect=send)
+    run(fixer.on_message(first))
+    second = tracked(1)
+    run(fixer.on_message(second))
+    assert sticker_sends(second.channel)
+
+
+# Topics (spec 11), with the fake model from conftest.
+
+
+@pytest.fixture
+def topical(bot, store):
+    bot.topics, bot.topics_state = Topics(fake_embed), "ready"
+    never_redact(store)
+    store.save_tally(Tally(GUILD_ID, "pets", [], "🐾", topic=["pets", "dog"], topic_threshold=50), new=True)
+    return bot
+
+
+def reactions_on(msg):
+    return [c.args[0] for c in msg.add_reaction.call_args_list]
+
+
+def test_topic_tally_counts_messages_about_it(topical, store):
+    msg = make_message("taking my hamster to the vet")
+    run(topical.on_message(msg))
+    assert reactions_on(msg) == ["🐾"]
+    assert store.leaderboard(GUILD_ID, "pets") == [(100, 1)]
+
+
+def test_topic_tally_skips_other_topics_and_short_messages(topical, store):
+    for text in ("pizza for dinner again", "cat"):
+        msg = make_message(text)
+        run(topical.on_message(msg))
+        assert reactions_on(msg) == []
+    assert store.leaderboard(GUILD_ID, "pets") == []
+
+
+def test_topic_tally_counts_once_with_words_and_topic(topical, store):
+    store.save_tally(Tally(GUILD_ID, "pets", [Term("vet")], "🐾", topic=["pets"], topic_threshold=50))
+    msg = make_message("my dog hates the vet")
+    run(topical.on_message(msg))
+    assert reactions_on(msg) == ["🐾"]
+    assert store.leaderboard(GUILD_ID, "pets") == [(100, 1)]
+
+
+def test_without_the_model_topic_tallies_count_only_words(topical, store):
+    topical.topics, topical.topics_state = None, "failed"
+    msg = make_message("taking my hamster to the vet")
+    run(topical.on_message(msg))
+    assert reactions_on(msg) == []
+
+
+def test_keyword_redaction_redacts_the_key_word(topical, store):
+    def change(s):
+        s.random_chance, s.random_word_chance, s.random_mode, s.styles = 1.0, 0, "keywords", ["[X]"]
+
+    store.update_guild(GUILD_ID, change)
+    msg = make_message("so my cat knocked the coffee over")
+    run(topical.on_message(msg))
+    content, _ = msg.channel.webhook.sent[0]
+    assert content == "so my `[X]` knocked the coffee over"
+
+
+def test_keyword_mode_without_the_model_picks_random_words(topical, store):
+    topical.topics, topical.topics_state = None, "loading"
+
+    def change(s):
+        s.random_chance, s.random_word_chance, s.random_mode, s.styles = 1.0, 1.0, "keywords", ["[X]"]
+
+    store.update_guild(GUILD_ID, change)
+    msg = make_message("my cat")
+    run(topical.on_message(msg))
+    content, _ = msg.channel.webhook.sent[0]
+    assert content == "`[X]` `[X]`"
+
+
+@pytest.mark.parametrize(("loaded", "state"), [(True, "ready"), (False, "failed")])
+def test_topic_model_loads_in_the_background(tmp_path, store, monkeypatch, loaded, state):
+    import dataclasses
+
+    import ciabot.bot
+
+    model = Topics(fake_embed) if loaded else None
+    monkeypatch.setattr(ciabot.bot, "load_topics", lambda name, folder: model)
+    bot = CiaBot(dataclasses.replace(make_config(tmp_path), topic_model="some-model"), store)
+    assert bot.topics_state == "loading"
+    run(bot.load_topics())
+    assert (bot.topics, bot.topics_state) == (model, state)
+
+
+def exclude(store, kind, target, *features):
+    def change(s):
+        s.exclusions.append(Exclusion(kind, target, frozenset(features or FEATURES)))
+
+    store.update_guild(GUILD_ID, change)
+
+
+def test_excluded_users_are_left_out_of_everything(fixer, store):
+    always_redact(store, "secret")
+    give_reactions(store, ReactionRule(100, "👀", 100))
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "tracking_sticker", 5))
+    exclude(store, "user", 100)
+    msg = make_message(f"secret nodejs {REEL}?igsh=abc", channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    assert msg.channel.webhook.sent == []
+    msg.delete.assert_not_awaited()
+    msg.add_reaction.assert_not_awaited()
+    msg.channel.send.assert_not_awaited()  # no embed fix, so no sticker either
+    assert store.leaderboard(GUILD_ID, "js") == []
+    # Someone else still gets the works.
+    other = make_message("secret", author_id=101)
+    run(fixer.on_message(other))
+    assert other.channel.webhook.sent
+
+
+@pytest.mark.parametrize("feature", ["redaction", "tallies", "embeds", "reactions"])
+def test_exclusions_are_per_feature(fixer, store, feature):
+    always_redact(store, "secret")
+    give_reactions(store, ReactionRule(100, "👀", 100))
+    exclude(store, "user", 100, feature)
+    # The js tally skips messages with links, so links go in a message of their own.
+    msg, linked = make_message("secret nodejs"), make_message(REEL, channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    run(fixer.on_message(linked))
+    redacted = bool(msg.channel.webhook.sent)
+    (target,) = msg.channel.partials.values() if redacted else (msg,)
+    reacted = [c.args[0] for c in target.add_reaction.call_args_list]
+    assert redacted is (feature != "redaction")
+    assert ("🇧" in reacted) is (feature != "tallies")
+    assert ("👀" in reacted) is (feature != "reactions")
+    assert linked.channel.send.await_count == (0 if feature == "embeds" else 1)
+    assert bool(store.leaderboard(GUILD_ID, "js")) is (feature != "tallies")
+
+
+def test_excluded_roles_cover_their_members(bot, store):
+    never_redact(store)
+    exclude(store, "role", 55, "tallies")
+    member, other = make_message("nodejs"), make_message("nodejs", author_id=101)
+    member.author.roles = [SimpleNamespace(id=GUILD_ID), SimpleNamespace(id=55)]
+    other.author.roles = [SimpleNamespace(id=GUILD_ID)]
+    run(bot.on_message(member))
+    run(bot.on_message(other))
+    member.add_reaction.assert_not_awaited()
+    assert store.leaderboard(GUILD_ID, "js") == [(101, 1)]
+
+
+# Video uploads (spec 8.8).
+CAN_UPLOAD = discord.Permissions(
+    send_messages=True, embed_links=True, attach_files=True, manage_messages=True, manage_webhooks=True
+)
+# Where the reel's video is fetched from: its own site, without the tracking query.
+REEL_SOURCE = "https://www.instagram.com/reel/DgtXpWsukeY/"
+
+
+class FakeVideos:
+    """Answers each source with a video, or raises what it's given for it."""
+
+    def __init__(self, answers=None, delay=0.0):
+        self.answers = answers or {}
+        self.delay = delay
+        self.fetched: list[tuple[str, int]] = []
+
+    async def fetch(self, source, limit):
+        self.fetched.append((source, limit))
+        await asyncio.sleep(self.delay)
+        answer = self.answers.get(source, Video("DgtXpWsukeY.mp4", b"video", "progressive"))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+@pytest.fixture
+def uploader(fixer):
+    fixer.videos = FakeVideos()
+    return fixer
+
+
+def sends(channel):
+    """What went out in the channel: the file name of a video reply, else the text."""
+    return [c.kwargs["file"].filename if "file" in c.kwargs else c.args[0] for c in channel.send.call_args_list]
+
+
+def test_upload_posts_the_video_instead_of_the_link(uploader, store):
+    never_redact(store)
+    msg = make_message(f"look {REEL}", channel=make_channel(perms=CAN_UPLOAD))
+    run(uploader.on_message(msg))
+    assert uploader.videos.fetched == [(REEL_SOURCE, 20 << 20)]
+    (call,) = msg.channel.send.call_args_list
+    assert call.args == () and call.kwargs["file"].filename == "DgtXpWsukeY.mp4"
+    assert call.kwargs["file"].fp.read() == b"video"
+    assert call.kwargs["reference"].message_id == msg.id
+    assert call.kwargs["allowed_mentions"].replied_user is False
+    msg.channel.typing.assert_awaited()
+    # An uploaded link counts as fixed.
+    uploader.suppress_embeds.assert_awaited_once_with(msg.channel.id, msg.id)
+
+
+def test_upload_videos_first_then_the_other_links(uploader, store):
+    never_redact(store)
+    msg = make_message(
+        f"https://x.com/a/status/1 {REEL} https://instagram.com/p/AbC/", channel=make_channel(perms=CAN_UPLOAD)
+    )
+    uploader.videos.answers["https://instagram.com/p/AbC/"] = Video("AbC.mp4", b"v2", "progressive")
+    run(uploader.on_message(msg))
+    assert [s for s, _ in uploader.videos.fetched] == [REEL_SOURCE, "https://instagram.com/p/AbC/"]
+    assert sends(msg.channel) == ["DgtXpWsukeY.mp4", "AbC.mp4", "https://fxtwitter.com/a/status/1"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [NoVideo(), TooBig("too big"), MediaError("yt-dlp: login required"), RuntimeError("bug")],
+    ids=["no video", "too big", "fetch fails", "unexpected error"],
+)
+def test_upload_falls_back_to_the_link(uploader, store, failure):
+    never_redact(store)
+    uploader.videos.answers[REEL_SOURCE] = failure
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    run(uploader.on_message(msg))
+    assert sends(msg.channel) == [FIXED]
+    uploader.suppress_embeds.assert_awaited_once()
+
+
+def test_failed_video_reply_falls_back_to_the_link(uploader, store):
+    never_redact(store)
+    channel = make_channel(perms=CAN_UPLOAD)
+
+    async def send(content=None, **kwargs):
+        if "file" in kwargs:
+            raise discord.HTTPException(SimpleNamespace(status=413, reason="Payload Too Large"), "too big")
+        return sent_message(content)
+
+    channel.send = AsyncMock(side_effect=send)
+    msg = make_message(REEL, channel=channel)
+    run(uploader.on_message(msg))
+    assert channel.send.call_args.args == (FIXED,)
+
+
+def test_upload_needs_attach_files(uploader, store, caplog):
+    never_redact(store)
+    msg = make_message(REEL, channel=make_channel(perms=CAN_FIX))
+    run(uploader.on_message(msg))
+    assert uploader.videos.fetched == []
+    assert sends(msg.channel) == [FIXED]
+    assert "Attach Files" in caplog.text
+
+
+def test_upload_only_for_rules_that_upload(uploader, store):
+    never_redact(store)
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "embed_fixes", [Rule("instagram.com", "kkinstagram.com")]))
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    run(uploader.on_message(msg))
+    assert uploader.videos.fetched == [] and sends(msg.channel) == [FIXED]
+
+
+def test_no_uploads_without_yt_dlp(fixer, store):
+    never_redact(store)
+    assert fixer.videos is None  # CIABOT_YTDLP=off in tests
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    run(fixer.on_message(msg))
+    assert sends(msg.channel) == [FIXED]
+
+
+@pytest.mark.parametrize("perms", [CAN_UPLOAD, CAN_UPLOAD & ~discord.Permissions(manage_webhooks=True)])
+def test_replace_mode_never_uploads(replacer, store, perms):
+    # Replaced or, without Manage Webhooks, replied to: in replace mode the links preview as usual.
+    never_redact(store)
+    replacer.videos = FakeVideos()
+    msg = make_message(REEL, channel=make_channel(perms=perms))
+    run(replacer.on_message(msg))
+    assert replacer.videos.fetched == []
+
+
+@pytest.mark.parametrize("tier, limit", [(0, 20 << 20), (1, 20 << 20), (2, 50 << 20), (3, 100 << 20)])
+def test_upload_limit_follows_the_boost_level(uploader, store, tier, limit):
+    never_redact(store)
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    msg.guild.premium_tier = tier
+    run(uploader.on_message(msg))
+    assert uploader.videos.fetched == [(REEL_SOURCE, limit)]
+    assert upload_limit(tier) == limit
+
+
+def test_slow_uploads_fall_back_to_links(uploader, store, monkeypatch):
+    never_redact(store)
+    monkeypatch.setattr("ciabot.bot.UPLOAD_TIMEOUT", 0.05)
+    uploader.videos.delay = 1
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    run(uploader.on_message(msg))
+    assert sends(msg.channel) == [FIXED]
+
+
+def test_one_upload_at_a_time(uploader, store):
+    never_redact(store)
+    uploader.videos.delay = 0.05
+    running = 0
+    most = 0
+    fetch = uploader.videos.fetch
+
+    async def counting(source, limit):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        try:
+            return await fetch(source, limit)
+        finally:
+            running -= 1
+
+    uploader.videos.fetch = counting
+
+    async def go():
+        msgs = [make_message(REEL, channel=make_channel(perms=CAN_UPLOAD)) for _ in range(3)]
+        await asyncio.gather(*(uploader.on_message(m) for m in msgs))
+        return msgs
+
+    msgs = run(go())
+    assert most == 1
+    assert all(sends(m.channel) == ["DgtXpWsukeY.mp4"] for m in msgs)
+
+
+def test_tracking_sticker_after_an_upload(uploader, store):
+    never_redact(store)
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "tracking_sticker", 42))
+    msg = make_message(REEL, channel=make_channel(perms=CAN_UPLOAD))
+    uploader.rng = SimpleNamespace(randrange=lambda n: 0)
+    run(uploader.on_message(msg))
+    assert msg.channel.send.call_args.kwargs["stickers"][0].id == 42
+
+
+def test_video_fetcher(tmp_path, caplog):
+    assert video_fetcher("OFF") is None
+    f = video_fetcher(str(tmp_path / "yt-dlp"))
+    assert f is not None and f.tools.ytdlp == str(tmp_path / "yt-dlp")
