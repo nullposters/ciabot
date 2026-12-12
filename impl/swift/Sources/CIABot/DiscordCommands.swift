@@ -74,8 +74,9 @@ actor DiscordCommands {
         do {
             let request = try request(from: interaction, guildID: guildID, autocomplete: autocomplete)
             let dossier = request.root == .general && request.path.first == "dossier"
-            if !autocomplete, dossier || (request.root == .admin && request.path.last != "list") {
-                // Confirm Discord accepted the interaction before applying a moderator's change.
+            // Even read-only commands wait for guild observation. Leaderboard visibility
+            // depends on whether the tally exists, so its acknowledgement stays separate.
+            if !autocomplete, !request.isLeaderboard {
                 do {
                     try await client.createInteractionResponse(
                         id: interaction.id, token: interaction.token,
@@ -83,7 +84,7 @@ actor DiscordCommands {
                     ).guardSuccess()
                     deferred = true
                 } catch {
-                    report("Acknowledge command change", guildID: guildID, error: error)
+                    report("Acknowledge command", guildID: guildID, error: error)
                     return
                 }
             }

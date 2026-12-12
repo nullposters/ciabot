@@ -274,7 +274,7 @@ private func discordAutocomplete() async throws {
 
 @Test("Long command replies upload the complete UTF-8 list and identify its multipart attachment")
 private func discordCommandAttachment() async throws {
-    try await withAdapter(replies: [.init(204)]) { commands, client, store, _ in
+    try await withAdapter(replies: [.init(204), .init()]) { commands, client, store, _ in
         try await store.observe(42)
         let words = (1...24).map { MatchTerm(text: String(repeating: "é", count: 90) + String($0)) }
         _ = try await store.updateTally("js", for: 42) { previous in
@@ -282,9 +282,10 @@ private func discordCommandAttachment() async throws {
         }
         await commands.handle(try interaction("cia-admin", options: [group("tally", sub("list"))]))
         let calls = await client.calls
-        try #require(calls.count == 1)
-        let call = calls[0]
-        let message = try verifyMessage(call, ephemeral: true)
+        try #require(calls.count == 2)
+        try verifyDeferral(calls[0])
+        let call = calls[1]
+        let message = try verifyEdit(call)
         #expect(call.body == .multipart)
         let attachments = try #require(message["attachments"] as? [JSONObject])
         let metadata = try #require(attachments.first)
@@ -360,7 +361,7 @@ private func rejectedMutationAcknowledgement() async throws {
         try #require(calls.count == 1)
         try verifyDeferral(calls[0])
         #expect(try await store.settings(for: 42).trackingSticker == 55)
-        #expect(log.text.contains("Acknowledge command change") && log.text.contains("HTTP 404"))
+        #expect(log.text.contains("Acknowledge command") && log.text.contains("HTTP 404"))
         #expect(!log.text.contains(apiErrorText) && !log.text.contains(interactionToken))
     }
 }
@@ -414,7 +415,7 @@ private func deferredAttachment() async throws {
 
 @Test("Configured names reach status, moderation and command references", arguments: ["fbi", "field-office"])
 private func renamedInteractions(name: String) async throws {
-    try await withAdapter(replies: Array(repeating: .init(204), count: 6)) { _, client, store, log in
+    try await withAdapter(replies: Array(repeating: .init(204), count: 7)) { _, client, store, log in
         let commands = DiscordCommands(client: client, settings: try StartupSettings(environment: [
             "DISCORD_TOKEN": botToken, "CIABOT_COMMAND_NAME": name,
         ]), store: store, diagnostic: log.add)
@@ -427,12 +428,13 @@ private func renamedInteractions(name: String) async throws {
         await commands.handle(try interaction("leaderboard", options: [tally]))
         await commands.handle(try interaction("tally", options: [sub("list")]))
         let calls = await client.calls
-        try #require(calls.count == 6)
-        let status = try verifyMessage(calls[0], ephemeral: true)
+        try #require(calls.count == 7)
+        try verifyDeferral(calls[0])
+        let status = try verifyEdit(calls[1])
         #expect((status["content"] as? String)?.contains("watching") == true)
-        try verifyDeferral(calls[1])
-        try verifyEdit(calls[2])
-        let missing = try verifyMessage(calls[3], ephemeral: true)
+        try verifyDeferral(calls[2])
+        try verifyEdit(calls[3])
+        let missing = try verifyMessage(calls[4], ephemeral: true)
         #expect((missing["content"] as? String)?.contains("/\(name)-admin tally list") == true)
         for call in calls.suffix(2) {
             let reply = try verifyMessage(call, ephemeral: true)
@@ -466,7 +468,7 @@ private func discordBulkTriggerCommand() async throws {
 
 @Test("Policy commands resolve mentionables, update feature subsets and refuse unresolved choices")
 private func policyCommandsInteraction() async throws {
-    try await withAdapter(replies: Array(repeating: .init(204), count: 10)) { commands, client, store, _ in
+    try await withAdapter(replies: Array(repeating: .init(204), count: 11)) { commands, client, store, _ in
         func run(_ id: String, _ op: String, _ resolved: JSONObject?, _ feature: String? = nil) async throws {
             var options: [JSONObject] = [["name": "who", "type": 9, "value": id]]
             if let feature { options.append(["name": "features", "type": 3, "value": feature]) }
@@ -484,11 +486,11 @@ private func policyCommandsInteraction() async throws {
         try await run("42", "add", role("42"))
         try await run("58", "add", nil)
         let calls = await client.calls
-        try #require(calls.count == 10)
-        for i in [0,2,5,7] { try verifyDeferral(calls[i]); try verifyEdit(calls[i+1]) }
-        let list = try verifyMessage(calls[4], ephemeral: true)
+        try #require(calls.count == 11)
+        for i in [0, 2, 4, 6, 8] { try verifyDeferral(calls[i]); try verifyEdit(calls[i+1]) }
+        let list = try calls[5].json(as: JSONObject.self)
         #expect((list["content"] as? String)?.contains("<@51> excluded from everything.\n<@&57> excluded from reactions.") == true)
-        let invalid = try verifyMessage(calls[9], ephemeral: true)
+        let invalid = try verifyMessage(calls[10], ephemeral: true)
         #expect((invalid["content"] as? String)?.contains("member or role") == true)
         let settings = try await store.settings(for: 42)
         #expect(settings.exclusions.map(\.target) == [.user(51), .role(57)])
@@ -525,7 +527,7 @@ private func filteredLeaderboardInteraction() async throws {
 
 @Test("Random redaction percentages round-trip through Discord number options without rounding invalid input")
 private func discordRandomRedactionSettings() async throws {
-    try await withAdapter(replies: Array(repeating: .init(204), count: 17)) { commands, client, store, _ in
+    try await withAdapter(replies: Array(repeating: .init(204), count: 18)) { commands, client, store, _ in
         try await commands.register()
         for value in [0, 0.01, 0.5, 8, 100, -0.01, 100.01, 0.001] {
             let changes = sub("set", [
@@ -544,6 +546,7 @@ private func discordRandomRedactionSettings() async throws {
         ])]))
         await commands.handle(try interaction("cia", options: [sub("status")]))
         let calls = await client.calls
+        try #require(calls.count == 18)
         let roots = try calls[0].json(as: [JSONObject].self)
         let admin = try #require(roots.first { $0["name"] as? String == "cia-admin" })
         let commands = try #require(admin["options"] as? [JSONObject])
@@ -555,8 +558,9 @@ private func discordRandomRedactionSettings() async throws {
         }
         try verifyDeferral(calls[1])
         #expect((try verifyEdit(calls[2])["content"] as? String)?.contains("0.5% → 0%") == true)
-        #expect((try verifyEdit(calls[calls.count-2])["content"] as? String)?.contains("until the topic model is ready") == true)
-        let status = try verifyMessage(calls[calls.count-1], ephemeral: true)
+        #expect((try verifyEdit(calls[calls.count-3])["content"] as? String)?.contains("until the topic model is ready") == true)
+        try verifyDeferral(calls[calls.count-2])
+        let status = try verifyEdit(calls[calls.count-1])
         #expect((status["content"] as? String)?.contains("Topic model: off") == true)
     }
 }
@@ -608,7 +612,7 @@ private func discordDossierCommands() async throws {
 
 @Test("Dossier interests keep built-ins, autocomplete custom entries and remove case-insensitively")
 private func adminDossierCommands() async throws {
-    try await withAdapter(replies: Array(repeating: .init(204), count: 8)) { commands, client, store, _ in
+    try await withAdapter(replies: Array(repeating: .init(204), count: 9)) { commands, client, store, _ in
         func edit(_ leaf: String, value: String) async throws {
             await commands.handle(try interaction("cia-admin", options: [group("dossiers", sub(leaf, [["name":"text", "type":3, "value":value]]))]))
         }
@@ -619,11 +623,12 @@ private func adminDossierCommands() async throws {
         try await edit("remove-interest", value: "STAMPS")
         await commands.handle(try interaction("cia", options: [sub("status")]))
         let calls = await client.calls
-        try #require(calls.count == 8)
+        try #require(calls.count == 9)
         let found = try verifyCallback(calls[4], type: 8)
         #expect(found["choices"] as? [[String:String]] == [["name":"stamps", "value":"stamps"]])
         #expect(try await store.settings(for: 42).dossierInterests.isEmpty)
-        #expect((try verifyMessage(calls[7], ephemeral: true)["content"] as? String)?.contains("0 enlisted") == true)
+        try verifyDeferral(calls[7])
+        #expect((try verifyEdit(calls[8])["content"] as? String)?.contains("0 enlisted") == true)
     }
 }
 

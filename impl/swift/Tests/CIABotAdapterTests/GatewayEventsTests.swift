@@ -429,17 +429,20 @@ private func adminAndVisibility() throws {
                            sendMessagesInThreads: true, embedLinks: true, addReactions: true, attachFiles: true))
 }
 
-@Test("A queued dossier read cannot delay an edit or another guild's command acknowledgement")
-private func interactionsDuringDatabaseWait() async throws {
+@Test("A queued dossier read cannot delay an edit or another guild's command acknowledgement",
+      arguments: ["export", "status", "list"])
+private func interactionsDuringDatabaseWait(command: String) async throws {
     let settings = try StartupSettings(environment: ["DISCORD_TOKEN":"dummy", "CIABOT_DB":":memory:",
                                                     "CIABOT_COMMAND_NAME":"fbi", "CIABOT_DEV_GUILD_ID":"42"])
     let store = try await GuildStore.open(settings: settings)
     let client = RecordingDiscordClient([.init(204), .init()])
     let commands = DiscordCommands(client: client, settings: settings, store: store)
+    let option: JSON = command == "list" ? ["name":"tally", "type":2, "options":[["name":"list", "type":1]]]
+                                         : ["name":command, "type":1]
     let interaction = try decode(Interaction.self, [
         "id":"250", "application_id":"100", "guild_id":"43", "type":2,
         "member":["roles":[], "user":["id":"51", "username":"test", "discriminator":"0"]],
-        "data":["id":"150", "name":"fbi-admin", "type":1, "options":[["name":"export", "type":1]]],
+        "data":["id":"150", "name":command == "status" ? "fbi" : "fbi-admin", "type":1, "options":[option]],
         "token":"dummy", "version":1, "entitlements":[]
     ])
     let second = try decode(Gateway.MessageCreate.self, message(["id":"2"]))
@@ -462,7 +465,9 @@ private func interactionsDuringDatabaseWait() async throws {
                 }
                 #expect(!event.isCurrent())
                 let call = try #require(await client.calls.first)
-                #expect(try call.json(as: JSON.self)["type"] as? Int == 5)
+                let callback = try call.json(as: JSON.self)
+                #expect(callback["type"] as? Int == 5)
+                #expect((callback["data"] as? JSON)?["flags"] as? Int == 64)
             }
         } catch { Issue.record(error) }
     }
@@ -486,7 +491,7 @@ private func interactionsDuringDelivery(count: Int) async throws {
         "DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:", "CIABOT_DEV_GUILD_ID": "42",
     ])
     let store = try await GuildStore.open(settings: settings)
-    let client = RecordingDiscordClient([.init(204)])
+    let client = RecordingDiscordClient([.init(204), .init()])
     let commands = DiscordCommands(client: client, settings: settings, store: store)
     let interaction = try decode(Interaction.self, [
         "id": "250", "application_id": "100", "guild_id": "42", "type": 2,
@@ -517,7 +522,7 @@ private func interactionsDuringDelivery(count: Int) async throws {
             while await client.calls.isEmpty, ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(5))
             }
-            #expect(await client.calls.count == 1, "The interaction must reach Discord before message delivery returns.")
+            #expect(await !client.calls.isEmpty, "The interaction must reach Discord before message delivery returns.")
             #expect(!event.isCurrent(), "The edit must reach the in-flight message before the connection closes.")
             let board = try? await store.leaderboard("js", for: 42)
             #expect(board?.entries.isEmpty == true, "Later tallies must never overtake the first one.")
@@ -539,7 +544,7 @@ private func interactionsDuringDelivery(count: Int) async throws {
         try? await store.close()
         throw error
     }
-    #expect(await client.calls.count == 1)
+    #expect(await client.calls.count == 2)
     #expect(await received.entries.map { $0.0.messageID } == Array(UInt64(1)...admitted))
     #expect(try await store.leaderboard("js", for: 42).entries.map(\.count) == [admitted])
     if admitted > 256 {
