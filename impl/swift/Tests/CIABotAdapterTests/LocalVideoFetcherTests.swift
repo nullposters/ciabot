@@ -63,7 +63,8 @@ private func localVideoFetcherShutdown() async throws {
         try await LocalVideoFetcher.output("/bin/sh", arguments: ["-c", handlesTerm, "launcher", marker.path],
                                            limit: 4, deadline: .now + .seconds(2))
     }
-    #expect(try String(contentsOf: marker, encoding: .utf8) == "clean")
+    #expect(FileManager.default.contents(atPath: marker.path) == Data("clean".utf8),
+            "The launcher must receive SIGTERM and finish cleanup before SIGKILL")
 
     let start = ContinuousClock.now
     await #expect(throws: LocalVideoFetcher.Failure.tooLarge) {

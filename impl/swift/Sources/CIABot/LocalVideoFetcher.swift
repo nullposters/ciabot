@@ -83,7 +83,7 @@ struct LocalVideoFetcher: VideoFetcher {
         defer { try? handle.close() }
         let fd = handle.fileDescriptor
         guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { throw Failure.failed }
-        try child.run()
+        try launch(child)
         defer { child.waitUntilExit() }
         do {
             return try await readOutput(child, fd: fd, limit: limit, deadline: deadline)
@@ -107,6 +107,20 @@ struct LocalVideoFetcher: VideoFetcher {
             }
             throw error
         }
+    }
+
+    private static func launch(_ child: Process) throws {
+        #if canImport(Glibc)
+        // Linux Process inherits the Swift worker's blocked SIGTERM. Keep this
+        // synchronous so the same thread restores its mask immediately after spawn.
+        var term = sigset_t()
+        var previous = sigset_t()
+        sigemptyset(&term)
+        sigaddset(&term, SIGTERM)
+        guard pthread_sigmask(SIG_UNBLOCK, &term, &previous) == 0 else { throw Failure.failed }
+        defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
+        #endif
+        try child.run()
     }
 
     private static func readOutput(_ child: Process, fd: Int32, limit: Int, deadline: ContinuousClock.Instant) async throws -> Data {
