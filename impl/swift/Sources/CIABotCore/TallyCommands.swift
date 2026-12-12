@@ -1,5 +1,5 @@
 package enum TallyCommands {
-    package static func handle(_ request: CommandRequest, store: GuildStore,
+    package static func handle(_ request: CommandRequest, store: GuildStore, topicModel: TopicScoring = .off,
                                deferBoard: @Sendable () async throws -> Void = {},
                                memberRoles: @Sendable (UInt64) async -> Set<UInt64>? = { _ in nil }) async throws -> CommandResponse {
         guard request.isTallyManagement || request.isLeaderboard else {
@@ -33,13 +33,19 @@ package enum TallyCommands {
                 return .reply(board.content, for: request)
             }
             switch request.path {
+            case ["tally", "test"]:
+                guard topicModel.state == .ready else { throw CommandInputError("Topic model: \(topicModel.state).") }
+                let tallies = try await store.tallies(for: guildID)
+                let report = try diagnostic(request.string("text") ?? "", tallies: tallies, model: topicModel)
+                return .reply(report, for: request)
             case ["tally", "list"]:
                 let tallies = try await store.tallies(for: guildID)
                 let listing = tallies.all.map(summary).joined(separator: "\n")
                 return .reply(listing.isEmpty ? "No tallies yet." : listing, for: request, filename: "tallies.txt")
             case ["tally", "create"]:
                 let created = try await create(request, store: store)
-                return .reply("Created tally \(created.name).", for: request)
+                let fallback = !created.topic.isEmpty && topicModel.state != .ready ? wordFallback : ""
+                return .reply("Created tally \(created.name)." + fallback, for: request)
             case ["tally", "delete"]:
                 try await store.deleteTally(name, for: guildID)
                 return .reply("Deleted \(name) and its counts.", for: request)
@@ -50,7 +56,8 @@ package enum TallyCommands {
                 let confirmation: String = try await store.updateTally(name, for: guildID) { previous in
                     try edit(previous, with: request)
                 }
-                return .reply(confirmation, for: request)
+                let fallback = request.path == ["tally", "topic"] && topicModel.state != .ready ? wordFallback : ""
+                return .reply(confirmation + fallback, for: request)
             }
         } catch GuildStore.StoreError.unknownTally {
             throw CommandInputError("That tally doesn't exist in this server. Use `/\(request.commandName)-admin tally list` to see its tallies.")
@@ -65,14 +72,18 @@ package enum TallyCommands {
             problems.append("A tally name needs 1–32 letters a–z, digits, hyphens or underscores.")
         }
         var skipped: [String] = []
-        let words = addingWords(from: request, to: [], skipped: &skipped, problems: &problems)
+        let words = request.string("words") == nil ? [] : addingWords(from: request, to: [], skipped: &skipped, problems: &problems)
+        let topic = examples(request.string("topic"), problems: &problems)
+        let threshold = request.integer("threshold") ?? TallyDefinition.defaultTopicThreshold
+        if words.isEmpty && topic.isEmpty { problems.append("A tally needs at least one word or topic example.") }
+        problems += TallyDefinition.topicProblems(topic, threshold: threshold)
         if let problem = reactionProblem(reaction) { problems.append(problem) }
         // Report collection limits alongside invalid fields. The insert rechecks both conditions under its write lock.
         let existing = try await store.tallies(for: request.guildID)
         if existing.all.contains(where: { $0.name == name }) { problems.append("A tally named \(name) already exists.") }
         if existing.all.count >= 25 { problems.append("A server can have at most 25 tallies.") }
         if !problems.isEmpty { throw CommandInputError(problems.joined(separator: "\n")) }
-        let tally = try TallyDefinition(name: name, words: words, reaction: reaction)
+        let tally = try TallyDefinition(name: name, words: words, reaction: reaction, topic: topic, topicThreshold: threshold)
         do {
             try await store.createTally(tally, for: request.guildID)
         } catch TallyDefinitions.ValidationError.duplicateName {
@@ -89,6 +100,8 @@ package enum TallyCommands {
         var header = previous.header
         var cooldown = previous.cooldownSeconds
         var skipURLs = previous.skipURLs
+        var topic = previous.topic
+        var threshold = previous.topicThreshold
         var problems: [String] = []
         var skipped: [String] = []
         switch request.path {
@@ -104,7 +117,14 @@ package enum TallyCommands {
                     problems.append("“\(term.text)” isn't a word in this tally.")
                 }
             }
-            if words.isEmpty { problems.append("A tally needs at least one word. Use `/\(request.commandName)-admin tally delete` to remove the tally.") }
+            if words.isEmpty && topic.isEmpty { problems.append("A tally needs a word or topic. Use `/\(request.commandName)-admin tally delete` to remove the tally.") }
+        case ["tally", "topic"]:
+            if let raw = request.string("examples") { topic = examples(raw, problems: &problems) }
+            else if request.integer("threshold") == nil { topic = [] }
+            else if topic.isEmpty { problems.append("Choose topic examples before setting a threshold.") }
+            threshold = request.integer("threshold") ?? threshold
+            if topic.isEmpty && words.isEmpty { problems.append("A tally without words needs topic examples.") }
+            problems += TallyDefinition.topicProblems(topic, threshold: threshold)
         case ["tally", "reaction"]:
             reaction = request.string("reaction") ?? ""
             if let problem = reactionProblem(reaction) { problems.append(problem) }
@@ -123,11 +143,47 @@ package enum TallyCommands {
         if !problems.isEmpty { throw CommandInputError(problems.joined(separator: "\n")) }
         let updated = try TallyDefinition(
             name: previous.name, words: words, reaction: reaction, header: header,
-            cooldownSeconds: cooldown, skipURLs: skipURLs
+            cooldownSeconds: cooldown, skipURLs: skipURLs, topic: topic, topicThreshold: threshold
         )
         var message = confirmation(for: updated, path: request.path)
         if !skipped.isEmpty { message += " Already listed: \(skipped.joined(separator: ", "))." }
         return (updated, message)
+    }
+
+    private static let wordFallback = " This tally counts by its words only until the topic model is ready."
+
+    private static func examples(_ raw: String?, problems: inout [String]) -> [String] {
+        guard let raw else { return [] }
+        var seen: Set<[UInt8]> = []
+        let result = raw.unicodeScalars.split(separator: ",").compactMap { part -> String? in
+            let text = MatchTerm.cleanedText(String(part))
+            return !text.isEmpty && seen.insert(Array(text.utf8)).inserted ? text : nil
+        }
+        if result.isEmpty { problems.append("Give at least one topic example.") }
+        return result
+    }
+
+    private static func diagnostic(_ original: String, tallies: TallyDefinitions, model: TopicScoring) throws -> String {
+        let text = TopicText(original)
+        let keywords = model.rankedKeywords(in: text).prefix(5).compactMap { candidate in
+            candidate.spans.first.map { String(original.unicodeScalars[$0]) }
+        }
+        var lines = [keywords.isEmpty ? "No keywords." : "Keywords: " + keywords.joined(separator: ", ")]
+        guard text.wordCount >= 2 else { return (lines + ["Too short to score."]).joined(separator: "\n") }
+        let topics = tallies.all.filter { !$0.topic.isEmpty }
+        guard let scores = model.scores(for: text, topics: topics.map { ScoringTopic(name: $0.name, examples: $0.topic) }) else {
+            throw CommandInputError("Could not score the text. Topic model: \(model.state).")
+        }
+        let ranked = topics.sorted {
+            let lhs = scores[$0.name] ?? 0, rhs = scores[$1.name] ?? 0
+            return lhs == rhs ? $0.name < $1.name : lhs > rhs
+        }
+        for tally in ranked {
+            let percent = 100 * (scores[tally.name] ?? 0)
+            let result = percent >= Double(tally.topicThreshold) ? "counts" : "below threshold"
+            lines.append("\(tally.name): \(Int(percent.rounded()))% (threshold \(tally.topicThreshold)%) · \(result)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     private static func reactionProblem(_ reaction: String) -> String? {
@@ -182,6 +238,7 @@ package enum TallyCommands {
     private static func summary(_ tally: TallyDefinition) -> String {
         let words = tally.words.map { $0.mode == .substring ? "\($0.text) (substring)" : $0.text }
         var parts = [tally.name, tally.reaction.stored, words.joined(separator: ", ")]
+        if !tally.topic.isEmpty { parts.append("topic: \(tally.topic.joined(separator: ", ")) (\(tally.topicThreshold)%)") }
         if tally.cooldownSeconds > 0 { parts.append("cooldown \(tally.cooldownSeconds)s") }
         if tally.skipURLs { parts.append("skips URLs") }
         return parts.joined(separator: " · ")
@@ -189,6 +246,7 @@ package enum TallyCommands {
 
     private static func confirmation(for tally: TallyDefinition, path: [String]) -> String {
         switch path {
+        case ["tally", "topic"]: tally.topic.isEmpty ? "Cleared the topic for \(tally.name)." : "Saved the topic for \(tally.name) at \(tally.topicThreshold)%."
         case ["tally", "reaction"]: "\(tally.name) now reacts with \(tally.reaction.stored)."
         case ["tally", "header"]: tally.header.isEmpty ? "Cleared the leaderboard header for \(tally.name)." : "Saved the leaderboard header for \(tally.name)."
         case ["tally", "cooldown"]: tally.cooldownSeconds == 0 ? "Turned off the cooldown for \(tally.name)." : "Set the cooldown for \(tally.name) to \(tally.cooldownSeconds)s."

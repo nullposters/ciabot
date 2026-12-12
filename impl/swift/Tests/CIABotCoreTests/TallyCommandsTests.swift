@@ -280,3 +280,44 @@ private func filteredLeaderboardBudget() async throws {
         #expect(restored.content.contains("1. <@1> · 1") && restored.content.contains("10. <@30> · 1"))
     }
 }
+
+@Test("Topic edits retain thresholds, allow the final word to be removed and refuse an empty tally")
+private func tallyTopicCommands() async throws {
+    try await withTallyCommands { bot in
+        let created = try await bot.message("create", options: ["name": .string("pets"), "reaction": .string("🐈"),
+            "topic": .string(" Cat,Cat,cat,dark  coat")])
+        #expect(created.content.contains("by its words only"))
+        _ = try await bot.message("topic", tally: "pets", options: ["threshold": .integer(100)])
+        await #expect(throws: CommandInputError.self) { try await bot.message("topic", tally: "pets") }
+        await #expect(throws: CommandInputError.self) { try await bot.message("topic", tally: "pets", options: ["examples": .string(", ")]) }
+        _ = try await bot.message("words-add", tally: "pets", options: ["words": .string("kitten")])
+        _ = try await bot.message("words-remove", tally: "pets", options: ["words": .string("kitten")])
+        #expect(try await bot.message("list").content.contains("Cat, cat, dark coat (100%)"))
+        _ = try await bot.message("words-add", tally: "pets", options: ["words": .string("dog")])
+        _ = try await bot.message("topic", tally: "pets")
+        let saved = try #require(try await bot.store.tallies(for: 1).all.last)
+        #expect(saved.topic.isEmpty && saved.topicThreshold == 100)
+    }
+}
+
+@Test("Tally diagnostics rank every topic by raw score and preserve keyword spelling")
+private func tallyTestCommands() async throws {
+    try await withTallyCommands { bot in
+        for (name, topic) in [("first", "high"),("second", "low")] {
+            _ = try await bot.message("create", options: ["name": .string(name), "reaction": .string("🐈"), "topic": .string(topic)])
+        }
+        let dispatch = CommandDispatch(commandName: "fbi", store: bot.store, topicModel: TopicScoring(state: { .ready }) { _, examples in
+            examples.map { $0 == "high" ? 0.351 : ($0 == "low" ? 0.346 : 0) }
+        })
+        func diagnose(_ text: String) async throws -> CommandMessage {
+            let request = try dispatch.definitions.request(guildID: 1, root: "fbi-admin", path: ["tally", "test"], options: ["text": .string(text)])
+            guard case let .message(message) = try await dispatch.handle(request) else { throw CommandInputError("Expected message") }
+            return message
+        }
+        let report = try await diagnose("Feline cat Dog sheep horse zebra")
+        #expect(report.content == "Keywords: Feline, cat, Dog, sheep, horse\nfirst: 35% (threshold 35%) · counts\nsecond: 35% (threshold 35%) · below threshold")
+        #expect(report.ephemeral && !report.mentionsAllowed)
+        #expect(try await diagnose("CAT").content == "Keywords: CAT\nToo short to score.")
+        #expect(try await diagnose("a the").content.hasPrefix("No keywords."))
+    }
+}

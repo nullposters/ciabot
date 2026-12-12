@@ -20,7 +20,7 @@ package struct CommandDispatch: Sendable {
         try await store.observe(request.guildID)
         do {
             if request.isTallyManagement || request.isLeaderboard {
-                return try await TallyCommands.handle(request, store: store, deferBoard: deferBoard, memberRoles: memberRoles)
+                return try await TallyCommands.handle(request, store: store, topicModel: topicModel, deferBoard: deferBoard, memberRoles: memberRoles)
             }
             return try await AdminCommands.handle(request, store: store, now: now, stickers: stickers, topicModel: topicModel)
         } catch let error as CommandInputError {

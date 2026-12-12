@@ -134,6 +134,7 @@ package struct CommandDefinitions: Sendable {
         let features = Option("features", "Features to exclude", required: false,
                               choices: ExclusionFeature.allCases.map(\.rawValue) + ["everything"])
         let words = Option("words", "Comma-separated words or phrases")
+        let threshold = Option("threshold", "Topic match threshold (%)", .integer, required: false, range: 1...100)
         // Text limits that apply after trimming or collapsing whitespace are checked by the handlers.
         // A raw-input cap on such fields would reject valid formatted input before it can be normalized.
         roots = [
@@ -195,7 +196,12 @@ package struct CommandDefinitions: Sendable {
                       Option("chance", "Chance to react (%)", .integer, required: false, range: 1...100)),
                 route("reactions remove", "Remove one or all reactions for a member", user, Option("reaction", "Reaction to remove", required: false)),
                 route("reactions list", "List member reactions"),
-                route("tally create", "Create a tally", Option("name", "Name for the new tally"), words, reaction, match),
+                route("tally create", "Create a tally", Option("name", "Name for the new tally"), reaction,
+                      Option("words", "Comma-separated words or phrases", required: false), match,
+                      Option("topic", "Comma-separated topic examples", required: false), threshold),
+                route("tally topic", "Replace or clear a tally's topic", tally,
+                      Option("examples", "Comma-separated topic examples", required: false), threshold),
+                route("tally test", "Test keyword and tally topic scores", Option("text", "Text to score")),
                 route("tally words-add", "Add words to a tally", tally, words, match),
                 route("tally words-remove", "Remove words from a tally", tally, words),
                 route("tally reaction", "Change the reaction for a tally", tally, reaction),

@@ -19,7 +19,7 @@ private func completeCommandTree(name: String) throws {
          "exclude add who features?", "exclude remove who features?", "exclude list",
          "embeds add site host keep_query? upload?", "embeds remove site", "embeds list", "embeds sticker sticker? chance? cooldown?",
          "reactions add user reaction chance?", "reactions remove user reaction?", "reactions list",
-         "tally create name words reaction match?", "tally words-add tally words match?", "tally words-remove tally words",
+         "tally create name reaction words? match? topic? threshold?", "tally topic tally examples? threshold?", "tally test text", "tally words-add tally words match?", "tally words-remove tally words",
          "tally reaction tally reaction", "tally header tally text?", "tally cooldown tally duration", "tally skip-urls tally enabled",
          "tally delete tally", "tally reset tally", "tally list"],
     ]
@@ -70,6 +70,7 @@ private func commandOptionMetadata() {
                 #expect((1...100).contains(option.description.unicodeScalars.count))
                 #expect(option.autocomplete == ["tally", "sticker"].contains(option.name))
                 switch option.name {
+                case "threshold": #expect(option.kind == .integer && option.minValue == 1 && option.maxValue == 100)
                 case "random_chance", "random_word_chance":
                     #expect(option.kind == .number && option.minValue == 0 && option.maxValue == 100)
                 case "base_chance", "max_chance", "escalation", "chance":
@@ -121,7 +122,7 @@ private func rejectInvalidRequests() throws {
     let missing = try #require(throws: CommandInputError.self) {
         try definitions.request(guildID: 1, root: "agency-admin", path: ["tally", "create"])
     }
-    for field in ["name", "words", "reaction"] { #expect(missing.description.contains(field)) }
+    for field in ["name", "reaction"] { #expect(missing.description.contains(field)) }
     for channel in [CommandValue.channel(id: 7, type: 12), .channel(id: 0, type: 0), .user(7)] {
         #expect(throws: CommandInputError.self) {
             try definitions.request(guildID: 1, root: "agency-admin", path: ["channels", "allow"], options: ["channel": channel])
