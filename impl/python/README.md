@@ -349,9 +349,7 @@ exclusions, dossiers and topics (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 
 
 **Ahead of the mainline.** [Topics](#topics) (spec section 11: keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are planned in the spec but not built in Go yet (#156). Until they are, [settings files](#settings-files) write `random_mode`, and a tally's `topic` and `topic_threshold`, only when they're set, so exports still load there (spec 2.3 allows this).
 
-**Ahead of the mainline.** [Data files](#moving-to-another-bot-account) (spec section 2.5: `export data:` and `dossiers:`, and importing `cia-data.json`) are planned in the spec but not built in Go yet (#150).
-
-**Ahead of the mainline.** [Dossiers](#dossiers) (spec section 10) are planned in the spec but not built in Go yet (#146). Until they are, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features`, so exports still load there (spec 2.3 allows this). An exclusion from some features that include `dossiers` names it, and Go refuses that file until it has dossiers.
+**Ahead of the mainline.** [Dossiers](#dossiers) (spec section 10) are planned in the spec but not built in Go yet (#146). Until they are, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features` (spec 2.3 allows this), so implementations without dossiers read the file the same way. Go ignores and lists the keys it doesn't have yet, like `exclusions` and `dossiers`.
 
 **Not in the spec yet.** [`/cia-admin tally edit` and `edit-topic`](#tallies), forms for changing a tally's settings at once (#162).
 

@@ -37,7 +37,7 @@ var channelTypes = []discord.ChannelType{
 }
 
 func adminCommand(st *store.Store, log *slog.Logger) slashCommand {
-	a := admin{st: st, log: log, now: time.Now}
+	a := admin{st: st, log: log, now: time.Now, pending: &pendingImports{}, fetch: fetchAttachment}
 	return slashCommand{
 		create: adminCommandCreate(),
 		routes: func(r handler.Router) {
@@ -87,6 +87,10 @@ func adminCommand(st *store.Store, log *slog.Logger) slashCommand {
 			}))
 			r.Command("/embeds/list", a.view("embeds list", embedFixesList))
 			r.Autocomplete("/embeds/remove", embedSiteAutocomplete(st, log))
+			r.Command("/export", a.export)
+			r.Command("/import", a.importFile)
+			r.Component("/import-confirm/{id}", a.confirmImport)
+			r.Component("/import-cancel/{id}", a.cancelImport)
 		},
 	}
 }
@@ -114,6 +118,10 @@ func adminCommandCreate() discord.SlashCommandCreate {
 		// in Server Settings > Integrations.
 		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageMessages),
 		Options: []discord.ApplicationCommandOption{
+			sub("export", "Send this server's settings and tallies as a file to edit or import",
+				discord.ApplicationCommandOptionBool{Name: "data", Description: "Also send the pause and tally counts, to move the server to another bot account"}),
+			sub("import", "Load settings and tallies, or data, after showing what changes",
+				discord.ApplicationCommandOptionAttachment{Name: "file", Description: "A settings (.toml) or data (.json) file from /cia-admin export", Required: true}),
 			sub("pause", "Pause redaction for a while, or forever",
 				str("duration", "How long: 30m, 2h, 1d12h, 2w, or forever", true, 50)),
 			sub("resume", "End a pause"),
@@ -193,6 +201,10 @@ type admin struct {
 	st  *store.Store
 	log *slog.Logger
 	now func() time.Time
+	// pending are the imports waiting for their Import button.
+	pending *pendingImports
+	// fetch downloads an attached file of at most max bytes.
+	fetch func(ctx context.Context, url string, max int) ([]byte, error)
 }
 
 // settingsChange edits a server's settings in place and returns the reply for

@@ -21,15 +21,16 @@ get censored, and what the censored message looks like).
 | [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. **planned (#99)**: Go runs it once section 9 is built. |
 | [`bulk_words.json`](bulk_words.json) | Adding trigger words in bulk: what is added, skipped and cut off. **planned (#103)**: Go runs it once `words add-bulk` is built. |
 | [`exclusions.json`](exclusions.json) | Exclusions: which features a message's author is left out of, and which lists are refused. **planned (#135)**: Go runs it once section 2.4 is built. |
-| [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. **planned (#131)**: Go runs it once section 2.3 is built. |
+| [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. Go skips the cases that set a setting it hasn't built yet (section 2.2 marks them planned). |
 | [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, and which server interests are refused. **planned (#146)**: Go runs it once section 10 is built. |
-| [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. **planned (#150)**: Go runs it once section 2.5 is built. |
+| [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
 | [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. **planned (#156)**: Go runs it once section 11 is built. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
 `impl/go/internal/match/url_cases_test.go`, `impl/go/internal/redact/cases_test.go`,
-`impl/go/internal/bot/cases_test.go` (replay), `impl/go/internal/bot/tally_cases_test.go` and
+`impl/go/internal/bot/cases_test.go` (replay), `impl/go/internal/bot/tally_cases_test.go`,
+`impl/go/internal/bot/transfer_cases_test.go` (settings and data files) and
 `impl/go/internal/embed/cases_test.go`; use them as a reference.
 
 **Add a case here when you change matching or redaction behavior.** Language-specific tests (seeded
@@ -572,7 +573,8 @@ Tests data files (SPEC.md section 2.5). `now` is the time of the import in Unix 
   - `pause`, `tallies` (every tally of the server, as a map) and `dossiers` (everyone enlisted)
     are what an export with `dossiers:true` would write. Compare counts in any order of users,
     dossiers in any order of people, and days in any order. `want` writes every key of a day's
-    `totals`; a key left out is zero or empty.
+    `totals`; a key left out is zero or empty. Compare times (`pause`, `last`, `enlisted`)
+    rounded down to the whole second, as section 2.5 lets an implementation keep them.
   - `skipped`: the tallies in the file that the server doesn't have, sorted.
   - `ignored`: the paths of the ignored keys, in any order.
 - `invalid`: the file MUST be refused. It is given as JSON in `file`, or as raw text in `text`

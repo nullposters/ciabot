@@ -3,6 +3,7 @@ module github.com/nullposters/ciabot/impl/go
 go 1.27.4
 
 require (
+	github.com/BurntSushi/toml v1.6.0
 	github.com/disgoorg/disgo v0.20.0
 	github.com/disgoorg/omit v1.0.0
 	github.com/disgoorg/snowflake/v2 v2.0.3

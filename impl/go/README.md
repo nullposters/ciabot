@@ -106,7 +106,8 @@ if the token ever leaks.
 | `/cia-admin pause\|resume\|words\|styles\|set\|channels` | mods | Redaction settings. |
 | `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds:` | mods | Embed fixes: the bot replies to Instagram, Twitter/X, TikTok, Reddit and Bluesky links with a fixer link that previews, and hides the original's preview. Instagram videos are uploaded as files instead; `embeds add upload:` turns that on or off per site. |
 | `/tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
+| `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause and tally counts, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
 
 Mods are members with Manage Messages; server admins can change who may use `/cia-admin` and
 `/tally` in Server Settings > Integrations. Every server starts with the `js` tally. Exact
-behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 5, 6 and 8.
+behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6 and 8.

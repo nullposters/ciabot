@@ -71,7 +71,7 @@ func TestAdminCommandCreate(t *testing.T) {
 		}
 	}
 	want := map[string][]string{
-		"pause": nil, "resume": nil, "set": nil,
+		"pause": nil, "resume": nil, "set": nil, "export": nil, "import": nil,
 		"words":    {"add", "remove", "list"},
 		"styles":   {"add", "remove", "list"},
 		"channels": {"allow", "deny", "clear", "list"},
@@ -91,9 +91,17 @@ func TestRouterHandlesAdminCommands(t *testing.T) {
 		"/cia-admin/styles/add", "/cia-admin/styles/remove", "/cia-admin/styles/list",
 		"/cia-admin/channels/allow", "/cia-admin/channels/deny", "/cia-admin/channels/clear", "/cia-admin/channels/list",
 		"/cia-admin/embeds/add", "/cia-admin/embeds/remove", "/cia-admin/embeds/list",
+		"/cia-admin/export", "/cia-admin/import",
 	} {
 		if !r.Match(p, discord.InteractionTypeApplicationCommand, slash) {
 			t.Errorf("router has no handler for %s", p)
+		}
+	}
+	button := int(discord.ComponentTypeButton)
+	for _, c := range importButtons("abc")[0].(discord.ActionRowComponent).Components {
+		id := c.(discord.ButtonComponent).CustomID
+		if !r.Match(id, discord.InteractionTypeComponent, button) {
+			t.Errorf("router has no handler for the button %s", id)
 		}
 	}
 	if !r.Match("/cia-admin/embeds/remove", discord.InteractionTypeAutocomplete, slash) {
