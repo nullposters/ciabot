@@ -1,0 +1,125 @@
+import Foundation
+import Testing
+import TOMLDecoder
+
+@testable import CIABotCore
+
+private enum Value: Decodable, Equatable, Sendable {
+    case integer(Int64), string(String), boolean(Bool), list([Value]), table([String: Value])
+
+    init(from decoder: Decoder) throws {
+        let field = try decoder.singleValueContainer()
+        if let flag = try? field.decode(Bool.self) { self = .boolean(flag) }
+        else if let value = try? field.decode(Int64.self) { self = .integer(value) }
+        else if let text = try? field.decode(String.self) { self = .string(text) }
+        else if let list = try? field.decode([Value].self) { self = .list(list) }
+        else { self = .table(try field.decode([String: Value].self)) }
+    }
+}
+
+private struct PortableCase: Decodable, Sendable, CustomTestStringConvertible {
+    struct Expected: Decodable, Sendable {
+        let settings: [String: Value]?
+        let tallies: Value?
+        let ignored: [String]
+    }
+    let name, file: String
+    let invalid: Bool?
+    let want: Expected?
+    var testDescription: String { name }
+
+    static func cases() throws -> [Self] {
+        struct Topics: Decodable { let settings_files: [PortableCase] }
+        let ordinary = try SharedFixtures.cases("settings_file.json", as: Self.self)
+        let topics = try SharedFixtures.load("topics.json", as: Topics.self).settings_files
+        try #require(ordinary.count >= 35 && topics.count >= 6)
+        return ordinary + topics
+    }
+}
+
+@Suite struct SettingsFileTests {
+    @Test("TOML import, validation and typed re-export", arguments: try PortableCase.cases())
+    fileprivate func settingsFile(_ row: PortableCase) async throws {
+        let database = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: database.directory) }
+        try await database.withStore { store in
+            try await store.observe(999)
+            let before = try await SettingsFile.export(store: store, guild: 999)
+            let result: SettingsImport.Result
+            do {
+                let file = try SettingsImport(Data(row.file.utf8))
+                result = try await file.process(store: store, guild: 999, checking: nil, apply: true)
+            } catch let error as TransferError {
+                #expect(row.invalid == true, "\(error)")
+                #expect(try await SettingsFile.export(store: store, guild: 999) == before)
+                return
+            }
+            let want = try #require(row.want)
+            let exported = try await SettingsFile.export(store: store, guild: 999)
+            let table = try TOMLTable(source: exported)
+            let parsed = try Dictionary<String, Any>(table)
+            let bytes = try JSONSerialization.data(withJSONObject: parsed)
+            let actual = try JSONDecoder().decode([String: Value].self, from: bytes)
+            #expect(actual["format"] == .integer(1))
+            for (key, expected) in want.settings ?? [:] { #expect(actual[key] == expected, "Field \(key)") }
+            if let expected = want.tallies { #expect(actual["tallies"] == expected) }
+            #expect(result.ignored == want.ignored.sorted())
+        }
+    }
+
+    @Test func settingsFileCodec() throws {
+        var settings = GuildSettings.defaults
+        settings.styles = ["q\"\\\t\n\u{1F}🌿", "e\u{301}"]
+        settings.trackingSticker = UInt64(Int64.max)
+        settings.channels = [9_007_199_254_740_993]
+        let document = try TOMLTable(source: SettingsFile.encode(settings, .defaults))
+        #expect(try document.integer(forKey: "tracking_sticker") == Int64.max)
+        #expect(try document.array(forKey: "channels").integer(atIndex: 0) == 9_007_199_254_740_993)
+        #expect(try document.array(forKey: "styles").string(atIndex: 0) == settings.styles[0])
+        settings.trackingSticker = .max
+        #expect(throws: TransferError.self) { try SettingsFile.encode(settings, .defaults) }
+        var data = Data("format = 1\n#".utf8)
+        data.append(Data(repeating: 32, count: SettingsFile.limit - data.count))
+        _ = try SettingsImport(data)
+        data.append(32)
+        #expect(throws: TransferError.self) { try SettingsImport(data) }
+        #expect(throws: TransferError.self) { try SettingsImport(Data([0xFF])) }
+    }
+
+    @Test func settingsImportPruningAndAtomicity() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let inventory = GuildInventory(channels: [], roles: [], stickers: [])
+        let file = try SettingsImport(Data("""
+        format = 1
+        channels = [83]
+        channel_mode = "allow"
+        exclusions = [{role=58}, {user=42}]
+        tracking_sticker = 100
+        embed_fixes = [{site="instagram.com",host="fix.example"}]
+        tallies = []
+        """.utf8))
+        try await db.withStore { store in
+            try await store.observe(1)
+            await #expect(throws: TransferError.self) {
+                try await file.process(store: store, guild: 1, inventory: nil, apply: true)
+            }
+            let preview = try await file.process(store: store, guild: 1, inventory: inventory, apply: false)
+            #expect(preview.skipped.count == 3 && preview.changes.contains { $0.contains("Delete tally js") })
+            #expect(try await store.tallies(for: 1).all.count == 1)
+            try await store.updateSettings(for: 1) { $0.pausedForever = true; $0.bypassPrefix = "!" }
+            _ = try await file.process(store: store, guild: 1, inventory: inventory, apply: true)
+            let current = try await store.settings(for: 1)
+            #expect(current.pausedForever && current.bypassPrefix == "!")
+            #expect(current.channels.isEmpty && current.channelMode == .all && current.trackingSticker == nil)
+            #expect(current.exclusions.map(\.target) == [.user(42)])
+            #expect(current.embedFixes.first?.upload == false)
+            let again = try await file.process(store: store, guild: 1, inventory: inventory, apply: false)
+            #expect(again.changes.isEmpty)
+        }
+        try await db.withStore { store in
+            try await store.observe(1)
+            #expect(try await store.tallies(for: 1).all.isEmpty)
+        }
+    }
+}

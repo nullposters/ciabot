@@ -1,0 +1,224 @@
+import Foundation
+import TOMLDecoder
+
+package struct GuildInventory: Sendable {
+    package let channels, roles, stickers: Set<UInt64>
+
+    package init(channels: Set<UInt64>, roles: Set<UInt64>, stickers: Set<UInt64>) {
+        self.channels = channels
+        self.roles = roles
+        self.stickers = stickers
+    }
+}
+
+package struct SettingsImport: Sendable {
+    package struct Result: Sendable {
+        package let changes, ignored, skipped: [String]
+    }
+    private let document: TOMLTable
+
+    package init(_ bytes: Data) throws { document = try SettingsFile.parse(bytes) }
+
+    package func process(store: GuildStore, guild: UInt64, inventory: GuildInventory?, apply: Bool) async throws -> Result {
+        guard let inventory else { throw TransferError("Could not verify this server’s channels, roles and stickers.") }
+        return try await process(store: store, guild: guild, checking: inventory, apply: apply)
+    }
+
+    /// Only offline conformance cases omit inventory filtering.
+    func process(store: GuildStore, guild: UInt64, checking inventory: GuildInventory?, apply: Bool) async throws -> Result {
+        try await store.editConfiguration(for: guild, apply: apply) { settings, tallies in
+            let before = SettingsFile.fields(settings, tallies)
+            let old = tallies.all.map(\.name)
+            let report = Diagnostics()
+            let fields = Fields(table: document, prefix: "", report: report)
+            fields.read(&settings, &tallies)
+            do { try settings.validate(guildID: guild) }
+            catch let error as GuildSettings.ValidationError { report.problems += error.problems }
+            guard report.problems.isEmpty else { throw TransferError(report.problems) }
+
+            var skipped: [String] = []
+            if let inventory {
+                if document.contains(key: "channels") {
+                    settings.channels.removeAll { id in
+                        guard !inventory.channels.contains(id) else { return false }
+                        skipped.append("Unknown channel \(id)")
+                        return true
+                    }
+                    if settings.channels.isEmpty { settings.channelMode = .all }
+                }
+                if document.contains(key: "exclusions") {
+                    settings.exclusions.removeAll { entry in
+                        guard case .role(let id) = entry.target, !inventory.roles.contains(id) else { return false }
+                        skipped.append("Unknown role \(id)")
+                        return true
+                    }
+                }
+                if document.contains(key: "tracking_sticker"), let id = settings.trackingSticker, !inventory.stickers.contains(id) {
+                    settings.trackingSticker = nil
+                    skipped.append("Unknown tracking sticker \(id), cleared")
+                }
+            }
+            let after = SettingsFile.fields(settings, tallies)
+            var changes: [String] = []
+            for (lhs, rhs) in zip(before, after) where !lhs.value.utf8.elementsEqual(rhs.value.utf8) {
+                changes.append("\(rhs.key) → \(rhs.value)")
+            }
+            let names = Set(tallies.all.map(\.name))
+            for name in old where !names.contains(name) {
+                changes.append("Delete tally \(name) and all its counts.")
+            }
+            return Result(changes: changes, ignored: report.ignored.sorted(), skipped: skipped)
+        }
+    }
+}
+
+private final class Diagnostics {
+    var problems: [String] = []
+    var ignored: [String] = []
+}
+
+/// A cursor for one schema table. Sibling cursors share diagnostics, so one mistyped field
+/// doesn't prevent validation of the rest of the document.
+private final class Fields {
+    let table: TOMLTable
+    let prefix: String
+    let report: Diagnostics
+    private var unused: Set<String>
+
+    init(table: TOMLTable, prefix: String, report: Diagnostics) {
+        self.table = table
+        self.prefix = prefix
+        self.report = report
+        unused = Set(table.keys)
+    }
+
+    func finish() { report.ignored += unused.map { prefix + $0 } }
+    func problem(_ message: String) { report.problems.append(prefix + message) }
+
+    private func read<T>(_ key: String, _ kind: String, required: Bool = false,
+                         _ get: (String) throws -> T) -> T? {
+        guard unused.remove(key) != nil else {
+            if required { problem("\(key) is required.") }
+            return nil
+        }
+        do { return try get(key) }
+        catch { problem("\(key) must be \(kind)."); return nil }
+    }
+
+    func string(_ key: String, required: Bool = false) -> String? {
+        read(key, "a string", required: required, table.string)
+    }
+
+    func boolean(_ key: String) -> Bool? { read(key, "a boolean", table.bool) }
+
+    func integer(_ key: String, required: Bool = false) -> Int? {
+        read(key, "an integer", required: required, table.integer).map(Int.init)
+    }
+
+    func id(_ key: String, required: Bool = false) -> UInt64? {
+        guard let value = integer(key, required: required) else { return nil }
+        guard let id = UInt64(exactly: value) else { problem("\(key) cannot be negative."); return nil }
+        return id
+    }
+
+    func choice<T: RawRepresentable>(_ key: String, _ current: T) -> T where T.RawValue == String {
+        guard let raw = string(key) else { return current }
+        guard let value = T(rawValue: raw) else { problem("\(key) has an unknown value."); return current }
+        return value
+    }
+
+    func array<T>(_ key: String, _ kind: String, _ get: (TOMLArray, Int) throws -> T) -> [T]? {
+        guard let values = read(key, "an array", table.array) else { return nil }
+        return (0..<values.count).compactMap { index in
+            do { return try get(values, index) }
+            catch { problem("\(key)[\(index + 1)] must be \(kind)."); return nil }
+        }
+    }
+
+    func strings(_ key: String) -> [String]? { array(key, "a string") { try $0.string(atIndex: $1) } }
+
+    func rows<T>(_ key: String, transform: (Fields) throws -> T) -> [T]? {
+        array(key, "a table") { values, index in
+            Fields(table: try values.table(atIndex: index), prefix: "\(prefix)\(key)[\(index + 1)].", report: report)
+        }?.compactMap { row in
+            defer { row.finish() }
+            do { return try transform(row) }
+            catch { row.problem("Invalid entry (\(error))."); return nil }
+        }
+    }
+
+    func words() -> [MatchTerm]? {
+        guard let words = read("words", "a table", table.table) else { return nil }
+        let fields = Fields(table: words, prefix: prefix + "words.", report: report)
+        defer { fields.finish() }
+        return [MatchMode.word, .substring].flatMap { mode in
+            (fields.strings(mode.rawValue) ?? []).map { MatchTerm(text: MatchTerm.cleanedText($0), mode: mode) }
+        }
+    }
+
+    func tally() throws -> TallyDefinition {
+        let name = string("name", required: true)?.trimmingUnicodeWhitespace().lowercased() ?? ""
+        let reaction = string("reaction", required: true) ?? ""
+        var seen = Set<[UInt8]>()
+        let topic = (strings("topic") ?? []).map(MatchTerm.cleanedText).filter { seen.insert(Array($0.utf8)).inserted }
+        let threshold = integer("topic_threshold") ?? TallyDefinition.defaultTopicThreshold
+        for message in TallyDefinition.topicProblems(topic, threshold: threshold) { problem(message) }
+        return try TallyDefinition(name: name, words: words() ?? [], reaction: reaction, header: string("header") ?? "",
+                                   cooldownSeconds: integer("cooldown") ?? 0, skipURLs: boolean("skip_urls") ?? false,
+                                   topic: topic, topicThreshold: threshold)
+    }
+
+    func exclusion() -> Exclusion {
+        let user = id("user"), role = id("role")
+        if (user == nil) == (role == nil) { problem("Choose exactly one user or role.") }
+        let features = strings("features")?.compactMap { name -> ExclusionFeature? in
+            guard let feature = ExclusionFeature(rawValue: name) else { problem("Unknown feature \(name)."); return nil }
+            return feature
+        } ?? ExclusionFeature.allCases
+        return Exclusion(target: user.map(ExclusionTarget.user) ?? .role(role ?? 0), features: Set(features))
+    }
+
+    func read(_ settings: inout GuildSettings, _ tallies: inout TallyDefinitions) {
+        defer { finish() }
+        if let version = integer("format", required: true), version != 1 { problem("format must be 1.") }
+        settings.enabled = boolean("enabled") ?? settings.enabled
+        settings.baseChance = integer("base_chance") ?? settings.baseChance
+        settings.escalation = integer("escalation") ?? settings.escalation
+        settings.maxChance = integer("max_chance") ?? settings.maxChance
+        settings.randomChance = integer("random_chance") ?? settings.randomChance
+        settings.randomWordChance = integer("random_word_chance") ?? settings.randomWordChance
+        settings.randomMode = choice("random_mode", settings.randomMode)
+        settings.bypassPrefix = string("bypass_prefix") ?? settings.bypassPrefix
+        settings.words = words() ?? settings.words
+        settings.styles = strings("styles") ?? settings.styles
+        settings.channelMode = choice("channel_mode", settings.channelMode)
+        settings.channelsCover = choice("channels_cover", settings.channelsCover)
+        if let ids = array("channels", "an integer ID", { try $0.integer(atIndex: $1) }) {
+            settings.channels = ids.map { UInt64(exactly: $0) ?? 0 }
+            if ids.isEmpty { settings.channelMode = .all }
+        }
+        if settings.channelMode == .all, !settings.channels.isEmpty { problem("channels requires allow or deny mode.") }
+        settings.talliesEnabled = boolean("tallies_enabled") ?? settings.talliesEnabled
+        settings.embedsEnabled = boolean("embeds_enabled") ?? settings.embedsEnabled
+        settings.embedsMode = choice("embeds_mode", settings.embedsMode)
+        if let sticker = id("tracking_sticker") { settings.trackingSticker = sticker == 0 ? nil : sticker }
+        settings.trackingStickerChance = integer("tracking_sticker_chance") ?? settings.trackingStickerChance
+        settings.trackingStickerCooldown = integer("tracking_sticker_cooldown") ?? settings.trackingStickerCooldown
+        settings.embedFixes = rows("embed_fixes") { row in
+            try EmbedRule(site: row.string("site", required: true) ?? "", host: row.string("host", required: true) ?? "",
+                          keepQuery: row.boolean("keep_query") ?? false, upload: row.boolean("upload") ?? false)
+        } ?? settings.embedFixes
+        settings.reactionsEnabled = boolean("reactions_enabled") ?? settings.reactionsEnabled
+        settings.reactions = rows("reactions") { row in
+            try UserReactionRule(userID: row.id("user", required: true) ?? 0,
+                                 reaction: row.string("reaction", required: true) ?? "", chance: row.integer("chance") ?? 100)
+        } ?? settings.reactions
+        settings.exclusions = rows("exclusions") { $0.exclusion() } ?? settings.exclusions
+        settings.dossiersEnabled = boolean("dossiers_enabled") ?? settings.dossiersEnabled
+        settings.dossierInterests = strings("dossier_interests") ?? settings.dossierInterests
+        if let definitions = rows("tallies", transform: { try $0.tally() }) {
+            do { tallies = try TallyDefinitions(definitions) }
+            catch { problem("Invalid tally list (\(error)).") }
+        }
+    }
+}
