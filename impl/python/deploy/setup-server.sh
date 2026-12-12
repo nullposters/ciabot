@@ -96,14 +96,28 @@ UNIT
     sudo systemctl restart ciabot-egress.service
 
     # From inside the bot's container: Discord must work, the metadata service must not.
+    # Any HTTP answer, even an error, means the connection went through. Discord refuses Python's
+    # default user agent with a 403, so the check names itself as a bot, as discord.py does.
     check='
+import urllib.error
 import urllib.request
-urllib.request.urlopen("https://discord.com/api/v10/gateway", timeout=15)
-try:
-    urllib.request.urlopen("http://169.254.169.254/", timeout=5)
-    raise SystemExit("metadata reachable")
-except OSError:
-    pass
+
+def failure(url, timeout):
+    """None when the connection went through, else why not."""
+    agent = {"User-Agent": "DiscordBot (https://github.com/nullposters/ciabot, setup check)"}
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, headers=agent), timeout=timeout).close()
+    except urllib.error.HTTPError:
+        return None
+    except OSError as e:
+        return str(e)
+    return None
+
+why = failure("https://discord.com/api/v10/gateway", 15)
+if why:
+    raise SystemExit(f"Discord is unreachable: {why}")
+if failure("http://169.254.169.254/", 5) is None:
+    raise SystemExit("The metadata service is reachable")
 '
     if $DOCKER compose run --rm --no-deps --entrypoint python ciabot -c "$check"; then
         say "Network check passed: Discord reachable, private networks and the metadata service blocked."
