@@ -51,8 +51,11 @@ Only `current` and `previous` are kept; older releases are deleted.
 Install [minisign](https://jedisct1.github.io/minisign/) from your OS's package manager, then:
 
 ```sh
-minisign -G            # writes ~/.minisign/minisign.key (secret) and ./minisign.pub
+minisign -G -E         # writes ~/.minisign/minisign.key (secret) and ./minisign.pub
 ```
+
+`-E` asks minisign 2 for an Ed25519 key: its default is SLH-DSA, which the updater does not accept.
+minisign 1 has no `-E` and makes Ed25519 keys anyway.
 
 - Keep `minisign.key` on your machine only, with a strong password and an offline backup. Never
   commit it, upload it or put it in GitHub secrets. If it's lost, generate a new pair and repin.
