@@ -314,3 +314,23 @@ private func embedDeliveryCommandOptions() async throws {
         #expect(try await bot.message("embeds sticker").content == "Tracking sticker: off. Chance: 25%. Cooldown: 604800s.")
     }
 }
+
+@Test("A single add racing a bulk add at the limit never commits a partial trigger")
+private func competingBulkTriggerCapacity() async throws {
+    try await withAdminSession { bot in
+        try await bot.store.updateSettings(for: bot.guild) { $0.words = (1...999).map { MatchTerm(text: "w\($0)") } }
+        async let bulkReply = bot.message("words add-bulk", ["words": .string("long phrase,second,W1"), "match": .string("substring")])
+        async let singleReply: String? = try? bot.message("words add", ["text": .string("single")]).content
+        let (bulk, single) = try await (bulkReply, singleReply)
+        let words = try await bot.store.settings(for: bot.guild).words
+        #expect(words.count == 1000)
+        #expect(bulk.content.contains("Already listed: 1."))
+        if single != nil {
+            #expect(words.last?.text == "single")
+            #expect(bulk.content.contains("Added 0") && bulk.content.contains("limit: 2"))
+        } else {
+            #expect(words.last?.text == "long phrase" && words.last?.mode == .substring)
+            #expect(bulk.content.contains("Added 1") && bulk.content.contains("limit: 1"))
+        }
+    }
+}
