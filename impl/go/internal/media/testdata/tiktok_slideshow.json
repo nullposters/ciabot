@@ -1,0 +1,21 @@
+{
+  "id": "7000000000000000005",
+  "duration": 182,
+  "formats": [
+    {
+      "format_id": "audio",
+      "url": "https://cdn.test/audio.mp4",
+      "protocol": "https",
+      "vcodec": "none",
+      "acodec": "aac",
+      "tbr": null,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate",
+        "Referer": "https://www.site.test/@someone/video/7000000000000000005"
+      }
+    }
+  ]
+}

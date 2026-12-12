@@ -24,10 +24,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 )
 
 var (
@@ -35,7 +38,15 @@ var (
 	ErrNoVideo = errors.New("the post has no video")
 	// ErrTooBig: no version of the video fits the upload limit.
 	ErrTooBig = errors.New("the video doesn't fit the upload limit")
+	// ErrNoH264: the video is there, but not as H.264, the one codec every Discord client plays.
+	ErrNoH264 = errors.New("no version of the video is H.264")
 )
+
+// sizeError is ErrTooBig for a file whose size is known: yt-dlp or the file's server gave it.
+type sizeError struct{ n int64 }
+
+func (e *sizeError) Error() string { return fmt.Sprintf("%v: %d bytes", ErrTooBig, e.n) }
+func (e *sizeError) Unwrap() error { return ErrTooBig }
 
 // Off is the CIABOT_YTDLP value that switches uploads off.
 const Off = "off"
@@ -128,6 +139,7 @@ func httpsRedirectsOnly(req *http.Request, via []*http.Request) error {
 
 func execRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = toolEnv(os.Environ())
 	stopGently(cmd)
 	cmd.WaitDelay = stopGrace
 	stdout := &cappedBuffer{max: maxInfo}
@@ -144,6 +156,19 @@ func execRunner(ctx context.Context, name string, args ...string) ([]byte, error
 		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(name), err, lastLine(stderr.String()))
 	}
 	return stdout.Bytes(), nil
+}
+
+// toolEnv is the bot's environment without its token. The tools read files from the internet and
+// never need it; everything else stays, so PATH, temp, proxy and certificate settings still work.
+func toolEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		// Windows doesn't tell names apart by case.
+		if name, _, _ := strings.Cut(kv, "="); !strings.EqualFold(name, config.EnvToken) {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 // cappedBuffer keeps the first max bytes written to it and drops the rest.
@@ -168,45 +193,63 @@ func (f *Fetcher) Version(ctx context.Context) (string, error) {
 	return strings.TrimSpace(string(out)), err
 }
 
-// Fetch gets the video of the post at url, at most limit bytes (capped at MaxBytes). Errors never
-// hold the video's CDN address (it's signed); they may hold url.
+// Fetch gets the video of the post at url, at most limit bytes (capped at MaxBytes). The video is
+// H.264 as far as yt-dlp says, with its own sound. Errors never hold the video's CDN address (it's
+// signed) or its cookies; they may hold url.
 func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, error) {
 	if f.MaxBytes > 0 && limit > f.MaxBytes {
 		limit = f.MaxBytes
 	}
-	info, err := f.resolve(ctx, url)
+	target, s, err := f.prepare(ctx, url)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.resolve(ctx, target, s.extractors)
 	if err != nil {
 		return nil, err
 	}
 	name := fileName(info.ID)
 
-	var progErr error
-	prog := progressive(info.Formats)
-	for _, p := range prog {
-		data, err := f.download(ctx, p, limit)
+	files, tooBig, refused := candidates(info.Formats, limit)
+	var sizeErr error // the last refusal for size
+	if tooBig > 0 {
+		sizeErr = &sizeError{tooBig}
+	}
+	for _, c := range files {
+		data, err := f.download(ctx, c.format, limit)
+		if err != nil && !errors.Is(err, ErrTooBig) && c.twin != nil && ctx.Err() == nil {
+			data, err = f.download(ctx, *c.twin, limit) // the same file on another host
+		}
 		if err == nil {
 			return &Video{Name: name, Data: data, How: "progressive"}, nil
 		}
-		progErr = err
 		if !errors.Is(err, ErrTooBig) {
-			break // a failed download won't go better with another copy of the same file
+			return nil, err // a failed download won't go better with another version
 		}
+		sizeErr = err
 	}
 
-	video, audio := dash(info.Formats)
+	video, audio, otherCodec := dash(info.Formats)
+	if s.noPairing {
+		video, audio = nil, nil // the site's audio track isn't the video's own sound
+	}
+	// Why no file went out as it is.
+	cause := ErrNoVideo
 	switch {
-	case len(video) == 0 && progErr != nil:
-		return nil, progErr
+	case sizeErr != nil:
+		cause = sizeErr
+	case refused || otherCodec:
+		cause = ErrNoH264
+	}
+	switch {
 	case len(video) == 0:
-		return nil, ErrNoVideo
-	case progErr != nil && !errors.Is(progErr, ErrTooBig):
-		return nil, progErr
-	case audio == nil && len(prog) > 0:
+		return nil, cause
+	case audio == nil && slices.ContainsFunc(info.Formats, single):
 		// The full file may have sound that no separate track carries: no silent copies.
-		return nil, fmt.Errorf("%w, and there's no separate audio track for a smaller version", progErr)
+		return nil, fmt.Errorf("%w, and there's no separate audio track for a smaller version", cause)
 	case f.ffmpeg == "" || f.ffprobe == "":
-		if progErr != nil {
-			return nil, fmt.Errorf("%w, and there's no ffmpeg to make a smaller version", progErr)
+		if sizeErr != nil {
+			return nil, fmt.Errorf("%w, and there's no ffmpeg to make a smaller version", cause)
 		}
 		return nil, errors.New("the video and audio come apart, and there's no ffmpeg to join them")
 	}
@@ -242,6 +285,30 @@ type format struct {
 	Width    int               `json:"width"`
 	Height   int               `json:"height"`
 	TBR      float64           `json:"tbr"` // kbit/s
+	// Cookies are the cookies the format's address wants back, as parseCookies reads them. Like the
+	// address, they never go into a log or an error.
+	Cookies string `json:"cookies"`
+	// Note is yt-dlp's remark on the format: TikTok's copy with its logo burnt in is "watermarked".
+	Note string `json:"format_note"`
+	// Filesize is the file's size in bytes when the site tells it; a float so an odd answer still
+	// parses. Read it through size.
+	Filesize float64 `json:"filesize"`
+}
+
+// size is the file's size in bytes as yt-dlp gave it, 0 if it gave none.
+func (f format) size() int64 {
+	switch {
+	case f.Filesize >= 1<<62:
+		return 1 << 62
+	case f.Filesize >= 1:
+		return int64(f.Filesize)
+	}
+	return 0
+}
+
+// watermarked: the copy has the site's logo burnt in.
+func (f format) watermarked() bool {
+	return strings.Contains(strings.ToLower(f.Note), "watermark")
 }
 
 func (f format) hasVideo() bool { return f.VCodec == nil || *f.VCodec != "none" }
@@ -263,15 +330,21 @@ type info struct {
 	Duration float64  `json:"duration"`
 	Formats  []format `json:"formats"`
 	Entries  []info   `json:"entries"`
+	// IsLive and LiveStatus ("is_live") mark a stream that's on air.
+	IsLive     bool   `json:"is_live"`
+	LiveStatus string `json:"live_status"`
 }
 
-// resolve asks yt-dlp for the post's formats. A carousel comes back as a playlist: its first
-// entry with a video is taken. Only sites yt-dlp knows are read (no generic extractor), and a
-// playlist (a profile link, say) stops at 20 entries, a carousel's most.
-func (f *Fetcher) resolve(ctx context.Context, url string) (*info, error) {
+// live: the post is a stream on air.
+func (in *info) live() bool { return in.IsLive || in.LiveStatus == "is_live" }
+
+// resolve asks yt-dlp for the formats of the post at target. A carousel comes back as a playlist:
+// its first entry with a video is taken. Only the extractors named may read the link (never the
+// generic one), and a playlist (a profile link, say) stops at 20 entries, a carousel's most.
+func (f *Fetcher) resolve(ctx context.Context, target, extractors string) (*info, error) {
 	out, err := f.run(ctx, f.ytdlp, "-J", "--no-warnings", "--no-progress", "--ignore-config",
 		"--no-cache-dir", "--socket-timeout", "20", "--playlist-end", "20",
-		"--use-extractors", "default,-generic", "--", url)
+		"--use-extractors", extractors, "--", target)
 	if err != nil {
 		return nil, err
 	}
@@ -283,15 +356,19 @@ func parseInfo(data []byte) (*info, error) {
 	if err := json.Unmarshal(data, &in); err != nil {
 		return nil, fmt.Errorf("read yt-dlp's answer: %w", err)
 	}
-	if hasVideo(in.Formats) {
-		return &in, nil
-	}
-	for i := range in.Entries {
-		if hasVideo(in.Entries[i].Formats) {
-			return &in.Entries[i], nil
+	post := &in
+	if !hasVideo(in.Formats) {
+		i := slices.IndexFunc(in.Entries, func(e info) bool { return hasVideo(e.Formats) })
+		if i < 0 {
+			return nil, ErrNoVideo
 		}
+		post = &in.Entries[i]
 	}
-	return nil, ErrNoVideo
+	if post.live() {
+		// A stream on air has direct formats too, and they never end.
+		return nil, ErrNoVideo
+	}
+	return post, nil
 }
 
 func hasVideo(fs []format) bool {
@@ -303,15 +380,32 @@ func hasVideo(fs []format) bool {
 	return false
 }
 
-// progressive returns the single-file formats that hold the video with its audio, best first.
-// Instagram's come with no size information, best first, so equal ones keep yt-dlp's order.
+// isH264 reports whether a codec name, yt-dlp's ("h264", "avc1.64001f") or an MP4's own, is H.264.
+func isH264(codec string) bool {
+	c := strings.ToLower(codec)
+	return strings.HasPrefix(c, "avc") || strings.HasPrefix(c, "h264")
+}
+
+// single: the format is one file that holds the video with its sound.
+func single(f format) bool {
+	return f.direct() && !strings.HasPrefix(f.ID, "dash-") && f.hasVideo() && !f.videoOnly()
+}
+
+// playable: the format isn't a watermarked copy and names no codec but H.264. A format that names
+// none (Instagram's) is taken to be H.264.
+func playable(f format) bool {
+	return !f.watermarked() && (f.VCodec == nil || isH264(*f.VCodec))
+}
+
+// progressive returns the single-file formats worth posting, best first: the taller, then the
+// higher bitrate. Instagram's come with no size information, best first, so equal ones keep yt-dlp's
+// order.
 func progressive(fs []format) []format {
 	var out []format
 	for _, f := range fs {
-		if !f.direct() || strings.HasPrefix(f.ID, "dash-") || !f.hasVideo() || f.videoOnly() {
-			continue
+		if single(f) && playable(f) {
+			out = append(out, f)
 		}
-		out = append(out, f)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Height != out[j].Height {
@@ -319,23 +413,72 @@ func progressive(fs []format) []format {
 		}
 		return out[i].TBR > out[j].TBR
 	})
-	if len(out) > 3 {
-		out = out[:3]
-	}
 	return out
 }
 
-// dash splits the video-only and audio-only formats: the video by bitrate, best first, and the best
-// audio track (nil if there's none).
-func dash(fs []format) ([]format, *format) {
-	var video []format
-	var audio *format
+// candidate is a file to try. twin is the same file on another host, to try when the first fails;
+// nil if yt-dlp listed none.
+type candidate struct {
+	format
+	twin *format
+}
+
+// maxCandidates is how many different files are tried for one video.
+const maxCandidates = 3
+
+// candidates returns the files to try, best first. A format yt-dlp says is over limit is left out
+// without a request: tooBig is the smallest such size, 0 if there's none. Formats with a size that
+// agree on it, on the picture's size and on the bitrate are one file on several hosts (TikTok
+// lists each twice), so they count once and don't use up the tries. refused says a single file
+// was left out for its codec or its watermark.
+func candidates(fs []format, limit int64) (c []candidate, tooBig int64, refused bool) {
+	type file struct {
+		size          int64
+		width, height int
+		tbr           float64
+	}
+	seen := map[file]int{} // a file's place in c
+	for _, f := range progressive(fs) {
+		size := f.size()
+		if size > limit {
+			if tooBig == 0 || size < tooBig {
+				tooBig = size
+			}
+			continue
+		}
+		if size > 0 {
+			key := file{size, f.Width, f.Height, f.TBR}
+			if i, ok := seen[key]; ok {
+				if c[i].twin == nil {
+					c[i].twin = &f
+				}
+				continue
+			}
+			seen[key] = len(c)
+		}
+		c = append(c, candidate{format: f})
+	}
+	if len(c) > maxCandidates {
+		c = c[:maxCandidates]
+	}
+	refused = slices.ContainsFunc(fs, func(f format) bool { return single(f) && !playable(f) })
+	return c, tooBig, refused
+}
+
+// dash splits the video-only and audio-only formats: the H.264 video by bitrate, best first, and the
+// best audio track (nil if there's none). refused says a video rendition was left out for its
+// codec.
+func dash(fs []format) (video []format, audio *format, refused bool) {
 	for i, f := range fs {
 		if !f.direct() || !f.known() {
 			continue
 		}
 		switch {
 		case f.hasVideo() && !f.hasAudio():
+			if !isH264(*f.VCodec) {
+				refused = true
+				continue
+			}
 			video = append(video, f)
 		case f.hasAudio() && !f.hasVideo():
 			if audio == nil || f.TBR > audio.TBR {
@@ -344,7 +487,7 @@ func dash(fs []format) ([]format, *format) {
 		}
 	}
 	sort.SliceStable(video, func(i, j int) bool { return video[i].TBR > video[j].TBR })
-	return video, audio
+	return video, audio, refused
 }
 
 // pickRung returns the best video rendition whose estimated size, with the audio, fits limit.
@@ -366,17 +509,23 @@ func pickRung(video []format, audio *format, secs float64, limit int64) (format,
 	return format{}, false
 }
 
-// download streams a format into memory, refusing anything over limit.
+// download streams a format into memory, refusing anything over limit. yt-dlp's headers and
+// cookies for the format go with the request; Go drops the cookies if it's redirected to another
+// domain.
 func (f *Fetcher) download(ctx context.Context, fm format, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fm.URL, nil)
 	if err != nil {
 		return nil, errors.New("download: bad address")
 	}
 	for k, v := range fm.Headers {
-		// Go decompresses on its own only if it asked for compression itself.
-		if !strings.EqualFold(k, "Accept-Encoding") && !strings.EqualFold(k, "Host") {
+		// Go decompresses on its own only if it asked for compression itself. The cookies come from
+		// the format's own field, scoped to its address, never from a header.
+		if !strings.EqualFold(k, "Accept-Encoding") && !strings.EqualFold(k, "Host") && !strings.EqualFold(k, "Cookie") {
 			req.Header.Set(k, v)
 		}
+	}
+	if c := cookieHeader(parseCookies(fm.Cookies)); c != "" {
+		req.Header.Set("Cookie", c)
 	}
 	resp, err := f.http.Do(req)
 	if err != nil {
@@ -387,7 +536,7 @@ func (f *Fetcher) download(ctx context.Context, fm format, limit int64) ([]byte,
 		return nil, fmt.Errorf("download: %s", resp.Status)
 	}
 	if resp.ContentLength > limit {
-		return nil, fmt.Errorf("%w: %d bytes", ErrTooBig, resp.ContentLength)
+		return nil, &sizeError{resp.ContentLength}
 	}
 	buf := bytes.NewBuffer(make([]byte, 0, max(resp.ContentLength, 0)))
 	n, err := io.Copy(buf, io.LimitReader(resp.Body, limit+1))
@@ -400,29 +549,75 @@ func (f *Fetcher) download(ctx context.Context, fm format, limit int64) ([]byte,
 	return buf.Bytes(), nil
 }
 
-// withoutURL drops the request address from a *url.Error: the CDN's is signed.
+// withoutURL takes the addresses out of a failed request's error: the CDN's is signed. A
+// *url.Error names the request's own, and the error inside can quote another (a redirect whose
+// Location doesn't parse comes with it in quotes). So only a cancel or a deadline is kept as it is,
+// for callers to recognize; anything else becomes plain text with its quoted parts and its
+// addresses blanked.
 func withoutURL(err error) error {
+	op := ""
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return fmt.Errorf("%s: %w", ue.Op, ue.Err)
+		op, err = ue.Op+": ", ue.Err
 	}
-	return err
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s%w", op, err)
+	}
+	return errors.New(op + urlRe.ReplaceAllString(blankQuoted(err.Error()), "<address>"))
 }
 
-// inputArgs are ffmpeg/ffprobe's options for one network input: https only, with yt-dlp's headers.
+// blankQuoted replaces every double-quoted part of s, as %q writes them, with "…". A quote that
+// never closes takes the rest of s with it.
+func blankQuoted(s string) string {
+	var b strings.Builder
+	for {
+		open := strings.IndexByte(s, '"')
+		if open < 0 {
+			b.WriteString(s)
+			return b.String()
+		}
+		b.WriteString(s[:open] + `"…`)
+		end := open + 1
+		for end < len(s) && s[end] != '"' {
+			if s[end] == '\\' {
+				end++ // an escaped character, a quote included
+			}
+			end++
+		}
+		if end >= len(s) {
+			return b.String()
+		}
+		b.WriteByte('"')
+		s = s[end+1:]
+	}
+}
+
+// inputArgs are ffmpeg/ffprobe's options for one network input: https only, with yt-dlp's headers
+// and cookies. The cookies go in -cookies, never as a Cookie line in -headers: the tools send all of
+// -headers again wherever a redirect leads, and a cookie only to its own domain and path. A header
+// with a line break in it would add one of its own, so it's left out.
 func inputArgs(fm format) []string {
 	args := []string{"-protocol_whitelist", "https,tls,tcp"}
-	if len(fm.Headers) > 0 {
-		keys := make([]string, 0, len(fm.Headers))
-		for k := range fm.Headers {
+	keys := make([]string, 0, len(fm.Headers))
+	for k, v := range fm.Headers {
+		if !strings.EqualFold(k, "Cookie") && !strings.ContainsAny(k+v, "\r\n") {
 			keys = append(keys, k)
 		}
+	}
+	if len(keys) > 0 {
 		sort.Strings(keys)
 		var b strings.Builder
 		for _, k := range keys {
 			b.WriteString(k + ": " + fm.Headers[k] + "\r\n")
 		}
 		args = append(args, "-headers", b.String())
+	}
+	host := ""
+	if u, err := url.Parse(fm.URL); err == nil {
+		host = strings.ToLower(u.Hostname())
+	}
+	if c := ffmpegCookies(parseCookies(fm.Cookies), host); c != "" {
+		args = append(args, "-cookies", c)
 	}
 	return append(args, "-i", fm.URL)
 }
@@ -484,11 +679,18 @@ func fileName(id string) string {
 	return id + ".mp4"
 }
 
-var urlRe = regexp.MustCompile(`https?://\S+`)
+var (
+	urlRe    = regexp.MustCompile(`https?://\S+`)
+	cookieRe = regexp.MustCompile(`(?i)cookie`)
+)
 
 // lastLine is the last line of a tool's error output, short, with addresses taken out: ffmpeg's
-// errors quote the signed CDN address.
+// errors quote the signed CDN address. The output also ends at the first mention of cookies, since
+// ffmpeg's "Error setting option cookies to value ..." goes on to quote them, one to a line.
 func lastLine(s string) string {
+	if loc := cookieRe.FindStringIndex(s); loc != nil {
+		s = s[:loc[0]]
+	}
 	s = strings.TrimSpace(s)
 	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
 		s = s[i+1:]
