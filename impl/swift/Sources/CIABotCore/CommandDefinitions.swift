@@ -138,14 +138,21 @@ package struct CommandDefinitions: Sendable {
         // Text limits that apply after trimming or collapsing whitespace are checked by the handlers.
         // A raw-input cap on such fields would reject valid formatted input before it can be normalized.
         roots = [
-            CommandRootDefinition(kind: .general, name: commandName, description: "View server settings and leaderboards", groupDescriptions: [:], routes: [
+            CommandRootDefinition(kind: .general, name: commandName, description: "View server settings, leaderboards and dossiers",
+                                groupDescriptions: ["dossier": "Manage consent and read agent dossiers"], routes: [
                 route("status", "Show redaction, tally and embed settings"),
                 route("leaderboard", "Show a tally's leaderboard", tally),
+                route("dossier enlist", "Enlist to keep a dossier of your activity totals"),
+                route("dossier forget", "Delete your dossier and stop recording your activity"),
+                route("dossier view", "Read an enlisted agent's dossier",
+                      Option("agent", "Member whose dossier to read", .user, required: false),
+                      Option("share", "Share this dossier in the channel", .boolean, required: false)),
             ]),
             CommandRootDefinition(kind: .admin, name: commandName + "-admin", description: "Manage server settings", groupDescriptions: [
                 "words": "Manage trigger words", "styles": "Manage redaction styles", "channels": "Manage channel selection",
                 "tally": "Manage server tallies", "embeds": "Manage embed fixes", "reactions": "Manage reactions to members",
                 "exclude": "Manage feature exclusions",
+                "dossiers": "Manage the server's dossier interests",
             ], routes: [
                 route("pause", "Pause redaction", Option("duration", "Duration such as 1h30m, or forever")),
                 route("resume", "Resume redaction"),
@@ -171,6 +178,7 @@ package struct CommandDefinitions: Sendable {
                       Option("bypass_prefix", "Ignore messages starting with this prefix, or use off", required: false, maxLength: 10),
                       Option("enabled", "Enable redaction", .boolean, required: false),
                       Option("tallies", "Enable tally counting and reactions", .boolean, required: false),
+                      Option("dossiers", "Enable agent dossiers", .boolean, required: false),
                       Option("reactions", "Enable personal reactions", .boolean, required: false),
                       Option("embeds", "Enable embed fixes", .boolean, required: false),
                       Option("embeds_mode", "How to deliver fixed links", required: false, choices: ["reply", "replace"])),
@@ -183,6 +191,9 @@ package struct CommandDefinitions: Sendable {
                 route("exclude add", "Exclude a member or role from features", who, features),
                 route("exclude remove", "Remove feature exclusions for a member or role", who, features),
                 route("exclude list", "List excluded members and roles"),
+                route("dossiers add-interest", "Add a server dossier interest", Option("text", "Interest to add")),
+                route("dossiers remove-interest", "Remove a server dossier interest", Option("text", "Interest to remove", autocomplete: true)),
+                route("dossiers interests", "List built-in and server dossier interests"),
                 route("embeds add", "Add or replace an embed fix", site, Option("host", "Domain of the embed fixer"),
                       Option("keep_query", "Keep the original query string", .boolean, required: false),
                       Option("upload", "Try uploading the linked video", .boolean, required: false)),
@@ -282,7 +293,8 @@ package enum CommandResponse: Equatable, Sendable {
     case autocomplete([CommandChoice])
 
     package static func reply(_ text: String, for request: CommandRequest, filename: String = "response.txt") -> Self {
-        message(text, ephemeral: !request.isLeaderboard, filename: filename)
+        let sharedDossier = request.root == .general && request.path == ["dossier", "view"] && request.boolean("share") == true
+        return message(text, ephemeral: !request.isLeaderboard && !sharedDossier, filename: filename)
     }
 
     package static func failure(_ text: String = "Something went wrong. Please try again later.") -> Self {

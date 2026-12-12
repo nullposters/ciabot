@@ -73,11 +73,13 @@ actor DiscordCommands {
         let boardAcknowledgement = BoardAcknowledgement()
         do {
             let request = try request(from: interaction, guildID: guildID, autocomplete: autocomplete)
-            if !autocomplete, request.root == .admin, request.path.last != "list" {
+            let dossier = request.root == .general && request.path.first == "dossier"
+            if !autocomplete, dossier || (request.root == .admin && request.path.last != "list") {
                 // Confirm Discord accepted the interaction before applying a moderator's change.
                 do {
                     try await client.createInteractionResponse(
-                        id: interaction.id, token: interaction.token, payload: .deferredChannelMessageWithSource(isEphemeral: true)
+                        id: interaction.id, token: interaction.token,
+                        payload: .deferredChannelMessageWithSource(isEphemeral: !(dossier && request.boolean("share") == true))
                     ).guardSuccess()
                     deferred = true
                 } catch {
@@ -97,7 +99,8 @@ actor DiscordCommands {
                     return CommandSticker(id: id, name: sticker.name)
                 }
             }
-            response = try await dispatch.handle(request, stickers: stickers, deferBoard: { [client] in
+            let member = dossier ? Self.dossierMember(for: request, interaction: interaction) : nil
+            response = try await dispatch.handle(request, stickers: stickers, dossierMember: member, deferBoard: { [client] in
                 try await boardAcknowledgement.send(client: client, interaction: interaction)
             }, memberRoles: { user in await self.roles(of: user, guild: request.guildID) })
             if await boardAcknowledgement.sent { deferred = true }
@@ -146,6 +149,23 @@ actor DiscordCommands {
             report("Resolve member roles", guildID: guild, error: error)
             return nil
         }
+    }
+
+    private static func dossierMember(for request: CommandRequest, interaction: Interaction) -> DossierCommandMember? {
+        guard let caller = interaction.member?.user ?? interaction.user, let callerID = UInt64(caller.id.rawValue),
+              case let .applicationCommand(command) = interaction.data else { return nil }
+        let subject = request.user("agent") ?? callerID
+        let id = UserSnowflake(String(subject))
+        let user = subject == callerID ? caller : command.resolved?.users?[id]
+        let member = command.resolved?.members?[id]
+        let nick = subject == callerID ? interaction.member?.nick : member?.nick
+        let roles = subject == callerID ? interaction.member?.roles : member?.roles
+        let ids = roles.flatMap { raw -> Set<UInt64>? in
+            let parsed = raw.compactMap { UInt64($0.rawValue) }
+            return parsed.count == raw.count ? Set(parsed) : nil
+        }
+        guard let name = nick ?? user?.global_name ?? user?.username else { return nil }
+        return DossierCommandMember(caller: callerID, subject: subject, displayName: name, roles: ids)
     }
 
     private func report(_ operation: String, guildID: UInt64?, error: any Error) {

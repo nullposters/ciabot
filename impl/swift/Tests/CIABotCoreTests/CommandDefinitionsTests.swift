@@ -11,12 +11,13 @@ private func completeCommandTree(name: String) throws {
     #expect(guildOnly)
     #expect(definitions.roots.filter(\.requiresManageMessages).map(\.name) == ["\(name)-admin"])
     let expected: [[String]] = [
-        ["status", "leaderboard tally"],
+        ["status", "leaderboard tally", "dossier enlist", "dossier forget", "dossier view agent? share?"],
         ["pause duration", "resume", "export data? dossiers?", "import file", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
          "styles add text", "styles remove text", "styles list",
-         "set base_chance? escalation? max_chance? random_chance? random_word_chance? random_mode? bypass_prefix? enabled? tallies? reactions? embeds? embeds_mode?",
+         "set base_chance? escalation? max_chance? random_chance? random_word_chance? random_mode? bypass_prefix? enabled? tallies? dossiers? reactions? embeds? embeds_mode?",
          "channels allow channel", "channels deny channel", "channels clear channel?", "channels list", "channels scope covers",
          "exclude add who features?", "exclude remove who features?", "exclude list",
+         "dossiers add-interest text", "dossiers remove-interest text", "dossiers interests",
          "embeds add site host keep_query? upload?", "embeds remove site", "embeds list", "embeds sticker sticker? chance? cooldown?",
          "reactions add user reaction chance?", "reactions remove user reaction?", "reactions list",
          "tally create name reaction words? match? topic? threshold?", "tally topic tally examples? threshold?", "tally test text", "tally words-add tally words match?", "tally words-remove tally words",
@@ -68,7 +69,7 @@ private func commandOptionMetadata() {
             #expect(route.options.prefix(while: \.required).count == route.options.filter(\.required).count)
             for option in route.options {
                 #expect((1...100).contains(option.description.unicodeScalars.count))
-                #expect(option.autocomplete == ["tally", "sticker"].contains(option.name))
+                #expect(option.autocomplete == (["tally", "sticker"].contains(option.name) || (route.path == ["dossiers", "remove-interest"] && option.name == "text")))
                 switch option.name {
                 case "threshold": #expect(option.kind == .integer && option.minValue == 1 && option.maxValue == 100)
                 case "random_chance", "random_word_chance":
@@ -77,12 +78,12 @@ private func commandOptionMetadata() {
                     #expect(option.kind == .integer)
                     #expect(option.minValue == (option.name == "chance" ? 1 : 0))
                     #expect(option.maxValue == 100)
-                case "enabled", "embeds", "keep_query", "upload", "tallies", "reactions", "data", "dossiers": #expect(option.kind == .boolean)
+                case "enabled", "embeds", "keep_query", "upload", "tallies", "reactions", "data", "dossiers", "share": #expect(option.kind == .boolean)
                 case "file": #expect(option.kind == .attachment)
                 case "channel":
                     #expect(option.kind == .channel)
                     #expect(Set(option.channelTypes) == [0, 2, 5, 13, 15, 16])
-                case "user": #expect(option.kind == .user)
+                case "user", "agent": #expect(option.kind == .user)
                 case "who": #expect(option.kind == .mentionable)
                 default: #expect(option.kind == .string)
                 }

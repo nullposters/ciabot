@@ -13,12 +13,17 @@ package struct CommandDispatch: Sendable {
 
     package func handle(
         _ request: CommandRequest, now: Date = Date(), stickers: [CommandSticker] = [],
+        dossierMember: DossierCommandMember? = nil,
         deferBoard: @Sendable () async throws -> Void = {},
         memberRoles: @Sendable (UInt64) async -> Set<UInt64>? = { _ in nil }
     ) async throws -> CommandResponse {
         // An interaction can arrive while the first guild-create event is still being handled.
         try await store.observe(request.guildID)
         do {
+            if request.root == .general, request.path.first == "dossier" {
+                return try await DossierCommands.handle(request, member: dossierMember, store: store, now: now,
+                                                        model: topicModel, memberRoles: memberRoles)
+            }
             if request.isTallyManagement || request.isLeaderboard {
                 return try await TallyCommands.handle(request, store: store, topicModel: topicModel, deferBoard: deferBoard, memberRoles: memberRoles)
             }

@@ -8,10 +8,22 @@ package enum AdminCommands {
             let settings = try await store.settings(for: request.guildID)
             let tallies = try await store.tallies(for: request.guildID)
             var text = status(settings, tallyCount: tallies.all.count, now: now)
+            let enlisted = try await store.enlistedCount(for: request.guildID)
+            text += "\nDossiers \(onOff(settings.dossiersEnabled)) · \(enlisted) enlisted"
             if topicModel.isConfigured || settings.randomMode == .keywords { text += "\nTopic model: \(topicModel.state)." }
             return .reply(text, for: request)
         }
         guard request.root == .admin else { throw CommandInputError("Unknown administration command.") }
+        if request.path == ["dossiers", "interests"] || request.focused == "text" {
+            let settings = try await store.settings(for: request.guildID)
+            if request.focused == "text" {
+                let filter = request.string("text") ?? ""
+                return .suggestions(settings.dossierInterests.filter { filter.isEmpty || $0.localizedCaseInsensitiveContains(filter) }
+                    .map { CommandChoice(name: $0, value: $0) })
+            }
+            return .reply("Built-in interests: " + DossierInterests.builtIn.map(\.name).joined(separator: ", ")
+                + "\nServer interests: " + (settings.dossierInterests.isEmpty ? "none" : settings.dossierInterests.joined(separator: ", ")), for: request)
+        }
         if request.focused == "sticker" {
             let query = (request.string("sticker") ?? "").trimmingUnicodeWhitespace().lowercased()
             let choices = stickers.filter { sticker in
@@ -113,6 +125,16 @@ package enum AdminCommands {
             settings.pausedForever = false
             return "The redaction pause has ended."
         case ["set"]: return try set(request, settings: &settings)
+        case ["dossiers", "add-interest"], ["dossiers", "remove-interest"]:
+            let text = try request.requireText("text").trimmingUnicodeWhitespace()
+            if request.path.last == "add-interest" {
+                settings.dossierInterests.append(text)
+                return "Added dossier interest \(text)."
+            }
+            guard let index = settings.dossierInterests.firstIndex(where: { $0.caseInsensitiveCompare(text) == .orderedSame }) else {
+                throw CommandInputError("Choose one of this server's custom dossier interests.")
+            }
+            return "Removed dossier interest \(settings.dossierInterests.remove(at: index))."
         case ["words", "add-bulk"]:
             let mode = try MatchMode.parse(request.string("match"))
             let result = try BulkWords.edit(settings.words, input: request.requireText("words"), mode: mode)
@@ -203,6 +225,7 @@ package enum AdminCommands {
         change(\.enabled, "Redaction", request.boolean("enabled"), format: onOff)
         change(\.reactionsEnabled, "Personal reactions", request.boolean("reactions"), format: onOff)
         change(\.talliesEnabled, "Tallies", request.boolean("tallies"), format: onOff)
+        change(\.dossiersEnabled, "Dossiers", request.boolean("dossiers"), format: onOff)
         change(\.embedsEnabled, "Embed fixes", request.boolean("embeds"), format: onOff)
         change(\.embedsMode, "Embed mode", request.string("embeds_mode").flatMap(EmbedsMode.init(rawValue:))) { $0.rawValue }
         guard !changes.isEmpty else { throw CommandInputError("Choose at least one option for `/\(request.commandName)-admin set`.") }

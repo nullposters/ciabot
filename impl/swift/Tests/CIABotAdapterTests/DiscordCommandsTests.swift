@@ -44,7 +44,7 @@ private func withAdapter(
 /// Decode the same DiscordBM model delivered by the gateway.
 private func interaction(
     _ root: String, options: [JSONObject] = [], type: Int = 2,
-    guild: String? = "42", resolved: JSONObject? = nil
+    guild: String? = "42", resolved: JSONObject? = nil, member: JSONObject? = nil
 ) throws -> Interaction {
     var data: JSONObject = ["id": "150", "name": root, "type": 1, "options": options]
     data["resolved"] = resolved
@@ -53,6 +53,7 @@ private func interaction(
         "token": interactionToken, "version": 1, "entitlements": [],
     ]
     event["guild_id"] = guild
+    event["member"] = member
     return try JSONDecoder().decode(Interaction.self, from: JSONSerialization.data(withJSONObject: event))
 }
 
@@ -557,5 +558,71 @@ private func discordRandomRedactionSettings() async throws {
         #expect((try verifyEdit(calls[calls.count-2])["content"] as? String)?.contains("until the topic model is ready") == true)
         let status = try verifyMessage(calls[calls.count-1], ephemeral: true)
         #expect((status["content"] as? String)?.contains("Topic model: off") == true)
+    }
+}
+
+@Test("Dossier consent, private and shared views, indistinguishable refusals and deletion")
+private func discordDossierCommands() async throws {
+    try await withAdapter(replies: Array(repeating: .init(204), count: 20)) { _, client, store, log in
+        let commands = DiscordCommands(client: client, settings: try StartupSettings(environment: [
+            "DISCORD_TOKEN": botToken, "CIABOT_COMMAND_NAME": "fbi",
+        ]), store: store, diagnostic: log.add)
+        let caller: JSONObject = ["user": ["id":"50", "username":"Ari", "discriminator":"0"], "nick": "Agent A", "roles":["65"]]
+        let other: JSONObject = ["user": ["id":"60", "username":"Visitor", "discriminator":"0"], "roles":[]]
+        let target: JSONObject = ["name":"agent", "type":6, "value":"50"]
+        let resolved: JSONObject = ["users":["50":["id":"50", "username":"Ari", "discriminator":"0"]],
+                                     "members":["50":["nick":"Agent A", "roles":["65"]]]]
+        func run(_ leaf: String, _ fields: [JSONObject] = [], member: JSONObject, resolved: JSONObject? = nil) async throws {
+            await commands.handle(try interaction("fbi", options: [group("dossier", sub(leaf, fields))], resolved: resolved, member: member))
+        }
+        try await store.observe(42)
+        try await store.updateSettings(for: 42) { $0.dossiersEnabled = true }
+        try await run("view", member: caller)
+        try await run("enlist", member: caller)
+        try await run("enlist", member: caller)
+        try await run("view", member: caller)
+        try await run("view", [target], member: other, resolved: resolved)
+        try await run("view", [target, ["name":"share","type":5,"value":true]], member: other, resolved: resolved)
+        try await store.updateSettings(for: 42) { $0.exclusions = [Exclusion(target: .role(65), features: [.dossiers])] }
+        try await run("view", [target], member: other, resolved: resolved)
+        try await store.updateSettings(for: 42) { $0.dossiersEnabled = false }
+        try await run("view", member: caller)
+        try await run("forget", member: caller)
+        try await run("forget", member: caller)
+        let calls = await client.calls
+        try #require(calls.count == 20)
+        for index in stride(from: 0, to: 20, by: 2) {
+            let flags = try verifyCallback(calls[index], type: 5)["flags"] as? Int ?? 0
+            #expect((flags & 64 != 0) == (index != 10))
+            try verifyEdit(calls[index + 1])
+        }
+        let consent = try #require(try verifyEdit(calls[3])["content"] as? String)
+        for detail in ["No message text", "90", "Anyone in this server", "another bot account", "/fbi dossier forget"] { #expect(consent.contains(detail)) }
+        for index in [1,13,15] { #expect(try verifyEdit(calls[index])["content"] as? String == "That dossier is unavailable.") }
+        for index in [7,9,11] {
+            #expect((try verifyEdit(calls[index])["content"] as? String)?.contains("FILE #0050 — AGENT A") == true)
+        }
+        #expect(try await store.enlistedCount(for: 42) == 0)
+    }
+}
+
+@Test("Dossier interests keep built-ins, autocomplete custom entries and remove case-insensitively")
+private func adminDossierCommands() async throws {
+    try await withAdapter(replies: Array(repeating: .init(204), count: 8)) { commands, client, store, _ in
+        func edit(_ leaf: String, value: String) async throws {
+            await commands.handle(try interaction("cia-admin", options: [group("dossiers", sub(leaf, [["name":"text", "type":3, "value":value]]))]))
+        }
+        try await edit("add-interest", value: " stamps ")
+        try await edit("add-interest", value: " STAMPS")
+        let field: JSONObject = ["name":"text", "type":3, "value":"ST", "focused":true]
+        await commands.handle(try interaction("cia-admin", options: [group("dossiers", sub("remove-interest", [field]))], type: 4))
+        try await edit("remove-interest", value: "STAMPS")
+        await commands.handle(try interaction("cia", options: [sub("status")]))
+        let calls = await client.calls
+        try #require(calls.count == 8)
+        let found = try verifyCallback(calls[4], type: 8)
+        #expect(found["choices"] as? [[String:String]] == [["name":"stamps", "value":"stamps"]])
+        #expect(try await store.settings(for: 42).dossierInterests.isEmpty)
+        #expect((try verifyMessage(calls[7], ephemeral: true)["content"] as? String)?.contains("0 enlisted") == true)
     }
 }
