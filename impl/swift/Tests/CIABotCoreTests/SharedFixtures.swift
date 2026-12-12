@@ -58,6 +58,8 @@ private func sharedFixtureCatalog() throws {
         "exclusions.json": ["cases", "valid", "invalid"],
         "random_redact.json": ["default_chances", "cases"],
         "settings_file.json": ["cases"],
+        "data_file.json": ["imports", "invalid"],
+        "dossiers.json": ["built_in_interests", "files", "closest", "invalid_interests", "valid_interests"],
         "topics.json": ["stopwords", "default_threshold", "plain_text", "candidates", "keyword_redact",
                         "counting", "invalid_tallies", "valid_tallies", "settings_files"],
         "embed.json": ["default_rules", "cases", "sites", "hosts"],

@@ -7,15 +7,18 @@ actor DiscordCommands {
 
     private let client: any DiscordClient
     private let dispatch: CommandDispatch
+    private let transfer: SettingsTransfer
     private let devGuildID: UInt64?
     private let diagnostic: @Sendable (String) -> Void
     private var checkedGuilds: Set<UInt64> = []
 
     init(
         client: any DiscordClient, settings: StartupSettings, store: GuildStore, topicModel: TopicScoring = .off,
+        download: @escaping SettingsTransfer.Download = AttachmentDownload.read,
         diagnostic: @escaping @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
     ) {
         self.client = client
+        transfer = SettingsTransfer(client: client, store: store, download: download, diagnostic: diagnostic)
         dispatch = CommandDispatch(commandName: settings.commandName, store: store, topicModel: topicModel)
         devGuildID = settings.devGuildID
         self.diagnostic = diagnostic
@@ -58,6 +61,10 @@ actor DiscordCommands {
     }
 
     func handle(_ interaction: Interaction) async {
+        if interaction.type == .messageComponent {
+            await transfer.handle(interaction)
+            return
+        }
         let autocomplete = interaction.type == .applicationCommandAutocomplete
         guard autocomplete || interaction.type == .applicationCommand else { return }
         let guildID = interaction.guild_id.flatMap { UInt64($0.rawValue) }
@@ -77,6 +84,10 @@ actor DiscordCommands {
                     report("Acknowledge command change", guildID: guildID, error: error)
                     return
                 }
+            }
+            if deferred, request.root == .admin, request.path == ["export"] || request.path == ["import"] {
+                await transfer.handle(interaction, request: request)
+                return
             }
             var stickers: [CommandSticker] = []
             if request.root == .admin, request.path == ["embeds", "sticker"], request.string("sticker") != nil {
