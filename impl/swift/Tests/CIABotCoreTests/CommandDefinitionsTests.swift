@@ -14,7 +14,7 @@ private func completeCommandTree(name: String) throws {
         ["status", "leaderboard tally"],
         ["pause duration", "resume", "export data? dossiers?", "import file", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
          "styles add text", "styles remove text", "styles list",
-         "set base_chance? escalation? max_chance? bypass_prefix? enabled? tallies? reactions? embeds? embeds_mode?",
+         "set base_chance? escalation? max_chance? random_chance? random_word_chance? random_mode? bypass_prefix? enabled? tallies? reactions? embeds? embeds_mode?",
          "channels allow channel", "channels deny channel", "channels clear channel?", "channels list", "channels scope covers",
          "exclude add who features?", "exclude remove who features?", "exclude list",
          "embeds add site host keep_query?", "embeds remove site", "embeds list", "embeds sticker sticker?",
@@ -35,6 +35,7 @@ private func completeCommandTree(name: String) throws {
                 switch option.kind {
                 case .boolean: options[option.name] = .boolean(true)
                 case .integer: options[option.name] = .integer(option.minValue ?? 1)
+                case .number: options[option.name] = .number(0.01)
                 case .string: options[option.name] = .string(option.choices.first?.value ?? "value")
                 case .user: options[option.name] = .user(1)
                 case .mentionable: options[option.name] = .mentionable(.user(2))
@@ -69,6 +70,8 @@ private func commandOptionMetadata() {
                 #expect((1...100).contains(option.description.unicodeScalars.count))
                 #expect(option.autocomplete == ["tally", "sticker"].contains(option.name))
                 switch option.name {
+                case "random_chance", "random_word_chance":
+                    #expect(option.kind == .number && option.minValue == 0 && option.maxValue == 100)
                 case "base_chance", "max_chance", "escalation", "chance":
                     #expect(option.kind == .integer)
                     #expect(option.minValue == (option.name == "chance" ? 1 : 0))
@@ -83,6 +86,7 @@ private func commandOptionMetadata() {
                 default: #expect(option.kind == .string)
                 }
                 switch option.name {
+                case "random_mode": #expect(option.choices.map(\.value) == ["words", "keywords"])
                 case "match": #expect(option.choices.map(\.value) == ["word", "substring"])
                 case "features": #expect(option.choices.map(\.value) == ["redaction", "tallies", "embeds", "reactions", "dossiers", "everything"])
                 case "covers": #expect(option.choices.map(\.value) == ["redaction", "everything"])

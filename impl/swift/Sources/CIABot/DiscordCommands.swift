@@ -12,11 +12,11 @@ actor DiscordCommands {
     private var checkedGuilds: Set<UInt64> = []
 
     init(
-        client: any DiscordClient, settings: StartupSettings, store: GuildStore,
+        client: any DiscordClient, settings: StartupSettings, store: GuildStore, topicModel: TopicScoring = .off,
         diagnostic: @escaping @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
     ) {
         self.client = client
-        dispatch = CommandDispatch(commandName: settings.commandName, store: store)
+        dispatch = CommandDispatch(commandName: settings.commandName, store: store, topicModel: topicModel)
         devGuildID = settings.devGuildID
         self.diagnostic = diagnostic
     }
@@ -172,6 +172,7 @@ actor DiscordCommands {
         let type: ApplicationCommand.Option.Kind = switch field.kind {
         case .string: .string
         case .integer: .integer
+        case .number: .number
         case .boolean: .boolean
         case .user: .user
         case .mentionable: .mentionable
@@ -216,6 +217,8 @@ actor DiscordCommands {
             switch (field.type, field.value) {
             case (.string, .string(let value)): options[field.name] = .string(value)
             case (.integer, .int(let value)): options[field.name] = .integer(value)
+            case (.number, .int(let value)): options[field.name] = .number(Double(value))
+            case (.number, .double(let value)): options[field.name] = .number(value)
             case (.boolean, .bool(let value)): options[field.name] = .boolean(value)
             case (.user, .string(let raw)):
                 guard let id = UInt64(raw) else { throw malformed }

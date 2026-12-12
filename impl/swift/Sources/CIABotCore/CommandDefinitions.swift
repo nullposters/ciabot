@@ -1,7 +1,7 @@
 import Foundation
 
 package enum CommandRootKind: Sendable { case general, admin }
-package enum CommandOptionKind: Sendable { case string, integer, boolean, user, mentionable, channel, attachment }
+package enum CommandOptionKind: Sendable { case string, integer, number, boolean, user, mentionable, channel, attachment }
 
 package struct CommandChoice: Equatable, Sendable {
     package let name: String
@@ -26,6 +26,15 @@ package struct CommandSticker: Equatable, Sendable {
 package enum CommandValue: Equatable, Sendable {
     case string(String), integer(Int), boolean(Bool), user(UInt64), mentionable(ExclusionTarget), channel(id: UInt64, type: Int)
     case attachment(UInt64)
+    case number(Double)
+
+    var percentageHundredths: Int? {
+        guard case let .number(value) = self, (0...100).contains(value),
+              let decimal = Decimal(string: String(value), locale: Locale(identifier: "en_US_POSIX")) else { return nil }
+        let scaled = decimal * 100
+        let integer = NSDecimalNumber(decimal: scaled).intValue
+        return Decimal(integer) == scaled ? integer : nil
+    }
 }
 
 package struct CommandOptionDefinition: Sendable {
@@ -70,6 +79,8 @@ package struct CommandOptionDefinition: Sendable {
                 return "\(name) must be between \(minValue) and \(maxValue)."
             }
         case (.boolean, .boolean): break
+        case (.number, .number):
+            if value.percentageHundredths == nil { return "\(name) must be 0–100 with at most two decimal places." }
         case let (.attachment, .attachment(id)):
             if id == 0 { return "Choose a file to import." }
         case let (.mentionable, .mentionable(target)):
@@ -153,6 +164,9 @@ package struct CommandDefinitions: Sendable {
                       Option("base_chance", "Initial redaction chance (%)", .integer, required: false, range: 0...100),
                       Option("escalation", "Chance added per further match (%)", .integer, required: false, range: 0...100),
                       Option("max_chance", "Maximum redaction chance (%)", .integer, required: false, range: 0...100),
+                      Option("random_chance", "Random redaction chance (%)", .number, required: false, range: 0...100),
+                      Option("random_word_chance", "Chance for additional random words (%)", .number, required: false, range: 0...100),
+                      Option("random_mode", "How to select words for random redaction", required: false, choices: ["words", "keywords"]),
                       Option("bypass_prefix", "Ignore messages starting with this prefix, or use off", required: false, maxLength: 10),
                       Option("enabled", "Enable redaction", .boolean, required: false),
                       Option("tallies", "Enable tally counting and reactions", .boolean, required: false),

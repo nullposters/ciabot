@@ -3,10 +3,12 @@ import Foundation
 package struct CommandDispatch: Sendable {
     package let definitions: CommandDefinitions
     private let store: GuildStore
+    private let topicModel: TopicScoring
 
-    package init(commandName: String, store: GuildStore) {
+    package init(commandName: String, store: GuildStore, topicModel: TopicScoring = .off) {
         definitions = CommandDefinitions(commandName: commandName)
         self.store = store
+        self.topicModel = topicModel
     }
 
     package func handle(
@@ -20,7 +22,7 @@ package struct CommandDispatch: Sendable {
             if request.isTallyManagement || request.isLeaderboard {
                 return try await TallyCommands.handle(request, store: store, deferBoard: deferBoard, memberRoles: memberRoles)
             }
-            return try await AdminCommands.handle(request, store: store, now: now, stickers: stickers)
+            return try await AdminCommands.handle(request, store: store, now: now, stickers: stickers, topicModel: topicModel)
         } catch let error as CommandInputError {
             return request.focused == nil ? .failure(error.description) : .suggestions([])
         }

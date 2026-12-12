@@ -521,3 +521,41 @@ private func filteredLeaderboardInteraction() async throws {
         #expect(log.text.contains("Resolve member roles"))
     }
 }
+
+@Test("Random redaction percentages round-trip through Discord number options without rounding invalid input")
+private func discordRandomRedactionSettings() async throws {
+    try await withAdapter(replies: Array(repeating: .init(204), count: 16)) { commands, client, store, _ in
+        try await commands.register()
+        for value in [0, 0.01, 0.5, 8, 100, -0.01, 100.01, 0.001] {
+            let changes = sub("set", [
+                ["name": "random_chance", "type": 10, "value": value],
+                ["name": "random_word_chance", "type": 10, "value": value],
+                ["name": "enabled", "type": 5, "value": value >= 0 && value <= 100 && value != 0.001],
+            ])
+            await commands.handle(try interaction("cia-admin", options: [changes]))
+            let settings = try await store.settings(for: 42)
+            let valid = [0,0.01,0.5,8,100].contains(value)
+            #expect(settings.randomChance == (valid ? Int((value * 100).rounded()) : 10_000))
+            #expect(settings.randomWordChance == settings.randomChance && settings.enabled)
+        }
+        await commands.handle(try interaction("cia-admin", options: [sub("set", [
+            ["name": "random_mode", "type": 3, "value": "keywords"],
+        ])]))
+        await commands.handle(try interaction("cia", options: [sub("status")]))
+        let calls = await client.calls
+        let roots = try calls[0].json(as: [JSONObject].self)
+        let admin = try #require(roots.first { $0["name"] as? String == "cia-admin" })
+        let commands = try #require(admin["options"] as? [JSONObject])
+        let set = try #require(commands.first { $0["name"] as? String == "set" })
+        let options = try #require(set["options"] as? [JSONObject])
+        for name in ["random_chance", "random_word_chance"] {
+            let field = try #require(options.first { $0["name"] as? String == name })
+            #expect(field["type"] as? Int == 10 && field["min_value"] as? Int == 0 && field["max_value"] as? Int == 100)
+        }
+        try verifyDeferral(calls[1])
+        #expect((try verifyEdit(calls[2])["content"] as? String)?.contains("0.5% → 0%") == true)
+        #expect((try verifyEdit(calls[calls.count-2])["content"] as? String)?.contains("until the topic model is ready") == true)
+        let status = try verifyMessage(calls[calls.count-1], ephemeral: true)
+        #expect((status["content"] as? String)?.contains("Topic model: off") == true)
+    }
+}

@@ -2,12 +2,14 @@ import Foundation
 
 package enum AdminCommands {
     package static func handle(
-        _ request: CommandRequest, store: GuildStore, now: Date = Date(), stickers: [CommandSticker] = []
+        _ request: CommandRequest, store: GuildStore, now: Date = Date(), stickers: [CommandSticker] = [], topicModel: TopicScoring = .off
     ) async throws -> CommandResponse {
         if request.root == .general, request.path == ["status"] {
             let settings = try await store.settings(for: request.guildID)
             let tallies = try await store.tallies(for: request.guildID)
-            return .reply(status(settings, tallyCount: tallies.all.count, now: now), for: request)
+            var text = status(settings, tallyCount: tallies.all.count, now: now)
+            if topicModel.isConfigured || settings.randomMode == .keywords { text += "\nTopic model: \(topicModel.state)." }
+            return .reply(text, for: request)
         }
         guard request.root == .admin else { throw CommandInputError("Unknown administration command.") }
         if request.focused == "sticker" {
@@ -24,7 +26,11 @@ package enum AdminCommands {
         }
         do {
             let result = try await store.updateSettings(for: request.guildID) { settings in
-                try edit(request, settings: &settings, now: now, stickers: stickers)
+                var message = try edit(request, settings: &settings, now: now, stickers: stickers)
+                if request.string("random_mode") == "keywords", topicModel.state != .ready {
+                    message += "\nRandom words will be picked until the topic model is ready."
+                }
+                return message
             }
             return .reply(result, for: request)
         } catch let error as GuildSettings.ValidationError {
@@ -41,6 +47,7 @@ package enum AdminCommands {
         return """
             Redaction is \(state).
             Base chance \(settings.baseChance)% · escalation \(settings.escalation)% · max chance \(settings.maxChance)%
+            Random chance \(percent(settings.randomChance)) · additional word chance \(percent(settings.randomWordChance)) · mode \(settings.randomMode.rawValue)
             Trigger words \(settings.words.count) · styles \(settings.styles.count) · tallies \(tallyCount)
             Bypass prefix \(prefixText(settings.bypassPrefix))
             Embed fixes \(onOff(settings.embedsEnabled)) · rules \(settings.embedFixes.count)
@@ -184,6 +191,9 @@ package enum AdminCommands {
         change(\.baseChance, "Base chance", request.integer("base_chance")) { "\($0)%" }
         change(\.escalation, "Escalation", request.integer("escalation")) { "\($0)%" }
         change(\.maxChance, "Max chance", request.integer("max_chance")) { "\($0)%" }
+        change(\.randomChance, "Random chance", request.options["random_chance"]?.percentageHundredths, format: percent)
+        change(\.randomWordChance, "Random word chance", request.options["random_word_chance"]?.percentageHundredths, format: percent)
+        change(\.randomMode, "Random mode", request.string("random_mode").flatMap(RandomMode.init(rawValue:))) { $0.rawValue }
         let prefix = request.string("bypass_prefix").map { $0.lowercased() == "off" ? "" : $0 }
         change(\.bypassPrefix, "Bypass prefix", prefix, format: prefixText)
         change(\.enabled, "Redaction", request.boolean("enabled"), format: onOff)
@@ -300,6 +310,9 @@ package enum AdminCommands {
 
     private static func describe(_ rule: EmbedRule) -> String { "\(rule.site) → \(rule.host) (keep query \(onOff(rule.keepQuery)))" }
     private static func onOff(_ value: Bool) -> String { value ? "on" : "off" }
+    private static func percent(_ hundredths: Int) -> String {
+        "\(Decimal(hundredths) / 100)%"
+    }
     private static func prefixText(_ value: String) -> String { value.isEmpty ? "off" : value }
     private static func timestamp(_ date: Date) -> String {
         guard let seconds = Int64(exactly: date.timeIntervalSince1970.rounded(.down)) else { return "the stored end time" }
