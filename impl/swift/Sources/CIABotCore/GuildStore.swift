@@ -177,9 +177,11 @@ package actor GuildStore {
             settings.pausedForever = previous.pausedForever
             try settings.validate(guildID: guildID)
             guard apply else { return result }
-            try await saveSettings(settings, for: guildID)
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
+            if try encoder.encode(previous) != encoder.encode(settings) {
+                try await saveSettings(settings, for: guildID)
+            }
             if try encoder.encode(oldTallies.all) != encoder.encode(tallies.all) {
                 let names = Set(tallies.all.map(\.name))
                 for removed in oldTallies.all where !names.contains(removed.name) {

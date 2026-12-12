@@ -67,6 +67,13 @@ import Testing
             try await store.enlist(for: guild, user: 7, at: now, eligible: { _ in true })
             try await db.withSQL { sql in
                 _ = try await sql.query("""
+                    CREATE TRIGGER reject_redundant_write BEFORE UPDATE ON guilds
+                    BEGIN SELECT RAISE(ABORT, 'no-op wrote settings'); END
+                    """)
+                let noChanges = try await initial.process(store: store, guild: guild, inventory: inventory, apply: true)
+                #expect(noChanges.changes.isEmpty)
+                _ = try await sql.query("DROP TRIGGER reject_redundant_write")
+                _ = try await sql.query("""
                     CREATE TRIGGER reject_definition BEFORE INSERT ON tallies WHEN NEW.name = 'reject'
                     BEGIN SELECT RAISE(ABORT, 'simulated definition write failure'); END
                     """)
