@@ -25,11 +25,11 @@ func newVideoFetcher(ctx context.Context, ytdlp string, log *slog.Logger) videoF
 		log.Warn("video uploads off: embed fixes post links only", slog.Any("err", err))
 		return nil
 	}
-	remux := "on"
+	smaller := "on: a smaller rendition when there is one, else a re-encode to fit"
 	if tools.FFmpeg == "" {
-		remux = "off (no ffmpeg/ffprobe): videos whose file is too big get the link"
+		smaller = "off (no ffmpeg/ffprobe): a video whose file is too big or isn't H.264 gets the link"
 	}
-	log.Info("video uploads on", slog.String("yt_dlp", tools.YtDlp), slog.String("smaller_versions", remux))
+	log.Info("video uploads on", slog.String("yt_dlp", tools.YtDlp), slog.String("smaller_versions", smaller))
 	softMemoryLimit(log)
 	fetcher := media.New(tools)
 	go func() { // a yt-dlp that doesn't run shows up in the log at startup, not at the first link

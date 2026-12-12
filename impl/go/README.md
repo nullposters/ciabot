@@ -46,15 +46,47 @@ Without yt-dlp the bot logs a warning at startup and only posts links.
   case below also writes a temp file, deleted right after). One video at a time is fetched and posted;
   at most 50 MiB, or less when the server's upload limit is lower (20 MiB, 50 MiB at boost level 2,
   100 MiB at level 3). If a video takes too long, its link goes out instead.
-- The full file usually fits, and needs nothing but yt-dlp. When it doesn't, and `ffmpeg` and `ffprobe`
-  are next to the binary or on `PATH`, the bot picks the best smaller version that fits and stream-copies
-  it with its audio into one MP4 (no re-encoding). Without them, a video too big gets the link.
+- What gets posted is H.264, so it plays in every Discord client, phones included: the best single
+  file with the video's own sound that fits. yt-dlp's name for the codec decides, and the file's own
+  header when yt-dlp names none (a file whose header can't be read is taken to be H.264). When none
+  fits, and `ffmpeg` and `ffprobe` are next to the binary or on `PATH`, the bot stream-copies a smaller
+  H.264 rendition with its audio into one MP4, and failing that re-encodes the video to H.264/AAC sized
+  to the limit (480p, or 360p when that leaves too little bitrate). Without them, such a video gets the
+  link. A VP9, AV1 or HEVC rendition is never stream-copied: recent Instagram reels list only VP9 below
+  the full file, so a reel too big to post whole is re-encoded.
+- A re-encode runs one at a time, with one decoder and one encoder thread, reads the video from its
+  address and gets 3 minutes. It isn't tried for a video over 4 and a half minutes, a source known to be
+  over 150 MiB or more than 1920 pixels on a side, or one that would need under 300 kbit/s of video to
+  fit: those get the link. Other videos wait for it as for any upload, and get their link after 90 seconds.
 - `ciabot video [-limit MiB] <link>` fetches one video the way an upload would and reports what it got,
-  without Discord. Use it to check a host: `ciabot video -limit 1 <link>` makes it pick a smaller version.
+  without Discord. Use it to check a host: `ciabot video -limit 1 <link>` makes it pick a smaller version,
+  or re-encode when the site has none in H.264. It also says which format it used and whether it
+  re-encoded, and how long that took tells you whether the host is fast enough.
 - Memory, with systemd's `MemoryMax` in mind: posting a video holds it about twice (disgo builds the
   request in memory), and the standalone `yt-dlp_linux` unpacks about 85 MB into `/tmp` while it runs,
   which a private tmpfs `/tmp` counts against the service. A stopped yt-dlp gets SIGTERM, so it cleans
-  that up. The Go heap's soft limit is set to 3/4 of the cgroup's `MemoryMax`, unless `GOMEMLIMIT` is set.
+  that up. A re-encode adds its ffmpeg, about 120 MB for a source up to 1080p (measured on Linux with
+  ffmpeg 8), and its output, at most the upload limit, sits in `/tmp` until the bot has read it. The Go
+  heap's soft limit is set to 3/4 of the cgroup's `MemoryMax`, unless `GOMEMLIMIT` is set.
+
+### TikTok and Facebook
+
+Uploads work for TikTok and Facebook links too, once a mod turns them on:
+
+```
+/cia-admin embeds add site:tiktok.com host:tnktok.com upload:True
+/cia-admin embeds add site:facebook.com host:facebed.com upload:True
+/cia-admin embeds add site:fb.watch host:facebed.com upload:True
+```
+
+- TikTok: video links and short links (`vm.`, `vt.`, `/t/`). Profiles, live streams and photo posts get
+  the link. TikTok needs a yt-dlp build with `curl_cffi`.
+- Facebook: `/reel/<id>`, `/<page>/videos/<id>/` and share links (`/share/r/`, `/share/v/`,
+  `/share/<code>/`). A share link costs one extra request to find its video.
+- `facebook.com/watch/?v=<id>` keeps the video id in the query, which a rule drops unless `keep_query`
+  is on. With it dropped, the link can't be fetched and its fixed link is dead; with it on, the rest of
+  the query is kept too.
+- `fb.watch` needs its own rule, and no fixer serves its paths, so its fallback link doesn't preview.
 
 ## Build
 
@@ -104,7 +136,7 @@ if the token ever leaks.
 | `/cia status` | anyone | What the agency is up to in this server. |
 | `/leaderboard tally:` | anyone | A tally's top 10, under its header. Visible to the channel. |
 | `/cia-admin pause\|resume\|words\|styles\|set\|channels` | mods | Redaction settings. |
-| `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds:` | mods | Embed fixes: the bot replies to Instagram, Twitter/X, TikTok, Reddit and Bluesky links with a fixer link that previews, and hides the original's preview. Instagram videos are uploaded as files instead; `embeds add upload:` turns that on or off per site. |
+| `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds:` | mods | Embed fixes: the bot replies to Instagram, Twitter/X, TikTok, Reddit and Bluesky links with a fixer link that previews, and hides the original's preview. Instagram videos are uploaded as files instead (TikTok and Facebook can be too, see Video uploads); `embeds add upload:` turns that on or off per site. |
 | `/tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
 | `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause and tally counts, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
 

@@ -1,0 +1,194 @@
+{
+  "id": "7000000000000000007",
+  "duration": 33.77,
+  "formats": [
+    {
+      "format_id": "1000000000000001a",
+      "url": "https://cdn.test/1000000000000001a.mp4",
+      "protocol": "https",
+      "vcodec": "none",
+      "acodec": "mp4a.40.5",
+      "width": null,
+      "height": null,
+      "tbr": 65.976,
+      "filesize": null,
+      "format_note": "DASH audio",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "sd",
+      "url": "https://cdn.test/sd.mp4",
+      "protocol": "https",
+      "tbr": null,
+      "quality": -3,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "hd",
+      "url": "https://cdn.test/hd.mp4",
+      "protocol": "https",
+      "tbr": null,
+      "quality": -2,
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "1000000000000002v",
+      "url": "https://cdn.test/1000000000000002v.mp4",
+      "protocol": "https",
+      "vcodec": "av01.0.05M.08.0.111.01.01.01.0",
+      "acodec": "none",
+      "width": 1280,
+      "height": 720,
+      "tbr": 495.841,
+      "filesize": null,
+      "format_note": "DASH video",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "1000000000000003v",
+      "url": "https://cdn.test/1000000000000003v.mp4",
+      "protocol": "https",
+      "vcodec": "av01.0.05M.08.0.111.01.01.01.0",
+      "acodec": "none",
+      "width": 1280,
+      "height": 720,
+      "tbr": 714.864,
+      "filesize": null,
+      "format_note": "DASH video",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "1000000000000004v",
+      "url": "https://cdn.test/1000000000000004v.mp4",
+      "protocol": "https",
+      "vcodec": "av01.0.05M.08.0.111.01.01.01.0",
+      "acodec": "none",
+      "width": 1280,
+      "height": 720,
+      "tbr": 949.821,
+      "filesize": null,
+      "format_note": "DASH video",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "1000000000000005v",
+      "url": "https://cdn.test/1000000000000005v.mp4",
+      "protocol": "https",
+      "vcodec": "av01.0.05M.08.0.111.01.01.01.0",
+      "acodec": "none",
+      "width": 1280,
+      "height": 720,
+      "tbr": 1214.989,
+      "filesize": null,
+      "format_note": "DASH video",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "1000000000000006v",
+      "url": "https://cdn.test/1000000000000006v.mp4",
+      "protocol": "https",
+      "vcodec": "av01.0.05M.08.0.111.01.01.01.0",
+      "acodec": "none",
+      "width": 1280,
+      "height": 720,
+      "tbr": 1758.434,
+      "filesize": null,
+      "format_note": "DASH video",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "1000000000000007v",
+      "url": "https://cdn.test/1000000000000007v.mp4",
+      "protocol": "https",
+      "vcodec": "av01.0.05M.08.0.111.01.01.01.0",
+      "acodec": "none",
+      "width": 1280,
+      "height": 720,
+      "tbr": 2304.112,
+      "filesize": null,
+      "format_note": "DASH video",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "1000000000000008v",
+      "url": "https://cdn.test/1000000000000008v.mp4",
+      "protocol": "https",
+      "vcodec": "av01.0.08M.08.0.111.01.01.01.0",
+      "acodec": "none",
+      "width": 1920,
+      "height": 1080,
+      "tbr": 2988.512,
+      "filesize": null,
+      "format_note": "DASH video",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    },
+    {
+      "format_id": "1000000000000009v",
+      "url": "https://cdn.test/1000000000000009v.mp4",
+      "protocol": "https",
+      "vcodec": "av01.0.12M.08.0.111.01.01.01.0",
+      "acodec": "none",
+      "width": 2560,
+      "height": 1440,
+      "tbr": 4521.168,
+      "filesize": null,
+      "format_note": "DASH video",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (made up)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    }
+  ]
+}
