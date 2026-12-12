@@ -161,6 +161,38 @@ words = { word = ["cat"] }
 	}
 }
 
+// Stored words keep the order they were added in, across modes, while a file lists them by mode:
+// importing a server's own export still changes nothing.
+func TestReimportingAnExportChangesNothing(t *testing.T) {
+	st := openTestStore(t)
+	mixed := []store.Word{{Text: "nuke"}, {Text: "js", Mode: store.MatchSubstring}, {Text: "bomb"}}
+	err := st.ImportSettings(context.Background(), 1, func(s *store.Settings, ts *[]store.Tally) error {
+		s.Words = mixed
+		*ts = []store.Tally{{Name: "mixed", Words: mixed, Reaction: "👀"}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := exportFiles(t, st, 1, false)[settingsFileName]
+	im := importer{st: st, guildID: 1, content: file}
+	if changes, _, err := im.preview(context.Background(), transferNow); err != nil || len(changes) != 0 {
+		t.Errorf("preview = %q, %v; want no changes", changes, err)
+	}
+
+	// A word that moves within its mode is still a change.
+	moved := strings.ReplaceAll(string(file), `"nuke", "bomb"`, `"bomb", "nuke"`)
+	if moved == string(file) {
+		t.Fatalf("the file doesn't list the words as expected:\n%s", file)
+	}
+	im.content = []byte(moved)
+	changes, _, err := im.preview(context.Background(), transferNow)
+	want := []string{"Trigger words: same ones, new order or spelling", "Changed tally **mixed** (its counts stay)"}
+	if err != nil || !slices.Equal(changes, want) {
+		t.Errorf("preview = %q, %v; want %q", changes, err, want)
+	}
+}
+
 func TestSettingsImportDescribesChanges(t *testing.T) {
 	st := openTestStore(t)
 	if _, err := st.EnsureGuild(context.Background(), 1); err != nil {
@@ -261,6 +293,18 @@ func TestSettingsImportRefusesBadFiles(t *testing.T) {
 	if problems, ok := err.(fileProblems); !ok || len(problems) != 1 {
 		// Type problems come first; the settings rules are checked once the types are right.
 		t.Errorf("err = %v, want one problem", err)
+	}
+}
+
+func TestDataFileSizeLimit(t *testing.T) {
+	smallest := `{"ciabot_data": 1, "pause": null, "tallies": []}`
+	atLimit := smallest + strings.Repeat(" ", maxDataFile-len(smallest))
+	if _, err := loadDataFile([]byte(atLimit)); err != nil {
+		t.Errorf("a file of exactly %d bytes was refused: %v", maxDataFile, err)
+	}
+	_, err := loadDataFile([]byte(atLimit + " "))
+	if problems, ok := err.(fileProblems); !ok || !slices.Equal(problems, fileProblems{"the file is over 8 MB"}) {
+		t.Errorf("a file one byte over: err = %v, want it refused as over 8 MB", err)
 	}
 }
 

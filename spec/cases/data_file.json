@@ -812,6 +812,10 @@
       "text": "[1]"
     },
     {
+      "name": "more after the object",
+      "text": "{\"ciabot_data\": 1, \"pause\": null, \"tallies\": []} garbage"
+    },
+    {
       "name": "no ciabot_data",
       "file": {
         "format": 1

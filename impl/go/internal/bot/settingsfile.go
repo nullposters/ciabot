@@ -389,9 +389,21 @@ func (r *fileReader) words(where string, v any) ([]store.Word, bool) {
 			words = append(words, w)
 		}
 	}
-	// Word mode first, then substring, as the file is written.
+	return byMode(words), true
+}
+
+// byMode is a copy of words with word mode first, then substring, each in its own order: as a
+// file lists them.
+func byMode(words []store.Word) []store.Word {
+	words = slices.Clone(words)
 	slices.SortStableFunc(words, func(a, b store.Word) int { return cmp.Compare(a.Mode, b.Mode) })
-	return words, true
+	return words
+}
+
+// sameWords says whether two word lists are the same once grouped by mode, as a file keeps them:
+// words added as nuke, js (substring), bomb export as the same file as nuke, bomb, js.
+func sameWords(a, b []store.Word) bool {
+	return slices.Equal(byMode(a), byMode(b))
 }
 
 // tableField is a key a table may have: the TOML type it must be, as a check, and what to call
@@ -589,8 +601,9 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 	}
 	scalar("embeds_enabled", a.EmbedsEnabled, b.EmbedsEnabled)
 	lines = append(lines, embedFixChanges(old.EmbedFixes, l.settings.EmbedFixes)...)
-	if !slices.Equal(old.Words, l.settings.Words) {
+	if !sameWords(old.Words, l.settings.Words) {
 		key := func(words []store.Word) []string {
+			words = byMode(words)
 			out := make([]string, len(words))
 			for i, w := range words {
 				out[i] = string(w.Mode) + ":" + strings.ToLower(w.Text)
@@ -623,7 +636,7 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 }
 
 func sameTally(a, b store.Tally) bool {
-	return a.Name == b.Name && slices.Equal(a.Words, b.Words) && a.Reaction == b.Reaction &&
+	return a.Name == b.Name && sameWords(a.Words, b.Words) && a.Reaction == b.Reaction &&
 		a.Header == b.Header && a.Cooldown == b.Cooldown && a.SkipURLs == b.SkipURLs
 }
 

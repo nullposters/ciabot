@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"strconv"
@@ -131,7 +132,7 @@ func loadDataFile(data []byte) (dataFile, error) {
 	if err := dec.Decode(&raw); err != nil {
 		return dataFile{}, fileProblems{fmt.Sprintf("it isn't valid JSON: %v", err)}
 	}
-	if _, err := dec.Token(); err == nil {
+	if _, err := dec.Token(); err != io.EOF {
 		return dataFile{}, fileProblems{"it isn't valid JSON: there's more after the object"}
 	}
 	obj, _ := raw.(map[string]any)

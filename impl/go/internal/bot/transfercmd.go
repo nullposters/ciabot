@@ -367,6 +367,18 @@ func (a admin) confirmImport(e *handler.ComponentEvent) error {
 	if !ok {
 		return done(fmt.Sprintf("Not imported: this import has expired. Run `/%s import` again.", adminCommandName))
 	}
+	// A big data file can take longer to save than Discord waits for a reply.
+	if err := e.DeferUpdateMessage(); err != nil {
+		return err
+	}
+	done = func(content string) error {
+		_, err := e.UpdateInteractionResponse(discord.MessageUpdate{
+			Content:         &content,
+			Components:      &[]discord.LayoutComponent{},
+			AllowedMentions: noMentions(),
+		})
+		return err
+	}
 	changes, notes, err := p.im.apply(e.Ctx, now)
 	if err != nil {
 		return done(importFailure(a.log, p.im.guildID, err))
