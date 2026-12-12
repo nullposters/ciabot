@@ -11,7 +11,8 @@ package actor GuildStore {
         case invalidStoredValue
     }
 
-    private let database: SQLiteConnection
+    // SQL in the store's extensions shares this connection exclusively inside transaction blocks.
+    let database: SQLiteConnection
     private let threadPool: NIOThreadPool
     private var isRetired = false
     private var inUse = false
@@ -90,6 +91,7 @@ package actor GuildStore {
                     guild_id, tally_name, length(total) DESC, total DESC, last_counted_at, length(author_id), author_id
                 )
                 """)
+            try await createDossierTables()
         }
     }
 
@@ -147,7 +149,7 @@ package actor GuildStore {
         }
     }
 
-    private func storedTallies(for guildID: UInt64) async throws -> TallyDefinitions {
+    func storedTallies(for guildID: UInt64) async throws -> TallyDefinitions {
         let rows = try await database.query(
             "SELECT definition FROM tallies WHERE guild_id = ? ORDER BY position", [.text(String(guildID))]
         )
@@ -197,13 +199,13 @@ package actor GuildStore {
         }
     }
 
-    private func saveSettings(_ settings: GuildSettings, for guildID: UInt64) async throws {
+    func saveSettings(_ settings: GuildSettings, for guildID: UInt64) async throws {
         _ = try await database.query("UPDATE guilds SET settings = ? WHERE id = ?", [
             try Self.json(settings), .text(String(guildID)),
         ])
     }
 
-    private func requireSettings(for guildID: UInt64) async throws -> GuildSettings {
+    func requireSettings(for guildID: UInt64) async throws -> GuildSettings {
         guard let settings = try await storedSettings(for: guildID) else { throw StoreError.unknownGuild(guildID) }
         return settings
     }
@@ -216,16 +218,16 @@ package actor GuildStore {
         return settings
     }
 
-    private static func json(_ value: some Encodable) throws -> SQLiteData {
+    static func json(_ value: some Encodable) throws -> SQLiteData {
         .text(String(decoding: try JSONEncoder().encode(value), as: UTF8.self))
     }
 
-    private static func decode<T: Decodable>(_ type: T.Type, from row: SQLiteRow, column: String) throws -> T {
+    static func decode<T: Decodable>(_ type: T.Type, from row: SQLiteRow, column: String) throws -> T {
         guard case .text(let json) = row.column(column) else { throw StoreError.invalidStoredValue }
         return try JSONDecoder().decode(type, from: Data(json.utf8))
     }
 
-    private func transaction<Result: Sendable>(
+    func transaction<Result: Sendable>(
         writing: Bool = true, _ operation: () async throws -> Result
     ) async throws -> Result {
         await acquireConnection()
@@ -380,7 +382,7 @@ extension GuildStore {
         }
     }
 
-    private func rankedCounts(_ name: String, for guildID: UInt64, limit: Int = -1) async throws
+    func rankedCounts(_ name: String, for guildID: UInt64, limit: Int = -1) async throws
         -> [(userID: UInt64, count: TallyCount)] {
         let rows = try await database.query("""
             SELECT author_id, total, last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ?

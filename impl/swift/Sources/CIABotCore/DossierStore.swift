@@ -1,0 +1,198 @@
+import Foundation
+import SQLiteNIO
+
+package struct DossierTotals: Codable, Equatable, Sendable {
+    package var messages, scored, redactions: Int
+    package var hours: [Int]
+    package var interests, channels, replies: [String: Int]
+
+    package init(messages: Int = 0, scored: Int = 0, redactions: Int = 0,
+                 hours: [Int] = Array(repeating: 0, count: 24),
+                 interests: [String: Int] = [:], channels: [String: Int] = [:], replies: [String: Int] = [:]) {
+        self.messages = messages
+        self.scored = scored
+        self.redactions = redactions
+        self.hours = hours
+        self.interests = interests
+        self.channels = channels
+        self.replies = replies
+    }
+}
+
+package struct DossierSnapshot: Equatable, Sendable {
+    package let enlistedAt: Date
+    package let days: [Int: DossierTotals]
+}
+
+package struct DossierEnlistment: Equatable, Sendable {
+    let guild: UInt64
+    let user: UInt64
+    let generation: String
+    package let enlistedAt: Date
+}
+
+extension GuildStore {
+    func createDossierTables() async throws {
+        _ = try await database.query("""
+            CREATE TABLE IF NOT EXISTS dossier_people (
+                guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+                user_id TEXT NOT NULL, enlisted REAL NOT NULL, generation TEXT NOT NULL,
+                PRIMARY KEY (guild_id, user_id))
+            """)
+        _ = try await database.query("""
+            CREATE TABLE IF NOT EXISTS dossier_days (
+                guild_id TEXT NOT NULL, user_id TEXT NOT NULL, day INTEGER NOT NULL, totals TEXT NOT NULL,
+                PRIMARY KEY (guild_id, user_id, day),
+                FOREIGN KEY (guild_id, user_id) REFERENCES dossier_people(guild_id, user_id) ON DELETE CASCADE)
+            """)
+        _ = try await database.query("CREATE INDEX IF NOT EXISTS dossier_expiry ON dossier_days(day)")
+    }
+
+    static func day(at now: Date) throws -> Int {
+        let value = floor(now.timeIntervalSince1970 / 86_400)
+        guard let day = Int(exactly: value), day >= Int.min + 89 else { throw StoreError.invalidTimestamp }
+        return day
+    }
+
+    package func enlistedCount(for guild: UInt64) async throws -> Int {
+        try await transaction(writing: false) {
+            let rows = try await database.query("SELECT count(*) AS n FROM dossier_people WHERE guild_id = ?", [.text(String(guild))])
+            guard let n = rows.first?.column("n")?.integer else { throw StoreError.invalidStoredValue }
+            return Int(n)
+        }
+    }
+
+    @discardableResult
+    package func enlist(for guild: UInt64, user: UInt64, at now: Date, eligible: @Sendable (GuildSettings) -> Bool) async throws -> Bool {
+        try await transaction {
+            let settings = try await requireSettings(for: guild)
+            guard settings.dossiersEnabled && eligible(settings) else { return false }
+            return try await insertPerson(guild: guild, user: user, at: now)
+        }
+    }
+
+    @discardableResult
+    func insertPerson(guild: UInt64, user: UInt64, at now: Date) async throws -> Bool {
+        guard now.timeIntervalSince1970.isFinite, user != 0 else { throw StoreError.invalidStoredValue }
+        let rows = try await database.query("""
+            INSERT INTO dossier_people (guild_id,user_id,enlisted,generation) VALUES (?,?,?,?)
+            ON CONFLICT (guild_id,user_id) DO NOTHING RETURNING user_id
+            """, [.text(String(guild)), .text(String(user)), .float(now.timeIntervalSince1970), .text(UUID().uuidString)])
+        return !rows.isEmpty
+    }
+
+    @discardableResult
+    package func forget(for guild: UInt64, user: UInt64) async throws -> Bool {
+        try await transaction { try await deletePerson(guild: guild, user: user) }
+    }
+
+    @discardableResult
+    func deletePerson(guild: UInt64, user: UInt64) async throws -> Bool {
+        let rows = try await database.query("DELETE FROM dossier_people WHERE guild_id = ? AND user_id = ? RETURNING user_id",
+                                            [.text(String(guild)), .text(String(user))])
+        return !rows.isEmpty
+    }
+
+    package func enlistment(for guild: UInt64, user: UInt64) async throws -> DossierEnlistment? {
+        try await transaction(writing: false) { try await storedPerson(guild: guild, user: user) }
+    }
+
+    func storedPerson(guild: UInt64, user: UInt64) async throws -> DossierEnlistment? {
+        let rows = try await database.query("SELECT enlisted,generation FROM dossier_people WHERE guild_id = ? AND user_id = ?",
+                                            [.text(String(guild)), .text(String(user))])
+        guard let row = rows.first else { return nil }
+        guard let time = row.column("enlisted")?.double, time.isFinite, let generation = row.column("generation")?.string
+        else { throw StoreError.invalidStoredValue }
+        return .init(guild: guild, user: user, generation: generation, enlistedAt: Date(timeIntervalSince1970: time))
+    }
+
+    func days(guild: UInt64, user: UInt64, from: Int, through: Int) async throws -> [Int: DossierTotals] {
+        let rows = try await database.query("""
+            SELECT day,totals FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day BETWEEN ? AND ?
+            """, [.text(String(guild)), .text(String(user)), .integer(SQLiteInt64(from)), .integer(SQLiteInt64(through))])
+        var result = [Int: DossierTotals]()
+        for row in rows {
+            guard let day = row.column("day")?.integer else { throw StoreError.invalidStoredValue }
+            result[Int(day)] = try Self.decode(DossierTotals.self, from: row, column: "totals")
+        }
+        return result
+    }
+
+    package func dossier(for guild: UInt64, user: UInt64, now: Date) async throws -> DossierSnapshot? {
+        try await transaction(writing: false) {
+            guard let person = try await storedPerson(guild: guild, user: user) else { return nil }
+            let today = try Self.day(at: now)
+            return try await .init(enlistedAt: person.enlistedAt, days: days(guild: guild, user: user, from: today-89, through: today))
+        }
+    }
+
+    package func topTally(for guild: UInt64, user: UInt64) async throws -> (name: String, count: UInt64)? {
+        try await transaction(writing: false) {
+            let rows = try await database.query("""
+                SELECT tally_name,total FROM tally_counts WHERE guild_id = ? AND author_id = ?
+                ORDER BY length(total) DESC, total DESC, tally_name LIMIT 1
+                """, [.text(String(guild)), .text(String(user))])
+            guard let row = rows.first else { return nil }
+            guard let name = row.column("tally_name")?.string, let count = row.column("total")?.string.flatMap(UInt64.init)
+            else { throw StoreError.invalidStoredValue }
+            return (name, count)
+        }
+    }
+
+    func saveDay(guild: UInt64, user: UInt64, day: Int, totals: DossierTotals) async throws {
+        _ = try await database.query("""
+            INSERT INTO dossier_days (guild_id,user_id,day,totals) VALUES (?,?,?,?)
+            ON CONFLICT (guild_id,user_id,day) DO UPDATE SET totals = excluded.totals
+            """, [.text(String(guild)), .text(String(user)), .integer(SQLiteInt64(day)), try Self.json(totals)])
+    }
+
+    @discardableResult
+    package func recordDossier(_ token: DossierEnlistment, at timestamp: Date, channel: UInt64, replyAuthor: UInt64?,
+                               redacted: Bool, scored: Bool, interest: String?, eligible: @Sendable (GuildSettings) -> Bool) async throws -> Bool {
+        try await transaction {
+            let settings = try await requireSettings(for: token.guild)
+            guard settings.dossiersEnabled, eligible(settings),
+                  try await storedPerson(guild: token.guild, user: token.user) == token else { return false }
+            let day = try Self.day(at: timestamp)
+            let seconds = timestamp.timeIntervalSince1970.truncatingRemainder(dividingBy: 86_400)
+            let hour = Int((seconds < 0 ? seconds + 86_400 : seconds) / 3600)
+            var totals = try await days(guild: token.guild, user: token.user, from: day, through: day)[day] ?? .init()
+            func increment(_ count: inout Int) throws {
+                guard count >= 0 && count < Int.max else { throw StoreError.invalidStoredValue }
+                count += 1
+            }
+            guard totals.hours.count == 24, channel != 0 else { throw StoreError.invalidStoredValue }
+            try increment(&totals.messages)
+            try increment(&totals.hours[hour])
+            try increment(&totals.channels[String(channel), default: 0])
+            if let replyAuthor, replyAuthor != token.user && replyAuthor != 0 {
+                try increment(&totals.replies[String(replyAuthor), default: 0])
+            }
+            if redacted { try increment(&totals.redactions) }
+            if scored {
+                try increment(&totals.scored)
+                if let interest { try increment(&totals.interests[interest, default: 0]) }
+            }
+            try await saveDay(guild: token.guild, user: token.user, day: day, totals: totals)
+            return true
+        }
+    }
+
+    package func pruneDossiers(now: Date) async throws {
+        try await transaction {
+            let oldest = try Self.day(at: now) - 89
+            _ = try await database.query("DELETE FROM dossier_days WHERE day < ?", [.integer(SQLiteInt64(oldest))])
+        }
+    }
+
+    package func runDossierPruning(now: @Sendable () -> Date = Date.init,
+                                   sleep: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(86_400)) },
+                                   onError: @Sendable (any Error) -> Void) async {
+        while !Task.isCancelled {
+            do { try await pruneDossiers(now: now()) }
+            catch { onError(error) }
+            do { try await sleep() }
+            catch { return }
+        }
+    }
+}

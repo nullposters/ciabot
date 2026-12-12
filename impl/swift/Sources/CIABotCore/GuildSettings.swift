@@ -36,6 +36,8 @@ package struct GuildSettings: Codable, Sendable {
     package var reactionsEnabled = true
     package var talliesEnabled = true
     package var exclusions: [Exclusion] = []
+    package var dossiersEnabled = false
+    package var dossierInterests: [String] = []
     package var channels: [UInt64] = []
     package var pausedUntil: Date?
     package var pausedForever = false
@@ -113,6 +115,9 @@ package struct GuildSettings: Codable, Sendable {
             }
         }
         problems += exclusionProblems(guildID: guildID)
+        if !DossierInterests.isValid(dossierInterests) {
+            problems.append("Choose up to 20 distinct custom interests of 1–40 characters, without surrounding whitespace or built-in names.")
+        }
         if !problems.isEmpty { throw ValidationError(problems: problems) }
     }
 
@@ -123,6 +128,7 @@ package struct GuildSettings: Codable, Sendable {
         case channelMode = "channel_mode", pausedUntil = "paused_until", pausedForever = "paused_forever"
         case channelsCover = "channels_cover", reactionsEnabled = "reactions_enabled", talliesEnabled = "tallies_enabled"
         case exclusions
+        case dossiersEnabled = "dossiers_enabled", dossierInterests = "dossier_interests"
         case embedsEnabled = "embeds_enabled", embedsMode = "embeds_mode", trackingSticker = "tracking_sticker"
         case trackingStickerChance = "tracking_sticker_chance", trackingStickerCooldown = "tracking_sticker_cooldown"
         case embedFixes = "embed_fixes"
@@ -145,6 +151,8 @@ package struct GuildSettings: Codable, Sendable {
         if fields.contains(.reactionsEnabled) { reactionsEnabled = try fields.decode(Bool.self, forKey: .reactionsEnabled) }
         if fields.contains(.talliesEnabled) { talliesEnabled = try fields.decode(Bool.self, forKey: .talliesEnabled) }
         if fields.contains(.exclusions) { exclusions = try fields.decode([Exclusion].self, forKey: .exclusions) }
+        if fields.contains(.dossiersEnabled) { dossiersEnabled = try fields.decode(Bool.self, forKey: .dossiersEnabled) }
+        if fields.contains(.dossierInterests) { dossierInterests = try fields.decode([String].self, forKey: .dossierInterests) }
         channels = try fields.decode([UInt64].self, forKey: .channels)
         pausedUntil = try fields.decodeIfPresent(Date.self, forKey: .pausedUntil)
         pausedForever = try fields.decode(Bool.self, forKey: .pausedForever)
