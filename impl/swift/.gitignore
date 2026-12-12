@@ -1,0 +1,25 @@
+# Swift Package Manager and build tools
+.build/
+.swiftpm/
+.sourcekit-lsp/
+.cache/clang/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+.secrets
+secrets
+secrets.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# OS metadata and editor scratch files
+.DS_Store
+._*
+Thumbs.db
+*.swp
+*.swo
+*~

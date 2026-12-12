@@ -1,0 +1,31 @@
+# Checks for impl/swift, based on impl-template.yml.example.
+# GitHub-hosted runners, read-only token, no secrets, and SHA-pinned actions.
+# The starter suite runs spec/cases/url.json. The rewrite is complete once it runs every shared case.
+# Path filters cover the Swift implementation and shared spec. There are no release or deploy steps.
+name: CI swift
+
+on:
+  pull_request:
+    paths:
+      - "impl/swift/**"
+      - "spec/**"
+      - ".github/workflows/swift.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Swift checks
+    runs-on: ubuntu-latest
+    container: swift:6.4.2-noble
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: impl/swift
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unit tests and shared URL cases
+        run: swift test --force-resolved-versions

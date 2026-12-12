@@ -1,0 +1,96 @@
+import CIABotCore
+import DiscordBM
+import Foundation
+
+@main
+struct CIABot {
+    static func main() async {
+        let diagnostic: @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
+        let environment = ProcessInfo.processInfo.environment
+        let settings: StartupSettings
+        do {
+            settings = try StartupSettings(environment: environment)
+        } catch {
+            diagnostic(error.description)
+            exit(EXIT_FAILURE)
+        }
+        let store: GuildStore
+        do {
+            store = try await GuildStore.open(settings: settings)
+        } catch {
+            diagnostic("Could not open the guild store. Check CIABOT_DB and its directory.")
+            exit(EXIT_FAILURE)
+        }
+
+        // The HTTP client can include webhook and interaction tokens in endpoint metadata on warnings.
+        let makeLogger = DiscordGlobalConfiguration.makeLogger
+        DiscordGlobalConfiguration.makeLogger = { label in
+            var logger = makeLogger(label)
+            if label == "DefaultDiscordClient" { logger.logLevel = max(logger.logLevel, .error) }
+            return logger
+        }
+        let bot = await BotGatewayManager(
+            // A 5xx response to a webhook POST is ambiguous. Repeating it can send a second replay.
+            clientConfiguration: .init(retryPolicy: .init(statuses: [.tooManyRequests])),
+            token: settings.token, intents: [.guilds, .guildMessages, .messageContent]
+        )
+        guard let botID = bot.client.appId.flatMap({ UInt64($0.rawValue) }), botID != 0 else {
+            diagnostic("Could not identify the bot application from DISCORD_TOKEN.")
+            try? await store.close()
+            exit(EXIT_FAILURE)
+        }
+        let topics = TopicScoring.local(environment: environment, diagnostic: diagnostic)
+        let commands = DiscordCommands(client: bot.client, settings: settings, store: store, topicModel: topics, diagnostic: diagnostic)
+        do {
+            try await commands.register()
+        } catch {
+            // The registration handler already reported a credential-free diagnostic.
+            try? await store.close()
+            exit(EXIT_FAILURE)
+        }
+
+        // Replays act on a particular version of a message. A delayed retry could delete a later edit.
+        let replayWrites = await DefaultDiscordClient(token: settings.token, configuration: .init(retryPolicy: nil))
+        let pipeline = GatewayEvents.makePipeline(
+            client: bot.client, replayWrites: replayWrites, store: store, botUserID: botID, topicModel: topics, diagnostic: diagnostic
+        )
+        let gateway = GatewayEvents(client: bot.client, botID: botID, store: store, commands: commands, diagnostic: diagnostic) {
+            await pipeline.handle($0, settings: $1, eligibility: $2)
+        }
+        let incoming = await bot.events
+        #if DEBUG
+        let events = incoming.map { event in
+            diagnostic(GatewayEventLog(event).line)
+            return event
+        }
+        // DiscordBM delivers frames it cannot decode on a separate stream.
+        let failures = await bot.eventFailures
+        let failureLog = Task {
+            for await (_, frame) in failures {
+                diagnostic(GatewayEventLog.decodeFailure(Data(frame.readableBytesView)))
+            }
+        }
+        defer { failureLog.cancel() }
+        #else
+        let events = incoming
+        #endif
+        let expiry = Task {
+            await store.runDossierPruning { _ in diagnostic("Daily dossier pruning failed.") }
+        }
+        await bot.connect()
+        do {
+            try await gateway.run(events)
+            expiry.cancel()
+            await expiry.value
+            await bot.disconnect()
+            try await store.close()
+        } catch {
+            expiry.cancel()
+            await expiry.value
+            diagnostic("Could not process guild state or close the guild store.")
+            await bot.disconnect()
+            try? await store.close()
+            exit(EXIT_FAILURE)
+        }
+    }
+}
