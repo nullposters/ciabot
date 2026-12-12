@@ -9,7 +9,9 @@ private typealias Object = [String: Any]
 private typealias Call = RecordingDiscordClient.Call
 private typealias Response = RecordingDiscordClient.Reply
 
-private func interaction(_ route: String, owner: String = "51", guild: String = "42", options: [String: Bool] = [:]) throws -> Interaction {
+private func interaction(_ route: String, owner: String = "51", guild: String = "42", options: [String: Bool] = [:],
+                         channel: String = "25", parent: String? = nil, roles: [String] = [],
+                         permissions: StringBitField<Permission>? = [.administrator]) throws -> Interaction {
     let button = route.hasPrefix("import:")
     var fields: [Object] = options.map { ["type": 5, "name": $0.key, "value": $0.value] }
     var command: Object = ["id": "95", "name": "fbi-admin", "type": 1]
@@ -22,10 +24,14 @@ private func interaction(_ route: String, owner: String = "51", guild: String = 
     }
     command["options"] = [["type": 1, "name": route, "options": fields]]
     let component: Object = ["custom_id": route, "component_type": 2]
+    var member: Object = ["roles": roles, "user": ["id": owner, "username": "Ada", "discriminator": "0"]]
+    if let permissions { member["permissions"] = String(permissions.rawValue) }
+    var location: Object = ["id": channel, "type": parent == nil ? 0 : 11]
+    if let parent { location["parent_id"] = parent }
     let event: Object = [
         "id": "201", "application_id": "100", "guild_id": guild, "type": button ? 3 : 2,
         "data": button ? component : command, "token": "dummy", "version": 1, "entitlements": [],
-        "member": ["roles": [], "user": ["id": owner, "username": "Ada", "discriminator": "0"]],
+        "channel": location, "member": member,
     ]
     return try JSONDecoder().decode(Interaction.self, from: JSONSerialization.data(withJSONObject: event))
 }
@@ -62,6 +68,16 @@ private func withTransfer(_ replies: [Response], bytes: Data = Data(),
 
 private let callbacks: [Response] = [.init(204), .init()]
 private let inventory: [Response] = [.init(204), .init(json: "[]"), .init(json: "[]"), .init(json: "[]"), .init()]
+private let memberPermissions: StringBitField<Permission> = [.viewChannel, .useApplicationCommands]
+private let modPermissions: StringBitField<Permission> = [.viewChannel, .useApplicationCommands, .manageMessages]
+
+private func access(_ command: String = "", app: String = "") -> Response {
+    let rows = [("100", app), ("95", command)].compactMap { id, permissions -> String? in
+        if permissions.isEmpty { return nil }
+        return #"{"id":"\#(id)","application_id":"100","guild_id":"42","permissions":[\#(permissions)]}"#
+    }
+    return .init(json: "[" + rows.joined(separator: ",") + "]")
+}
 
 private func buttons(_ call: Call) throws -> [String] {
     let body = try call.json(as: Object.self)
@@ -72,6 +88,76 @@ private func buttons(_ call: Call) throws -> [String] {
 }
 
 @Suite struct SettingsTransferTests {
+    @Test func confirmationChecksTheOriginalChannelAndCurrentModerator() async throws {
+        let file = Data("format = 1\ntallies = []\n".utf8)
+        let confirm: [Response] = [.init(204), .init(json: "[]"), .init(json: "[]"), .init(json: "[]"), access(), .init()]
+        try await withTransfer(inventory + callbacks + confirm + callbacks, bytes: file) { commands, client, store in
+            await commands.handle(try interaction("import", permissions: modPermissions))
+            let id = try buttons(try #require(await client.calls.last))[0]
+            await commands.handle(try interaction(id, channel: "26", permissions: modPermissions))
+            #expect(try await store.tallies(for: 42).all.count == 1)
+            await commands.handle(try interaction(id, permissions: memberPermissions))
+            let denied = try #require(await client.calls.last)
+            #expect(try denied.json(as: Object.self)["content"] as? String == "Could not verify current import access. Nothing was saved. Start a new import if you still have access.")
+            await commands.handle(try interaction(id, permissions: modPermissions))
+            #expect(try await store.tallies(for: 42).all.count == 1)
+        }
+    }
+
+    @Test func delegatedActivityImportUsesFreshCommandAndChannelAccess() async throws {
+        let file = Data(#"{"ciabot_data":1,"pause":"forever"}"#.utf8)
+        let role = #"{"type":1,"id":"71","permission":true}"#
+        let user = #"{"type":2,"id":"51","permission":true}"#
+        let denyUser = #"{"type":2,"id":"51","permission":false}"#
+        let denyRole = #"{"type":1,"id":"71","permission":false}"#
+        let denyEveryone = #"{"type":1,"id":"42","permission":false}"#
+        let denyChannel = #"{"type":3,"id":"29","permission":false}"#
+        let denyAllChannels = #"{"type":3,"id":"41","permission":false}"#
+        let allowChannel = #"{"type":3,"id":"29","permission":true}"#
+        let cases: [(String, StringBitField<Permission>, [String], Response, Bool)] = [
+            ("Manage Messages", modPermissions, [], access(), true),
+            ("grant removed", memberPermissions, ["71"], access(), false),
+            ("role removed", memberPermissions, [], access(role), false),
+            ("role override", memberPermissions, ["71"], access(role, app: denyEveryone), true),
+            ("user override", memberPermissions, [], access(user), true),
+            ("app grant alone", memberPermissions, ["71"], access(app: role), false),
+            ("user deny", modPermissions, ["71"], access(role + "," + denyUser), false),
+            ("role deny", modPermissions, ["71"], access(denyRole), false),
+            ("app user deny", modPermissions, [], access(app: denyUser), false),
+            ("thread parent deny", memberPermissions, ["71"], access(role, app: denyChannel), false),
+            ("command channel deny", modPermissions, [], access(denyChannel, app: allowChannel), false),
+            ("channel exception", memberPermissions, [], access(user + "," + allowChannel, app: denyAllChannels), true),
+            ("permission query failed", modPermissions, [], .init(503), false),
+        ]
+        for (scenario, permissions, roles, current, allowed) in cases {
+            try await withTransfer(callbacks + [.init(204), current, .init()], bytes: file) { commands, client, store in
+                await commands.handle(try interaction("import", parent: "29", roles: ["71"], permissions: memberPermissions))
+                let id = try buttons(try #require(await client.calls.last))[0]
+                await commands.handle(try interaction(id, parent: "29", roles: roles, permissions: permissions))
+                #expect(try await store.settings(for: 42).pausedForever == allowed, "\(scenario)")
+                let requests = await client.calls
+                try #require(requests.count == 5, "\(scenario)")
+                guard case .api(.listGuildApplicationCommandPermissions(let app, let guild)) = requests[3].request.endpoint else {
+                    Issue.record("Did not request command permissions for \(scenario)")
+                    return
+                }
+                #expect(app.rawValue == "100" && guild.rawValue == "42")
+            }
+        }
+    }
+
+    @Test func missingComponentRightsFailClosed() async throws {
+        let data = Data(#"{"ciabot_data":1,"pause":"forever"}"#.utf8)
+        for rights: StringBitField<Permission>? in [nil, [.manageMessages, .viewChannel]] {
+            try await withTransfer(callbacks + callbacks, bytes: data) { commands, client, store in
+                await commands.handle(try interaction("import", permissions: modPermissions))
+                let id = try buttons(try #require(await client.calls.last))[0]
+                await commands.handle(try interaction(id, permissions: rights))
+                #expect(try await !store.settings(for: 42).pausedForever)
+            }
+        }
+    }
+
     @Test func exportDuringTallyReplacement() async throws {
         let iterations = 16
         try await withTransfer(Array(repeating: callbacks, count: iterations).flatMap { $0 }) { commands, client, store in

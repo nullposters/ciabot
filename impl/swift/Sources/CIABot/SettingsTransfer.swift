@@ -58,6 +58,7 @@ actor SettingsTransfer {
 
     private struct Preview {
         let guild, user: UInt64
+        let access: ImportAuthorization
         let bytes: Data
         let expires: ContinuousClock.Instant
     }
@@ -144,12 +145,16 @@ actor SettingsTransfer {
                 throw TransferError("Attach a settings or data file.")
             }
             let bytes = try await download(attachment.url)
-            var preview = try await process(bytes, guild: guild, apply: false)
+            var preview = try await process(bytes, guild: guild)
             if let key = preview.key {
+                guard let channel = interaction.channel?.id ?? interaction.channel_id else {
+                    throw TransferError("Cannot verify the import channel.")
+                }
                 guard pending.values.reduce(bytes.count, { $0 + $1.bytes.count }) <= 32 << 20, pending.count < 128 else {
                     throw TransferError("There are too many pending imports. Try again in a few minutes.")
                 }
-                pending[key] = Preview(guild: guild, user: user, bytes: bytes, expires: .now.advanced(by: .seconds(600)))
+                let access = ImportAuthorization(application: interaction.application_id, command: command.id, channel: channel)
+                pending[key] = Preview(guild: guild, user: user, access: access, bytes: bytes, expires: .now.advanced(by: .seconds(600)))
                 preview.text += "\nConfirm within 10 minutes to apply this file to the latest saved values."
                 Task { [weak self] in
                     try? await Task.sleep(for: .seconds(600))
@@ -162,13 +167,17 @@ actor SettingsTransfer {
         let parts = component.custom_id.split(separator: ":")
         guard parts.count == 3, parts[1] == "confirm" || parts[1] == "cancel",
               let preview = pending[String(parts[2])], preview.expires > .now,
-              preview.user == user, preview.guild == guild else {
+              preview.user == user, preview.guild == guild, preview.access.application == interaction.application_id,
+              preview.access.channel == (interaction.channel?.id ?? interaction.channel_id) else {
             throw TransferError("This preview expired, was already used, or belongs to another moderator or server.")
         }
         // No suspension between checking ownership and consuming the single-use token.
         pending.removeValue(forKey: String(parts[2]))
         if parts[1] == "cancel" { return Reply(text: "Import cancelled. Nothing was saved.") }
-        return try await process(preview.bytes, guild: guild, apply: true)
+        return try await process(preview.bytes, guild: guild) { [client] in
+            try await preview.access.check(interaction, client: client)
+            guard preview.expires > .now else { throw TransferError("This preview expired. Nothing was saved.") }
+        }
     }
 
     private func expire(_ key: String) { pending.removeValue(forKey: key) }
@@ -210,12 +219,14 @@ actor SettingsTransfer {
                                   stickers: Set(stickers.map { try parse($0.id.rawValue) }))
     }
 
-    private func process(_ bytes: Data, guild: UInt64, apply: Bool) async throws -> Reply {
+    private func process(_ bytes: Data, guild: UInt64, authorize: (@Sendable () async throws -> Void)? = nil) async throws -> Reply {
+        let apply = authorize != nil
         guard bytes.count <= ActivityDataFile.maxBytes else { throw TransferError("Data files must fit in 8 MiB.") }
         let body = bytes.starts(with: [0xEF, 0xBB, 0xBF]) ? bytes.dropFirst(3) : bytes[...]
         let changes, ignored, skipped: [String]
         if body.first(where: { ![9, 10, 13, 32].contains($0) }) == 0x7B {
             let file = try ActivityDataFile.decode(bytes)
+            try await authorize?()
             let result = try await store.importActivity(file, for: guild, now: Date(), apply: apply)
             changes = result.changes
             ignored = result.ignored
@@ -223,7 +234,9 @@ actor SettingsTransfer {
         } else {
             guard bytes.count <= SettingsFile.limit else { throw TransferError("Settings files must fit in 256 KiB.") }
             let file = try SettingsImport(Data(body))
-            let result = try await file.process(store: store, guild: guild, inventory: inventory(guild), apply: apply)
+            let current = try await inventory(guild)
+            try await authorize?()
+            let result = try await file.process(store: store, guild: guild, inventory: current, apply: apply)
             changes = result.changes
             ignored = result.ignored
             skipped = result.skipped
