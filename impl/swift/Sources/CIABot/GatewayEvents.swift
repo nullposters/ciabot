@@ -347,7 +347,7 @@ actor GatewayEvents {
             // An invalidated create still contributes its original counts if its channel permits it.
             let needsParent = settings.channelsCover == .everything && settings.channelMode != .all
                 && !settings.channels.isEmpty && !settings.channels.contains(UInt64(raw.channel_id.rawValue) ?? 0)
-            guard create.isCurrent() || needsParent else { return (nil, false, false, .init()) }
+            guard create.isCurrent() || needsParent || settings.dossiersEnabled else { return (nil, false, false, .init()) }
             if guilds[guild] == nil {
                 let details = try await client.getGuild(id: guild).decode()
                 guilds[guild] = GuildContext(owner: details.owner_id, roles: details.roles)
@@ -444,6 +444,7 @@ extension DiscordMessageEffects: MessageEffects {}
 extension GatewayEvents {
     static func makePipeline(
         client: any DiscordClient, replayWrites: any DiscordClient, store: GuildStore, botUserID: UInt64,
+        topicModel: TopicScoring = .off,
         diagnostic: @escaping @Sendable (String) -> Void
     ) -> MessagePipeline {
         let replays = DiscordReplay(client: client, botUserID: botUserID, writeClient: replayWrites, log: diagnostic)
@@ -458,6 +459,6 @@ extension GatewayEvents {
                                       watchReplay: { message.watchReplay($0, $1, author) },
                                       replayIsPresent: message.replayIsPresent, isCurrent: message.isCurrent)
             return await replays.deliver(source, body: body)
-        }, diagnostic: diagnostic, fetcher: LocalVideoFetcher())
+        }, diagnostic: diagnostic, fetcher: LocalVideoFetcher(), topicModel: topicModel)
     }
 }

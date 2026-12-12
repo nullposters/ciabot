@@ -38,7 +38,9 @@ struct CIABot {
             try? await store.close()
             exit(EXIT_FAILURE)
         }
-        let commands = DiscordCommands(client: bot.client, settings: settings, store: store, diagnostic: diagnostic)
+        let environment = ProcessInfo.processInfo.environment
+        let topics = TopicScoring.local(executable: environment["CIABOT_TOPIC_EXECUTABLE"], model: environment["CIABOT_TOPIC_MODEL"])
+        let commands = DiscordCommands(client: bot.client, settings: settings, store: store, topicModel: topics, diagnostic: diagnostic)
         do {
             try await commands.register()
         } catch {
@@ -50,7 +52,7 @@ struct CIABot {
         // Replays act on a particular version of a message. A delayed retry could delete a later edit.
         let replayWrites = await DefaultDiscordClient(token: settings.token, configuration: .init(retryPolicy: nil))
         let pipeline = GatewayEvents.makePipeline(
-            client: bot.client, replayWrites: replayWrites, store: store, botUserID: botID, diagnostic: diagnostic
+            client: bot.client, replayWrites: replayWrites, store: store, botUserID: botID, topicModel: topics, diagnostic: diagnostic
         )
         let gateway = GatewayEvents(client: bot.client, botID: botID, store: store, commands: commands, diagnostic: diagnostic) {
             await pipeline.handle($0, settings: $1, eligibility: $2)
@@ -72,12 +74,19 @@ struct CIABot {
         #else
         let events = incoming
         #endif
+        let expiry = Task {
+            await store.runDossierPruning { _ in diagnostic("Daily dossier pruning failed.") }
+        }
         await bot.connect()
         do {
             try await gateway.run(events)
+            expiry.cancel()
+            await expiry.value
             await bot.disconnect()
             try await store.close()
         } catch {
+            expiry.cancel()
+            await expiry.value
             diagnostic("Could not process guild state or close the guild store.")
             await bot.disconnect()
             try? await store.close()

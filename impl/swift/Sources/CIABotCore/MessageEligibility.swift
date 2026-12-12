@@ -137,7 +137,7 @@ package struct MessageEligibility: Sendable {
             canTally: settings.talliesEnabled && !excluded.contains(.tallies),
             canFixEmbeds: settings.embedsEnabled && !excluded.contains(.embeds),
             canReact: settings.reactionsEnabled && !excluded.contains(.reactions),
-            canRecord: message.channelKnown && !excluded.contains(.dossiers)
+            canRecord: settings.dossiersEnabled && message.channelKnown && !excluded.contains(.dossiers)
         )
     }
 }

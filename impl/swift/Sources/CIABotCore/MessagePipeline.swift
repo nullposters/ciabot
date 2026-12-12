@@ -17,6 +17,7 @@ package struct MessagePipeline: Sendable {
     private let draw: @Sendable (Int) -> Int
     private let fakeQuery: @Sendable (String) -> String
     private let fetcher: (any VideoFetcher)?
+    private let topicModel: TopicScoring
     private let stickers = StickerHistory()
 
     package init(
@@ -24,6 +25,7 @@ package struct MessagePipeline: Sendable {
         replay: @escaping @Sendable (GatewayMessage, String) async -> ReplayOutcome,
         diagnostic: @escaping @Sendable (String) -> Void,
         fetcher: (any VideoFetcher)? = nil,
+        topicModel: TopicScoring = .off,
         draw: @escaping @Sendable (Int) -> Int = { Int.random(in: 0..<$0) },
         fakeQuery: @escaping @Sendable (String) -> String = { FakeQuery.apply(to: $0) }
     ) {
@@ -34,28 +36,40 @@ package struct MessagePipeline: Sendable {
         self.draw = draw
         self.fakeQuery = fakeQuery
         self.fetcher = fetcher
+        self.topicModel = topicModel
     }
 
     package func handle(_ message: GatewayMessage, settings: GuildSettings, eligibility: MessageEligibility) async {
+        let model = topicModel.state == .ready ? topicModel : .off
+        var consent: DossierEnlistment?
+        if eligibility.canRecord {
+            do { consent = try await store.enlistment(for: message.guildID, user: message.authorID) }
+            catch { diagnostic("Could not check dossier consent for guild \(message.guildID).") }
+        }
         // Tally the text as submitted, even if the author changed it while delivery was queued.
-        let tallies = eligibility.canTally ? await recordTallies(for: message) : []
-        guard message.isCurrent() else { return }
+        let tallies = eligibility.canTally ? await recordTallies(for: message, model: model) : []
+        var survivor: UInt64?
         var censored: String?
-        if eligibility.canRedact {
+        if message.isCurrent(), eligibility.canRedact {
             let result = Redaction.apply(
                 to: message.content, using: Matcher(terms: settings.words),
                 chances: .init(base: settings.baseChance, escalation: settings.escalation, max: settings.maxChance),
                 randomChance: settings.randomChance, randomWordChance: settings.randomWordChance,
-                styles: settings.styles, draw: draw
+                styles: settings.styles, topicModel: settings.randomMode == .keywords ? model : nil, draw: draw
             )
             if result.changed { censored = result.text }
         }
 
+        if message.isCurrent() {
+            let rules = eligibility.canFixEmbeds ? try? EmbedRules(settings.embedFixes) : nil
+            survivor = await deliver(message, censored: censored, rules: rules, settings: settings)
+        }
+        if let consent {
+            let redacted = censored != nil && survivor != nil && survivor != message.messageID
+            await recordDossier(consent, message: message, settings: settings, redacted: redacted, model: model)
+        }
+        guard let survivor, message.canTarget(survivor) else { return }
         do {
-            guard message.isCurrent() else { return }
-            let rules = try eligibility.canFixEmbeds ? EmbedRules(settings.embedFixes) : nil
-            guard let survivor = await deliver(message, censored: censored, rules: rules, settings: settings) else { return }
-            guard message.canTarget(survivor) else { return }
             let personal = try eligibility.canReact
                 ? UserReactionRules(settings.reactions).selected(for: message.authorID, tallies: tallies, draw: draw) : []
             let reactions = tallies + personal
@@ -76,11 +90,27 @@ package struct MessagePipeline: Sendable {
         }
     }
 
-    private func recordTallies(for message: GatewayMessage) async -> [ReactionValue] {
+    private func recordDossier(_ token: DossierEnlistment, message: GatewayMessage, settings: GuildSettings,
+                               redacted: Bool, model: TopicScoring) async {
+        let result = DossierInterests.classify(TopicText(message.content), custom: settings.dossierInterests, model: model)
+        var replyAuthor: UInt64?
+        if case .user(let id) = message.reply?.author { replyAuthor = UInt64(id) }
+        do {
+            try await store.recordDossier(token, at: message.timestamp, channel: message.parentID ?? message.channelID,
+                                          replyAuthor: replyAuthor, redacted: redacted, scored: result.scored,
+                                          interest: result.interest) { latest in
+                MessageEligibility.evaluate(message, settings: latest, now: message.timestamp)?.canRecord == true
+            }
+        } catch {
+            diagnostic("Could not record dossier totals for guild \(message.guildID).")
+        }
+    }
+
+    private func recordTallies(for message: GatewayMessage, model: TopicScoring) async -> [ReactionValue] {
         var reactions: [ReactionValue] = []
         do {
             let definitions = try await store.tallies(for: message.guildID)
-            for tally in definitions.matching(in: message.content) {
+            for tally in definitions.matching(in: message.content, topicModel: model) {
                 do {
                     let match = try await store.recordMatch(
                         tally.name, for: message.guildID, originalAuthorID: message.authorID, at: message.timestamp
