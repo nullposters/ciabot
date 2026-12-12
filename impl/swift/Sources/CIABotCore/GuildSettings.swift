@@ -16,6 +16,7 @@ package struct GuildSettings: Codable, Sendable {
     }
 
     package static let defaults = Self()
+    package static let maxWords = 1_000
     package var enabled = true
     package var baseChance = Redaction.Chances().base
     package var escalation = Redaction.Chances().escalation
@@ -51,7 +52,7 @@ package struct GuildSettings: Codable, Sendable {
         if bypassPrefix.unicodeScalars.count > 10 { problems.append("Bypass prefix exceeds 10 characters.") }
         if bypassPrefix.hasEdgeWhitespace { problems.append("Bypass prefix starts or ends with whitespace.") }
 
-        if words.count > 200 { problems.append("At most 200 trigger words are allowed.") }
+        if words.count > Self.maxWords { problems.append("At most \(Self.maxWords) trigger words are allowed.") }
         var seenWords: Set<[Unicode.Scalar]> = []
         for (index, word) in words.enumerated() {
             let label = "Trigger word \(index + 1)"

@@ -150,7 +150,7 @@ private func guildListLimits() throws {
     var settings = GuildSettings.defaults
     let hundredScalars = String(repeating: "e\u{301}", count: 50)
     settings.bypassPrefix = String(repeating: "e\u{301}", count: 5)
-    settings.words = [MatchTerm(text: hundredScalars)] + (1..<200).map { MatchTerm(text: "word\($0)") }
+    settings.words = [MatchTerm(text: hundredScalars)] + (1..<GuildSettings.maxWords).map { MatchTerm(text: "word\($0)") }
     settings.styles = [hundredScalars] + (1..<50).map { "style\($0)" }
     settings.channels = (1...500).map(UInt64.init)
     settings.embedFixes = try (1...20).map { try EmbedRule(site: "s\($0).test", host: "fix.test") }
@@ -166,7 +166,7 @@ private func guildListLimits() throws {
         try settings.validate()
         Issue.record("Expected each overflowing list to be rejected")
     } catch {
-        #expect(error.problems == ["At most 200 trigger words are allowed.", "Choose between 1 and 50 redaction styles.",
+        #expect(error.problems == ["At most 1000 trigger words are allowed.", "Choose between 1 and 50 redaction styles.",
                                    "At most 500 channels are allowed.", "At most 20 embed rules are allowed.",
                                    "At most 25 reaction rules are allowed."])
     }
