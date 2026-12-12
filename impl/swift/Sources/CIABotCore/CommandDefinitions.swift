@@ -1,7 +1,7 @@
 import Foundation
 
 package enum CommandRootKind: Sendable { case general, admin }
-package enum CommandOptionKind: Sendable { case string, integer, boolean, user, mentionable, channel }
+package enum CommandOptionKind: Sendable { case string, integer, boolean, user, mentionable, channel, attachment }
 
 package struct CommandChoice: Equatable, Sendable {
     package let name: String
@@ -25,6 +25,7 @@ package struct CommandSticker: Equatable, Sendable {
 
 package enum CommandValue: Equatable, Sendable {
     case string(String), integer(Int), boolean(Bool), user(UInt64), mentionable(ExclusionTarget), channel(id: UInt64, type: Int)
+    case attachment(UInt64)
 }
 
 package struct CommandOptionDefinition: Sendable {
@@ -69,6 +70,8 @@ package struct CommandOptionDefinition: Sendable {
                 return "\(name) must be between \(minValue) and \(maxValue)."
             }
         case (.boolean, .boolean): break
+        case let (.attachment, .attachment(id)):
+            if id == 0 { return "Choose a file to import." }
         case let (.mentionable, .mentionable(target)):
             if target.id == 0 { return "Choose a server member or role." }
         case let (.user, .user(id)):
@@ -134,6 +137,10 @@ package struct CommandDefinitions: Sendable {
             ], routes: [
                 route("pause", "Pause redaction", Option("duration", "Duration such as 1h30m, or forever")),
                 route("resume", "Resume redaction"),
+                route("export", "Download this server's settings and optionally its data",
+                      Option("data", "Include the server's data", .boolean, required: false),
+                      Option("dossiers", "Include dossiers in the data file", .boolean, required: false)),
+                route("import", "Preview changes from a settings or data file", Option("file", "Settings or data file", .attachment)),
                 route("words add", "Add a trigger word or phrase", trigger, match),
                 route("words add-bulk", "Add comma-separated trigger words or phrases",
                       Option("words", "Comma-separated trigger words or phrases", maxLength: 6000), match),

@@ -12,7 +12,7 @@ private func completeCommandTree(name: String) throws {
     #expect(definitions.roots.filter(\.requiresManageMessages).map(\.name) == ["\(name)-admin"])
     let expected: [[String]] = [
         ["status", "leaderboard tally"],
-        ["pause duration", "resume", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
+        ["pause duration", "resume", "export data? dossiers?", "import file", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
          "styles add text", "styles remove text", "styles list",
          "set base_chance? escalation? max_chance? bypass_prefix? enabled? tallies? reactions? embeds? embeds_mode?",
          "channels allow channel", "channels deny channel", "channels clear channel?", "channels list", "channels scope covers",
@@ -38,6 +38,7 @@ private func completeCommandTree(name: String) throws {
                 case .string: options[option.name] = .string(option.choices.first?.value ?? "value")
                 case .user: options[option.name] = .user(1)
                 case .mentionable: options[option.name] = .mentionable(.user(2))
+                case .attachment: options[option.name] = .attachment(3)
                 case .channel: options[option.name] = .channel(id: 2, type: 0)
                 }
             }
@@ -72,7 +73,8 @@ private func commandOptionMetadata() {
                     #expect(option.kind == .integer)
                     #expect(option.minValue == (option.name == "chance" ? 1 : 0))
                     #expect(option.maxValue == 100)
-                case "enabled", "embeds", "keep_query", "tallies", "reactions": #expect(option.kind == .boolean)
+                case "enabled", "embeds", "keep_query", "tallies", "reactions", "data", "dossiers": #expect(option.kind == .boolean)
+                case "file": #expect(option.kind == .attachment)
                 case "channel":
                     #expect(option.kind == .channel)
                     #expect(Set(option.channelTypes) == [0, 2, 5, 13, 15, 16])

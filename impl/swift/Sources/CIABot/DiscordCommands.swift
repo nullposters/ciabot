@@ -175,6 +175,7 @@ actor DiscordCommands {
         case .boolean: .boolean
         case .user: .user
         case .mentionable: .mentionable
+        case .attachment: .attachment
         case .channel: .channel
         }
         return .init(
@@ -219,6 +220,11 @@ actor DiscordCommands {
             case (.user, .string(let raw)):
                 guard let id = UInt64(raw) else { throw malformed }
                 options[field.name] = .user(id)
+            case (.attachment, .string(let raw)):
+                guard let id = UInt64(raw), command.resolved?.attachments?[.init(raw)]?.id.rawValue == raw else {
+                    throw CommandInputError("Choose a file to import.")
+                }
+                options[field.name] = .attachment(id)
             case (.mentionable, .string(let raw)):
                 guard let id = UInt64(raw), id != 0 else { throw malformed }
                 let user = command.resolved?.users?[.init(raw)]
