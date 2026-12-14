@@ -7,10 +7,13 @@ import json
 import random
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
+import discord
 import pytest
 
 from ciabot import data_file, raads
+from ciabot.bot import CiaBot
 from ciabot.commands import bulk_add, bulk_entries
 from ciabot.dossiers import File, Totals, closest, interest_problems, interests, render
 from ciabot.embeds import DEFAULT_RULES, Rule, fake_query, find_fixes, fix_text, has_tracking, parse_host, parse_site
@@ -23,9 +26,11 @@ from ciabot.settings_file import FileError, as_data
 from ciabot.settings_file import load as load_settings
 from ciabot.settings_file import read as read_settings
 from ciabot.store import DEFAULT_TOPIC_THRESHOLD, MAX_TERMS, Exclusion, GuildSettings, Store, Tally, default_tallies
-from ciabot.sync import Sync
+from ciabot.sync import Sync, acting_bot
 from ciabot.tallies import counted, parse_reaction
 from ciabot.topics import STOPWORDS, candidates, plain_text, scorable
+
+from .conftest import make_config
 
 CASES = Path(__file__).resolve().parents[3] / "spec" / "cases"
 
@@ -55,7 +60,7 @@ DATA_FILE = load("data_file.json", sections=("imports", "invalid"))
 EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
 DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests"))
 RAADS = load("raads.json", ("cases", "links", "data_files"))
-SYNC = load("sync.json")
+SYNC = load("sync.json", ("cases", "acting"))
 TOPICS = load(
     "topics.json",
     ("plain_text", "candidates", "keyword_redact", "counting", "invalid_tallies", "valid_tallies", "settings_files"),
@@ -670,3 +675,18 @@ def test_sync(case):
     for key, value in want.get("settings", {}).items():
         assert settings[key] == value, key
     assert not sync.pending
+
+
+@pytest.mark.parametrize("case", SYNC["acting"], ids=lambda c: c["name"])
+def test_sync_acting(case, tmp_path):
+    me, peers = int(case["self"]), tuple(int(p) for p in case["peers"])
+    config = make_config(tmp_path, sync_channel_id=4242, sync_peers=peers, sync_act=case["act"])
+    bot = CiaBot(config, Store(":memory:"))
+    bot._connection.user = discord.Object(id=me)
+    bot.sync = Sync(bot.store, 1, me, peers, no_send)
+    members = {int(user): SimpleNamespace(status=discord.Status(status)) for user, status in case["statuses"].items()}
+    guild = SimpleNamespace(id=1, get_member=members.get)
+    message = SimpleNamespace(id=int(case["message"]), guild=guild)
+    want = None if case["want"] is None else int(case["want"])
+    assert acting_bot(message.id, bot.candidates(guild)) == want
+    assert bot.acts_on(message) == (want == me)

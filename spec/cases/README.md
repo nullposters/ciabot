@@ -26,7 +26,7 @@ get censored, and what the censored message looks like).
 | [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
 | [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. **planned (#156)**: Go runs it once section 11 is built. |
 | [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. **planned (#181)** for section 12. |
-| [`sync.json`](sync.json) | Sync with other bots: which sync messages a bot applies, and what each event does to the server. **planned (#193)** for section 13. |
+| [`sync.json`](sync.json) | Sync with other bots: which sync messages a bot applies, what each event does to the server (`cases`), and which bot acts on a message (`acting`). **planned (#193)** for section 13. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -690,4 +690,11 @@ MUST be as `want` says: `pause`, `tallies` (every tally of the server, as a map)
 (everyone enlisted) and `raads` (every score, as a map) are compared as `data_file.json` compares
 them, and each key in `settings`, when given, has this value in an export of the settings file.
 Applying sync messages sends none.
+
+Each case in `acting` picks the bot that acts on a message (section 13.6). The bot's own user ID is
+`self`, its `CIABOT_SYNC_ACT` is `act` and its `CIABOT_SYNC_PEERS` is `peers`. `statuses` maps the
+user IDs of the bots that are members of the synced server, other than this one, to their status
+there: `online`, `idle`, `dnd` or `offline`. A message with ID `message` arrives, and the bot that
+acts on it MUST be `want`, or no bot for `null`. This bot acts on the message exactly when `want`
+is `self`.
 

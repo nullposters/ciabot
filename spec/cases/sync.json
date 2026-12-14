@@ -1788,5 +1788,171 @@
         "raads": {}
       }
     }
+  ],
+  "acting": [
+    {
+      "name": "with all three online, the highest score picks this bot",
+      "self": "900000000000000001",
+      "act": true,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000002": "online",
+        "900000000000000003": "online"
+      },
+      "message": "1446724505698304000",
+      "want": "900000000000000001"
+    },
+    {
+      "name": "with all three online, the highest score picks the first peer",
+      "self": "900000000000000001",
+      "act": true,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000002": "online",
+        "900000000000000003": "online"
+      },
+      "message": "1446724514086912000",
+      "want": "900000000000000002"
+    },
+    {
+      "name": "with all three online, the highest score picks the second peer",
+      "self": "900000000000000001",
+      "act": true,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000002": "online",
+        "900000000000000003": "online"
+      },
+      "message": "1446724501504000000",
+      "want": "900000000000000003"
+    },
+    {
+      "name": "an idle peer isn't a candidate",
+      "self": "900000000000000001",
+      "act": true,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000002": "idle",
+        "900000000000000003": "online"
+      },
+      "message": "1446724514086912000",
+      "want": "900000000000000003"
+    },
+    {
+      "name": "a peer on Do Not Disturb isn't a candidate",
+      "self": "900000000000000001",
+      "act": true,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000002": "dnd",
+        "900000000000000003": "online"
+      },
+      "message": "1446724514086912000",
+      "want": "900000000000000003"
+    },
+    {
+      "name": "an offline peer isn't a candidate",
+      "self": "900000000000000001",
+      "act": true,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000002": "offline",
+        "900000000000000003": "online"
+      },
+      "message": "1446724514086912000",
+      "want": "900000000000000003"
+    },
+    {
+      "name": "a peer that isn't in the server isn't a candidate",
+      "self": "900000000000000001",
+      "act": true,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000003": "online"
+      },
+      "message": "1446724514086912000",
+      "want": "900000000000000003"
+    },
+    {
+      "name": "with every peer away, this bot acts",
+      "self": "900000000000000001",
+      "act": true,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000002": "idle",
+        "900000000000000003": "offline"
+      },
+      "message": "1446724505698304000",
+      "want": "900000000000000001"
+    },
+    {
+      "name": "with CIABOT_SYNC_ACT false, this bot is never picked",
+      "self": "900000000000000001",
+      "act": false,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000002": "online",
+        "900000000000000003": "online"
+      },
+      "message": "1446724505698304000",
+      "want": "900000000000000003"
+    },
+    {
+      "name": "with CIABOT_SYNC_ACT false and no peer online, nobody acts",
+      "self": "900000000000000001",
+      "act": false,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000002": "idle"
+      },
+      "message": "1446724505698304000",
+      "want": null
+    },
+    {
+      "name": "an online bot that isn't a peer is no candidate",
+      "self": "900000000000000001",
+      "act": true,
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "statuses": {
+        "900000000000000002": "online",
+        "900000000000000003": "online",
+        "900000000000000009": "online"
+      },
+      "message": "1446724501504000000",
+      "want": "900000000000000003"
+    }
   ]
 }
