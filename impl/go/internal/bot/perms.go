@@ -27,6 +27,8 @@ type channelInfo struct {
 	WebhookChannelID snowflake.ID
 	// ForumPost: the channel is a post in a forum or media channel.
 	ForumPost bool
+	// PrivateThread cannot safely contribute to parent-channel dossier totals.
+	PrivateThread bool
 	// Perms are the bot's permissions in WebhookChannelID, when PermsKnown.
 	Perms      discord.Permissions
 	PermsKnown bool
@@ -82,6 +84,7 @@ func (c *cacheChannels) channel(ctx context.Context, guildID, channelID snowflak
 	permChannel := ch
 	if thread, ok := ch.(discord.GuildThread); ok {
 		info.ThreadID = channelID
+		info.PrivateThread = ch.Type() == discord.ChannelTypeGuildPrivateThread
 		if thread.ParentID() == nil {
 			return channelInfo{}, fmt.Errorf("thread %s has no parent", channelID)
 		}

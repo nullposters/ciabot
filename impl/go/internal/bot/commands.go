@@ -9,6 +9,7 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
+	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
@@ -24,10 +25,11 @@ type slashCommand struct {
 
 // commandSet is every command the bot serves. A new feature adds its commands
 // here. st and log may be nil when only the definitions are needed.
-func commandSet(st *store.Store, log *slog.Logger) []slashCommand {
+func commandSet(st *store.Store, log *slog.Logger, allowed []snowflake.ID) []slashCommand {
+	dossiers := &dossierCommands{st: st, log: log, allowed: allowed}
 	return []slashCommand{
-		ciaCommand(st, log),
-		adminCommand(st, log),
+		ciaCommand(st, log, dossiers),
+		adminCommand(st, log, dossiers),
 		tallyCommand(st, log),
 		leaderboardCommand(st, log),
 	}
@@ -35,7 +37,7 @@ func commandSet(st *store.Store, log *slog.Logger) []slashCommand {
 
 // Commands is every application command the bot registers.
 func Commands() []discord.ApplicationCommandCreate {
-	set := commandSet(nil, nil)
+	set := commandSet(nil, nil, nil)
 	cmds := make([]discord.ApplicationCommandCreate, len(set))
 	for i, c := range set {
 		cmds[i] = c.create
@@ -44,9 +46,13 @@ func Commands() []discord.ApplicationCommandCreate {
 }
 
 // router maps slash command paths to their handlers.
-func router(st *store.Store, log *slog.Logger) *handler.Mux {
+func router(st *store.Store, log *slog.Logger, dossierGuilds ...[]snowflake.ID) *handler.Mux {
 	r := handler.New()
-	for _, c := range commandSet(st, log) {
+	var allowed []snowflake.ID
+	if len(dossierGuilds) != 0 {
+		allowed = dossierGuilds[0]
+	}
+	for _, c := range commandSet(st, log, allowed) {
 		r.Route("/"+c.create.Name, c.routes)
 	}
 	return r
@@ -56,7 +62,7 @@ func router(st *store.Store, log *slog.Logger) *handler.Mux {
 // nothing to do in DMs.
 var guildOnly = []discord.InteractionContextType{discord.InteractionContextTypeGuild}
 
-func ciaCommand(st *store.Store, log *slog.Logger) slashCommand {
+func ciaCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands) slashCommand {
 	return slashCommand{
 		create: discord.SlashCommandCreate{
 			Name:        "cia",
@@ -67,10 +73,12 @@ func ciaCommand(st *store.Store, log *slog.Logger) slashCommand {
 					Name:        "status",
 					Description: "Show what the agency is up to in this server",
 				},
+				dossierViewOptions(),
 			},
 		},
 		routes: func(r handler.Router) {
 			r.Command("/status", statusHandler(st, log))
+			r.Command("/dossier/view", dossiers.view)
 		},
 	}
 }
