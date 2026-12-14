@@ -142,6 +142,13 @@ The assessment line can be written by a language model instead of the template, 
 - **What the model gets.** Only the file's numbers: days enlisted, how many messages and how many a day, the shown interests with their shares, the activity pattern, how many channels and associates, how many redactions, and the top tally. Never message text, names, user IDs or channel IDs. OpenRouter and the model's provider see those numbers. The bot adds "Frequent contact with @… noted." itself, since the model never sees who.
 - **What the file shows.** Everything but the assessment is still the template's, so the numbers are always exact. If the model is slow (over 20 seconds), fails, or answers with nothing, the file shows the template's assessment. The same numbers aren't sent twice: a file is only written again when it changes or the bot restarts.
 
+### RAADS-R scores
+
+Each person can keep their own RAADS-R total (a self-reported number from 0 to 240) in each server. `/cia raads set score:` saves it, replacing the one before; `/cia raads view` shows it; `/cia raads forget` deletes it. The bot asks none of the questionnaire's questions and says nothing about what a score means.
+
+- **Only you.** Every reply is visible only to you, and nobody else can see or delete your score, mods included: there's no way to name another person. A score belongs to one server, and the bot keeps no history of old ones.
+- **Kept out of everything else.** Scores never appear in logs, dossiers, leaderboards or [exports](#moving-to-another-bot-account), and importing a settings or data file leaves them as they are. Moving to another bot account doesn't take them along.
+
 ## Commands
 
 `/cia` is for everyone and `/cia-admin` is for mods (both can go by another name: see `CIABOT_COMMAND_NAME`). Mods are members with the **Manage Messages** permission. Server admins can hand `/cia-admin` to other roles or people in **Server Settings → Integrations**. Replies only you can see, except the leaderboard and dossiers you share, and they never ping anyone.
@@ -152,6 +159,7 @@ The assessment line can be written by a language model instead of the template, 
 | `/cia help` | How to use the bot, and every command |
 | `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia dossier enlist\|forget\|view` | [Dossiers](#dossiers): `enlist` opens a file on you, `forget` deletes it, `view [agent:] [share:]` shows yours or someone's |
+| `/cia raads set\|view\|forget` | [RAADS-R scores](#raads-r-scores): `set score:` saves yours (0 to 240), `view` shows it, `forget` deletes it. Only you see the replies |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
 | `/cia-admin export [data:] [dossiers:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with the pause and tally counts, and `dossiers:true` adds the dossiers to it (see [Moving to another bot account](#moving-to-another-bot-account)) |
@@ -424,12 +432,14 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 Matching, URL detection, which messages are looked at, chances, draw order, the censored text,
 random redaction, the replay text, tally counting and reactions, embed fixes, reactions to people,
 the feature switches, the channel scope, the command layout, bulk trigger words, settings files,
-exclusions, dossiers and topics (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 10 and 11) follow the spec exactly and pass every shared case. Where this bot differs from
+exclusions, dossiers, topics and RAADS-R scores (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 10, 11 and 12) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
 **Ahead of the mainline.** [Topics](#topics) (spec section 11: keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are planned in the spec but not built in Go yet (#156). Until they are, [settings files](#settings-files) write `random_mode`, and a tally's `topic` and `topic_threshold`, only when they're set, so exports still load there (spec 2.3 allows this).
 
-**Ahead of the mainline.** [Dossiers](#dossiers) (spec section 10) are planned in the spec but not built in Go yet (#146). Until they are, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features` (spec 2.3 allows this), so implementations without dossiers read the file the same way. Go ignores and lists the keys it doesn't have yet, like `exclusions` and `dossiers`.
+**Ahead of the mainline.** [Dossiers](#dossiers) as spec section 10 describes them are planned in the spec but not built in Go yet (#146). Go has dossiers of its own (#179, #180) that work differently and aren't in the spec: mods turn them on for everyone in the server at once, there's no enlisting or leaving by yourself, and they're recorded only in chosen channels. The two don't share files or settings. Until Go builds section 10, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features` (spec 2.3 allows this), so implementations without dossiers read the file the same way. Go ignores and lists the keys it doesn't have yet, like `exclusions` and `dossiers`.
+
+**Ahead of the mainline.** [RAADS-R scores](#raads-r-scores) (spec section 12) are planned in the spec but not built in Go yet (#181). They're never in settings or data files, so files move between the two the same way.
 
 **Not in the spec yet.** [`/cia-admin tally edit` and `edit-topic`](#tallies), forms for changing a tally's settings at once (#162).
 

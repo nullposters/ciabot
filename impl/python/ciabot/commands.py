@@ -28,7 +28,7 @@ from typing import Any, Literal, TypeVar
 import discord
 from discord import app_commands
 
-from . import data_file
+from . import data_file, raads
 from .assessor import MAX_MODEL_LENGTH, Assessor
 from .config import Config
 from .dossiers import (
@@ -88,6 +88,7 @@ IMPORT_TIMEOUT = 600
 
 Percent = app_commands.Range[float, 0.0, 100.0]
 WholePercent = app_commands.Range[int, 0, 100]
+RaadsScore = app_commands.Range[int, raads.MIN_SCORE, raads.MAX_SCORE]
 MatchMode = Literal["word", "substring"]
 FeatureChoice = Literal["everything", "redaction", "tallies", "embeds", "reactions", "dossiers"]
 # The channels the allow and deny lists take: anything people post in, except threads.
@@ -996,6 +997,27 @@ def register_commands(
             await interaction.response.defer(ephemeral=not share, thinking=True)
             written = await assessor.assess(s.dossier_model, facts(file))
         await reply(interaction, render(file, written), public=share)
+
+    # Spec 12. Every reply is ephemeral, and there's no way to reach anyone else's score.
+    raads_group = app_commands.Group(
+        name="raads", description="Your own RAADS-R score, only visible to you", parent=cia
+    )
+
+    async def raads_reply(interaction: discord.Interaction, command: str, score: int | None = None) -> None:
+        await reply(interaction, raads.run(store, guild_id(interaction), interaction.user.id, command, score))
+
+    @raads_group.command(name="set", description="Saves your RAADS-R score in this server (only you can see it)")
+    @app_commands.describe(score="Your RAADS-R total, from 0 to 240")
+    async def raads_set(interaction: discord.Interaction, score: RaadsScore):
+        await raads_reply(interaction, "set", score)
+
+    @raads_group.command(name="view", description="Shows your saved RAADS-R score (only to you)")
+    async def raads_view(interaction: discord.Interaction):
+        await raads_reply(interaction, "view")
+
+    @raads_group.command(name="forget", description="Deletes your saved RAADS-R score in this server")
+    async def raads_forget(interaction: discord.Interaction):
+        await raads_reply(interaction, "forget")
 
     tree.add_command(cia)
 

@@ -111,6 +111,15 @@ MIGRATIONS = [
     );
     CREATE INDEX dossier_days_by_day ON dossier_days (day);
     """,
+    # RAADS-R scores (spec 12): one per person per server, which only that person can reach.
+    """
+    CREATE TABLE raads_scores (
+        guild_id INTEGER NOT NULL,
+        user_id  INTEGER NOT NULL,
+        score    INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, user_id)
+    );
+    """,
 ]
 
 
@@ -816,6 +825,36 @@ class Store:
         for row in rows:
             days.setdefault(row["user_id"], {})[row["day"]] = Totals.from_json(row["totals"])
         return [(user, at, days.get(user, {})) for user, at in sorted(self.agents(guild_id).items())]
+
+    # RAADS-R scores (spec 12). Nothing else reads this table: exports, imports, dossiers and
+    # leaderboards leave it alone, and nothing logs a score.
+
+    def raads(self, guild_id: int, user_id: int) -> int | None:
+        """Someone's saved score in a server, or None."""
+        row = self.db.execute(
+            "SELECT score FROM raads_scores WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        ).fetchone()
+        return None if row is None else row["score"]
+
+    def set_raads(self, guild_id: int, user_id: int, score: int) -> None:
+        """Saves someone's score in a server, replacing the one they had."""
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute(
+                "INSERT INTO raads_scores (guild_id, user_id, score) VALUES (?, ?, ?) "
+                "ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score",
+                (guild_id, user_id, score),
+            )
+
+    def forget_raads(self, guild_id: int, user_id: int) -> bool:
+        """Deletes someone's score in a server. False if they had none."""
+        with self.db:
+            self.db.execute("BEGIN")
+            return bool(
+                self.db.execute(
+                    "DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+                ).rowcount
+            )
 
     def tally_counts(self, guild_id: int, name: str) -> list[tuple[int, int, float]]:
         """A tally's counts: (user ID, count, when they were last counted), by user ID."""
