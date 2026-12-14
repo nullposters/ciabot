@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .assessor import model_problems
-from .dossiers import WINDOW_DAYS, Activity, Totals, interest_problems
+from .dossiers import WINDOW_DAYS, Activity, Totals, dossier_setting_problems, interest_problems
 from .embeds import DEFAULT_RULES, Rule, rule_problems
 from .matching import Term
 from .reactions import ReactionRule
@@ -224,6 +224,11 @@ class GuildSettings:
     # server's own interests on top of the built-in ones.
     dossiers_enabled: bool = False
     dossier_interests: list[str] = field(default_factory=list)
+    # A server interest's own examples, a reaction for any interest (keyed by the interest as the
+    # server spells it), and the channels dossiers record in, all channels when empty (spec 10).
+    dossier_examples: dict[str, list[str]] = field(default_factory=dict)
+    dossier_reactions: dict[str, str] = field(default_factory=dict)
+    dossier_channels: set[int] = field(default_factory=set)
     # The OpenRouter model that writes files' assessments (assessor.py; Python only, #160), or ""
     # for the template. Only used when the operator set up OpenRouter.
     dossier_model: str = ""
@@ -314,6 +319,9 @@ class GuildSettings:
         problems += reaction_problems(self.reactions)
         problems += exclusion_problems(self.exclusions)
         problems += interest_problems(self.dossier_interests)
+        problems += dossier_setting_problems(
+            self.dossier_interests, self.dossier_examples, self.dossier_reactions, self.dossier_channels
+        )
         problems += model_problems(self.dossier_model)
         if problems:
             raise ValidationError("; ".join(problems))
@@ -325,6 +333,9 @@ class GuildSettings:
         data["embed_fixes"] = [r.to_json() for r in self.embed_fixes]
         data["reactions"] = [r.to_json() for r in self.reactions]
         data["exclusions"] = [e.to_json() for e in self.exclusions]
+        data["dossier_examples"] = {k: list(v) for k, v in self.dossier_examples.items()}
+        data["dossier_reactions"] = dict(self.dossier_reactions)
+        data["dossier_channels"] = sorted(self.dossier_channels)
         return data
 
     @classmethod
@@ -373,6 +384,12 @@ class GuildSettings:
                     if not isinstance(value, list):
                         raise ValueError(value)
                     value = [str(v) for v in value]
+                elif f.name == "dossier_examples":
+                    value = {str(k): [str(e) for e in v] for k, v in dict(value).items()}
+                elif f.name == "dossier_reactions":
+                    value = {str(k): str(v) for k, v in dict(value).items()}
+                elif f.name == "dossier_channels":
+                    value = {int(v) for v in value}
                 elif f.name in SWITCHES:
                     value = bool(value)
                 elif f.name in ("bypass_prefix", "dossier_model"):

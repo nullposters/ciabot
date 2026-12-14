@@ -24,6 +24,7 @@ from typing import Any
 
 import tomli_w
 
+from .dossiers import find_interest, interest_order
 from .embeds import Rule, parse_host, parse_site
 from .matching import MODES, Term
 from .reactions import ReactionRule
@@ -58,6 +59,8 @@ class Loaded:
     tallies: list[Tally] | None
     # Keys the bot doesn't know, like "tallies[2].colour".
     ignored: list[str] = field(default_factory=list)
+    # Keys some of whose entries were left out, for interests the server won't have (spec 2.3, step 6).
+    left_out: list[str] = field(default_factory=list)
 
 
 def _words(terms: list[Term]) -> dict[str, list[str]]:
@@ -83,8 +86,9 @@ def dump(settings: GuildSettings, tallies: list[Tally], header: str = "") -> str
     # leaves out its features, which every implementation reads as all of its own.
     if not data["dossiers_enabled"]:
         del data["dossiers_enabled"]
-    if not data["dossier_interests"]:
-        del data["dossier_interests"]
+    for key in ("dossier_interests", "dossier_examples", "dossier_reactions", "dossier_channels"):
+        if not data[key]:
+            del data[key]
     # Python only, not in the spec yet (#160): written only when a model is picked.
     if not data["dossier_model"]:
         del data["dossier_model"]
@@ -118,6 +122,15 @@ def as_data(settings: GuildSettings, tallies: list[Tally]) -> dict[str, Any]:
         "reactions_enabled": s.reactions_enabled,
         "dossiers_enabled": s.dossiers_enabled,
         "dossier_interests": list(s.dossier_interests),
+        "dossier_examples": [
+            {"interest": name, "examples": list(s.dossier_examples[name])}
+            for name in interest_order(s.dossier_interests, s.dossier_examples)
+        ],
+        "dossier_reactions": [
+            {"interest": name, "reaction": s.dossier_reactions[name]}
+            for name in interest_order(s.dossier_interests, s.dossier_reactions)
+        ],
+        "dossier_channels": sorted(s.dossier_channels),
         "dossier_model": s.dossier_model,
         "tracking_sticker": s.tracking_sticker or 0,
         "tracking_sticker_chance": s.tracking_sticker_chance,
@@ -185,6 +198,7 @@ def load(raw: dict[str, Any], settings: GuildSettings, tallies: list[Tally]) -> 
         elif not new.channels:
             # As with /cia-admin channels clear: an empty list means everywhere.
             new.channel_mode = "all"
+    _dossier_entries(reader, new, loaded)
     if "tallies" in raw:
         loaded.tallies = reader.tallies(raw["tallies"], settings.guild_id)
     if not reader.problems:
@@ -197,10 +211,51 @@ def load(raw: dict[str, Any], settings: GuildSettings, tallies: list[Tally]) -> 
     return loaded
 
 
+def _dossier_entries(reader: _Reader, s: GuildSettings, loaded: Loaded) -> None:
+    """Matches dossier_examples and dossier_reactions entries, the file's or the server's, to the
+    server's interests after the import, spelled as the server spells them. Entries for interests it
+    won't have are left out (spec 2.3, step 6); examples for a built-in interest, or two entries for
+    one interest, refuse the file."""
+    extra = s.dossier_interests
+    sources: dict[str, list[tuple[str, Any]]] = {
+        "dossier_examples": list(s.dossier_examples.items())
+        if reader.dossier_examples is None
+        else list(reader.dossier_examples),
+        "dossier_reactions": list(s.dossier_reactions.items())
+        if reader.dossier_reactions is None
+        else list(reader.dossier_reactions),
+    }
+    for key, entries in sources.items():
+        found: dict[str, Any] = {}
+        for name, value in entries:
+            match = find_interest(name, extra, built_in=key == "dossier_reactions")
+            if match is None:
+                if find_interest(name, extra) is not None:
+                    reader.problems.append(
+                        f"`{key}`: `{name}` is built in, and only this server's own interests have examples"
+                    )
+                elif key not in loaded.left_out:
+                    loaded.left_out.append(key)
+                continue
+            if match in found:
+                reader.problems.append(f"`{key}` lists `{match}` twice")
+                continue
+            found[match] = value
+        ordered = {name: found[name] for name in interest_order(extra, found)}
+        if key == "dossier_examples":
+            s.dossier_examples = ordered
+        else:
+            s.dossier_reactions = ordered
+
+
 class _Reader:
     def __init__(self) -> None:
         self.problems: list[str] = []
         self.ignored: list[str] = []
+        # dossier_examples and dossier_reactions as the file has them, matched to interests once the
+        # whole file is read (_dossier_entries). None: the file doesn't have the key.
+        self.dossier_examples: list[tuple[str, list[str]]] | None = None
+        self.dossier_reactions: list[tuple[str, str]] | None = None
 
     def check(self, where: str, value: Any, kind: type, what: str) -> bool:
         # bool is an int in Python, but true isn't a number in TOML.
@@ -358,6 +413,38 @@ def _interests(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
         s.dossier_interests = [i.strip() for i in interests]
 
 
+def _dossier_examples(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
+    keys = {"interest": (str, "text"), "examples": (list, "a list of text")}
+    tables = reader.table_list(key, value, keys, {"interest", "examples"})
+    if tables is None:
+        return
+    entries = []
+    for i, t in enumerate(tables):
+        examples = reader.string_list(f"{key}[{i + 1}].examples", t["examples"])
+        if examples is None:
+            return
+        entries.append((t["interest"], examples))
+    reader.dossier_examples = entries
+
+
+def _dossier_reactions(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
+    keys = {"interest": (str, "text"), "reaction": (str, "text")}
+    tables = reader.table_list(key, value, keys, {"interest", "reaction"})
+    if tables is not None:
+        reader.dossier_reactions = [(t["interest"], _reaction(t["reaction"])) for t in tables]
+
+
+def _dossier_channels(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
+    if not reader.check(key, value, list, "a list of channel IDs"):
+        return
+    if not all(type(v) is int for v in value):
+        reader.problems.append(f"`{key}` must be a list of channel IDs")
+        return
+    if len(set(value)) != len(value):
+        reader.problems.append(f"`{key}` lists a channel twice")
+    s.dossier_channels = set(value)
+
+
 def _dossier_model(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
     if reader.check(key, value, str, "an OpenRouter model ID, or empty for the template"):
         s.dossier_model = value.strip()
@@ -452,6 +539,9 @@ _SETTINGS = {
     "reactions_enabled": _bool,
     "dossiers_enabled": _bool,
     "dossier_interests": _interests,
+    "dossier_examples": _dossier_examples,
+    "dossier_reactions": _dossier_reactions,
+    "dossier_channels": _dossier_channels,
     "dossier_model": _dossier_model,
     "tracking_sticker": _sticker,
     "tracking_sticker_chance": _int,

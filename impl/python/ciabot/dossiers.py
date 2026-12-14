@@ -12,15 +12,22 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from .tallies import parse_reaction
 
 WINDOW_DAYS = 90
 # A message counts toward its closest interest when the topic model scores it at least this close (%).
 INTEREST_THRESHOLD = 35
 MAX_EXTRA_INTERESTS = 20
 MAX_INTEREST_LENGTH = 40
+# A server interest's own examples (spec 2.2 and 10.3).
+MAX_INTEREST_EXAMPLES = 8
+MAX_EXAMPLE_LENGTH = 100
+# The channels dossiers record in (spec 10.2); none listed is every channel.
+MAX_DOSSIER_CHANNELS = 50
 # How many interests, channels and associates a file shows.
 SHOWN = 4
 # Below this many messages, a file doesn't claim an activity pattern.
@@ -64,12 +71,29 @@ INTERESTS: dict[str, tuple[str, ...]] = {
 }
 
 
-def interests(extra: Sequence[str] = ()) -> dict[str, tuple[str, ...]]:
-    """The built-in interests and a server's own, each of which is its own example."""
+def interests(
+    extra: Sequence[str] = (), examples: Mapping[str, Sequence[str]] | None = None
+) -> dict[str, tuple[str, ...]]:
+    """The built-in interests and a server's own, each with the examples messages are scored against:
+    a server interest's own examples (dossier_examples), or else the interest itself."""
     found = dict(INTERESTS)
     for label in extra:
-        found.setdefault(label, (label,))
+        found.setdefault(label, tuple((examples or {}).get(label) or (label,)))
     return found
+
+
+def find_interest(name: str, extra: Sequence[str] = (), *, built_in: bool = True) -> str | None:
+    """An interest of the server as it's spelled there, compared case-insensitively; None if it
+    has none by that name. With built_in False, only the server's own interests count."""
+    wanted = name.strip().lower()
+    names = [*(INTERESTS if built_in else ()), *extra]
+    return next((n for n in names if n.lower() == wanted), None)
+
+
+def interest_order(extra: Sequence[str], names: Iterable[str]) -> list[str]:
+    """names in the order of the server's interests (spec 2.3): built in first, then its own."""
+    order = {n: i for i, n in enumerate([*INTERESTS, *extra])}
+    return sorted(names, key=lambda n: order.get(n, len(order)))
 
 
 def closest(labels: Sequence[str], scores: Sequence[float]) -> str | None:
@@ -333,10 +357,25 @@ def facts(f: File) -> dict[str, Any]:
     }
 
 
-def describe_interests(extra: Sequence[str]) -> str:
-    built_in = ", ".join(INTERESTS)
-    own = ", ".join(extra) if extra else "none"
-    return f"Built in: {built_in}.\nThis server's own: {own}."
+def describe_interests(
+    extra: Sequence[str],
+    examples: Mapping[str, Sequence[str]] | None = None,
+    reactions: Mapping[str, str] | None = None,
+) -> str:
+    examples, reactions = examples or {}, reactions or {}
+
+    def shown(name: str) -> str:
+        reaction = reactions.get(name)
+        return f"{name} {reaction}" if reaction else name
+
+    built_in = ", ".join(shown(n) for n in INTERESTS)
+    own = []
+    for name in extra:
+        line = shown(name)
+        if examples.get(name):
+            line += f" (examples: {', '.join(examples[name])})"
+        own.append(line)
+    return f"Built in: {built_in}.\nThis server's own: {'; '.join(own) if own else 'none'}."
 
 
 def interest_problems(extra: Sequence[str]) -> list[str]:
@@ -349,4 +388,46 @@ def interest_problems(extra: Sequence[str]) -> list[str]:
     built_in = {k.lower() for k in INTERESTS}
     if len(set(lowered)) != len(lowered) or any(e in built_in for e in lowered):
         problems.append("an interest can't be listed twice (ignoring case), or repeat a built-in one")
+    return problems
+
+
+def example_problems(examples: Sequence[str]) -> list[str]:
+    """One interest's own examples (spec 2.2): 1 to 8, each 1 to 100 runes, no blank one, no spaces
+    around one, none twice."""
+    problems = []
+    if not 1 <= len(examples) <= MAX_INTEREST_EXAMPLES:
+        problems.append(f"an interest has 1 to {MAX_INTEREST_EXAMPLES} examples")
+    if any(not e.strip() or e != e.strip() or len(e) > MAX_EXAMPLE_LENGTH for e in examples):
+        problems.append(f"examples must be 1 to {MAX_EXAMPLE_LENGTH} characters, without spaces around them")
+    if len(set(examples)) != len(examples):
+        problems.append("an interest can't have the same example twice")
+    return problems
+
+
+def dossier_setting_problems(
+    extra: Sequence[str],
+    examples: Mapping[str, Sequence[str]],
+    reactions: Mapping[str, str],
+    channels: Iterable[int],
+) -> list[str]:
+    """dossier_examples, dossier_reactions and dossier_channels (spec 2.2). Entries are keyed by the
+    interest as the server spells it."""
+    problems = []
+    if any(name not in extra for name in examples):
+        problems.append("only this server's own interests can have examples")
+    for name, given in examples.items():
+        problems += [f"`{name}`: {p}" for p in example_problems(list(given))]
+    known = {*INTERESTS, *extra}
+    if any(name not in known for name in reactions):
+        problems.append("a reaction must be for one of this server's interests")
+    for name, reaction in reactions.items():
+        try:
+            parse_reaction(reaction)
+        except ValueError as e:
+            problems.append(f"the reaction for `{name}`: {e}")
+    channels = list(channels)
+    if len(channels) > MAX_DOSSIER_CHANNELS:
+        problems.append(f"dossiers can record in at most {MAX_DOSSIER_CHANNELS} channels")
+    if 0 in channels:
+        problems.append("0 isn't a channel ID")
     return problems

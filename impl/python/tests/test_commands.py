@@ -897,3 +897,23 @@ def test_header_can_be_cleared_and_skip_urls_set(tree, store, js):
     assert store.tally(GUILD_ID, "js").skip_links is False
     assert call(tree, "cia-admin tally skip-urls", "js", True) == "Messages with a link don't count for `js`."
     assert store.tally(GUILD_ID, "js").skip_links is True
+
+
+def test_import_leaves_out_dossier_entries_the_server_lacks(tree, store):
+    file = attachment(
+        "format = 1\ndossier_interests = ['Zelda']\ndossier_channels = [1, 2]\n\n"
+        "[[dossier_examples]]\ninterest = 'zelda'\nexamples = ['hyrule']\n\n"
+        "[[dossier_reactions]]\ninterest = 'Rust'\nreaction = '🦀'\n"
+    )
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(channels=[2]), file)
+    assert "Left out 1 dossier channel this server doesn't have." in text
+    assert "Left out reactions for interests this server won't have." in text
+    assert "- Interests' examples: 0 → 1 (1 added)" in text
+    assert "- Channels dossiers record in: 0 → 1 (1 added)" in text
+    press(kwargs["view"], "Import")
+    s = store.guild(GUILD_ID)
+    assert (s.dossier_examples, s.dossier_reactions, s.dossier_channels) == ({"Zelda": ["hyrule"]}, {}, {2})
+    text, _ = run_command(
+        tree, "cia-admin import", guild_interaction(), attachment("format = 1\ndossier_channels = [9]\n")
+    )
+    assert "which empties the list: dossiers record in every channel" in text
