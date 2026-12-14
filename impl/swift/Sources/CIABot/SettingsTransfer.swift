@@ -197,9 +197,9 @@ actor SettingsTransfer {
                           files: [.init(data: .init(bytes: settings), filename: "\(request.commandName)-settings.toml")])
         if let data {
             reply.files.append(.init(data: .init(bytes: data), filename: "\(request.commandName)-data.json"))
-            reply.text = "Import the settings file first, then the data file with the pause and tally counts."
+            reply.text = "Import the settings file first, then the data file with the pause, tally counts and RAADS-R scores. Give the data file only to the person running the bot for this server."
             if dossiers {
-                reply.text += " This includes people’s dossier activity. Give it only to the person running the bot for this server."
+                reply.text += " The data file also includes people’s dossier activity."
             }
         }
         return reply

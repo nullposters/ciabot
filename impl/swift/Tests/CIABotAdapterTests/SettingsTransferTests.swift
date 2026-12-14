@@ -240,6 +240,7 @@ private func buttons(_ call: Call) throws -> [String] {
             let now = Date()
             _ = try await store.enlist(for: 42, user: 5, at: now) { _ in true }
             _ = try await store.recordMatch("js", for: 42, originalAuthorID: 5, at: now)
+            try await store.setRaadsScore(0, for: 42, user: 5)
             await commands.handle(try interaction("export", options: ["dossiers": true]))
             let files = try #require(await client.calls.last?.files)
             exported = files.map { Data($0.data.readableBytesView) }
@@ -255,6 +256,8 @@ private func buttons(_ call: Call) throws -> [String] {
             let settings = try await store.settings(for: 42)
             #expect(settings.words.count == 250 && settings.dossiersEnabled && !settings.pausedForever)
             #expect(try await store.enlistedCount(for: 42) == 0)
+            try await store.setRaadsScore(240, for: 42, user: 5)
+            try await store.setRaadsScore(80, for: 42, user: 6)
 
             let activityClient = RecordingDiscordClient(callbacks + callbacks)
             let startup = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_COMMAND_NAME": "fbi"])
@@ -262,12 +265,15 @@ private func buttons(_ call: Call) throws -> [String] {
             await activity.handle(try interaction("import"))
             let activityPreview = try #require(await activityClient.calls.last)
             let content = try #require(try activityPreview.json(as: Object.self)["content"] as? String)
-            #expect(content.contains("dossier") && content.contains("counts"))
+            #expect(content.contains("dossier") && content.contains("counts") && content.contains("RAADS-R scores"))
+            #expect(try await store.raadsScore(for: 42, user: 5) == 240)
             let confirmActivity = try buttons(activityPreview)[0]
             await activity.handle(try interaction(confirmActivity))
             #expect(try await store.settings(for: 42).pausedForever)
             #expect(try await store.enlistedCount(for: 42) == 1)
             #expect(try await store.leaderboard("js", for: 42).entries.first?.userID == 5)
+            #expect(try await store.raadsScore(for: 42, user: 5) == 0)
+            #expect(try await store.raadsScore(for: 42, user: 6) == 80)
         }
     }
 
@@ -287,9 +293,11 @@ private func buttons(_ call: Call) throws -> [String] {
                 try #require(files.map(\.filename) == ["fbi-settings.toml", "fbi-data.json"])
                 let content = try #require(try calls[index].json(as: Object.self)["content"] as? String)
                 #expect(content.contains("settings file first"))
+                #expect(content.contains("RAADS-R scores"))
                 #expect(content.contains("activity") == (index == 5))
                 let data = try #require(try JSONSerialization.jsonObject(with: Data(files[1].data.readableBytesView)) as? Object)
                 #expect(data["pause"] as? String == "forever")
+                #expect((data["raads"] as? [Object])?.isEmpty == true)
                 #expect((data["dossiers"] != nil) == (index == 5))
                 #expect(!String(decoding: files[0].data.readableBytesView, as: UTF8.self).contains("paused"))
             }

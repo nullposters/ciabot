@@ -12,6 +12,7 @@ package struct ActivityDataFile: Sendable {
     var pause: Pause?
     var tallies: [String: [UInt64: TallyCount]]?
     var dossiers: [UInt64: DossierSnapshot]?
+    var raads: [UInt64: Int]?
     package var ignored = [String]()
 
     package static func decode(_ bytes: Data) throws -> Self {
@@ -41,6 +42,11 @@ package struct ActivityDataFile: Sendable {
                     ["user": String(user), "count": count.total, "last": count.lastCountedAt.timeIntervalSince1970]
                 }
                 return ["name": name, "counts": counts]
+            }
+        }
+        if let raads {
+            object["raads"] = raads.sorted { $0.key < $1.key }.map { user, score -> [String: Any] in
+                ["user": String(user), "score": score]
             }
         }
         if let dossiers {
@@ -133,7 +139,7 @@ private final class ActivityReader {
     var ignored = [String]()
 
     func read(_ object: Object) throws -> ActivityDataFile {
-        unknown(object, path: "", keys: ["ciabot_data", "pause", "tallies", "dossiers"])
+        unknown(object, path: "", keys: ["ciabot_data", "pause", "tallies", "dossiers", "raads"])
         if unsigned(object["ciabot_data"]) != 1 { problems.append("ciabot_data must be the integer 1.") }
         var file = ActivityDataFile()
         if let pause = object["pause"] {
@@ -181,6 +187,23 @@ private final class ActivityReader {
                 if let user, let enlisted { files[user] = .init(enlistedAt: enlisted, days: days) }
             }
             file.dossiers = files
+        }
+        if let raw = object["raads"] {
+            var scores = [UInt64: Int]()
+            var users = Set<UInt64>()
+            for (path, entry) in items(raw, at: "raads", keys: ["user", "score"]) {
+                let user = id(entry["user"], at: path + ".user")
+                if let user, !users.insert(user).inserted { problems.append("\(path).user has two RAADS-R scores.") }
+                guard let rawScore = entry["score"] as? NSNumber,
+                      !["d", "f"].contains(String(cString: rawScore.objCType)),
+                      let number = unsigned(rawScore), let score = Int(exactly: number),
+                      RaadsCommands.scores.contains(score) else {
+                    problems.append("\(path).score must be a whole number from 0 to 240.")
+                    continue
+                }
+                if let user { scores[user] = score }
+            }
+            file.raads = scores
         }
         guard problems.isEmpty else { throw ActivityDataFile.Invalid(problems: problems) }
         file.ignored = ignored.sorted()

@@ -140,7 +140,7 @@ package struct CommandDefinitions: Sendable {
         roots = [
             CommandRootDefinition(kind: .general, name: commandName, description: "View server settings, leaderboards and dossiers",
                                 groupDescriptions: ["dossier": "Manage consent and read agent dossiers",
-                                                    "raads": "Manage your RAADS-R score and this server's opt-in leaderboard"], routes: [
+                                                    "raads": "Manage your RAADS-R score and view this server's leaderboard"], routes: [
                 route("status", "Show redaction, tally and embed settings"),
                 route("leaderboard", "Show a tally's leaderboard", tally),
                 route("dossier enlist", "Enlist to keep a dossier of your activity totals"),
@@ -148,14 +148,12 @@ package struct CommandDefinitions: Sendable {
                 route("dossier view", "Read an enlisted agent's dossier",
                       Option("agent", "Member whose dossier to read", .user, required: false),
                       Option("share", "Share this dossier in the channel", .boolean, required: false)),
-                route("raads set", "Save your score privately and remove any previous entry from this server's RAADS-R leaderboard",
+                route("raads set", "Save your RAADS-R score where anyone in this server can see it on the leaderboard",
                       Option("score", "Your RAADS-R total, from 0 to 240", .integer, range: RaadsCommands.scores)),
                 route("raads view", "Show your saved RAADS-R score (only to you)"),
                 route("raads forget", "Delete your saved RAADS-R score in this server"),
                 route("raads take", "Link to a page where you can take the RAADS-R"),
-                route("raads leaderboard", "View this server's RAADS-R leaderboard privately, join it or leave it",
-                      Option("join", "Joining lets anyone in this server see your name and current score. Choose false to leave.",
-                             .boolean, required: false)),
+                route("raads leaderboard", "View this server's top 10 RAADS-R scores privately"),
             ]),
             CommandRootDefinition(kind: .admin, name: commandName + "-admin", description: "Manage server settings", groupDescriptions: [
                 "words": "Manage trigger words", "styles": "Manage redaction styles", "channels": "Manage channel selection",
@@ -166,7 +164,7 @@ package struct CommandDefinitions: Sendable {
                 route("pause", "Pause redaction", Option("duration", "Duration such as 1h30m, or forever")),
                 route("resume", "Resume redaction"),
                 route("export", "Download this server's settings and optionally its data",
-                      Option("data", "Include the server's data", .boolean, required: false),
+                      Option("data", "Include pause state, tally counts and RAADS-R scores", .boolean, required: false),
                       Option("dossiers", "Include dossiers in the data file", .boolean, required: false)),
                 route("import", "Preview changes from a settings or data file", Option("file", "Settings or data file", .attachment)),
                 route("words add", "Add a trigger word or phrase", trigger, match),

@@ -161,10 +161,8 @@ private func registerGlobalCommands(development: Bool) async throws {
             let raads = try #require(leaves.first { $0["name"] as? String == "raads" })
             let routes = try #require(raads["options"] as? [JSONObject])
             let scores = try #require(routes.first { $0["name"] as? String == "leaderboard" })
-            let options = try #require(scores["options"] as? [JSONObject])
-            let join = try #require(options.first)
-            #expect(options.count == 1 && join["name"] as? String == "join")
-            #expect(join["type"] as? Int == 5 && join["required"] as? Bool == false)
+            #expect(scores["type"] as? Int == 1)
+            #expect(scores["options"] == nil)
         }
     }
 }
@@ -572,26 +570,22 @@ private func discordRandomRedactionSettings() async throws {
     }
 }
 
-@Test("Sharing a zero is optional and leaving the RAADS-R leaderboard keeps the score")
+@Test("An unscored member can privately read a zero until its owner forgets it")
 private func discordRaadsLeaderboard() async throws {
-    try await withAdapter(replies: Array(repeating: .init(204), count: 14)) { commands, client, _, log in
+    try await withAdapter(replies: Array(repeating: .init(204), count: 8)) { commands, client, _, log in
         func run(_ user: String, _ command: String, _ options: [JSONObject] = []) async throws {
             let member: JSONObject = ["user": ["id": user, "username": "Member", "discriminator": "0"], "roles": []]
             await commands.handle(try interaction("cia", options: [group("raads", sub(command, options))], member: member))
         }
         try await run("10", "set", [["name": "score", "type": 4, "value": 0]])
-        try await run("10", "leaderboard")
-        try await run("10", "leaderboard", [["name": "join", "type": 5, "value": true]])
         try await run("20", "leaderboard")
-        try await run("10", "leaderboard", [["name": "join", "type": 5, "value": false]])
+        try await run("10", "forget")
         try await run("20", "leaderboard")
-        try await run("10", "view")
 
-        let empty = "Nobody has joined this server's RAADS-R leaderboard yet."
         let expected = [
-            "Saved your RAADS-R score: 0.", empty, "You joined this server's RAADS-R leaderboard.",
-            "RAADS-R leaderboard\n1. <@10> — 0", "You left this server's RAADS-R leaderboard.", empty,
-            "Your RAADS-R score: 0.",
+            "Saved your RAADS-R score: 0. Anyone in this server can see it with `/cia raads leaderboard`.",
+            "RAADS-R leaderboard\n1. <@10> — 0", "Deleted your RAADS-R score.",
+            "Nobody has saved a RAADS-R score in this server yet.",
         ]
         let calls = await client.calls
         try #require(calls.count == expected.count * 2)
@@ -603,22 +597,22 @@ private func discordRaadsLeaderboard() async throws {
     }
 }
 
-@Test("A rejected Discord acknowledgement leaves the caller's RAADS-R score private")
-private func rejectedRaadsJoin() async throws {
+@Test("A rejected Discord acknowledgement preserves the caller's saved RAADS-R score")
+private func rejectedRaadsSet() async throws {
     try await withAdapter(replies: [.init(404, json: apiErrorText), .init(204), .init(204)]) { commands, client, store, log in
         try await store.setRaadsScore(173, for: 42, user: 810)
         let member: JSONObject = ["user": ["id": "810", "username": "Member", "discriminator": "0"], "roles": []]
-        let join = sub("leaderboard", [["name": "join", "type": 5, "value": true]])
-        await commands.handle(try interaction("cia", options: [group("raads", join)], member: member))
+        let set = sub("set", [["name": "score", "type": 4, "value": 123]])
+        await commands.handle(try interaction("cia", options: [group("raads", set)], member: member))
         await commands.handle(try interaction("cia", options: [group("raads", sub("leaderboard"))], member: member))
         let calls = await client.calls
         try #require(calls.count == 3)
         try verifyDeferral(calls[0])
         try verifyDeferral(calls[1])
-        #expect(try verifyEdit(calls[2])["content"] as? String == "Nobody has joined this server's RAADS-R leaderboard yet.")
+        #expect(try verifyEdit(calls[2])["content"] as? String == "RAADS-R leaderboard\n1. <@810> — 173")
         #expect(try await store.raadsScore(for: 42, user: 810) == 173)
         #expect(log.text.contains("HTTP 404"))
-        for detail in ["810", "173", "join", apiErrorText] { #expect(!log.text.contains(detail)) }
+        for detail in ["810", "173", "123", apiErrorText] { #expect(!log.text.contains(detail)) }
     }
 }
 

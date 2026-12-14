@@ -12,7 +12,7 @@ private func completeCommandTree(name: String) throws {
     #expect(definitions.roots.filter(\.requiresManageMessages).map(\.name) == ["\(name)-admin"])
     let expected: [[String]] = [
         ["status", "leaderboard tally", "dossier enlist", "dossier forget", "dossier view agent? share?",
-         "raads set score", "raads view", "raads forget", "raads take", "raads leaderboard join?"],
+         "raads set score", "raads view", "raads forget", "raads take", "raads leaderboard"],
         ["pause duration", "resume", "export data? dossiers?", "import file", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
          "styles add text", "styles remove text", "styles list",
          "set base_chance? escalation? max_chance? random_chance? random_word_chance? random_mode? bypass_prefix? enabled? tallies? dossiers? reactions? embeds? embeds_mode? tracking_mode?",
@@ -80,7 +80,7 @@ private func commandOptionMetadata() {
                     #expect(option.kind == .integer)
                     #expect(option.minValue == (option.name == "chance" ? 1 : 0))
                     #expect(option.maxValue == 100)
-                case "enabled", "embeds", "keep_query", "upload", "tallies", "reactions", "data", "dossiers", "share", "join":
+                case "enabled", "embeds", "keep_query", "upload", "tallies", "reactions", "data", "dossiers", "share":
                     #expect(option.kind == .boolean)
                 case "file": #expect(option.kind == .attachment)
                 case "channel":
