@@ -1,6 +1,7 @@
 """The new-build announcement. With CIABOT_ANNOUNCE_CHANNEL_ID set, the bot posts once to that channel
 the first time it's ready on a build it hasn't announced: the commit, the one announced before it,
-the pull requests merged into the Python bot in between, and who signed it. Restarts on the same build post
+the pull requests merged into the Python bot in between (with a link to the whole comparison
+when they don't all fit), and who signed it. Restarts on the same build post
 nothing. Like the Go version's (impl/go/internal/bot/announce.go), it isn't in the spec.
 
 A build is the newest commit that changed impl/python. deploy/build-info.sh writes its history into
@@ -188,13 +189,18 @@ def announcement(build: Build, previous: str, started: float) -> str:
         return "\n".join([*head, "Nothing merged in between", tail])
     lines = [f"Merged since then ({len(changes)}):"]
     used = sum(len(s) + 1 for s in [*head, lines[0], tail])
+    # What doesn't fit links to the whole comparison on GitHub, as in the Go version.
+    compare = f"{REPO_URL}/compare/{previous[:12]}...{build.version[:12]}"
+
+    def more(count: int) -> str:
+        return f"- …and [{count} more](<{compare}>)"
+
     for i, change in enumerate(changes):
         line = change_line(change)
         rest = len(changes) - i
-        more = f"- …and {rest - 1} more"
         # Room for this line, and for the "and N more" line after it unless it's the last.
-        if used + len(line) + 1 + (len(more) + 1 if rest > 1 else 0) > MAX_MESSAGE:
-            lines.append(f"- …and {rest} more")
+        if used + len(line) + 1 + (len(more(rest - 1)) + 1 if rest > 1 else 0) > MAX_MESSAGE:
+            lines.append(more(rest))
             break
         lines.append(line)
         used += len(line) + 1
