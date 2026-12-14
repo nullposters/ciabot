@@ -13,7 +13,7 @@ extension GuildStore {
         try await activitySnapshot(for: guild, includeDossiers: includeDossiers, now: now).data
     }
 
-    /// Capture definitions, counts and optional dossiers in one SQLite read transaction.
+    /// Capture definitions, counts, scores and optional dossiers in one SQLite read transaction.
     /// Encoding the two files afterwards cannot see a concurrent edit or tally deletion.
     func activitySnapshot(for guild: UInt64, includeDossiers: Bool, now: Date) async throws
         -> (settings: GuildSettings, tallies: TallyDefinitions, data: ActivityDataFile) {
@@ -28,6 +28,7 @@ extension GuildStore {
             for tally in tallies.all {
                 document.tallies?[tally.name] = try await countMap(tally.name, guild: guild)
             }
+            document.raads = try await storedRaadsScores(for: guild)
             if includeDossiers {
                 let today = try Self.day(at: now)
                 let rows = try await database.query("SELECT user_id,enlisted FROM dossier_people WHERE guild_id = ?", [.text(String(guild))])
@@ -97,6 +98,19 @@ extension GuildStore {
                         for (day, totals) in retained { try await saveDay(guild: guild, user: user, day: day, totals: totals) }
                     }
                     result.changes.append("Replace the dossier for user \(user) (\(previousDays.count) stored days) with the supplied enlistment and \(retained.count) days.")
+                }
+            }
+            if let scores = file.raads, !scores.isEmpty {
+                let previous = try await storedRaadsScores(for: guild)
+                let changed = scores.filter { previous[$0.key] != $0.value }
+                if !changed.isEmpty {
+                    let replaced = changed.keys.count { previous[$0] != nil }
+                    if apply {
+                        for (user, score) in changed.sorted(by: { $0.key < $1.key }) {
+                            try await saveRaadsScore(score, for: guild, user: user)
+                        }
+                    }
+                    result.changes.append("RAADS-R scores: \(changed.count) to import, including \(replaced) replacements.")
                 }
             }
             return result

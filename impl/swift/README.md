@@ -1,6 +1,6 @@
 # CIABot Swift rewrite
 
-CIABot uses DiscordBM to handle guild messages and slash commands. It redacts messages, fixes previews, counts tallies, adds reactions, keeps opt-in dossiers and tracks RAADS-R scores with optional sharing. Guild configuration, counts and daily activity totals persist in SQLite. The [shared behavior spec](../../spec/SPEC.md) defines the rules.
+CIABot uses DiscordBM to handle guild messages and slash commands. It redacts messages, fixes previews, counts tallies, adds reactions, keeps opt-in dossiers and tracks RAADS-R scores on a server leaderboard. Guild configuration, counts and daily activity totals persist in SQLite. The [shared behavior spec](../../spec/SPEC.md) defines the rules.
 
 ## Install on Discord
 
@@ -110,18 +110,14 @@ To check the default installation offline, run `CIABOT_TEST_TOPICS=1 swift test 
 
 Dossiers start disabled. Once a moderator enables them with `/fbi-admin set dossiers:true`, members can use `/fbi dossier enlist`. Anyone in the server can view an enlisted person's file. Replies are private unless the viewer selects `share:true`. The bot stores daily totals for today and the preceding 89 UTC days. It keeps no message text in a dossier. Use `/fbi dossier forget` to delete your file and stop recording, even if dossiers have since been disabled.
 
-`/fbi-admin export` sends private TOML settings and tally definitions. Add `data:true` for JSON counts and pause state. Both files reflect the same database snapshot. `dossiers:true` also includes enlisted people's activity. Give that file only to the operator of the bot for this server.
+`/fbi-admin export` sends private TOML settings and tally definitions. Add `data:true` for a JSON file with tally counts, pause state and every saved RAADS-R score. Both files reflect the same database snapshot. `dossiers:true` also includes enlisted people's activity. Give that file only to the operator of the bot for this server.
 
-Use `/fbi-admin import` for the settings file first (256 KiB maximum), then the data file (8 MiB maximum). Review each preview before confirming. A supplied tally list deletes omitted tallies and their counts. Data replaces only listed known tallies and listed people's files. The initiating moderator has ten minutes to confirm or cancel in the original server and channel. Confirmation rechecks the moderator's access to the command and the latest saved state. If access cannot be verified, nothing is saved. Restarting the bot expires pending previews.
+Use `/fbi-admin import` for the settings file first (256 KiB maximum), then the data file (8 MiB maximum). Review each preview before confirming. A supplied tally list deletes omitted tallies and their counts. The data file replaces counts for listed known tallies and updates only the dossiers and RAADS-R scores it lists. The initiating moderator has ten minutes to confirm or cancel in the original server and channel. Confirmation rechecks the moderator's access to the command and the latest saved state. If access cannot be verified, nothing is saved. Restarting the bot expires pending previews.
 
 ## RAADS-R scores
 
-Save one self-reported total (0 to 240) per server with `/fbi raads set score:`, read it with `/fbi raads view` and delete it with `/fbi raads forget`. Scores start private. Every reply is visible only to the caller and never pings anyone.
+Save one self-reported total (0 to 240) per server with `/fbi raads set score:`. Anyone in the server can see your score on its leaderboard. Read your own score with `/fbi raads view` or remove it from the server with `/fbi raads forget`.
 
-- `/fbi raads leaderboard` shows the top 10 shared scores in this server. Anyone can look without joining or saving a score. Higher scores appear first, with lower numeric user IDs first in a tie.
-- `/fbi raads leaderboard join:true` lets anyone in this server see your name and current score on the leaderboard. You need a saved score to join.
-- `/fbi raads leaderboard join:false` takes you off the leaderboard and keeps your score.
-
-Sharing survives restarts. Saving any score, even the same number, makes it private again. Forgetting your score also removes your entry. Scores and participation stay separate from imports, exports, dossiers and tally leaderboards.
+`/fbi raads leaderboard` ranks all saved scores in the server and shows the top 10. Higher scores appear first, with lower numeric user IDs first in a tie. Anyone can view the leaderboard, including members who have never saved a score. Every RAADS-R reply is visible only to the caller and never pings anyone.
 
 The bot asks no questionnaire questions and offers no interpretation. Set `CIABOT_RAADS_URL` to an `https://` page where people can take the RAADS-R, and `/fbi raads take` links to it privately. Without it, `take` says no link is set up.

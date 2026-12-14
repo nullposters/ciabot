@@ -71,6 +71,7 @@ import Testing
                 mapped[try #require(table["name"] as? String)] = try #require(table["counts"] as? [[String: Any]])
             }
             output.removeValue(forKey: "ciabot_data")
+            #expect((output.removeValue(forKey: "raads") as? [[String: Any]])?.isEmpty == true)
             output["tallies"] = mapped
             output["skipped"] = result.skipped
             output["ignored"] = result.ignored
