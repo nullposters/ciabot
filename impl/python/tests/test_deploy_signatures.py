@@ -49,6 +49,14 @@ class Keys:
         ).stdout
         return next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
 
+    def add_subkey(self, fingerprint: str) -> str:
+        """A signing subkey, the way most people sign commits."""
+        run = {"check": True, "capture_output": True, "text": True, "env": self.env}
+        gpg = ["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", ""]
+        subprocess.run([*gpg, "--quick-add-key", fingerprint, "ed25519", "sign", "never"], **run)
+        listing = subprocess.run(["gpg", "--batch", "--with-colons", "--list-keys", fingerprint], **run).stdout
+        return [line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:")][-1]
+
     def export(self, path: Path, *fingerprints: str) -> None:
         with path.open("wb") as f:
             subprocess.run(["gpg", "--batch", "--export", *fingerprints], check=True, stdout=f, env=self.env)
@@ -63,6 +71,8 @@ def keys():
     k = Keys()
     k.github = k.make("GitHub <noreply@github.com>")
     k.other = k.make("Someone Else <other@example.com>")
+    k.maintainer = k.make("A Maintainer <maintainer@example.com>")
+    k.maintainer_sub = k.add_subkey(k.maintainer)
     yield k
     k.close()
 
@@ -202,7 +212,7 @@ def test_update_refuses_a_commit_github_didnt_sign(setup, keys, signer):
     setup.push()
     first = setup.run("update.sh")
     assert first.returncode == 1
-    assert f"commit {bad[:7]} on the branch isn't signed by GitHub" in first.stdout
+    assert f"commit {bad[:7]} on the branch isn't signed by GitHub (key {keys.github}) or a maintainer" in first.stdout
     assert setup.head() == before and setup.docker_calls() == []
     # Said once, not every 10 minutes.
     again = setup.run("update.sh")
@@ -252,3 +262,90 @@ def test_the_pinned_key_is_githubs():
     # GitHub's key since January 2024: its id, B5690EEEBB952194, is what signs the merges on main.
     text = (DEPLOY / "signatures.sh").read_text()
     assert "FINGERPRINT=${CIABOT_SIGNING_KEY:-968479A1AFF927E37D1A566BB5690EEEBB952194}" in text
+
+
+# Maintainers' keys
+
+
+def maintainer_file(setup, keys) -> Path:
+    path = setup.tmp / "maintainer.gpg"
+    keys.export(path, keys.maintainer, keys.other)
+    return path
+
+
+@pytest.mark.parametrize("by", ["primary", "subkey"])
+def test_a_trusted_maintainer_key_deploys(setup, keys, by):
+    assert setup.run("signatures.sh", "install").returncode == 0
+    before = setup.head()
+    # Signed with the subkey, as most people sign; trusted by either fingerprint.
+    pushed = setup.commit("pushed straight to main by a maintainer", key=keys.maintainer_sub + "!")
+    setup.push()
+    assert setup.run("update.sh").returncode == 1 and setup.head() == before
+
+    fingerprint = keys.maintainer if by == "primary" else keys.maintainer_sub
+    result = setup.run("signatures.sh", "trust", fingerprint, str(maintainer_file(setup, keys)))
+    assert result.returncode == 0, result.stderr
+    assert f"Trusting {fingerprint}" in result.stdout and "A Maintainer" in result.stdout
+    assert (setup.signing_dir / "gnupg.trusted").read_text() == f"{fingerprint}\n"
+    # Trusting it twice lists it once.
+    assert setup.run("signatures.sh", "trust", fingerprint, str(maintainer_file(setup, keys))).returncode == 0
+    assert (setup.signing_dir / "gnupg.trusted").read_text() == f"{fingerprint}\n"
+
+    result = setup.run("update.sh")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert setup.head() == pushed
+    info = (setup.py / "ciabot" / "build-info.txt").read_text().splitlines()
+    assert info[1] == f"maintainer {fingerprint}"
+    status = setup.run("signatures.sh", "status").stdout
+    assert f"Also trusted: the maintainer key {fingerprint}." in status
+    assert f"signed by the maintainer key {fingerprint}" in status
+    assert setup.run("signatures.sh", "signer", "HEAD").stdout.strip() == fingerprint
+
+    # Only the key asked for came in: the other key in the file still isn't trusted.
+    other = setup.commit("signed by someone else", key=keys.other)
+    setup.push()
+    result = setup.run("update.sh")
+    assert result.returncode == 1 and f"commit {other[:7]}" in result.stdout
+
+
+def test_untrusting_a_maintainer_key(setup, keys):
+    assert setup.run("signatures.sh", "install").returncode == 0
+    assert setup.run("signatures.sh", "trust", keys.maintainer, str(maintainer_file(setup, keys))).returncode == 0
+    result = setup.run("signatures.sh", "untrust", keys.maintainer)
+    assert result.returncode == 0 and f"No longer trusting {keys.maintainer}." in result.stdout
+    assert (setup.signing_dir / "gnupg.trusted").read_text() == ""
+    assert setup.run("signatures.sh", "untrust", keys.maintainer).returncode == 1
+    before = setup.head()
+    setup.commit("pushed by a maintainer", key=keys.maintainer)
+    setup.push()
+    assert setup.run("update.sh").returncode == 1 and setup.head() == before
+
+
+def test_reinstalling_keeps_maintainer_keys(setup, keys):
+    assert setup.run("signatures.sh", "install").returncode == 0
+    assert setup.run("signatures.sh", "trust", keys.maintainer, str(maintainer_file(setup, keys))).returncode == 0
+    assert setup.run("signatures.sh", "install").returncode == 0
+    pushed = setup.commit("pushed by a maintainer", key=keys.maintainer)
+    setup.push()
+    result = setup.run("update.sh")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert setup.head() == pushed
+
+
+def test_trust_refuses(setup, keys):
+    key_file = str(maintainer_file(setup, keys))
+    # GitHub's key comes first.
+    result = setup.run("signatures.sh", "trust", keys.maintainer, key_file)
+    assert result.returncode == 1 and "Install GitHub's key first" in result.stderr
+    assert setup.run("signatures.sh", "install").returncode == 0
+    for bad in ("A Maintainer", keys.maintainer[-16:], keys.maintainer.lower()):
+        result = setup.run("signatures.sh", "trust", bad, key_file)
+        assert result.returncode == 2 and "full fingerprint" in result.stderr
+    result = setup.run("signatures.sh", "trust", keys.github, key_file)
+    assert result.returncode == 2 and "always trusted" in result.stderr
+    # A file without the key says what it does hold.
+    only_other = setup.tmp / "other.gpg"
+    keys.export(only_other, keys.other)
+    result = setup.run("signatures.sh", "trust", keys.maintainer, str(only_other))
+    assert result.returncode == 1 and "doesn't hold the key" in result.stderr and keys.other in result.stderr
+    assert not (setup.signing_dir / "gnupg.trusted").exists()

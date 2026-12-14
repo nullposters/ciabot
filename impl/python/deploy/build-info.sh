@@ -2,7 +2,7 @@
 # Writes ciabot/build-info.txt, which goes into the image with the code: the last 300 commits on
 # this checkout's first-parent history that changed impl/python, newest first. The newest is the
 # build the bot announces (CIABOT_ANNOUNCE_CHANNEL_ID); the rest name the pull requests merged since
-# the last one it announced, and whether GitHub signed it. update.sh and setup-server.sh run this
+# the last one it announced, and who signed it. update.sh and setup-server.sh run this
 # before building. Without the file the bot runs as usual and doesn't announce.
 set -eu
 cd "$(dirname "$0")/.."
@@ -16,12 +16,15 @@ trap 'rm -f "$tmp"' EXIT
 newest=$(git rev-list --first-parent --max-count=1 HEAD -- .)
 {
     echo "ciabot-build 1"
-    # Whether GitHub signed the build, when its key is installed (deploy/signatures.sh).
+    # Whether GitHub, or a maintainer key the server trusts, signed the build, when GitHub's key is
+    # installed (deploy/signatures.sh).
     if [ -n "$newest" ] && deploy/signatures.sh installed; then
-        if deploy/signatures.sh verify "$newest"; then
-            echo "signed $(deploy/signatures.sh fingerprint)"
-        else
+        if ! key=$(deploy/signatures.sh signer "$newest"); then
             echo "unsigned"
+        elif [ "$key" = "$(deploy/signatures.sh fingerprint)" ]; then
+            echo "signed $key"
+        else
+            echo "maintainer $key"
         fi
     fi
     # One commit a line: hash, subject and message body, tab-separated, with the body's line breaks
