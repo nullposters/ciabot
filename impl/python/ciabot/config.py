@@ -100,6 +100,16 @@ def _sync() -> tuple[int | None, tuple[int, ...]]:
         raise ConfigError(f"CIABOT_SYNC_PEERS: {e}") from e
 
 
+def _sync_act() -> bool:
+    """CIABOT_SYNC_ACT (spec 2.1 and 13.6): true or false, nothing else."""
+    raw = os.getenv("CIABOT_SYNC_ACT", "").strip().lower()
+    if raw in {"", "true"}:
+        return True
+    if raw == "false":
+        return False
+    raise ConfigError(f"CIABOT_SYNC_ACT must be true or false, got {raw!r}")
+
+
 def db_path_from_env() -> Path:
     return Path(os.getenv("CIABOT_DB") or "data/ciabot.db")
 
@@ -141,6 +151,8 @@ class Config:
     # The private channel to sync the shared server through, and the other bots (spec 13); None for off.
     sync_channel_id: int | None = None
     sync_peers: tuple[int, ...] = ()
+    # Whether this bot takes turns acting on the synced server's messages (spec 13.6).
+    sync_act: bool = True
 
     @classmethod
     def from_env(cls) -> Config:
@@ -180,4 +192,5 @@ class Config:
             raads_url=_raads_url(),
             sync_channel_id=sync_channel_id,
             sync_peers=sync_peers,
+            sync_act=_sync_act(),
         )

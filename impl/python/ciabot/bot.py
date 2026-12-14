@@ -29,7 +29,7 @@ from .replay import ReplyTo, replay_text
 from .store import CachedWebhook, GuildSettings, Store
 from .sync import FILENAME as SYNC_FILENAME
 from .sync import MAX_SIZE as SYNC_MAX_SIZE
-from .sync import REMEMBER_S, Sync, first_id_at
+from .sync import REMEMBER_S, Sync, acting_bot, first_id_at
 from .tallies import counted, parse_reaction
 from .topics import Topics
 from .topics import load as load_topics
@@ -188,7 +188,11 @@ class CiaBot(discord.Client):
     ):
         intents = discord.Intents.default()
         intents.message_content = True
-        super().__init__(intents=intents, allowed_mentions=discord.AllowedMentions.none())
+        # With sync, the bots take turns acting on messages, and only the online ones take a turn: a
+        # bot that never acts shows Idle so the others skip it (spec 13.6).
+        intents.presences = config.sync_channel_id is not None
+        status = discord.Status.idle if config.sync_channel_id and not config.sync_act else None
+        super().__init__(intents=intents, status=status, allowed_mentions=discord.AllowedMentions.none())
         self.config = config
         self.store = store
         self.rng = rng or random.Random()
@@ -223,6 +227,24 @@ class CiaBot(discord.Client):
         self.started = time.time()
         self.build_info_path = BUILD_INFO
         self._announce_tried = False
+
+    async def connect(self, *, reconnect: bool = True) -> None:
+        """Connects, and goes on without the Presence Intent if Discord refuses it (spec 13.6). A
+        refusal without it is about the Message Content Intent, which the bot can't do without."""
+        try:
+            await super().connect(reconnect=reconnect)
+        except discord.PrivilegedIntentsRequired:
+            if not self.intents.presences:
+                raise
+            logger.error(
+                "Discord refused the Presence Intent. Turn it on for the bot in the Discord Developer Portal: "
+                "until then this bot can't see which other bots are online, and acts on every message "
+                "in the synced server%s.",
+                "" if self.config.sync_act else " (none, with CIABOT_SYNC_ACT=false)",
+            )
+            # discord.py reads the intents from here on every connect.
+            self._connection._intents.presences = False
+            await super().connect(reconnect=reconnect)
 
     async def setup_hook(self) -> None:
         if self.config.topic_model:
@@ -332,6 +354,9 @@ class CiaBot(discord.Client):
         if self.config.sync_channel_id and not self._sync_started:
             self._sync_started = True
             self.in_background(self.start_sync(self.config.sync_channel_id))
+        elif self.sync is not None:
+            # After a reconnect that couldn't resume, look the peers up again.
+            self.in_background(self.find_peers(self.sync.guild_id))
         if self.config.announce_channel_id and not self._announce_tried:
             self._announce_tried = True
             self.in_background(self.announce_build(self.config.announce_channel_id))
@@ -429,6 +454,7 @@ class CiaBot(discord.Client):
         self.store.ensure_guild(guild_id)
         sync = Sync(self.store, guild_id, self.user.id, self.config.sync_peers, send)
         self.sync = sync
+        await self.find_peers(guild_id)
         try:
             cursor = self.store.sync_cursor(guild_id)
             if cursor is None:
@@ -445,6 +471,43 @@ class CiaBot(discord.Client):
             await asyncio.sleep(SYNC_INTERVAL)
             if sync.pending:
                 await sync.flush(time.time())
+
+    async def find_peers(self, guild_id: int) -> None:
+        """Caches the peers in the synced server with their status, which presence updates then keep
+        current. Without the members intent, discord.py caches no other members on its own."""
+        guild = self.get_guild(guild_id)
+        if guild is None or not self.intents.presences:
+            return
+        peers = list(self.config.sync_peers)
+        try:
+            found = await guild.query_members(user_ids=peers, limit=len(peers), presences=True, cache=True)
+        except (TimeoutError, discord.ClientException) as e:
+            logger.error("Could not look up the other bots in the synced server: %s", e)
+            return
+        missing = set(peers) - {member.id for member in found}
+        if missing:
+            listed = ", ".join(str(peer) for peer in sorted(missing))
+            logger.warning("These bots in CIABOT_SYNC_PEERS aren't in the synced server: %s", listed)
+
+    def candidates(self, guild: discord.Guild) -> list[int]:
+        """The bots that may act on a message in the synced server (spec 13.6): this one unless
+        CIABOT_SYNC_ACT is false, and each peer that shows online there."""
+        found = [self.user.id] if self.user and self.config.sync_act else []
+        if self.intents.presences:
+            for peer in self.config.sync_peers:
+                member = guild.get_member(peer)
+                if member is not None and member.status is discord.Status.online:
+                    found.append(peer)
+        return found
+
+    def acts_on(self, message: discord.Message) -> bool:
+        """Whether this bot is the one to act on a message (spec 13.6): always, outside the synced
+        server and while sync isn't running."""
+        sync = self.sync
+        guild = message.guild
+        if sync is None or guild is None or guild.id != sync.guild_id or self.user is None:
+            return True
+        return acting_bot(message.id, self.candidates(guild)) == self.user.id
 
     async def read_sync(self, message: discord.Message) -> None:
         """Applies a message in the sync channel, if it's a sync message from this bot or a peer."""
@@ -478,6 +541,10 @@ class CiaBot(discord.Client):
         if not_looked_at(message) or isinstance(message.channel, discord.GroupChannel):
             return
         if not self.in_instance_scope(message.channel):
+            return
+        # In the synced server, one bot acts on each message and the others get its counts and
+        # records through sync (spec 13.6).
+        if not self.acts_on(message):
             return
         settings = self.store.ensure_guild(message_guild(message).id)
         if not settings.works_in(channel_ids(message.channel)):

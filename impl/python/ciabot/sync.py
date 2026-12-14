@@ -7,15 +7,18 @@ A message's events either add up once per Discord message (`count`, `record`), o
 winning: an event's version is its sync message's ID, then its place in the message. `state`, sent
 by `/cia-admin sync push`, makes every bot exactly like the sender.
 
+The bots take turns acting on the server's messages: `acting_bot` picks one per message (spec 13.6).
+
 This module knows nothing about Discord: bot.py reads and sends the messages.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Any
 
 from . import data_file, settings_file
@@ -36,6 +39,19 @@ REMEMBER_S = 14 * 86400
 DISCORD_EPOCH_MS = 1420070400000
 # Everything older than a push (spec 13.5).
 FLOOR = "*"
+
+
+def score(message_id: int, user_id: int) -> int:
+    """A candidate's score for a message (spec 13.6): the first 8 bytes of SHA-256 of
+    "<message ID>:<user ID>", big-endian."""
+    digest = hashlib.sha256(f"{message_id}:{user_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def acting_bot(message_id: int, candidates: Iterable[int]) -> int | None:
+    """The bot that acts on a message (spec 13.6): the highest score, the lower ID on a tie, and
+    None with no candidates."""
+    return max(sorted(set(candidates)), key=lambda user: score(message_id, user), default=None)
 
 
 class SyncError(ValueError):

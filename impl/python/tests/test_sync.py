@@ -16,7 +16,7 @@ from ciabot.dossiers import Activity
 from ciabot.store import FOREVER, Store
 from ciabot.sync import Sync, SyncError, first_id_at, message_time
 
-from .conftest import GUILD_ID, make_config, make_interaction, run
+from .conftest import GUILD_ID, make_config, make_interaction, make_message, run
 from .test_commands import command
 
 NOW = 1765000000.0
@@ -244,7 +244,7 @@ def test_old_remembered_messages_are_forgotten(store):
 @pytest.fixture
 def env(monkeypatch):
     monkeypatch.setenv("CIABOT_TOKEN", "token")
-    for name in ("CIABOT_SYNC_CHANNEL", "CIABOT_SYNC_PEERS", "CIABOT_DB"):
+    for name in ("CIABOT_SYNC_CHANNEL", "CIABOT_SYNC_PEERS", "CIABOT_SYNC_ACT", "CIABOT_DB"):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
 
@@ -259,6 +259,22 @@ def test_sync_config(env):
     env.setenv("CIABOT_SYNC_PEERS", "901, 902 ,903")
     config = Config.from_env()
     assert (config.sync_channel_id, config.sync_peers) == (42, (901, 902, 903))
+
+
+@pytest.mark.parametrize(
+    ("raw", "act"), [(None, True), ("", True), (" TRUE ", True), ("false", False), ("False", False)]
+)
+def test_sync_act(env, raw, act):
+    if raw is not None:
+        env.setenv("CIABOT_SYNC_ACT", raw)
+    assert Config.from_env().sync_act is act
+
+
+@pytest.mark.parametrize("raw", ["no", "0", "off", "yes"])
+def test_bad_sync_act_refuses_to_start(env, raw):
+    env.setenv("CIABOT_SYNC_ACT", raw)
+    with pytest.raises(ConfigError, match="CIABOT_SYNC_ACT must be true or false"):
+        Config.from_env()
 
 
 @pytest.mark.parametrize(
@@ -435,3 +451,104 @@ def test_a_message_another_bot_counted_first_is_not_counted_again(store, synced)
     store.record(GUILD_ID, A, TODAY, Activity(5, 500), message_id=m)
     assert store.leaderboard(GUILD_ID, "js") == [(A, 1)]
     assert store.dossier(GUILD_ID, A, TODAY).messages == 1
+
+
+# Acting (spec 13.6)
+
+
+def acting_message(guild, n=0, **extra):
+    """A chat message in the synced server, picked by the hash for whoever wins at index n."""
+    return make_message("js", id=message_id(NOW, n), guild=guild, **extra)
+
+
+def synced_guild(statuses):
+    members = {user: SimpleNamespace(status=status) for user, status in statuses.items()}
+    return SimpleNamespace(id=GUILD_ID, me=object(), premium_tier=0, get_member=members.get)
+
+
+def test_sync_asks_for_presences_and_never_acting_shows_idle(tmp_path, store):
+    plain = CiaBot(make_config(tmp_path), store)
+    assert not plain.intents.presences and plain._connection._status is None
+    synced = CiaBot(make_config(tmp_path, sync_channel_id=SYNC_CHANNEL, sync_peers=(PEER,)), store)
+    assert synced.intents.presences and synced.intents.message_content
+    assert synced._connection._status is None
+    idle = CiaBot(make_config(tmp_path, sync_channel_id=SYNC_CHANNEL, sync_peers=(PEER,), sync_act=False), store)
+    assert idle._connection._status == "idle"
+
+
+def test_candidates(bot):
+    guild = synced_guild({PEER: discord.Status.online})
+    assert bot.candidates(guild) == [SELF, PEER]
+    guild = synced_guild({PEER: discord.Status.idle})
+    assert bot.candidates(guild) == [SELF]
+    # Without the Presence Intent, every peer counts as offline.
+    bot._connection._intents.presences = False
+    assert bot.candidates(synced_guild({PEER: discord.Status.online})) == [SELF]
+
+
+def test_only_the_picked_bot_acts_in_the_synced_server(bot, store, wire):
+    store.ensure_guild(GUILD_ID)
+    guild = synced_guild({PEER: discord.Status.online})
+    mine = next(n for n in range(100) if sync.acting_bot(message_id(NOW, n), [SELF, PEER]) == SELF)
+    theirs = next(n for n in range(100) if sync.acting_bot(message_id(NOW, n), [SELF, PEER]) == PEER)
+    # Before sync runs, and in other servers, the bot acts on everything.
+    assert bot.acts_on(acting_message(guild, theirs))
+    bot.sync = Sync(store, GUILD_ID, SELF, (PEER,), wire.sender(SELF))
+    assert bot.acts_on(acting_message(guild, mine))
+    assert not bot.acts_on(acting_message(guild, theirs))
+    assert bot.acts_on(acting_message(SimpleNamespace(id=GUILD_ID + 1), theirs))
+    # The other bot's message is left alone: not counted, not reacted to.
+    skipped = acting_message(guild, theirs)
+    run(bot.on_message(skipped))
+    skipped.add_reaction.assert_not_awaited()
+    assert store.leaderboard(GUILD_ID, "js") == []
+    taken = acting_message(guild, mine)
+    run(bot.on_message(taken))
+    assert store.leaderboard(GUILD_ID, "js") == [(100, 1)]
+    flush(bot.sync)
+    assert [e["type"] for e in wire.events()] == ["count"]
+
+
+def test_a_never_acting_bot_acts_on_nothing(tmp_path, store, wire):
+    config = make_config(tmp_path, sync_channel_id=SYNC_CHANNEL, sync_peers=(PEER,), sync_act=False)
+    b = CiaBot(config, store)
+    b._connection.user = discord.Object(id=SELF)
+    store.ensure_guild(GUILD_ID)
+    b.sync = Sync(store, GUILD_ID, SELF, (PEER,), wire.sender(SELF))
+    for guild in (synced_guild({PEER: discord.Status.online}), synced_guild({})):
+        assert not any(b.acts_on(acting_message(guild, n)) for n in range(20))
+
+
+def test_find_peers_caches_them_with_their_status(bot, monkeypatch, caplog):
+    guild = SimpleNamespace(id=GUILD_ID, query_members=AsyncMock(return_value=[]))
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
+    run(bot.find_peers(GUILD_ID))
+    guild.query_members.assert_awaited_once_with(user_ids=[PEER], limit=1, presences=True, cache=True)
+    assert "aren't in the synced server: 901" in caplog.text
+    guild.query_members = AsyncMock(side_effect=TimeoutError())
+    run(bot.find_peers(GUILD_ID))
+    assert "Could not look up the other bots" in caplog.text
+    # Without the Presence Intent there is nothing to look up.
+    bot._connection._intents.presences = False
+    guild.query_members = AsyncMock()
+    run(bot.find_peers(GUILD_ID))
+    guild.query_members.assert_not_awaited()
+
+
+def test_a_refused_presence_intent_connects_without_it(bot, monkeypatch, caplog):
+    tries = []
+
+    async def connect(self, *, reconnect=True):
+        tries.append(self.intents.presences)
+        if len(tries) == 1:
+            raise discord.PrivilegedIntentsRequired(None)
+
+    monkeypatch.setattr(discord.Client, "connect", connect)
+    run(bot.connect())
+    assert tries == [True, False]
+    assert "Discord refused the Presence Intent" in caplog.text
+    # Refused again, it's the Message Content Intent: that stops the bot.
+    tries.clear()
+    with pytest.raises(discord.PrivilegedIntentsRequired):
+        run(bot.connect())
+    assert tries == [False]

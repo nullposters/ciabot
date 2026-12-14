@@ -52,6 +52,7 @@ Process-wide configuration comes only from the environment.
 | `CIABOT_COMMAND_NAME` | no | **planned (#94)**. The name of the bot's own commands (section 6): `/<name>` for anyone and `/<name>-admin` for mods. Default: `cia`. Surrounding whitespace is trimmed and the value is lowercased; it MUST then be 1 to 26 of `a-z`, `0-9`, `-`, `_` (Discord's 32-character limit, leaving room for `-admin`), and MUST NOT be `tally` or `leaderboard`. One name for every server the bot is in. |
 | `CIABOT_SYNC_CHANNEL` | no | **planned (#193)**. The ID of a private text channel in the server to sync with other bots (section 13). Set with `CIABOT_SYNC_PEERS`, or neither: one without the other, or a value that isn't a valid non-zero ID, refuses to start. |
 | `CIABOT_SYNC_PEERS` | no | **planned (#193)**. The user IDs of the other bots to sync with (section 13), comma-separated, with whitespace around each trimmed. At least one, each a valid non-zero ID, at most 25. |
+| `CIABOT_SYNC_ACT` | no | **planned (#193)**. Whether this bot takes turns acting on messages in the synced server (section 13.6): `true` (the default) or `false`, any case, with surrounding whitespace trimmed. Anything else refuses to start. Ignored without `CIABOT_SYNC_CHANNEL`. |
 | `CIABOT_RAADS_URL` | no | **planned (#181)**. A web page where people can take the RAADS-R, which `/cia raads take` links to (section 12). Surrounding whitespace is trimmed. Empty or unset: no link. Otherwise it MUST start with `https://` (any case) followed by at least one rune, have no whitespace, `<` or `>`, and be at most 500 runes. One link for every server the bot is in. |
 
 Invalid configuration MUST stop the bot at startup with a clear message naming the bad variable.
@@ -809,7 +810,8 @@ than for Administrator.
 
 Gateway intents: `Guilds`, `GuildMessages` and `MessageContent` (privileged; must also be switched
 on in the Developer Portal). `GuildMembers` is not needed: the author's nickname and avatar come
-with the message.
+with the message. With sync set up (section 13), also `GuildPresences` (privileged), to see which
+other bots are online (section 13.6).
 
 ## 8. Embed fixes
 
@@ -1333,7 +1335,8 @@ Several bots, each run by its own operator, can share a server. Sync keeps every
 that one server the same on every bot: the settings and tallies (section 2.3), and everything a data
 file carries (section 2.5): the pause, tally counts, dossiers and RAADS-R scores. Webhooks and what
 an implementation keeps only in memory are not synced. Only the server that holds the sync channel
-is synced. A bot's other servers are never sent or changed.
+is synced. A bot's other servers are never sent or changed. In that server the bots take turns: one of
+them acts on each message, and the others leave it alone (section 13.6).
 
 ### 13.1 Setup
 
@@ -1444,6 +1447,40 @@ scores of people not in it. Afterwards an event older than the `state` event is 
 
 Push from one bot once, after setting up sync, so every bot starts from the same records, and again
 whenever bots have drifted apart.
+
+### 13.6 Acting
+
+While sync is running, one bot acts on each message in the synced server. Acting is everything the
+bot does with a message there: the cover-up (section 4), counting it and reacting for tallies
+(section 5.3), embed fixes, uploads and the tracking sticker (section 8), reactions to people
+(section 9) and recording it in a dossier (section 10.2). A bot that doesn't act on a message does
+none of that, and gets its counts and records from the acting bot's sync events. Commands are not
+messages: each bot answers its own.
+
+The **candidates** for a message are:
+
+- the bot itself, unless `CIABOT_SYNC_ACT` is `false`;
+- each bot in `CIABOT_SYNC_PEERS` that is a member of the synced server and whose status there is
+  online when the message arrives. Idle, Do Not Disturb and offline are not.
+
+Each candidate's **score** is the first 8 bytes of the SHA-256 of the UTF-8 text
+`<message ID>:<candidate's user ID>` (both in decimal), read as an unsigned big-endian number. The
+candidate with the highest score acts, and on a tie the one with the lower user ID. With no
+candidates, no bot acts. A bot acts on the message only if it is the one picked.
+
+A bot whose `CIABOT_SYNC_ACT` is `false` sets its status to Idle, so the other bots leave it out.
+Every other bot keeps its status online.
+
+Seeing the other bots' status needs the `GuildPresences` intent (section 7). If Discord refuses it,
+the bot logs an error saying to switch it on, and goes on without it: syncing works, and every peer
+counts as offline, so the bot acts on every message unless `CIABOT_SYNC_ACT` is `false`.
+
+For the bots to agree, each MUST list every other in `CIABOT_SYNC_PEERS`. While a bot is coming
+online or going offline, the others may for a moment disagree about whether it is a candidate, so
+a message can be acted on twice or not at all. Acted on twice, sync still counts and records it
+once.
+
+While sync isn't running (a check in section 13.1 failed), the bot acts on every message.
 
 ## 14. Changing the spec
 

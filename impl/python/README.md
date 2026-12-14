@@ -252,7 +252,7 @@ Like settings files, unknown keys are ignored and listed, and any mistake reject
 
 ## Setting up the Discord bot account
 
-1. Create an application and a bot in the [Discord Developer Portal](https://discord.com/developers/applications). Under **Bot**, copy the token (**Reset Token**) and turn on **Message Content Intent**.
+1. Create an application and a bot in the [Discord Developer Portal](https://discord.com/developers/applications). Under **Bot**, copy the token (**Reset Token**) and turn on **Message Content Intent**. To [sync with other bots](#syncing-with-other-bots), turn on **Presence Intent** too.
 2. Invite it to your server with this link, after putting your application ID in it:
    `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=275415133248`
 
@@ -416,12 +416,15 @@ Splitting work by feature or channel changes settings, so it doesn't work betwee
 When bots run by different people share a server, they can keep everything they save for it the same: the settings and tallies, the pause, tally counts, dossiers and RAADS-R scores (spec section 13, not in the spec's other implementations yet, #193). Each bot posts its changes in a private channel of that server as small `sync.json` files, and applies the ones from the bots it's told to trust. Only that one server is synced; the bot's other servers stay its own.
 
 1. Make a text channel that `@everyone` can't see, and give every bot View Channel, Send Messages, Attach Files and Read Message History there. The bot checks this when it starts, and doesn't sync if anyone else can read the channel: the files carry dossiers and scores.
-2. On every bot, set `CIABOT_SYNC_CHANNEL` to the channel's ID and `CIABOT_SYNC_PEERS` to the other bots' user IDs, and restart it.
+2. On every bot, set `CIABOT_SYNC_CHANNEL` to the channel's ID and `CIABOT_SYNC_PEERS` to the user IDs of all the other bots (every bot must list every other one), turn on **Presence Intent** in the Developer Portal next to Message Content Intent, and restart it.
 3. On the bot whose records should win, run `/cia-admin sync push` once. Every bot, that one included, becomes exactly like it. Run it again whenever the bots have drifted apart.
 
 From then on:
 
-- **Messages are counted once.** Every bot sees every message, so each counts and records it itself, and a message already counted by another bot isn't counted again. A bot that was down catches up when it starts, from the sync channel's history, and gets the counts of the messages it missed from the others.
+- **One bot acts on each message.** For every message in the synced server, the bots that show as online pick one of themselves by a hash of the message ID, the same pick on every bot. That bot does everything: the cover-up, tallies and their reactions, embed fixes, reactions to people and the dossier. The others leave the message alone and get its counts from that bot's sync messages. When a bot goes offline, the others take over its share. Commands aren't messages: each bot answers its own.
+- **A bot that only keeps the records.** Set `CIABOT_SYNC_ACT=false` and the bot never acts on the synced server's messages. It shows as Idle, so the others don't count on it, and keeps syncing.
+- **Without Presence Intent** the bot can't see whether the others are online. It says so in its log when it starts, keeps syncing, and acts on every message, so messages are acted on twice until it's turned on.
+- **Messages are counted once.** A message already counted by another bot isn't counted again, even when two bots acted on it while one was coming online. A bot that was down catches up when it starts, from the sync channel's history, and gets the counts of the messages it missed from the others.
 - **The newest change wins.** A setting, a pause, a person's RAADS-R score or dossier changed on two bots at once ends up the same on both: whichever change reached the channel last.
 - **Changes go out within a few seconds**, gathered into one message. If the channel can't be written to, they're kept and tried again.
 - **Nothing else is moved:** each bot keeps its own webhooks, and what it only keeps in memory.
@@ -450,6 +453,7 @@ From then on:
 | `CIABOT_RAADS_URL` | no | An `https://` page where people can take the RAADS-R; [`/cia raads take`](#raads-r-scores) links to it. Empty: no link. |
 | `CIABOT_SYNC_CHANNEL` | no | The ID of the private channel to [sync with other bots](#syncing-with-other-bots) through. Set it together with `CIABOT_SYNC_PEERS`, or neither |
 | `CIABOT_SYNC_PEERS` | no | The other bots' user IDs, separated by commas (up to 25). Only their sync messages, and this bot's own, are applied |
+| `CIABOT_SYNC_ACT` | no | `false` keeps this bot from ever acting on messages in the [synced server](#syncing-with-other-bots), leaving them to the others; it shows as Idle. Default `true` |
 | `CIABOT_MODEL_DIR` | no | Where the model's files are kept; the image sets `/app/models`, and outside Docker it's `data/models` |
 
 To copy a user, server or channel ID, turn on **Developer Mode** in Discord (User Settings, then Advanced), then right-click it and choose **Copy ID**.
