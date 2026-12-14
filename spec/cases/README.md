@@ -661,3 +661,42 @@ without one, the variable is unset.
 
 `links` checks reading `CIABOT_RAADS_URL`: each entry's raw `value` either gives the link `want`
 (`""` for no link) or, with `"invalid": true`, stops the bot at startup.
+
+### RAADS-R leaderboard
+
+**planned (#187)** — [section 12.1](../SPEC.md#121-opt-in-leaderboard)
+
+For a `leaderboard` step, pass the boolean `join` only when present. Omitting it reads the list.
+Check that every reply is ephemeral and that mentions never ping anyone. This example shows
+how a member with no score sees another member join and leave.
+
+```json
+{
+  "name": "sharing a zero is optional and leaving keeps the score",
+  "steps": [
+    { "server": "1", "user": "10", "command": "set", "score": 0,
+      "want": "Saved your RAADS-R score: 0.", "ephemeral": true },
+    { "server": "1", "user": "10", "command": "leaderboard",
+      "want": "Nobody has joined this server's RAADS-R leaderboard yet.", "ephemeral": true },
+    { "server": "1", "user": "10", "command": "leaderboard", "join": true,
+      "want": "You joined this server's RAADS-R leaderboard.", "ephemeral": true },
+    { "server": "1", "user": "20", "command": "leaderboard",
+      "want": "RAADS-R leaderboard\n1. <@10> — 0", "ephemeral": true },
+    { "server": "1", "user": "10", "command": "leaderboard", "join": false,
+      "want": "You left this server's RAADS-R leaderboard.", "ephemeral": true },
+    { "server": "1", "user": "20", "command": "leaderboard",
+      "want": "Nobody has joined this server's RAADS-R leaderboard yet.", "ephemeral": true },
+    { "server": "1", "user": "10", "command": "view",
+      "want": "Your RAADS-R score: 0.", "ephemeral": true }
+  ]
+}
+```
+
+| Other cases for the leaderboard | Expected result |
+| --- | --- |
+| Try `join:true` without a score, then save one. | The first reply is `No RAADS-R score saved in this server.` The new score stays private. |
+| Join twice with 75, then try to save 241. | The board still shows one entry for 75. |
+| Save 75 again while sharing 75, or replace it with 80. | Either successful save removes the entry. |
+| Join in two servers, then `forget` in the first and save a new score there. | Only the second server still lists the member, with that server's score. |
+| Users 10 and 2 share 80, user 3 shares 90 and user 4 keeps 240 private. | The rows are `1. <@3> — 90`, `2. <@2> — 80` and `3. <@10> — 80`, in that order. |
+| Users 1 through 11 all share 50, then user 1 leaves the board. | The first view lists IDs 1 through 10. The next lists 2 through 11. |
