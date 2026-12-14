@@ -572,7 +572,7 @@ Tests data files (SPEC.md section 2.5). `now` is the time of the import in Unix 
   has exactly the tallies named in `before.tallies`, with those counts. Then `file` is imported, and
   the server MUST end up as `want`:
   - `pause`, `tallies` (every tally of the server, as a map) and `dossiers` (everyone enlisted)
-    are what an export with `dossiers:true` would write. Compare counts in any order of users,
+    are what an export would write. Compare counts in any order of users,
     dossiers in any order of people, and days in any order. `want` writes every key of a day's
     `totals`; a key left out is zero or empty. Compare times (`pause`, `last`, `enlisted`)
     rounded down to the whole second, as section 2.5 lets an implementation keep them.

@@ -2,7 +2,7 @@
 
 When someone else starts running the bot for the same server, /cia-admin export data:true gives
 them two files: the settings file (settings_file.py) and this one, JSON, with the pause, every
-tally's counts, every RAADS-R score and, when the export asks for them, the dossiers. Everything a
+tally's counts, every RAADS-R score and the dossiers. Everything a
 feature saves for a server goes in it (spec 2.5): no feature keeps its records out. Importing it
 replaces what it holds and nothing else:
 
@@ -60,7 +60,8 @@ def is_data(data: bytes) -> bool:
     return data.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"{")
 
 
-def dump(store: Store, guild_id: int, *, dossiers: bool, now: float) -> str:
+def dump(store: Store, guild_id: int, *, now: float) -> str:
+    """Everything the bot saves for the server (spec 2.5): nothing can be left out."""
     s = store.guild(guild_id)
     pause: str | float | None = None
     if s.paused_until >= FOREVER:
@@ -82,20 +83,19 @@ def dump(store: Store, guild_id: int, *, dossiers: bool, now: float) -> str:
         ],
     }
     data["raads"] = [{"user": str(user), "score": score} for user, score in sorted(store.raads_board(guild_id))]
-    if dossiers:
-        today = int(now // 86400)
-        data["dossiers"] = [
-            {
-                "user": str(user),
-                "enlisted": enlisted_at,
-                "days": [
-                    {"day": day, "totals": totals.as_dict()}
-                    for day, totals in sorted(days.items())
-                    if day > today - WINDOW_DAYS
-                ],
-            }
-            for user, enlisted_at, days in store.dossier_files(guild_id)
-        ]
+    today = int(now // 86400)
+    data["dossiers"] = [
+        {
+            "user": str(user),
+            "enlisted": enlisted_at,
+            "days": [
+                {"day": day, "totals": totals.as_dict()}
+                for day, totals in sorted(days.items())
+                if day > today - WINDOW_DAYS
+            ],
+        }
+        for user, enlisted_at, days in store.dossier_files(guild_id)
+    ]
     # One tally or file per line: small enough to send, and still readable.
     lines = [f'  "{KIND}": {FORMAT},', f'  "pause": {json.dumps(pause)},']
     for key in ("tallies", "raads", "dossiers"):

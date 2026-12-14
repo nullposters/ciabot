@@ -1089,10 +1089,9 @@ def register_commands(
 
     @admin.command(name="export", description="Sends this server's settings and tallies as a file to edit or import")
     @app_commands.describe(
-        data="Also send the data: the pause and tally counts, to move the server to another bot account",
-        dossiers="Also send the dossiers with the data (only to move them to another bot run for this server)",
+        data="Also send everything the bot recorded, dossiers included, to move the server to another bot account",
     )
-    async def export(interaction: discord.Interaction, data: bool = False, dossiers: bool = False):
+    async def export(interaction: discord.Interaction, data: bool = False):
         server_id = guild_id(interaction)
         settings, tallies = store.guild(server_id), store.tallies(server_id)
         server = interaction.guild.name if interaction.guild else str(server_id)
@@ -1110,19 +1109,19 @@ def register_commands(
         text = (
             f"This server's settings and tallies. Edit the file if you like, and load it with `/{admin_name} import`."
         )
-        if data or dossiers:
-            content = data_file.dump(store, server_id, dossiers=dossiers, now=time.time()).encode()
+        if data:
+            # Spec 2.5: the data file holds everything, with no option to leave anything out.
+            content = data_file.dump(store, server_id, now=time.time()).encode()
             if len(content) > data_file.MAX_DATA_SIZE:
                 mb = data_file.MAX_DATA_SIZE // (1024 * 1024)
                 raise UserError(f"The data file would be over {mb} MB, more than an import takes.")
             files.append(discord.File(io.BytesIO(content), filename=f"{user_name}-data.json"))
-            held = "the pause, tally counts and dossiers" if dossiers else "the pause and tally counts"
             text = (
-                f"This server's settings and tallies, and its data: {held}. To move the server to another bot "
-                f"account, import the settings file there first, then the data file, each with `/{admin_name} import`."
+                "This server's settings and tallies, and its data: the pause, tally counts, RAADS-R scores and "
+                "dossiers. To move the server to another bot account, import the settings file there first, then "
+                f"the data file, each with `/{admin_name} import`. The data file holds people's activity and "
+                "scores: only give it to someone running the bot here."
             )
-            if dossiers:
-                text += " The dossiers are people's activity: only give them to someone running the bot here."
         await interaction.response.send_message(
             text, files=files, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )

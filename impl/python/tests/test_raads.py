@@ -122,7 +122,7 @@ def test_scores_survive_a_restart(tmp_path):
 def exports(store):
     settings = store.ensure_guild(GUILD_ID)
     tallies = store.tallies(GUILD_ID)
-    return dump(settings, tallies), data_file.dump(store, GUILD_ID, dossiers=True, now=NOW)
+    return dump(settings, tallies), data_file.dump(store, GUILD_ID, now=NOW)
 
 
 def test_data_files_carry_scores_and_settings_files_dont(store):
@@ -136,9 +136,6 @@ def test_data_files_carry_scores_and_settings_files_dont(store):
     assert "raads" not in settings_after.lower()
     loaded = data_file.load(data_after.encode(), today=int(NOW // 86400))
     assert sorted(loaded.raads or []) == sorted([(ME, SCORE), (OTHER, 0)])
-    # Without the dossiers option the scores are still written: nothing opts out of an export.
-    plain = data_file.load(data_file.dump(store, GUILD_ID, dossiers=False, now=NOW).encode(), today=int(NOW // 86400))
-    assert plain.raads == loaded.raads
 
 
 def test_data_imports_replace_listed_scores(store, tmp_path):
