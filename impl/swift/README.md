@@ -1,6 +1,6 @@
 # CIABot Swift rewrite
 
-CIABot uses DiscordBM to handle guild messages and slash commands. It redacts messages, fixes previews, counts tallies, adds reactions, keeps opt-in dossiers and saves private RAADS-R scores. Guild configuration, counts and daily activity totals persist in SQLite. The [shared behavior spec](../../spec/SPEC.md) defines the rules.
+CIABot uses DiscordBM to handle guild messages and slash commands. It redacts messages, fixes previews, counts tallies, adds reactions, keeps opt-in dossiers and tracks RAADS-R scores with optional sharing. Guild configuration, counts and daily activity totals persist in SQLite. The [shared behavior spec](../../spec/SPEC.md) defines the rules.
 
 ## Install on Discord
 
@@ -116,4 +116,12 @@ Use `/fbi-admin import` for the settings file first (256 KiB maximum), then the 
 
 ## RAADS-R scores
 
-Each member can save one self-reported RAADS-R total (0 to 240) per server with `/fbi raads set score:`, read it with `/fbi raads view` and delete it with `/fbi raads forget`. Every reply is private, and no command reaches another member's score, moderators included. The bot asks no questionnaire questions and offers no interpretation. Set `CIABOT_RAADS_URL` to an `https://` page where people can take the RAADS-R, and `/fbi raads take` links to it privately. Without it, `take` says no link is set up. Scores live in their own table, so exports, imports, dossiers and leaderboards never include or change them.
+Save one self-reported total (0 to 240) per server with `/fbi raads set score:`, read it with `/fbi raads view` and delete it with `/fbi raads forget`. Scores start private. Every reply is visible only to the caller and never pings anyone.
+
+- `/fbi raads leaderboard` shows the top 10 shared scores in this server. Anyone can look without joining or saving a score. Higher scores appear first, with lower numeric user IDs first in a tie.
+- `/fbi raads leaderboard join:true` lets anyone in this server see your name and current score on the leaderboard. You need a saved score to join.
+- `/fbi raads leaderboard join:false` takes you off the leaderboard and keeps your score.
+
+Sharing survives restarts. Saving any score, even the same number, makes it private again. Forgetting your score also removes your entry. Scores and participation stay separate from imports, exports, dossiers and tally leaderboards.
+
+The bot asks no questionnaire questions and offers no interpretation. Set `CIABOT_RAADS_URL` to an `https://` page where people can take the RAADS-R, and `/fbi raads take` links to it privately. Without it, `take` says no link is set up.
