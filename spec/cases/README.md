@@ -22,7 +22,7 @@ get censored, and what the censored message looks like).
 | [`bulk_words.json`](bulk_words.json) | Adding trigger words in bulk: what is added, skipped and cut off. **planned (#103)**: Go runs it once `words add-bulk` is built. |
 | [`exclusions.json`](exclusions.json) | Exclusions: which features a message's author is left out of, and which lists are refused. **planned (#135)**: Go runs it once section 2.4 is built. |
 | [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. Go skips the cases that set a setting it hasn't built yet (section 2.2 marks them planned). |
-| [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, and which server interests are refused. **planned (#146)**: Go runs it once section 10 is built. |
+| [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, which server interests are refused, and the examples, reactions and channels of settings files. **planned (#146)**: Go runs it once section 10 is built. |
 | [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
 | [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. **planned (#156)**: Go runs it once section 11 is built. |
 | [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. **planned (#181)** for section 12. |
@@ -543,6 +543,14 @@ section 2.3 step 6 (channels and stickers the server doesn't have) doesn't apply
   `null` for none.
 - `invalid_interests` tests section 2.2: each `dossier_interests` list must be refused as a whole.
 - `valid_interests`: each list must be accepted.
+- `settings_files` tests the dossier settings of sections 2.2, 2.3 and 10.3 through settings files.
+  Starting from a server with the default settings that has every channel, `before` (when given)
+  and then `file` are imported. With `"invalid": true`, `file` MUST be refused and change nothing.
+  Otherwise an export MUST then write `want`'s `dossier_interests`, `dossier_examples`,
+  `dossier_reactions` and `dossier_channels`, as JSON values of the TOML (an empty array for
+  what an export leaves out). `left_out` (default empty) lists the keys whose entries the import
+  left out (section 2.3, step 6), which the reply says. `examples_of`, when given, maps some of the
+  server's own interests to the examples a message is scored against (section 10.3).
 
 ## data_file.json
 

@@ -30,7 +30,7 @@ from .store import CachedWebhook, GuildSettings, Store
 from .sync import FILENAME as SYNC_FILENAME
 from .sync import MAX_SIZE as SYNC_MAX_SIZE
 from .sync import REMEMBER_S, Sync, acting_bot, first_id_at
-from .tallies import counted, parse_reaction
+from .tallies import counted, is_spelled, parse_reaction
 from .topics import Topics
 from .topics import load as load_topics
 
@@ -571,8 +571,10 @@ class CiaBot(discord.Client):
                     logger.error("Tally %s in server %s has a bad reaction: %s", tally.name, tally.guild_id, e)
         # Reactions to people (spec 9): after the tallies' reactions, with their own draws, and
         # never a second spelled word.
+        given = list(tally_reactions)
         if settings.reactions_enabled and "reactions" not in out:
             for reaction in drawn(settings.reactions, message.author.id, self.rng.randrange, tally_reactions):
+                given.append(reaction)
                 try:
                     reactions.append(reaction_emoji(reaction))
                 except ValueError as e:
@@ -594,7 +596,10 @@ class CiaBot(discord.Client):
         target = message.channel.get_partial_message(replay.id) if replay else message
         await self.react(target, reactions)
         if settings.dossiers_enabled and "dossiers" not in out:
-            await self.record_dossier(message, settings, redacted=censored is not None and replay is not None)
+            interest = await self.record_dossier(
+                message, settings, redacted=censored is not None and replay is not None
+            )
+            await self.react_to_interest(target, settings, interest, given)
         if not embeds:
             return
         if replay and fixed is not None:
@@ -808,15 +813,18 @@ class CiaBot(discord.Client):
                     logger.exception("Could not react with %s to message %s", e, message.id)
                     break
 
-    async def record_dossier(self, message: discord.Message, settings: GuildSettings, *, redacted: bool) -> None:
-        """Adds the message to its author's dossier, if they enlisted: only totals, never its text."""
+    async def record_dossier(self, message: discord.Message, settings: GuildSettings, *, redacted: bool) -> str | None:
+        """Adds the message to its author's dossier, if they enlisted and it's in a channel dossiers
+        record in: only totals, never its text. Returns the interest it counted toward, if any."""
         guild_id = message_guild(message).id
         if self.store.enlisted_at(guild_id, message.author.id) is None:
-            return
+            return None
+        if settings.dossier_channels and not channel_ids(message.channel) & settings.dossier_channels:
+            return None
         sent = message.created_at
         scored, interest = False, None
         if self.topics is not None:
-            found = interests(settings.dossier_interests)
+            found = interests(settings.dossier_interests, settings.dossier_examples)
             scores = await asyncio.to_thread(self.topics.scores, message.content, list(found.values()))
             if scores is not None:
                 scored, interest = True, closest(list(found), scores)
@@ -826,6 +834,26 @@ class CiaBot(discord.Client):
         channel_id = getattr(message.channel, "parent_id", None) or message.channel.id
         activity = Activity(sent.hour, channel_id, scored, interest, replied_to, redacted)
         self.store.record(guild_id, message.author.id, int(sent.timestamp() // 86400), activity, message.id)
+        return interest
+
+    async def react_to_interest(
+        self,
+        target: discord.Message | discord.PartialMessage,
+        settings: GuildSettings,
+        interest: str | None,
+        given: list[str],
+    ) -> None:
+        """The interest's reaction (spec 10.5), after the message's other reactions. A spelled word
+        is left out when the message already got one."""
+        reaction = settings.dossier_reactions.get(interest) if interest else None
+        if reaction is None or (is_spelled(reaction) and any(is_spelled(r) for r in given)):
+            return
+        try:
+            await self.react(target, [reaction_emoji(reaction)])
+        except ValueError as e:
+            logger.error(
+                "The reaction for the interest %s in server %s is unreadable: %s", interest, settings.guild_id, e
+            )
 
     async def counted_tallies(self, message: discord.Message) -> list:
         """The tallies a message counts for (spec 5.3): by their words, and, with the topic model,

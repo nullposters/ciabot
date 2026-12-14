@@ -93,10 +93,15 @@ is re-seeded, so a deleted default tally stays deleted.
 | `exclusions` | list of entries | empty | **planned (#135)**. Users and roles left out of features (section 2.4). At most 500. Each is a user ID or a role ID (not zero, and not the server's own ID, which is its @everyone role) with a non-empty set of features from `redaction`, `tallies`, `embeds`, `reactions` and `dossiers` (planned, #146). No two entries for the same user, or for the same role. |
 | `dossiers_enabled` | bool | `false` | **planned (#146)**. On: people can enlist for dossiers, and enlisted people's messages are recorded (section 10). Off: neither, and files can't be viewed; they are kept. |
 | `dossier_interests` | list of strings | empty | **planned (#146)**. The server's own dossier interests (section 10.3), after the built-in ones. At most 20, each 1 to 40 runes, no leading or trailing whitespace, no duplicates and none equal to a built-in interest, compared case-insensitively. |
+| `dossier_examples` | list of entries | empty | **planned (#146)**. Examples for the server's own interests (section 10.3). Each entry names one of `dossier_interests`, at most one entry for each, and has 1 to 8 examples, each 1 to 100 runes, not blank, no leading or trailing whitespace, no exact duplicates. |
+| `dossier_reactions` | list of entries | empty | **planned (#146)**. Reactions for interests (section 10.5). Each entry names an interest of the server (built in, or one of `dossier_interests`), at most one entry for each, and has a reaction read as in section 5.5. |
+| `dossier_channels` | list of channel IDs | empty | **planned (#146)**. The channels dossiers record in (section 10.2); empty for every channel. At most 50, no zero IDs, no duplicates. |
 
 A change that breaks any rule MUST be rejected as a whole; nothing is saved. Two concurrent changes
 to one server's settings MUST NOT overwrite each other (each applies to the latest saved state).
-There are no default trigger words: mods add their own.
+There are no default trigger words: mods add their own. An entry of `dossier_examples` or
+`dossier_reactions` names its interest compared case-insensitively, and is kept with the interest's
+own spelling.
 
 Redaction is **paused** at time `now` when `paused_forever` is true or `now < paused_until`.
 
@@ -121,7 +126,10 @@ strings. `embed_fixes` is an array of tables with `site` and `host` (strings, re
 with `user` (integer ID), `reaction` (string, read as in section 5.5) and `chance` (integer, default
 `100`). `exclusions` (planned, #135) is an array of tables, each with one of `user` or `role` (an
 integer ID) and `features` (an array of feature names, default all of them). `dossier_interests`
-(planned, #146) is an array of strings. A tally's table has `name`
+(planned, #146) is an array of strings, `dossier_examples` (planned, #146) an array of tables with
+`interest` (string) and `examples` (array of strings), `dossier_reactions` (planned, #146) an array
+of tables with `interest` and `reaction` (strings, the reaction read as in section 5.5), and
+`dossier_channels` (planned, #146) an array of integer IDs. A tally's table has `name`
 (string, read as in section 6.2), `reaction` (string), `header` (string, default empty), `cooldown`
 (integer seconds, default `0`), `skip_urls` (boolean, default `false`), `words` (a table as
 above, default empty), and (planned, #156) `topic` (an array of strings, default empty) and
@@ -129,10 +137,11 @@ above, default empty), and (planned, #156) `topic` (an array of strings, default
 6.2 reads them, except that a blank example refuses the file.
 
 **Exporting** writes every key above with the server's current values, lists in their stored order
-(`channels` ascending, an exclusion's `features` in the order `redaction`, `tallies`, `embeds`,
+(`channels` and `dossier_channels` ascending, `dossier_examples` and `dossier_reactions` in the
+order of the server's interests (section 10.3), an exclusion's `features` in the order `redaction`, `tallies`, `embeds`,
 `reactions`, `dossiers`), every table key included. It MAY start with comment lines. While dossiers
-are planned (#146), an export MAY leave out `dossiers_enabled` and `dossier_interests` when they
-have their defaults, and the `features` of an exclusion that has every feature, so the file loads in
+are planned (#146), an export MAY leave out `dossiers_enabled`, `dossier_interests`, `dossier_examples`,
+`dossier_reactions` and `dossier_channels` when they have their defaults, and the `features` of an exclusion that has every feature, so the file loads in
 implementations without dossiers. Likewise, while topics are planned (#156), an export MAY leave
 out `random_mode` when it is `words`, and a tally's `topic` and `topic_threshold` when it has no
 topic. Tally counts, the pause and
@@ -145,9 +154,10 @@ anything not in the table above are never written.
 2. `tallies` makes the server's tallies exactly those listed, matched by name: a listed tally that
    exists keeps its counts, even if its settings change; a tally not listed is deleted with its
    counts. Without `tallies`, the tallies stay as they are.
-3. A table in `embed_fixes`, `reactions` or `tallies` is complete: its keys left out take the
-   defaults above. `site` and `host`, `user` and `reaction`, and a tally's `name` and `reaction`
-   are required.
+3. A table in `embed_fixes`, `reactions`, `dossier_examples`, `dossier_reactions` or `tallies` is
+   complete: its keys left out take the defaults above. `site` and `host`, `user` and `reaction`,
+   both keys of a `dossier_examples` or `dossier_reactions` table, and a tally's `name` and
+   `reaction` are required.
 4. Keys the implementation doesn't know, at any level, are ignored and listed in the reply by their
    path, like `tallies[2].colour`. So a file from a newer version, or with an implementation's own
    extra keys, still loads. A `format` above the implementation's is refused.
@@ -155,8 +165,9 @@ anything not in the table above are never written.
    rules of sections 2.2 and 5.1 (25 tallies at most, unique names) refuse the whole file, and the
    reply lists every problem. An empty `channels` sets `channel_mode` to `all`, as
    `channels clear` does.
-6. Channels the server doesn't have are left out of `channels`, `exclusions` entries for roles it
-   doesn't have are left out, and a `tracking_sticker` that isn't one of the server's stickers
+6. Channels the server doesn't have are left out of `channels` and `dossier_channels`, `exclusions`
+   entries for roles it doesn't have are left out, `dossier_examples` and `dossier_reactions`
+   entries for interests the server won't have after the import are left out, and a `tracking_sticker` that isn't one of the server's stickers
    becomes none; the reply says so. If that empties the channel list,
    `channel_mode` becomes `all`.
 
@@ -628,7 +639,8 @@ short friendly message (details go to the log, never to the user).
 | `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | planned (#114, #123) | Pick the sticker for links with tracking junk (section 8.6), how often it's sent, or turn it off. |
 | `/cia-admin reactions add\|remove\|list` | mods | planned (#99) | Edit the reaction rules (section 9). |
 | `/cia-admin exclude add\|remove\|list` | mods | planned (#135) | Leave users and roles out of features (section 2.4). |
-| `/cia-admin dossiers add-interest\|remove-interest\|interests` | mods | planned (#146) | Edit the server's own dossier interests (section 10.3); `interests` lists the built-in ones and the server's. |
+| `/cia-admin dossiers add-interest\|remove-interest\|examples\|reaction\|interests` | mods | planned (#146) | Edit the server's own dossier interests and their examples (section 10.3), and interests' reactions (section 10.5); `interests` lists them all. |
+| `/cia-admin dossiers add-channel\|remove-channel\|channels` | mods | planned (#146) | Choose the channels dossiers record in (section 10.2). |
 | `/cia-admin tally create name: words: reaction: [match:]` | mods | built, moving (#121) | Create a tally; `words` comma-separated; `match:substring` opt-in. With topics (planned, #156), `words` is optional and `[topic:] [threshold:]` are added. |
 | `/cia-admin tally topic tally: [examples:] [threshold:]` | mods | planned (#156) | Give a tally a topic, change it or its threshold, or remove it. |
 | `/cia-admin tally test text:` | mods | planned (#156) | Show a message's key words and how it scores on each tally's topic. |
@@ -722,11 +734,24 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   is refused. **`exclude list`** shows the entries in order, users and roles as mentions (never
   pinging), each with its features, or `everything` when it has all of them. Replies say what the
   user or role is now left out of.
-- **`dossiers add-interest text:`** (planned, #146) adds an interest to `dossier_interests`,
-  surrounding whitespace trimmed; one already there or built in (compared case-insensitively) is
-  refused. **`dossiers remove-interest text:`** removes one, compared case-insensitively, and offers
-  them as autocomplete; a built-in interest, or one the server doesn't have, is refused.
-  **`dossiers interests`** lists the built-in interests and the server's own.
+- **`dossiers add-interest text: [examples:]`** (planned, #146) adds an interest to
+  `dossier_interests`, surrounding whitespace trimmed; one already there or built in (compared
+  case-insensitively) is refused. With `examples`, its `dossier_examples` entry gets them: examples
+  separated by commas, each trimmed with inner whitespace collapsed, empty ones and repeats
+  dropped, at least one left. **`dossiers remove-interest text:`** removes one, compared
+  case-insensitively, with its examples and its reaction, and offers them as autocomplete; a
+  built-in interest, or one the server doesn't have, is refused. **`dossiers examples interest:
+  [examples:]`** replaces the examples of one of the server's own interests, read as for
+  `add-interest`; without `examples`, it removes them, so the interest is its own example again.
+  A built-in interest, or one the server doesn't have, is refused. **`dossiers reaction interest:
+  [reaction:]`** sets the reaction (section 5.5) of any of the server's interests, built in or
+  its own, or without `reaction` removes it; an interest the server doesn't have, or removing a
+  reaction that isn't set, is refused. **`dossiers interests`** lists the built-in interests and
+  the server's own, with the server's examples and every reaction.
+- **`dossiers add-channel channel:`** (planned, #146) adds a channel to `dossier_channels`, and
+  **`dossiers remove-channel channel:`** removes one; adding one already listed, or removing one
+  that isn't, is refused. **`dossiers channels`** lists them, or says that dossiers record in
+  every channel when there are none. Replies say where dossiers now record.
 - **`export [data:]`** replies with the server's settings file (section
   2.3) attached. It MAY be named `<command name>-settings.toml`, like `cia-settings.toml`. With
   `data:true` the server's data file (section 2.5) is attached too, with everything section 2.5
@@ -1097,7 +1122,9 @@ days (section 10.2). Excluding someone from `dossiers` does the same for their f
 
 Each message that tallies would look at (section 5.3: not the messages of section 4.1, items 1, 2,
 3 and 8, nor any outside the channel list with `channels_cover` `everything`), in a server with
-`dossiers_enabled` on, from an author who enlisted there and isn't excluded from `dossiers`, adds
+`dossiers_enabled` on, from an author who enlisted there and isn't excluded from `dossiers`, and,
+when `dossier_channels` isn't empty, in one of those channels (a thread's message by the thread's
+parent channel), adds
 to the author's totals for its **day**: its Discord timestamp in whole days since the Unix epoch
 (UTC). Like tallies, recording ignores the pause, `enabled` and the other switches. A day's totals:
 
@@ -1118,7 +1145,8 @@ server, whether `dossiers_enabled` is on or off. A failure to record is logged a
 ### 10.3 Interests
 
 A server's **interests** are the built-in ones below, in this order, then its `dossier_interests`
-in their order. Each has examples; a server's own interest is its only example.
+in their order. Each has examples: a built-in interest those below, and a server's own interest
+those of its `dossier_examples` entry, or without one, the interest itself.
 
 | Interest | Examples |
 |---|---|
@@ -1217,6 +1245,16 @@ With replies, ` Frequent contact with <@id> noted.` follows, for the top associa
 
 **Threat level**, from the redactions: `GREEN` with none, `YELLOW` when `100 × redactions < 5 ×
 messages`, `ORANGE` when `100 × redactions < 15 × messages`, else `RED`.
+
+### 10.5 Reactions
+
+When a message is recorded (section 10.2) and its interest (section 10.3) has an entry in
+`dossier_reactions`, the bot reacts to it with that reaction: on the replay if the cover-up
+replaced the message, after its tally reactions and reactions to people (sections 5.3 and 9), and
+like them (section 5.3, step 4). A spelled word (section 5.5) is left out when the message already
+gets one. `reactions_enabled` and exclusions from `reactions` don't affect it; it goes with the
+dossier. A failure is logged and never shown in the channel. The reaction shows anyone in the
+channel what the message counted toward, as the person's file would.
 
 ## 11. Topics
 

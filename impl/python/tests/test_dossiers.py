@@ -550,3 +550,109 @@ def test_export_stays_portable():
     # Read back, an exclusion without features covers everything.
     again = load(read(plain.encode()), GuildSettings(1), [])
     assert again.settings.exclusions[0].features == frozenset(FEATURES)
+
+
+# Interest examples, reactions and the channels dossiers record in (spec 2.2, 10.2, 10.3, 10.5)
+
+
+def channel_option(channel_id):
+    return SimpleNamespace(id=channel_id, mention=f"<#{channel_id}>")
+
+
+def test_examples_reaction_and_channel_commands(bot, store):
+    tree = bot.tree
+    added = ask(tree, "cia-admin dossiers add-interest", "Zelda", examples="hyrule,  link and ganon , hyrule,")[0]
+    assert added.endswith("compared with its examples: hyrule, link and ganon.")
+    assert store.guild(GUILD_ID).dossier_examples == {"Zelda": ["hyrule", "link and ganon"]}
+    assert "at most 8 examples" in ask(tree, "cia-admin dossiers examples", "zelda", ",".join("abcdefghi"))[0]
+    assert "couldn't find any examples" in ask(tree, "cia-admin dossiers examples", "zelda", " , ")[0]
+    assert "is built in" in ask(tree, "cia-admin dossiers examples", "pets", "cats")[0]
+    assert "isn't one of this server's" in ask(tree, "cia-admin dossiers examples", "rust", "crabs")[0]
+    assert ask(tree, "cia-admin dossiers examples", "zelda", "triforce")[0].endswith("for `Zelda`: triforce.")
+    assert ask(tree, "cia-admin dossiers examples", "ZELDA")[0] == "Messages are now compared with `Zelda`'s name."
+    assert store.guild(GUILD_ID).dossier_examples == {}
+
+    assert "now get 🐾" in ask(tree, "cia-admin dossiers reaction", "Pets", "🐾")[0]
+    assert "now get 🇿" in ask(tree, "cia-admin dossiers reaction", "zelda", "zel")[0]
+    assert "isn't one of this server's" in ask(tree, "cia-admin dossiers reaction", "rust", "🦀")[0]
+    assert "must be one emoji" in ask(tree, "cia-admin dossiers reaction", "pets", "two words")[0]
+    assert store.guild(GUILD_ID).dossier_reactions == {"pets": "🐾", "Zelda": "🇿🇪🇱"}
+    listed = ask(tree, "cia-admin dossiers interests")[0]
+    assert "pets 🐾" in listed and "This server's own: Zelda 🇿🇪🇱." in listed
+    assert "no longer get a reaction" in ask(tree, "cia-admin dossiers reaction", "pets")[0]
+    assert "has no reaction" in ask(tree, "cia-admin dossiers reaction", "pets")[0]
+    ask(tree, "cia-admin dossiers examples", "zelda", "triforce")
+    ask(tree, "cia-admin dossiers remove-interest", "zelda")
+    s = store.guild(GUILD_ID)
+    assert (s.dossier_examples, s.dossier_reactions) == ({}, {})
+
+    assert ask(tree, "cia-admin dossiers channels")[0] == "Dossiers record in every channel."
+    assert ask(tree, "cia-admin dossiers add-channel", channel_option(700))[0] == "Dossiers record only in <#700>."
+    assert (
+        ask(tree, "cia-admin dossiers add-channel", channel_option(500))[0] == "Dossiers record only in <#500>, <#700>."
+    )
+    assert "already record in <#500>" in ask(tree, "cia-admin dossiers add-channel", channel_option(500))[0]
+    assert "isn't listed" in ask(tree, "cia-admin dossiers remove-channel", channel_option(900))[0]
+    ask(tree, "cia-admin dossiers remove-channel", channel_option(700))
+    assert ask(tree, "cia-admin dossiers remove-channel", channel_option(500))[0] == "Dossiers record in every channel."
+
+
+def test_records_only_in_the_dossier_channels(bot, store):
+    store.enlist(GUILD_ID, AGENT)
+    store.update_guild(GUILD_ID, lambda s: s.dossier_channels.add(700))
+    run(bot.on_message(message()))
+    assert store.dossier(GUILD_ID, AGENT, SENT_DAY).messages == 0
+    listed = make_channel(700)
+    run(bot.on_message(message(channel=listed)))
+    run(bot.on_message(message(channel=make_thread(listed, thread_id=701))))
+    t = store.dossier(GUILD_ID, AGENT, SENT_DAY)
+    assert t.messages == 2 and t.channels == Counter({700: 2})
+
+
+class ExampleTopics:
+    """Scores 1 for the topics that have one of the message's words as an example, else 0."""
+
+    def __init__(self):
+        self.asked = []
+
+    def scores(self, text, topics):
+        self.asked.append(topics)
+        words = set(text.split())
+        return [1.0 if words & set(examples) else 0.0 for examples in topics]
+
+
+def test_own_examples_are_scored_and_the_interest_reacts(bot, store):
+    bot.topics = ExampleTopics()
+    store.enlist(GUILD_ID, AGENT)
+
+    def change(s):
+        s.dossier_interests = ["Zelda", "Rust"]
+        s.dossier_examples = {"Zelda": ["hyrule", "ganon"]}
+        s.dossier_reactions = {"Zelda": "🗡️", "pets": "🇵🇪🇹"}
+
+    store.update_guild(GUILD_ID, change)
+    m = message("to hyrule again")
+    run(bot.on_message(m))
+    assert bot.topics.asked[-1][-2:] == [("hyrule", "ganon"), ("Rust",)]
+    assert store.dossier(GUILD_ID, AGENT, SENT_DAY).interests == Counter({"Zelda": 1})
+    m.add_reaction.assert_awaited_once_with("🗡️")
+    # An interest without a reaction, and someone who didn't enlist, get none.
+    m = message("some Rust today")
+    run(bot.on_message(m))
+    m.add_reaction.assert_not_awaited()
+    m = make_message("to hyrule", author_id=FRIEND, created_at=SENT)
+    run(bot.on_message(m))
+    m.add_reaction.assert_not_awaited()
+
+
+def test_a_spelled_interest_reaction_gives_way_to_another_spelled_word(bot, store):
+    bot.topics = ExampleTopics()
+    store.enlist(GUILD_ID, AGENT)
+    store.update_guild(GUILD_ID, lambda s: s.dossier_reactions.update({"pets": "🇵🇪🇹"}))
+    m = message("cats and dogs")
+    run(bot.on_message(m))
+    assert [c.args[0] for c in m.add_reaction.await_args_list] == ["🇵", "🇪", "🇹"]
+    # The js tally reacts with a spelled word too: then the interest's is left out.
+    m = message("cats and dogs love js")
+    run(bot.on_message(m))
+    assert "🇵" not in [c.args[0] for c in m.add_reaction.await_args_list]

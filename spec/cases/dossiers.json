@@ -869,5 +869,316 @@
         "elden ring"
       ]
     }
+  ],
+  "settings_files": [
+    {
+      "name": "examples for one of the server's interests, named in another case",
+      "file": "format = 1\ndossier_interests = [\"Zelda\", \"Elden Ring\"]\n\n[[dossier_examples]]\ninterest = \"zelda\"\nexamples = [\"hyrule\", \"link and ganon\"]\n",
+      "want": {
+        "dossier_interests": [
+          "Zelda",
+          "Elden Ring"
+        ],
+        "dossier_examples": [
+          {
+            "interest": "Zelda",
+            "examples": [
+              "hyrule",
+              "link and ganon"
+            ]
+          }
+        ],
+        "dossier_reactions": [],
+        "dossier_channels": []
+      },
+      "examples_of": {
+        "Zelda": [
+          "hyrule",
+          "link and ganon"
+        ],
+        "Elden Ring": [
+          "Elden Ring"
+        ]
+      }
+    },
+    {
+      "name": "8 examples of 100 runes, and examples differing only in case",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\nexamples = [\"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\", \"zelda 0\", \"zelda 1\", \"zelda 2\", \"zelda 3\", \"zelda 4\", \"Hyrule\", \"hyrule\"]\n",
+      "want": {
+        "dossier_interests": [
+          "Zelda"
+        ],
+        "dossier_examples": [
+          {
+            "interest": "Zelda",
+            "examples": [
+              "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+              "zelda 0",
+              "zelda 1",
+              "zelda 2",
+              "zelda 3",
+              "zelda 4",
+              "Hyrule",
+              "hyrule"
+            ]
+          }
+        ],
+        "dossier_reactions": [],
+        "dossier_channels": []
+      }
+    },
+    {
+      "name": "reactions for built-in and own interests, written in the interests' order",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_reactions]]\ninterest = \"Zelda\"\nreaction = \"🗡️\"\n\n[[dossier_reactions]]\ninterest = \"Pets\"\nreaction = \"🐾\"\n\n[[dossier_reactions]]\ninterest = \"gaming\"\nreaction = \"<:controller:123456789012345678>\"\n",
+      "want": {
+        "dossier_interests": [
+          "Zelda"
+        ],
+        "dossier_examples": [],
+        "dossier_reactions": [
+          {
+            "interest": "gaming",
+            "reaction": "<:controller:123456789012345678>"
+          },
+          {
+            "interest": "pets",
+            "reaction": "🐾"
+          },
+          {
+            "interest": "Zelda",
+            "reaction": "🗡️"
+          }
+        ],
+        "dossier_channels": []
+      }
+    },
+    {
+      "name": "a spelled word as a reaction",
+      "file": "format = 1\n\n[[dossier_reactions]]\ninterest = \"cooking\"\nreaction = \"🇾🇺🇲\"\n",
+      "want": {
+        "dossier_interests": [],
+        "dossier_examples": [],
+        "dossier_reactions": [
+          {
+            "interest": "cooking",
+            "reaction": "🇾🇺🇲"
+          }
+        ],
+        "dossier_channels": []
+      }
+    },
+    {
+      "name": "dossier channels are written in ascending order",
+      "file": "format = 1\ndossier_channels = [30, 10, 20]\n",
+      "want": {
+        "dossier_interests": [],
+        "dossier_examples": [],
+        "dossier_reactions": [],
+        "dossier_channels": [
+          10,
+          20,
+          30
+        ]
+      }
+    },
+    {
+      "name": "50 dossier channels",
+      "file": "format = 1\ndossier_channels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50]\n",
+      "want": {
+        "dossier_interests": [],
+        "dossier_examples": [],
+        "dossier_reactions": [],
+        "dossier_channels": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50
+        ]
+      }
+    },
+    {
+      "name": "entries for an interest the server won't have are left out",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Hyrule\"\nexamples = [\"hyrule\", \"link and ganon\"]\n\n[[dossier_reactions]]\ninterest = \"Hyrule\"\nreaction = \"🗡️\"\n",
+      "want": {
+        "dossier_interests": [
+          "Zelda"
+        ],
+        "dossier_examples": [],
+        "dossier_reactions": [],
+        "dossier_channels": []
+      },
+      "left_out": [
+        "dossier_examples",
+        "dossier_reactions"
+      ]
+    },
+    {
+      "name": "a later file without the interest leaves out its examples and reaction",
+      "before": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\nexamples = [\"hyrule\", \"link and ganon\"]\n\n[[dossier_reactions]]\ninterest = \"Zelda\"\nreaction = \"🗡️\"\n",
+      "file": "format = 1\ndossier_interests = []\n",
+      "want": {
+        "dossier_interests": [],
+        "dossier_examples": [],
+        "dossier_reactions": [],
+        "dossier_channels": []
+      },
+      "left_out": [
+        "dossier_examples",
+        "dossier_reactions"
+      ]
+    },
+    {
+      "name": "a later file that keeps the interest keeps its examples",
+      "before": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\nexamples = [\"hyrule\", \"link and ganon\"]\n\n[[dossier_reactions]]\ninterest = \"Zelda\"\nreaction = \"🗡️\"\n",
+      "file": "format = 1\ndossier_reactions = []\n",
+      "want": {
+        "dossier_interests": [
+          "Zelda"
+        ],
+        "dossier_examples": [
+          {
+            "interest": "Zelda",
+            "examples": [
+              "hyrule",
+              "link and ganon"
+            ]
+          }
+        ],
+        "dossier_reactions": [],
+        "dossier_channels": []
+      },
+      "examples_of": {
+        "Zelda": [
+          "hyrule",
+          "link and ganon"
+        ]
+      }
+    },
+    {
+      "name": "examples for a built-in interest",
+      "file": "format = 1\n\n[[dossier_examples]]\ninterest = \"pets\"\nexamples = [\"cats\"]\n",
+      "invalid": true
+    },
+    {
+      "name": "no examples",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\nexamples = []\n",
+      "invalid": true
+    },
+    {
+      "name": "9 examples",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\nexamples = [\"z0\", \"z1\", \"z2\", \"z3\", \"z4\", \"z5\", \"z6\", \"z7\", \"z8\"]\n",
+      "invalid": true
+    },
+    {
+      "name": "an example of 101 runes",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\nexamples = [\"ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\"]\n",
+      "invalid": true
+    },
+    {
+      "name": "a blank example",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\nexamples = [\" \"]\n",
+      "invalid": true
+    },
+    {
+      "name": "an example with a space around it",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\nexamples = [\" hyrule\"]\n",
+      "invalid": true
+    },
+    {
+      "name": "the same example twice",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\nexamples = [\"hyrule\", \"hyrule\"]\n",
+      "invalid": true
+    },
+    {
+      "name": "two entries for one interest, in another case",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\nexamples = [\"hyrule\"]\n\n[[dossier_examples]]\ninterest = \"zelda\"\nexamples = [\"ganon\"]\n",
+      "invalid": true
+    },
+    {
+      "name": "two reactions for one interest",
+      "file": "format = 1\n\n[[dossier_reactions]]\ninterest = \"pets\"\nreaction = \"🐾\"\n\n[[dossier_reactions]]\ninterest = \"Pets\"\nreaction = \"🐶\"\n",
+      "invalid": true
+    },
+    {
+      "name": "a reaction that isn't one",
+      "file": "format = 1\n\n[[dossier_reactions]]\ninterest = \"pets\"\nreaction = \"🐾 🐶\"\n",
+      "invalid": true
+    },
+    {
+      "name": "an examples table without its examples",
+      "file": "format = 1\ndossier_interests = [\"Zelda\"]\n\n[[dossier_examples]]\ninterest = \"Zelda\"\n",
+      "invalid": true
+    },
+    {
+      "name": "a reactions table without its reaction",
+      "file": "format = 1\n\n[[dossier_reactions]]\ninterest = \"pets\"\n",
+      "invalid": true
+    },
+    {
+      "name": "51 dossier channels",
+      "file": "format = 1\ndossier_channels = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51]\n",
+      "invalid": true
+    },
+    {
+      "name": "a zero channel ID",
+      "file": "format = 1\ndossier_channels = [0]\n",
+      "invalid": true
+    },
+    {
+      "name": "a channel listed twice",
+      "file": "format = 1\ndossier_channels = [10, 10]\n",
+      "invalid": true
+    },
+    {
+      "name": "a channel ID as a string",
+      "file": "format = 1\ndossier_channels = [\"10\"]\n",
+      "invalid": true
+    }
   ]
 }

@@ -33,11 +33,15 @@ from .assessor import MAX_MODEL_LENGTH, Assessor
 from .config import Config
 from .dossiers import (
     INTERESTS,
+    MAX_DOSSIER_CHANNELS,
+    MAX_EXAMPLE_LENGTH,
+    MAX_INTEREST_EXAMPLES,
     MAX_INTEREST_LENGTH,
     WINDOW_DAYS,
     File,
     describe_interests,
     facts,
+    find_interest,
     interests,
     render,
 )
@@ -349,6 +353,25 @@ def check_reaction(reaction: str) -> str:
     return reaction
 
 
+def parse_interest_examples(text: str) -> list[str]:
+    """A server interest's examples (spec 6.1): comma-separated, trimmed, inner whitespace collapsed,
+    repeats and empty entries dropped."""
+    examples = [e for e in dict.fromkeys(" ".join(e.split()) for e in text.split(",")) if e]
+    if not examples:
+        raise UserError("I couldn't find any examples in that. Separate them with commas, like `hyrule, link, ganon`.")
+    if len(examples) > MAX_INTEREST_EXAMPLES:
+        raise UserError(f"An interest can have at most {MAX_INTEREST_EXAMPLES} examples.")
+    if any(len(e) > MAX_EXAMPLE_LENGTH for e in examples):
+        raise UserError(f"Examples can be at most {MAX_EXAMPLE_LENGTH} characters.")
+    return examples
+
+
+def describe_dossier_channels(channels: set[int]) -> str:
+    if not channels:
+        return "Dossiers record in every channel."
+    return f"Dossiers record only in {', '.join(f'<#{c}>' for c in sorted(channels))}."
+
+
 def tally_name(name: str) -> str:
     name = name.strip().lower()
     if not TALLY_NAME.fullmatch(name):
@@ -556,6 +579,12 @@ def describe_import(old: GuildSettings, old_tallies: list[Tally], loaded: Loaded
             lines.append(describe_list_change("Reactions to people", was, value))
         elif key == "exclusions":
             lines.append(describe_list_change("Users and roles left out", was, value))
+        elif key == "dossier_examples":
+            lines.append(describe_list_change("Interests' examples", was, value))
+        elif key == "dossier_reactions":
+            lines.append(describe_list_change("Interests' reactions", was, value))
+        elif key == "dossier_channels":
+            lines.append(describe_list_change("Channels dossiers record in", was, value))
         elif key == "tallies":
             old_by_name = {t.name: t for t in old_tallies}
             new_names = {t.name for t in loaded.tallies or []}
@@ -1170,6 +1199,20 @@ def register_commands(
                     s.channel_mode = "all"
                     note += ", which empties the channel list: the bot works everywhere"
                 notes.append(note + ".")
+        if guild is not None and "dossier_channels" in raw:
+            known = {c.id for c in guild.channels}
+            missing = s.dossier_channels - known
+            if missing:
+                s.dossier_channels -= missing
+                note = f"Left out {plural(len(missing), 'dossier channel')} this server doesn't have"
+                if not s.dossier_channels:
+                    note += ", which empties the list: dossiers record in every channel"
+                notes.append(note + ".")
+        if loaded.left_out:
+            what = " and ".join(
+                {"dossier_examples": "examples", "dossier_reactions": "reactions"}[k] for k in loaded.left_out
+            )
+            notes.append(f"Left out {what} for interests this server won't have.")
         if guild is not None and "exclusions" in raw:
             roles = {r.id for r in guild.roles}
             missing = [e for e in s.exclusions if e.kind == "role" and e.id not in roles]
@@ -1619,20 +1662,124 @@ def register_commands(
         own = [i for i in store.guild(guild_id(interaction)).dossier_interests if current.lower() in i.lower()]
         return [app_commands.Choice(name=i, value=i) for i in own[:25]]
 
+    async def all_interest_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+        names = [*INTERESTS, *store.guild(guild_id(interaction)).dossier_interests]
+        found = [n for n in names if current.lower() in n.lower()]
+        return [app_commands.Choice(name=n, value=n) for n in found[:25]]
+
     @dossiers_group.command(name="add-interest", description="Adds an interest, like a game's name")
-    @app_commands.describe(text="A word or short phrase; the topic model compares messages with it")
+    @app_commands.describe(
+        text="A word or short phrase; the topic model compares messages with it",
+        examples=f"Up to {MAX_INTEREST_EXAMPLES} phrases to compare messages with instead, separated by commas",
+    )
     async def dossiers_add_interest(
-        interaction: discord.Interaction, text: app_commands.Range[str, 1, MAX_INTEREST_LENGTH]
+        interaction: discord.Interaction,
+        text: app_commands.Range[str, 1, MAX_INTEREST_LENGTH],
+        examples: str | None = None,
     ):
         text = text.strip()
+        given = parse_interest_examples(examples) if examples is not None else None
 
         def change(s):
             if text.lower() in {i.lower() for i in (*INTERESTS, *s.dossier_interests)}:
                 raise UserError(f"`{text}` is already an interest.")
             s.dossier_interests.append(text)
+            if given:
+                s.dossier_examples[text] = given
 
         update(interaction, change)
-        await reply(interaction, f"Added the interest `{text}`. Messages from now on can count toward it.")
+        compared = f"its examples: {', '.join(given)}" if given else "its name"
+        await reply(
+            interaction,
+            f"Added the interest `{text}`. Messages from now on can count toward it, compared with {compared}.",
+        )
+
+    @dossiers_group.command(name="examples", description="Sets the phrases messages are compared with for an interest")
+    @app_commands.describe(
+        interest="One of this server's own interests",
+        examples=f"Up to {MAX_INTEREST_EXAMPLES} phrases, separated by commas; leave out to use the interest's name",
+    )
+    @app_commands.autocomplete(interest=interest_names)
+    async def dossiers_examples(interaction: discord.Interaction, interest: str, examples: str | None = None):
+        given = parse_interest_examples(examples) if examples is not None else None
+
+        def change(s):
+            found = find_interest(interest, s.dossier_interests, built_in=False)
+            if found is None:
+                if find_interest(interest) is not None:
+                    raise UserError(f"`{interest.strip()}` is built in, so its examples can't change.")
+                raise UserError(f"`{interest.strip()}` isn't one of this server's interests.")
+            if given:
+                s.dossier_examples[found] = given
+            else:
+                s.dossier_examples.pop(found, None)
+            return found
+
+        found = update(interaction, change)
+        if given:
+            text = f"Messages are now compared with these for `{found}`: {', '.join(given)}."
+        else:
+            text = f"Messages are now compared with `{found}`'s name."
+        await reply(interaction, text)
+
+    @dossiers_group.command(name="reaction", description="Reacts to messages that count toward an interest")
+    @app_commands.describe(
+        interest="Any interest, built in or this server's",
+        reaction="An emoji, a custom emoji, or a short word spelled in letters; leave out to stop reacting",
+    )
+    @app_commands.autocomplete(interest=all_interest_names)
+    async def dossiers_reaction(interaction: discord.Interaction, interest: str, reaction: str | None = None):
+        value = check_reaction(reaction) if reaction is not None else None
+
+        def change(s):
+            found = find_interest(interest, s.dossier_interests)
+            if found is None:
+                raise UserError(f"`{interest.strip()}` isn't one of this server's interests.")
+            if value is None:
+                if found not in s.dossier_reactions:
+                    raise UserError(f"`{found}` has no reaction.")
+                del s.dossier_reactions[found]
+            else:
+                s.dossier_reactions[found] = value
+            return found
+
+        found = update(interaction, change)
+        if value is None:
+            text = f"Messages that count toward `{found}` no longer get a reaction."
+        else:
+            text = (
+                f"Messages from enlisted people that count toward `{found}` now get {show_reaction(value)}. "
+                "Anyone in the channel can see it, as they can see the person's file."
+            )
+        await reply(interaction, text)
+
+    @dossiers_group.command(name="add-channel", description="Records dossiers only in the listed channels")
+    @app_commands.describe(channel="A channel or forum; its threads follow it")
+    async def dossiers_add_channel(interaction: discord.Interaction, channel: ListChannel):
+        def change(s):
+            if channel.id in s.dossier_channels:
+                raise UserError(f"Dossiers already record in {channel.mention}.")
+            if len(s.dossier_channels) >= MAX_DOSSIER_CHANNELS:
+                raise UserError(f"Dossiers can record in at most {MAX_DOSSIER_CHANNELS} channels.")
+            s.dossier_channels.add(channel.id)
+            return s.dossier_channels
+
+        await reply(interaction, describe_dossier_channels(update(interaction, change)))
+
+    @dossiers_group.command(name="remove-channel", description="Takes a channel off the list dossiers record in")
+    @app_commands.describe(channel="A listed channel; with none left, dossiers record everywhere")
+    async def dossiers_remove_channel(interaction: discord.Interaction, channel: ListChannel):
+        def change(s):
+            if channel.id not in s.dossier_channels:
+                raise UserError(f"{channel.mention} isn't listed. " + describe_dossier_channels(s.dossier_channels))
+            s.dossier_channels.discard(channel.id)
+            return s.dossier_channels
+
+        await reply(interaction, describe_dossier_channels(update(interaction, change)))
+
+    @dossiers_group.command(name="channels", description="Lists the channels dossiers record in")
+    async def dossiers_channels(interaction: discord.Interaction):
+        await reply(interaction, describe_dossier_channels(store.guild(guild_id(interaction)).dossier_channels))
 
     @dossiers_group.command(name="remove-interest", description="Removes an interest this server added")
     @app_commands.autocomplete(text=interest_names)
@@ -1644,6 +1791,8 @@ def register_commands(
                     raise UserError(f"`{text}` is built in, so it can't be removed.")
                 raise UserError(f"`{text}` isn't one of this server's interests.")
             s.dossier_interests.remove(found)
+            s.dossier_examples.pop(found, None)
+            s.dossier_reactions.pop(found, None)
             return found
 
         removed = update(interaction, change)
@@ -1683,7 +1832,8 @@ def register_commands(
 
     @dossiers_group.command(name="interests", description="Lists the interests files are sorted into")
     async def dossiers_interests(interaction: discord.Interaction):
-        await reply(interaction, describe_interests(store.guild(guild_id(interaction)).dossier_interests))
+        s = store.guild(guild_id(interaction))
+        await reply(interaction, describe_interests(s.dossier_interests, s.dossier_examples, s.dossier_reactions))
 
     @words.command(name="add", description="Adds a trigger word or phrase")
     @app_commands.describe(

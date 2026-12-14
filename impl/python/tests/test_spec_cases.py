@@ -22,7 +22,7 @@ from ciabot.reactions import ReactionRule, drawn
 from ciabot.reactions import rule_problems as reaction_problems
 from ciabot.redaction import DEFAULT_STYLES, Chances, redact, redact_triggers
 from ciabot.replay import MAX_MESSAGE_LENGTH, ReplyTo, replay_text
-from ciabot.settings_file import FileError, as_data
+from ciabot.settings_file import FileError, as_data, dump
 from ciabot.settings_file import load as load_settings
 from ciabot.settings_file import read as read_settings
 from ciabot.store import DEFAULT_TOPIC_THRESHOLD, MAX_TERMS, Exclusion, GuildSettings, Store, Tally, default_tallies
@@ -58,7 +58,7 @@ BULK_WORDS = load("bulk_words.json")
 SETTINGS_FILE = load("settings_file.json")
 DATA_FILE = load("data_file.json", sections=("imports", "invalid"))
 EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
-DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests"))
+DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests", "settings_files"))
 RAADS = load("raads.json", ("cases", "links", "data_files"))
 SYNC = load("sync.json", ("cases", "acting"))
 TOPICS = load(
@@ -489,6 +489,30 @@ def test_invalid_dossier_interests(case):
 @pytest.mark.parametrize("case", DOSSIERS["valid_interests"], ids=lambda c: c["name"])
 def test_valid_dossier_interests(case):
     assert not interest_problems(case["interests"])
+
+
+DOSSIER_KEYS = ("dossier_interests", "dossier_examples", "dossier_reactions", "dossier_channels")
+
+
+@pytest.mark.parametrize("case", DOSSIERS["settings_files"], ids=lambda c: c["name"])
+def test_dossier_settings_files(case):
+    settings = GuildSettings(1)
+    if "before" in case:
+        settings = load_settings(read_settings(case["before"].encode()), settings, []).settings
+        settings.validate()
+    if case.get("invalid"):
+        with pytest.raises(FileError):
+            load_settings(read_settings(case["file"].encode()), settings, [])
+        return
+    loaded = load_settings(read_settings(case["file"].encode()), settings, [])
+    loaded.settings.validate()
+    exported = read_settings(dump(loaded.settings, []).encode())
+    assert {k: exported.get(k, []) for k in DOSSIER_KEYS} == case["want"]
+    assert sorted(loaded.left_out) == sorted(case.get("left_out", []))
+    s = loaded.settings
+    found = interests(s.dossier_interests, s.dossier_examples)
+    for name, examples in case.get("examples_of", {}).items():
+        assert found[name] == tuple(examples)
 
 
 def test_built_in_interests():
