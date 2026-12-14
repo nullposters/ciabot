@@ -180,8 +180,9 @@ def test_long_lists_stop_under_discords_limit():
     lines = text.splitlines()
     assert lines[2] == "Merged since then (299):"
     listed = [line for line in lines if line.startswith("- [#")]
-    assert lines[-3] == f"- …and {299 - len(listed)} more"
-    assert len(listed) >= 10
+    compare = f"{REPO_URL}/compare/{history[-1].commit[:12]}...{history[0].commit[:12]}"
+    assert lines[-3] == f"- …and [{299 - len(listed)} more](<{compare}>)"
+    assert len(listed) >= 9
     assert lines[-1].startswith("Up since")
 
 

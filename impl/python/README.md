@@ -305,7 +305,7 @@ If bad code ever reached the bot, the worst it could do is misuse the Discord to
 
 - the build: the newest commit that changed `impl/python`, linked;
 - the build it last announced;
-- the pull requests merged into `impl/python` in between, each linked with its title (as many as fit in one message);
+- the pull requests merged into `impl/python` in between, each linked with its title (as many as fit in one message, then a link to the whole comparison on GitHub);
 - whether GitHub, or a maintainer's key the server trusts, signed the build, when the server has GitHub's key (see above);
 - when it came up.
 
