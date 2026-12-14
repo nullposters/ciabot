@@ -50,6 +50,7 @@ Process-wide configuration comes only from the environment.
 | `CIABOT_DEV_GUILD_ID` | no | A server ID. When set, slash commands are registered in that one server only (appears instantly) instead of globally. When unset, once per run for each server the bot is in or joins, remove any server-only slash commands the bot still has there (left over from running with this set), so commands don't show twice; servers with none are not written to. Not a valid non-zero ID: refuse to start. |
 
 | `CIABOT_COMMAND_NAME` | no | **planned (#94)**. The name of the bot's own commands (section 6): `/<name>` for anyone and `/<name>-admin` for mods. Default: `cia`. Surrounding whitespace is trimmed and the value is lowercased; it MUST then be 1 to 26 of `a-z`, `0-9`, `-`, `_` (Discord's 32-character limit, leaving room for `-admin`), and MUST NOT be `tally` or `leaderboard`. One name for every server the bot is in. |
+| `CIABOT_RAADS_URL` | no | **planned (#181)**. A web page where people can take the RAADS-R, which `/cia raads take` links to (section 12). Surrounding whitespace is trimmed. Empty or unset: no link. Otherwise it MUST start with `https://` (any case) followed by at least one rune, have no whitespace, `<` or `>`, and be at most 500 runes. One link for every server the bot is in. |
 
 Invalid configuration MUST stop the bot at startup with a clear message naming the bad variable.
 
@@ -631,6 +632,7 @@ short friendly message (details go to the log, never to the user).
 | `/cia raads set score:` | anyone | planned (#181) | Save or replace your RAADS-R total in this server (section 12). |
 | `/cia raads view` | anyone | planned (#181) | Show your current score privately (section 12). |
 | `/cia raads forget` | anyone | planned (#181) | Delete your score in this server (section 12). |
+| `/cia raads take` | anyone | planned (#181) | Link to a page where you can take the RAADS-R (section 12). |
 | `/cia dossier enlist\|forget` | anyone | planned (#146) | Open or delete your own file (section 10.1). |
 | `/cia dossier view [agent:] [share:]` | anyone | planned (#146) | Show your file or someone's (section 10.4), visible to the channel with `share:true`. |
 
@@ -1273,7 +1275,8 @@ tomorrow yesterday tonight time day week year im ive dont cant wont didnt doesnt
 **planned (#181)**
 
 A member can save one self-reported RAADS-R total per server. The bot stores it across restarts.
-It keeps no history, asks no questionnaire questions and offers no interpretation of the score.
+It keeps no history, asks no questionnaire questions and offers no interpretation of the score. It
+can link to a page elsewhere where people take the questionnaire; the bot never sees their answers.
 
 - `/cia raads set score:` takes a required integer from 0 through 240 inclusive. Save it under the
   server ID and caller's user ID, replacing any previous score, and reply `Saved your RAADS-R score: N.`
@@ -1283,6 +1286,10 @@ It keeps no history, asks no questionnaire questions and offers no interpretatio
 - `/cia raads forget` deletes the record and replies `Deleted your RAADS-R score.`
 - With no record, both `view` and `forget` reply `No RAADS-R score saved in this server.`
   A score of zero counts as a saved score.
+- `/cia raads take` replies ``Take the RAADS-R at <URL>, then save your total with `/cia raads set`.``,
+  with the `CIABOT_RAADS_URL` value (section 2.1) for `URL` and the angle brackets kept, so Discord
+  shows no preview. Without one it replies `This bot has no RAADS-R link set up.` Neither reply
+  changes the saved score.
 
 Every reply, including errors, MUST be ephemeral. Only the caller's own record in the current
 server is accessible, even for mods. There is no target user or sharing option. Scores MUST stay

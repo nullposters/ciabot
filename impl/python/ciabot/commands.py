@@ -1004,7 +1004,20 @@ def register_commands(
     )
 
     async def raads_reply(interaction: discord.Interaction, command: str, score: int | None = None) -> None:
-        await reply(interaction, raads.run(store, guild_id(interaction), interaction.user.id, command, score))
+        text = raads.run(
+            store,
+            guild_id(interaction),
+            interaction.user.id,
+            command,
+            score,
+            link=config.raads_url,
+            command_name=user_name,
+        )
+        await reply(interaction, text)
+
+    @raads_group.command(name="take", description="Links to a page where you can take the RAADS-R")
+    async def raads_take(interaction: discord.Interaction):
+        await raads_reply(interaction, "take")
 
     @raads_group.command(name="set", description="Saves your RAADS-R score in this server (only you can see it)")
     @app_commands.describe(score="Your RAADS-R total, from 0 to 240")

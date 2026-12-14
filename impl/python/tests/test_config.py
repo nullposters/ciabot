@@ -73,3 +73,15 @@ def test_topic_model(monkeypatch):
     monkeypatch.setenv("CIABOT_MODEL_DIR", "/app/models")
     config = Config.from_env()
     assert config.topic_model is None and str(config.model_dir) == "/app/models"
+
+
+def test_raads_url(monkeypatch):
+    # The values themselves are in spec/cases/raads.json (links); this checks the variable is read.
+    monkeypatch.setenv("CIABOT_TOKEN", "t")
+    monkeypatch.delenv("CIABOT_RAADS_URL", raising=False)
+    assert Config.from_env().raads_url == ""
+    monkeypatch.setenv("CIABOT_RAADS_URL", " https://raads.example/test ")
+    assert Config.from_env().raads_url == "https://raads.example/test"
+    monkeypatch.setenv("CIABOT_RAADS_URL", "http://raads.example/test")
+    with pytest.raises(ConfigError, match="CIABOT_RAADS_URL"):
+        Config.from_env()

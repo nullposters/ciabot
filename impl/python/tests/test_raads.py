@@ -19,9 +19,12 @@ ME, MOD, OTHER = 123456789012345678, 223456789012345678, 323456789012345678
 SCORE = 187
 
 
+LINK = "https://raads.example/test"
+
+
 @pytest.fixture
 def tree(tmp_path, store):
-    return CiaBot(make_config(tmp_path), store).tree
+    return CiaBot(make_config(tmp_path, raads_url=LINK), store).tree
 
 
 def ask(tree, path, *args, user=ME, manage_messages=False, guild_id=GUILD_ID):
@@ -55,6 +58,7 @@ def test_discord_only_offers_whole_numbers_from_0_to_240(tree):
     # Nobody else's score is reachable: no target user, no sharing.
     assert command(tree, "cia raads view").parameters == []
     assert command(tree, "cia raads forget").parameters == []
+    assert command(tree, "cia raads take").parameters == []
 
 
 def test_commands_reply_only_to_the_caller(tree, store):
@@ -67,6 +71,19 @@ def test_commands_reply_only_to_the_caller(tree, store):
     ]:
         text, kwargs = ask(tree, path, *args)
         assert (text, kwargs["ephemeral"]) == (want, True)
+
+
+def test_take_links_to_the_configured_page(tree, store, tmp_path):
+    store.set_raads(GUILD_ID, ME, SCORE)
+    text, kwargs = ask(tree, "cia raads take")
+    assert text == f"Take the RAADS-R at <{LINK}>, then save your total with `/cia raads set`."
+    assert kwargs["ephemeral"] and store.raads(GUILD_ID, ME) == SCORE
+    renamed = CiaBot(make_config(tmp_path, raads_url=LINK, command_name="nsa"), store).tree
+    text, _ = ask(renamed, "nsa raads take")
+    assert text.endswith("save your total with `/nsa raads set`.")
+    unset = CiaBot(make_config(tmp_path), store).tree
+    text, kwargs = ask(unset, "cia raads take")
+    assert (text, kwargs["ephemeral"]) == ("This bot has no RAADS-R link set up.", True)
 
 
 def test_mods_only_reach_their_own(tree, store):
