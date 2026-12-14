@@ -48,12 +48,16 @@ type fileEmbedFix struct {
 }
 
 type fileTally struct {
-	Name     string    `toml:"name"`
-	Reaction string    `toml:"reaction"`
-	Header   string    `toml:"header"`
-	Cooldown int64     `toml:"cooldown"`
-	SkipURLs bool      `toml:"skip_urls"`
-	Words    fileWords `toml:"words"`
+	Name     string `toml:"name"`
+	Reaction string `toml:"reaction"`
+	Header   string `toml:"header"`
+	Cooldown int64  `toml:"cooldown"`
+	SkipURLs bool   `toml:"skip_urls"`
+	// Topic and TopicThreshold (spec section 5.1) are written only for a tally that has a topic.
+	// This bot doesn't count by topic; it carries them for the bots that do.
+	Topic          []string  `toml:"topic,omitempty"`
+	TopicThreshold int       `toml:"topic_threshold,omitzero"`
+	Words          fileWords `toml:"words"`
 }
 
 // settingsData is what a settings file holds, in the order it's written. Slices are never nil,
@@ -125,14 +129,19 @@ func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 		d.EmbedFixes = append(d.EmbedFixes, fileEmbedFix(f))
 	}
 	for _, t := range tallies {
-		d.Tallies = append(d.Tallies, fileTally{
+		ft := fileTally{
 			Name:     t.Name,
 			Reaction: t.Reaction,
 			Header:   t.Header,
 			Cooldown: int64(t.Cooldown.Seconds()),
 			SkipURLs: t.SkipURLs,
 			Words:    asFileWords(t.Words),
-		})
+		}
+		if len(t.Topic) > 0 {
+			ft.Topic = t.Topic
+			ft.TopicThreshold = cmp.Or(t.TopicThreshold, store.DefaultTopicThreshold)
+		}
+		d.Tallies = append(d.Tallies, ft)
 	}
 	return d
 }
@@ -417,6 +426,7 @@ func isText(v any) bool  { _, ok := v.(string); return ok }
 func isBool(v any) bool  { _, ok := v.(bool); return ok }
 func isInt(v any) bool   { _, ok := v.(int64); return ok }
 func isTable(v any) bool { _, ok := v.(map[string]any); return ok }
+func isList(v any) bool  { _, ok := list(v); return ok }
 
 // tables reads an array of tables, checking the type of each known key and that the required
 // ones are there, and listing unknown keys as ignored. Tables are numbered from 1.
@@ -488,6 +498,9 @@ func (r *fileReader) tallies(v any) ([]store.Tally, bool) {
 		"cooldown":  {isInt, "whole seconds"},
 		"skip_urls": {isBool, "true or false"},
 		"words":     {isTable, "a table with `word` and `substring` lists"},
+		// Kept, not used: this bot doesn't count by topic (spec section 11).
+		"topic":           {isList, "a list of texts"},
+		"topic_threshold": {isInt, "a whole percent"},
 	}, "name", "reaction")
 	if !ok {
 		return nil, false
@@ -523,6 +536,24 @@ func (r *fileReader) tallies(v any) ([]store.Tally, bool) {
 			Reaction: reaction,
 			Header:   strings.TrimSpace(header),
 			SkipURLs: skip,
+		}
+		if raw, has := t["topic"]; has {
+			topic, isTexts := r.textList(here+".topic", raw)
+			if !isTexts {
+				ok = false
+				continue
+			}
+			if len(topic) > 0 {
+				tally.Topic = topic
+			}
+		}
+		if threshold, has := t["topic_threshold"].(int64); has {
+			if threshold < 1 || threshold > 100 {
+				r.problem("tally %s: topic threshold must be 1 to 100", name)
+				ok = false
+			} else if threshold != store.DefaultTopicThreshold {
+				tally.TopicThreshold = int(threshold)
+			}
 		}
 		if cooldown > int64(store.MaxTallyCooldown.Seconds()) || cooldown < 0 {
 			r.problem("tally %s: cooldown must be 0 to %d seconds", name, int64(store.MaxTallyCooldown.Seconds()))
@@ -637,7 +668,8 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 
 func sameTally(a, b store.Tally) bool {
 	return a.Name == b.Name && sameWords(a.Words, b.Words) && a.Reaction == b.Reaction &&
-		a.Header == b.Header && a.Cooldown == b.Cooldown && a.SkipURLs == b.SkipURLs
+		a.Header == b.Header && a.Cooldown == b.Cooldown && a.SkipURLs == b.SkipURLs &&
+		slices.Equal(a.Topic, b.Topic) && a.TopicThreshold == b.TopicThreshold
 }
 
 func showValue(v any) string {

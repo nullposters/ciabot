@@ -25,11 +25,12 @@ type slashCommand struct {
 
 // commandSet is every command the bot serves. A new feature adds its commands
 // here. st and log may be nil when only the definitions are needed.
-func commandSet(st *store.Store, log *slog.Logger, allowed []snowflake.ID) []slashCommand {
+// synced is the server sync is running in, if any; nil when sync isn't set up.
+func commandSet(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced *syncedGuild) []slashCommand {
 	dossiers := &dossierCommands{st: st, log: log, allowed: allowed}
 	return []slashCommand{
 		ciaCommand(st, log, dossiers),
-		adminCommand(st, log, dossiers),
+		adminCommand(st, log, dossiers, synced),
 		tallyCommand(st, log),
 		leaderboardCommand(st, log),
 	}
@@ -37,7 +38,7 @@ func commandSet(st *store.Store, log *slog.Logger, allowed []snowflake.ID) []sla
 
 // Commands is every application command the bot registers.
 func Commands() []discord.ApplicationCommandCreate {
-	set := commandSet(nil, nil, nil)
+	set := commandSet(nil, nil, nil, nil)
 	cmds := make([]discord.ApplicationCommandCreate, len(set))
 	for i, c := range set {
 		cmds[i] = c.create
@@ -47,12 +48,17 @@ func Commands() []discord.ApplicationCommandCreate {
 
 // router maps slash command paths to their handlers.
 func router(st *store.Store, log *slog.Logger, dossierGuilds ...[]snowflake.ID) *handler.Mux {
-	r := handler.New()
 	var allowed []snowflake.ID
 	if len(dossierGuilds) != 0 {
 		allowed = dossierGuilds[0]
 	}
-	for _, c := range commandSet(st, log, allowed) {
+	return routerFor(st, log, allowed, nil)
+}
+
+// routerFor is router with the server sync is running in, for /cia-admin sync.
+func routerFor(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced *syncedGuild) *handler.Mux {
+	r := handler.New()
+	for _, c := range commandSet(st, log, allowed, synced) {
 		r.Route("/"+c.create.Name, c.routes)
 	}
 	return r

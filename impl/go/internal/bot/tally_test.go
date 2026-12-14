@@ -40,7 +40,7 @@ func (f *fakeTallies) Tallies(context.Context, snowflake.ID) ([]store.Tally, err
 	return f.tallies, f.err
 }
 
-func (f *fakeTallies) Increment(_ context.Context, _ snowflake.ID, tally string, user snowflake.ID, at time.Time) (int, bool, error) {
+func (f *fakeTallies) Increment(_ context.Context, _ snowflake.ID, tally string, user snowflake.ID, at time.Time, _ snowflake.ID) (int, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.incs = append(f.incs, increment{tally, user, at})

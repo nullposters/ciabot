@@ -125,7 +125,7 @@ func TestSettingsImportKeepsAndDeletesCounts(t *testing.T) {
 	st := openTestStore(t)
 	customServer(t, st, 1)
 	for _, name := range []string{"food", "js"} {
-		if _, _, err := st.Increment(ctx, 1, name, 100, transferNow); err != nil {
+		if _, _, err := st.Increment(ctx, 1, name, 100, transferNow, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -314,7 +314,7 @@ func TestDataFileRoundTrip(t *testing.T) {
 	customServer(t, st, 1)
 	customServer(t, st, 2)
 	for _, user := range []snowflake.ID{300, 100} {
-		if _, _, err := st.Increment(ctx, 1, "js", user, transferNow); err != nil {
+		if _, _, err := st.Increment(ctx, 1, "js", user, transferNow, 0); err != nil {
 			t.Fatal(err)
 		}
 	}

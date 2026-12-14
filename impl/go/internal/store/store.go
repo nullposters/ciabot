@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync/atomic"
 
+	"github.com/disgoorg/snowflake/v2"
 	_ "modernc.org/sqlite" // registers the "sqlite" driver
 )
 
@@ -23,6 +25,8 @@ var (
 // Store is the bot's database. It is safe for concurrent use.
 type Store struct {
 	db *sql.DB
+	// listener hears changes to a server's records (SetListener); nil when nobody listens.
+	listener atomic.Pointer[func(snowflake.ID, Change)]
 }
 
 // Open opens (creating if needed) the database at path and applies any pending

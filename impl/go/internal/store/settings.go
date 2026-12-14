@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -325,12 +326,13 @@ func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 // can't overwrite each other. If fn returns an error nothing is saved and that
 // error is returned. It returns the saved settings.
 func (s *Store) UpdateSettings(ctx context.Context, guildID snowflake.ID, fn func(*Settings) error) (Settings, error) {
-	var st Settings
+	var st, before Settings
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		if st, err = loadSettings(ctx, tx, guildID); err != nil {
 			return err
 		}
+		before = cloneSettings(st)
 		if err := fn(&st); err != nil {
 			return err
 		}
@@ -339,6 +341,7 @@ func (s *Store) UpdateSettings(ctx context.Context, guildID snowflake.ID, fn fun
 	if err != nil {
 		return Settings{}, err
 	}
+	s.notify(ctx, guildID, settingsChanges(before, st)...)
 	return st, nil
 }
 
@@ -357,7 +360,35 @@ func loadSettings(ctx context.Context, tx *sql.Tx, guildID snowflake.ID) (Settin
 
 // SaveSettings validates st and stores it as the server's settings.
 func (s *Store) SaveSettings(ctx context.Context, guildID snowflake.ID, st Settings) error {
-	return saveSettings(ctx, s.db, guildID, st, time.Now())
+	var before Settings
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		if before, err = loadSettings(ctx, tx, guildID); err != nil {
+			return err
+		}
+		return saveSettings(ctx, tx, guildID, st, time.Now())
+	})
+	if err != nil {
+		return err
+	}
+	s.notify(ctx, guildID, settingsChanges(before, st)...)
+	return nil
+}
+
+// cloneSettings copies st deeply enough that changing the copy's lists leaves st alone.
+func cloneSettings(st Settings) Settings {
+	st.Words = slices.Clone(st.Words)
+	st.Styles = slices.Clone(st.Styles)
+	st.Channels = slices.Clone(st.Channels)
+	st.EmbedFixes = slices.Clone(st.EmbedFixes)
+	return st
+}
+
+// sameJSON reports whether a and b are stored the same.
+func sameJSON(a, b Settings) bool {
+	ra, errA := json.Marshal(a)
+	rb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && string(ra) == string(rb)
 }
 
 // execer is satisfied by *sql.DB and *sql.Tx.

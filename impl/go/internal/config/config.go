@@ -27,7 +27,16 @@ const (
 	EnvDossierGuilds    = "CIABOT_DOSSIER_GUILDS"
 	EnvDossierSocket    = "CIABOT_DOSSIER_SOCKET"
 	EnvDossierThreshold = "CIABOT_DOSSIER_THRESHOLD"
+	// EnvSyncChannel is a private channel to sync a shared server through, and EnvSyncPeers the
+	// other bots' user IDs (spec section 13). Both or neither.
+	EnvSyncChannel = "CIABOT_SYNC_CHANNEL"
+	EnvSyncPeers   = "CIABOT_SYNC_PEERS"
+	// EnvSyncAct is whether this bot takes turns acting on messages in the synced server.
+	EnvSyncAct = "CIABOT_SYNC_ACT"
 )
+
+// MaxSyncPeers is the most bots CIABOT_SYNC_PEERS can list.
+const MaxSyncPeers = 25
 
 // DefaultDBName is the database file name used when CIABOT_DB is not set.
 const DefaultDBName = "ciabot.db"
@@ -54,6 +63,13 @@ type Config struct {
 	DossierSocket string
 	// DossierThreshold overrides the minimum cosine score when populated.
 	DossierThreshold *float64
+	// SyncChannelID, when non-zero, is the channel the bot syncs a shared server through, with
+	// the bots in SyncPeers (spec section 13).
+	SyncChannelID snowflake.ID
+	SyncPeers     []snowflake.ID
+	// SyncAct is whether the bot takes turns acting on messages in the synced server (spec
+	// section 13.6). True unless CIABOT_SYNC_ACT is false.
+	SyncAct bool
 }
 
 // Load builds a Config from getenv (os.Getenv in production).
@@ -110,10 +126,64 @@ func Load(getenv func(string) string) (Config, error) {
 			cfg.DossierThreshold = &threshold
 		}
 	}
+	errs = append(errs, cfg.loadSync(getenv)...)
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
 	return cfg, nil
+}
+
+// loadSync reads the sync settings (spec section 2.1): the channel and the peers come together or
+// not at all, and CIABOT_SYNC_ACT is true or false.
+func (c *Config) loadSync(getenv func(string) string) []error {
+	var errs []error
+	c.SyncAct = true
+	switch raw := strings.ToLower(strings.TrimSpace(getenv(EnvSyncAct))); raw {
+	case "", "true":
+	case "false":
+		c.SyncAct = false
+	default:
+		errs = append(errs, fmt.Errorf("%s must be true or false, got %q", EnvSyncAct, raw))
+	}
+
+	rawChannel := strings.TrimSpace(getenv(EnvSyncChannel))
+	rawPeers := strings.TrimSpace(getenv(EnvSyncPeers))
+	switch {
+	case rawChannel == "" && rawPeers == "":
+		return errs
+	case rawChannel == "":
+		return append(errs, fmt.Errorf("%s is set, so %s must be too", EnvSyncPeers, EnvSyncChannel))
+	case rawPeers == "":
+		return append(errs, fmt.Errorf("%s is set, so %s must be too", EnvSyncChannel, EnvSyncPeers))
+	}
+	channel, ok := parseID(rawChannel)
+	if !ok {
+		errs = append(errs, fmt.Errorf("%s must be a Discord channel ID, got %q", EnvSyncChannel, rawChannel))
+	}
+	var peers []snowflake.ID
+	for _, field := range strings.Split(rawPeers, ",") {
+		id, ok := parseID(strings.TrimSpace(field))
+		if !ok {
+			return append(errs, fmt.Errorf("%s must be comma-separated bot user IDs, got %q", EnvSyncPeers, strings.TrimSpace(field)))
+		}
+		peers = append(peers, id)
+	}
+	if len(peers) > MaxSyncPeers {
+		return append(errs, fmt.Errorf("%s can list at most %d bots, got %d", EnvSyncPeers, MaxSyncPeers, len(peers)))
+	}
+	if len(errs) == 0 {
+		c.SyncChannelID, c.SyncPeers = channel, peers
+	}
+	return errs
+}
+
+// parseID reads a Discord ID: decimal digits, not zero, and small enough to store.
+func parseID(raw string) (snowflake.ID, bool) {
+	if raw == "" || strings.TrimLeft(raw, "0123456789") != "" {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(raw, 10, 63)
+	return snowflake.ID(n), err == nil && n != 0
 }
 
 // dbPath resolves CIABOT_DB, then $STATE_DIRECTORY/ciabot.db, then ./ciabot.db.
@@ -138,6 +208,9 @@ func (c Config) LogValue() slog.Value {
 		slog.String("dev_guild_id", c.devGuildString()),
 		slog.String("yt_dlp", c.YtDlp),
 		slog.String("announce_channel_id", idString(c.AnnounceChannelID)),
+		slog.String("sync_channel_id", idString(c.SyncChannelID)),
+		slog.Int("sync_peers", len(c.SyncPeers)),
+		slog.Bool("sync_act", c.SyncAct),
 	)
 }
 

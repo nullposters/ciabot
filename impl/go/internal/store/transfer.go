@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/disgoorg/snowflake/v2"
@@ -67,7 +69,8 @@ func tallyCounts(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, tally st
 // exists keeps its counts, a new one is created, and one not listed is deleted with its counts. If
 // fn returns an error or anything doesn't validate, nothing is saved.
 func (s *Store) ImportSettings(ctx context.Context, guildID snowflake.ID, fn func(st *Settings, tallies *[]Tally) error) error {
-	return s.inTx(ctx, func(tx *sql.Tx) error {
+	pauseChanged := false
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		st, err := loadSettings(ctx, tx, guildID)
 		if err != nil {
 			return err
@@ -80,9 +83,11 @@ func (s *Store) ImportSettings(ctx context.Context, guildID snowflake.ID, fn fun
 		for _, t := range tallies {
 			old[t.Name] = true
 		}
+		before := cloneSettings(st)
 		if err := fn(&st, &tallies); err != nil {
 			return err
 		}
+		pauseChanged = before.PausedForever != st.PausedForever || !before.PausedUntil.Equal(st.PausedUntil)
 		if len(tallies) > MaxTallies {
 			return ErrTooManyTallies
 		}
@@ -113,6 +118,14 @@ func (s *Store) ImportSettings(ctx context.Context, guildID snowflake.ID, fn fun
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	s.notify(ctx, guildID, Change{Kind: ChangeSettings})
+	if pauseChanged {
+		s.notify(ctx, guildID, Change{Kind: ChangePause})
+	}
+	return nil
 }
 
 // Pause is a server's pause: until resumed (Forever), until a time, or none (zero).
@@ -128,14 +141,18 @@ type DataImport struct {
 	// Counts replace the counts of each tally named, if the server has it. A tally it doesn't
 	// have is skipped.
 	Counts map[string][]TallyCount
+	// Exact also clears the counts of every tally not in Counts (spec section 13.5).
+	Exact bool
 }
 
 // ImportData applies d to the server in one transaction. It returns the tallies in d.Counts that
 // the server doesn't have, which are skipped.
 func (s *Store) ImportData(ctx context.Context, guildID snowflake.ID, d DataImport) (skipped []string, err error) {
+	var changes []Change
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
-		skipped = nil
+		skipped, changes = nil, nil
 		if d.Pause != nil {
+			changes = append(changes, Change{Kind: ChangePause})
 			st, err := loadSettings(ctx, tx, guildID)
 			if err != nil {
 				return err
@@ -145,7 +162,23 @@ func (s *Store) ImportData(ctx context.Context, guildID snowflake.ID, d DataImpo
 				return err
 			}
 		}
-		for name, counts := range d.Counts {
+		if d.Exact {
+			tallies, err := listTallies(ctx, tx, guildID)
+			if err != nil {
+				return err
+			}
+			for _, t := range tallies {
+				if _, listed := d.Counts[t.Name]; listed {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, "DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", int64(guildID), t.Name); err != nil {
+					return err
+				}
+				changes = append(changes, Change{Kind: ChangeCounts, Tally: t.Name})
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(d.Counts)) {
+			counts := d.Counts[name]
 			switch err := tallyExists(ctx, tx, guildID, name); {
 			case errors.Is(err, ErrNotFound):
 				skipped = append(skipped, name)
@@ -153,6 +186,7 @@ func (s *Store) ImportData(ctx context.Context, guildID snowflake.ID, d DataImpo
 			case err != nil:
 				return err
 			}
+			changes = append(changes, Change{Kind: ChangeCounts, Tally: name})
 			if _, err := tx.ExecContext(ctx, "DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", int64(guildID), name); err != nil {
 				return err
 			}
@@ -170,5 +204,6 @@ func (s *Store) ImportData(ctx context.Context, guildID snowflake.ID, d DataImpo
 	if err != nil {
 		return nil, fmt.Errorf("import data for guild %s: %w", guildID, err)
 	}
+	s.notify(ctx, guildID, changes...)
 	return skipped, nil
 }

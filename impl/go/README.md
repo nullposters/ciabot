@@ -34,6 +34,9 @@ runs (`.env` is gitignored).
 | `CIABOT_DEV_GUILD_ID` | no | Register slash commands in this one server (instant) instead of globally (can take a while to appear). For development. Without it, the bot removes any server-only commands left over from dev mode in each server it is in, so commands don't show twice. |
 | `CIABOT_YTDLP` | no | Path to yt-dlp for video uploads, or `off` to switch uploads off. Default: `yt-dlp` next to the binary, then on `PATH`. |
 | `CIABOT_ANNOUNCE_CHANNEL_ID` | no | A channel ID. When the bot starts on a build it hasn't announced, it posts there once with the release and commit, the previous build, signature status, and startup time. Release binaries include the commits added since the last announced build when that build is in their history. Long lists link to the full comparison. Restarts on the same build post nothing. The last announced version is kept in `announced-version` next to the database. The bot needs View Channel and Send Messages there. |
+| `CIABOT_SYNC_CHANNEL` | no | The ID of a private text channel in a server this bot shares with other CIABots. Set it together with `CIABOT_SYNC_PEERS`, or neither. See [Sync](#sync). |
+| `CIABOT_SYNC_PEERS` | no | The user IDs of the other bots to sync with, comma-separated, at most 25. |
+| `CIABOT_SYNC_ACT` | no | `true` (the default) or `false`. With `false` the bot keeps syncing but acts on no message in the synced server, and shows as Idle. |
 
 Per-server settings (trigger words, chances, tallies, pause) live in the database and are changed with
 slash commands, not env vars.
@@ -127,7 +130,7 @@ Logs go to stdout. `Ctrl+C` (SIGINT) or SIGTERM shuts it down cleanly.
 
 ## Inviting the bot
 
-Gateway intents: Guilds, Guild Messages, Message Content. Permissions the bot needs: View Channels, Send Messages, Send Messages in Threads, Read Message History,
+Gateway intents: Guilds, Guild Messages, Message Content, and Guild Presences when sync is set up. Permissions the bot needs: View Channels, Send Messages, Send Messages in Threads, Read Message History,
 Manage Messages, Manage Webhooks, Add Reactions, Use External Emojis, Embed Links, Attach Files. Embed fixes need Embed Links
 to reply with a preview, Attach Files to upload videos, and Manage Messages to hide the original's; a bot invited before them needs Embed Links
 and Attach Files (and Send Messages in Threads, for threads) added to its role. Administrator works too but isn't needed, and is a bigger blast radius
@@ -143,10 +146,45 @@ if the token ever leaks.
 | `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds:` | mods | Embed fixes: the bot replies to Instagram, Twitter/X, TikTok, Reddit and Bluesky links with a fixer link that previews, and hides the original's preview. Instagram videos are uploaded as files instead (TikTok and Facebook can be too, see Video uploads); `embeds add upload:` turns that on or off per site. |
 | `/tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
 | `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause and tally counts, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
+| `/cia-admin sync push` | mods | Refused by this bot, see [Sync](#sync). |
 
 Mods are members with Manage Messages; server admins can change who may use `/cia-admin` and
 `/tally` in Server Settings > Integrations. Every server starts with the `js` tally. Exact
 behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6 and 8.
+
+## Sync
+
+Several CIABots, each run by its own operator, can share one server ([spec section
+13](../../spec/SPEC.md)). They post their changes as `sync.json` files in a private channel and
+apply each other's, and for each message one of them acts while the rest leave it alone.
+
+Setup, for each bot:
+
+1. Make a text channel that `@everyone` can't see, where every bot has View Channel, Send
+   Messages, Attach Files and Read Message History.
+2. Set `CIABOT_SYNC_CHANNEL` to its ID and `CIABOT_SYNC_PEERS` to the user IDs of all the other
+   bots. Every bot must list every other one, or they won't agree on who acts.
+3. Switch on the **Presence Intent** (privileged) on the **Bot** tab of the Developer Portal. The
+   bots use it to see which of them are online. If it is off, the bot logs an error, keeps
+   syncing, and counts every other bot as offline: it acts on every message.
+
+Only the server that owns the sync channel is synced. In every other server the bot works as it
+does without sync. If the channel fails a check at startup (it isn't a text channel, `@everyone`
+can see it, or the bot is missing a permission), the bot logs an error and doesn't sync until it
+is restarted.
+
+What this bot syncs: settings and tallies, the pause, and tally counts. Where it differs from the
+spec:
+
+- It applies no `record`, `dossier` or `raads` events. Its dossiers are a different feature from
+  the spec's, and it has no RAADS-R scores.
+- `/cia-admin sync push` is refused. A push makes the other bots exactly like the sender, and
+  this bot's data has no dossiers or scores, so they would delete theirs. It does apply a push
+  from another bot.
+- A tally's `topic` and `topic_threshold`, which other bots count by, are kept and sent on
+  unchanged, but this bot only counts by words.
+- Its own dossier recording (below) is gated like everything else: it records a message only when
+  it is the bot acting on it.
 
 ## Dossiers
 

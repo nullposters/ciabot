@@ -79,6 +79,9 @@ func TestLoad(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load() error = %v", err)
 			}
+			if tt.vars[EnvSyncAct] == "" {
+				tt.want.SyncAct = true // the default
+			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("Load() = %#v, want %#v (token equal: %t)", got, tt.want, got.Token == tt.want.Token)
 			}
@@ -165,5 +168,55 @@ func TestConfigNeverPrintsToken(t *testing.T) {
 		if !strings.Contains(out, "token_set") {
 			t.Errorf("%s output does not say whether the token is set: %s", name, out)
 		}
+	}
+}
+
+func TestLoadSync(t *testing.T) {
+	base := map[string]string{EnvToken: testToken}
+	with := func(vars map[string]string) map[string]string {
+		out := map[string]string{}
+		for k, v := range base {
+			out[k] = v
+		}
+		for k, v := range vars {
+			out[k] = v
+		}
+		return out
+	}
+	t.Run("channel and peers", func(t *testing.T) {
+		cfg, err := Load(env(with(map[string]string{EnvSyncChannel: " 111 ", EnvSyncPeers: "222, 333 "})))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SyncChannelID != 111 || !reflect.DeepEqual(cfg.SyncPeers, []snowflake.ID{222, 333}) || !cfg.SyncAct {
+			t.Errorf("got channel %d, peers %v, act %t", cfg.SyncChannelID, cfg.SyncPeers, cfg.SyncAct)
+		}
+	})
+	t.Run("act is true or false, any case", func(t *testing.T) {
+		for raw, want := range map[string]bool{"": true, " TRUE ": true, "False": false, "false": false} {
+			cfg, err := Load(env(with(map[string]string{EnvSyncAct: raw})))
+			if err != nil || cfg.SyncAct != want {
+				t.Errorf("%q: act = %t, err %v; want %t", raw, cfg.SyncAct, err, want)
+			}
+		}
+	})
+	twentySix := strings.TrimSuffix(strings.Repeat("5,", 26), ",")
+	for name, vars := range map[string]map[string]string{
+		"a channel without peers": {EnvSyncChannel: "111"},
+		"peers without a channel": {EnvSyncPeers: "222"},
+		"a channel of zero":       {EnvSyncChannel: "0", EnvSyncPeers: "222"},
+		"a channel that's a name": {EnvSyncChannel: "#sync", EnvSyncPeers: "222"},
+		"an empty peer":           {EnvSyncChannel: "111", EnvSyncPeers: "222,,333"},
+		"a peer of zero":          {EnvSyncChannel: "111", EnvSyncPeers: "0"},
+		"a peer too big to store": {EnvSyncChannel: "111", EnvSyncPeers: "18446744073709551615"},
+		"26 peers":                {EnvSyncChannel: "111", EnvSyncPeers: twentySix},
+		"act that's a number":     {EnvSyncAct: "1"},
+		"act that's yes":          {EnvSyncAct: "yes"},
+	} {
+		t.Run("refuses "+name, func(t *testing.T) {
+			if cfg, err := Load(env(with(vars))); err == nil {
+				t.Errorf("loaded %v, want an error", cfg)
+			}
+		})
 	}
 }
