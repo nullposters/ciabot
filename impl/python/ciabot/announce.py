@@ -1,6 +1,6 @@
 """The new-build announcement. With CIABOT_ANNOUNCE_CHANNEL_ID set, the bot posts once to that channel
 the first time it's ready on a build it hasn't announced: the commit, the one announced before it,
-the pull requests merged into the Python bot in between, and whether GitHub signed it. Restarts on the same build post
+the pull requests merged into the Python bot in between, and who signed it. Restarts on the same build post
 nothing. Like the Go version's (impl/go/internal/bot/announce.go), it isn't in the spec.
 
 A build is the newest commit that changed impl/python. deploy/build-info.sh writes its history into
@@ -50,10 +50,12 @@ class Build:
     """The commits that changed impl/python, newest first; the first is this build."""
 
     history: tuple[Change, ...]
-    # Whether GitHub signed this build (deploy/signatures.sh): True or False when the server checked,
-    # None when it doesn't; key is the fingerprint of GitHub's key it was checked against.
+    # Whether this build is signed by GitHub, or by a maintainer key the server trusts
+    # (deploy/signatures.sh): True or False when the server checked, None when it doesn't; key is
+    # the fingerprint of the key that signed it.
     signed: bool | None = None
     key: str = ""
+    maintainer: bool = False
 
     @property
     def version(self) -> str:
@@ -86,17 +88,19 @@ def parse_build_info(text: str) -> Build:
     history = []
     signed: bool | None = None
     key = ""
+    maintainer = False
     for n, line in enumerate(lines[1:], start=2):
         if not line.strip():
             continue
         if line.strip() == "unsigned" and not history:
             signed = False
             continue
-        if line.startswith("signed ") and not history:
-            key = line.removeprefix("signed ").strip()
+        if line.startswith(("signed ", "maintainer ")) and not history:
+            word, _, key = line.partition(" ")
+            key = key.strip()
             if not _FINGERPRINT.fullmatch(key):
                 raise ValueError(f"line {n}: not a key fingerprint")
-            signed = True
+            signed, maintainer = True, word == "maintainer"
             continue
         commit, subject, body = ([*line.split("\t", 2), "", ""])[:3]
         if not _COMMIT.fullmatch(commit):
@@ -104,7 +108,7 @@ def parse_build_info(text: str) -> Build:
         history.append(change_of(commit, subject, body))
     if not history:
         raise ValueError("names no commit")
-    return Build(tuple(history), signed, key)
+    return Build(tuple(history), signed, key, maintainer)
 
 
 def read_build_info(path: Path = BUILD_INFO) -> Build | None:
@@ -154,10 +158,12 @@ def change_line(change: Change) -> str:
 
 
 def signature_line(build: Build) -> str:
+    if build.signed and build.maintainer:
+        return f"Signed by a maintainer's key the server trusts, `{build.key[-16:]}`, not by GitHub"
     if build.signed:
         return f"Signed by GitHub, checked against key `{build.key[-16:]}`"
     if build.signed is False:
-        return "**Not signed by GitHub**: it wasn't merged on GitHub"
+        return "**Not signed by GitHub** or a trusted maintainer: it wasn't merged on GitHub"
     return "GitHub's signature not checked"
 
 

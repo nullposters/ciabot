@@ -77,20 +77,25 @@ def test_parse_build_info_refuses(text):
 
 
 KEY = "968479A1AFF927E37D1A566BB5690EEEBB952194"
+MAINTAINER = "FB607D789CE5D0C882E60C5FE8133FB4606B58E2"
 
 
 def test_signature():
     assert parse_build_info(SAMPLE).signed is None
     signed = parse_build_info(info(f"signed {KEY}", f"{A}\tx\t"))
-    assert (signed.signed, signed.key, signed.version) == (True, KEY, A)
+    assert (signed.signed, signed.key, signed.version, signed.maintainer) == (True, KEY, A, False)
     assert "Signed by GitHub, checked against key `B5690EEEBB952194`\nUp since" in announcement(signed, "", STARTED)
+    maintainer = parse_build_info(info(f"maintainer {MAINTAINER}", f"{A}\tx\t"))
+    assert (maintainer.signed, maintainer.key, maintainer.maintainer) == (True, MAINTAINER, True)
+    text = announcement(maintainer, "", STARTED)
+    assert "Signed by a maintainer's key the server trusts, `E8133FB4606B58E2`, not by GitHub" in text
     unsigned = parse_build_info(info("unsigned", f"{A}\tx\t"))
     assert unsigned.signed is False
     assert "**Not signed by GitHub**" in announcement(unsigned, "", STARTED)
     assert "GitHub's signature not checked" in announcement(parse_build_info(SAMPLE), "", STARTED)
 
 
-@pytest.mark.parametrize("line", ["signed nothex", f"signed {KEY.lower()}"])
+@pytest.mark.parametrize("line", ["signed nothex", f"signed {KEY.lower()}", "maintainer", "maintainer x"])
 def test_signature_refuses(line):
     with pytest.raises(ValueError):
         parse_build_info(info(line, f"{A}\tx\t"))
