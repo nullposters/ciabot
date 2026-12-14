@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -62,11 +63,15 @@ func TestAnnounceOncePerVersion(t *testing.T) {
 
 	// The next build announces again and names this one as previous.
 	a.build.Version = "r38-0123456789ab"
+	previousHash := "b60bc927c711" + strings.Repeat("1", 28)
+	currentHash := "0123456789ab" + strings.Repeat("2", 28)
+	a.build.History = fmt.Sprintf("%s\t%s\tAdded the changelog\n%s\t\tPrevious release\n", currentHash, previousHash, previousHash)
 	a.run(context.Background())
 	if len(api.posts) != 2 {
 		t.Fatalf("posts = %d, want 2", len(api.posts))
 	}
-	if c := api.posts[1].Content; !strings.Contains(c, "Previous: [`r37`]") || !strings.Contains(c, "`r38`") {
+	if c := api.posts[1].Content; !strings.Contains(c, "Previous: [`r37`]") || !strings.Contains(c, "`r38`") ||
+		!strings.Contains(c, "Commits since the previous build (1)") || !strings.Contains(c, "Added the changelog") {
 		t.Fatalf("second announcement = %q", c)
 	}
 }

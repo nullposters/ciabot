@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -26,6 +27,11 @@ import (
 
 // version is set at build time with -ldflags "-X main.version=...".
 var version = "dev"
+
+// The release workflow supplies commits.tsv. Local builds can run without it.
+//
+//go:embed all:buildinfo
+var buildInfo embed.FS
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "video" {
@@ -140,7 +146,8 @@ func run() int {
 // checkBuild describes the running binary for the new-build announcement, checking whether it is
 // a signed release against the key built in from deploy/minisign.pub.
 func checkBuild(started time.Time, log *slog.Logger) bot.Build {
-	b := bot.Build{Version: version, Started: started}
+	history, _ := buildInfo.ReadFile("buildinfo/commits.tsv")
+	b := bot.Build{Version: version, Started: started, History: string(history)}
 	signed, err := checkSigned()
 	if err != nil {
 		log.Info("unsigned build", slog.String("version", version), slog.String("reason", err.Error()))

@@ -47,6 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -64,6 +65,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          git log --topo-order --format='%H%x09%P%x09%s' HEAD > cmd/ciabot/buildinfo/commits.tsv
           make dist VERSION="$VERSION"
           file "dist/$ASSET" | grep -q 'statically linked'
           cat "dist/$ASSET.sha256"

@@ -21,6 +21,7 @@ type Build struct {
 	Started time.Time // when the process started
 	Signed  bool      // the binary is a signed release; checked by updater.CheckSelf
 	KeyID   string    // the signing key's id when Signed
+	History string    // commit, parents and subject from git log --topo-order
 }
 
 // announcedFile keeps the last version announced. It sits next to the database rather than in it:
@@ -90,17 +91,23 @@ func announceMessage(b Build, previous string) discord.MessageCreate {
 	}
 	unix := b.Started.Unix()
 	fmt.Fprintf(&sb, "Up since <t:%d:f> (<t:%d:R>)", unix, unix)
+	appendChangelog(&sb, b, previous)
 	return discord.MessageCreate{Content: sb.String(), AllowedMentions: noMentions()}
 }
 
 // describeVersion renders "r37-<commit>" as linked release and short commit, and anything else
 // (a dev build) as code.
 func describeVersion(v string) string {
-	tag, commit, ok := strings.Cut(v, "-")
-	if !ok || !isReleaseTag(tag) || !isHex(commit) || len(commit) < 7 {
+	tag, commit, ok := releaseVersion(v)
+	if !ok {
 		return "`" + strings.ReplaceAll(v, "`", "'") + "`"
 	}
 	return fmt.Sprintf("[`%s`](<%s/releases/tag/%s>) (commit [`%s`](<%s/commit/%s>))", tag, repoURL, tag, commit[:7], repoURL, commit)
+}
+
+func releaseVersion(v string) (tag, commit string, ok bool) {
+	tag, commit, ok = strings.Cut(v, "-")
+	return tag, commit, ok && isReleaseTag(tag) && len(commit) >= 7 && isHex(commit)
 }
 
 func isReleaseTag(s string) bool {
