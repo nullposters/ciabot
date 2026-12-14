@@ -998,9 +998,9 @@ def register_commands(
             written = await assessor.assess(s.dossier_model, facts(file))
         await reply(interaction, render(file, written), public=share)
 
-    # Spec 12. Every reply is ephemeral, and there's no way to reach anyone else's score.
+    # Spec 12. Every reply is ephemeral and pings nobody; only the leaderboard shows others' scores.
     raads_group = app_commands.Group(
-        name="raads", description="Your own RAADS-R score, only visible to you", parent=cia
+        name="raads", description="Your RAADS-R score, and this server's leaderboard", parent=cia
     )
 
     async def raads_reply(interaction: discord.Interaction, command: str, score: int | None = None) -> None:
@@ -1015,11 +1015,17 @@ def register_commands(
         )
         await reply(interaction, text)
 
+    @raads_group.command(name="leaderboard", description="Shows this server's top 10 RAADS-R scores (only to you)")
+    async def raads_leaderboard(interaction: discord.Interaction):
+        await raads_reply(interaction, "leaderboard")
+
     @raads_group.command(name="take", description="Links to a page where you can take the RAADS-R")
     async def raads_take(interaction: discord.Interaction):
         await raads_reply(interaction, "take")
 
-    @raads_group.command(name="set", description="Saves your RAADS-R score in this server (only you can see it)")
+    @raads_group.command(
+        name="set", description="Saves your RAADS-R score in this server; anyone here can see it on the leaderboard"
+    )
     @app_commands.describe(score="Your RAADS-R total, from 0 to 240")
     async def raads_set(interaction: discord.Interaction, score: RaadsScore):
         await raads_reply(interaction, "set", score)

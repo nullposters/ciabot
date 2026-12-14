@@ -36,6 +36,7 @@ def source(tmp_path):
     s.enlist(GUILD_ID, A, now=NOW - 30 * 86400)
     s.record(GUILD_ID, A, TODAY, Activity(3, 500, scored=True, interest="pets", replied_to=B))
     s.record(GUILD_ID, A, TODAY - 1, Activity(4, 501, redacted=True))
+    s.set_raads(GUILD_ID, B, 90)
     yield s
     s.close()
 
@@ -72,6 +73,7 @@ def test_dump_is_json_with_everything_but_dossiers(source):
                 ],
             }
         ],
+        "raads": [{"user": str(B), "score": 90}],
     }
 
 
@@ -142,6 +144,7 @@ def test_describe(source, target):
         f"Pause: none → until <t:{int(NOW + 3600)}:f>",
         "Tally `js`: counts for 2 people replace the counts for 1 person",
         "Dossiers: 1 file",
+        "RAADS-R scores: 1 person",
     ]
     assert notes == ["Dossiers are off in this server: the files are kept, but not recorded or shown."]
     data_file.apply(target, GUILD_ID, data)

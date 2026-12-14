@@ -1,8 +1,9 @@
 """The RAADS-R tracker (spec 12): each person can save one self-reported total per server.
 
 The bot asks no questions about it and says nothing about what a score means; `take` links to a
-page elsewhere (CIABOT_RAADS_URL) where people take the questionnaire. Scores stay out of logs,
-dossiers, leaderboards, exports and imports; only the person who saved one can see it.
+page elsewhere (CIABOT_RAADS_URL) where people take the questionnaire. Saved scores aren't private:
+everyone in the server sees them on the RAADS-R leaderboard (spec 12.1), and data files carry them
+(spec 2.5). They stay out of logs, dossiers and tally leaderboards.
 """
 
 from typing import Any
@@ -15,6 +16,8 @@ MAX_SCORE = 240
 INVALID = f"Enter a whole number from {MIN_SCORE} to {MAX_SCORE}."
 NONE_SAVED = "No RAADS-R score saved in this server."
 NO_LINK = "This bot has no RAADS-R link set up."
+NOBODY = "Nobody has saved a RAADS-R score in this server yet."
+BOARD_SIZE = 10
 MAX_LINK_LENGTH = 500
 
 
@@ -58,7 +61,15 @@ def run(
         if not valid(score):
             return INVALID
         store.set_raads(guild_id, user_id, score)
-        return f"Saved your RAADS-R score: {score}."
+        return (
+            f"Saved your RAADS-R score: {score}. "
+            f"Anyone in this server can see it with `/{command_name} raads leaderboard`."
+        )
+    if command == "leaderboard":
+        rows = store.raads_board(guild_id, BOARD_SIZE)
+        if not rows:
+            return NOBODY
+        return "\n".join(["RAADS-R leaderboard", *(f"{i}. <@{user}> — {n}" for i, (user, n) in enumerate(rows, 1))])
     if command == "view":
         saved = store.raads(guild_id, user_id)
         return NONE_SAVED if saved is None else f"Your RAADS-R score: {saved}."

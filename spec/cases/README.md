@@ -25,7 +25,7 @@ get censored, and what the censored message looks like).
 | [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, and which server interests are refused. **planned (#146)**: Go runs it once section 10 is built. |
 | [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
 | [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. **planned (#156)**: Go runs it once section 11 is built. |
-| [`raads.json`](raads.json) | RAADS-R scores, private replies, validation and isolation by server and member, and the `take` link. **planned (#181)** for section 12. |
+| [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. **planned (#181)** for section 12. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -662,41 +662,12 @@ without one, the variable is unset.
 `links` checks reading `CIABOT_RAADS_URL`: each entry's raw `value` either gives the link `want`
 (`""` for no link) or, with `"invalid": true`, stops the bot at startup.
 
-### RAADS-R leaderboard
+A `leaderboard` step (section 12.1, **planned (#187)**) passes no options. Its replies are
+ephemeral like the others, and their mentions MUST NOT ping anyone.
 
-**planned (#187)** — [section 12.1](../SPEC.md#121-opt-in-leaderboard)
-
-For a `leaderboard` step, pass the boolean `join` only when present. Omitting it reads the list.
-Check that every reply is ephemeral and that mentions never ping anyone. This example shows
-how a member with no score sees another member join and leave.
-
-```json
-{
-  "name": "sharing a zero is optional and leaving keeps the score",
-  "steps": [
-    { "server": "1", "user": "10", "command": "set", "score": 0,
-      "want": "Saved your RAADS-R score: 0.", "ephemeral": true },
-    { "server": "1", "user": "10", "command": "leaderboard",
-      "want": "Nobody has joined this server's RAADS-R leaderboard yet.", "ephemeral": true },
-    { "server": "1", "user": "10", "command": "leaderboard", "join": true,
-      "want": "You joined this server's RAADS-R leaderboard.", "ephemeral": true },
-    { "server": "1", "user": "20", "command": "leaderboard",
-      "want": "RAADS-R leaderboard\n1. <@10> — 0", "ephemeral": true },
-    { "server": "1", "user": "10", "command": "leaderboard", "join": false,
-      "want": "You left this server's RAADS-R leaderboard.", "ephemeral": true },
-    { "server": "1", "user": "20", "command": "leaderboard",
-      "want": "Nobody has joined this server's RAADS-R leaderboard yet.", "ephemeral": true },
-    { "server": "1", "user": "10", "command": "view",
-      "want": "Your RAADS-R score: 0.", "ephemeral": true }
-  ]
-}
-```
-
-| Other cases for the leaderboard | Expected result |
-| --- | --- |
-| Try `join:true` without a score, then save one. | The first reply is `No RAADS-R score saved in this server.` The new score stays private. |
-| Join twice with 75, then try to save 241. | The board still shows one entry for 75. |
-| Save 75 again while sharing 75, or replace it with 80. | Either successful save removes the entry. |
-| Join in two servers, then `forget` in the first and save a new score there. | Only the second server still lists the member, with that server's score. |
-| Users 10 and 2 share 80, user 3 shares 90 and user 4 keeps 240 private. | The rows are `1. <@3> — 90`, `2. <@2> — 80` and `3. <@10> — 80`, in that order. |
-| Users 1 through 11 all share 50, then user 1 leaves the board. | The first view lists IDs 1 through 10. The next lists 2 through 11. |
+`data_files` checks the `raads` key of a data file (section 2.5). The server starts with the
+scores in `before`, a map from user ID to score (none when left out), in server `1`. Then `file` is
+imported, and the server MUST end up with exactly the scores in `want`, which an export MUST also
+write as `raads` (in any order). `ignored` lists the ignored key paths (none when left out). With
+`"invalid": true` the file MUST be refused and no score changes. Go's data file runner
+(`data_file.json`) doesn't know `raads` yet, which is why these cases live here.

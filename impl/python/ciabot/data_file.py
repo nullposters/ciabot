@@ -2,14 +2,16 @@
 
 When someone else starts running the bot for the same server, /cia-admin export data:true gives
 them two files: the settings file (settings_file.py) and this one, JSON, with the pause, every
-tally's counts and, only when the export asks for them, the dossiers. Importing it replaces what it
-holds and nothing else:
+tally's counts, every RAADS-R score and, when the export asks for them, the dossiers. Everything a
+feature saves for a server goes in it (spec 2.5): no feature keeps its records out. Importing it
+replaces what it holds and nothing else:
 
 - `pause`, when it's there, replaces the pause.
 - Each tally in `tallies` that the server has gets exactly these counts. A tally the server doesn't
   have is skipped (import the settings file first), and tallies left out keep their counts.
 - Each person in `dossiers` gets exactly this file, with the days still in the window. People left
   out keep theirs.
+- Each person in `raads` gets exactly this RAADS-R score. People left out keep theirs.
 
 Webhooks aren't in it: each bot account makes its own, and their tokens shouldn't travel. Like a
 settings file, unknown keys are ignored and listed, and a file with any problem changes nothing.
@@ -23,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .dossiers import WINDOW_DAYS, Totals
+from .raads import MAX_SCORE, MIN_SCORE
 from .store import FOREVER, TALLY_NAME, Store
 
 KIND = "ciabot_data"
@@ -46,6 +49,8 @@ class Data:
     counts: dict[str, list[Count]] = field(default_factory=dict)
     # None: the file has no dossiers, so the server's stay as they are.
     files: list[DossierFile] | None = None
+    # (user ID, RAADS-R score); None: the file has none, so the server's stay as they are.
+    raads: list[tuple[int, int]] | None = None
     ignored: list[str] = field(default_factory=list)
 
 
@@ -76,6 +81,7 @@ def dump(store: Store, guild_id: int, *, dossiers: bool, now: float) -> str:
             for t in store.tallies(guild_id)
         ],
     }
+    data["raads"] = [{"user": str(user), "score": score} for user, score in sorted(store.raads_board(guild_id))]
     if dossiers:
         today = int(now // 86400)
         data["dossiers"] = [
@@ -92,7 +98,7 @@ def dump(store: Store, guild_id: int, *, dossiers: bool, now: float) -> str:
         ]
     # One tally or file per line: small enough to send, and still readable.
     lines = [f'  "{KIND}": {FORMAT},', f'  "pause": {json.dumps(pause)},']
-    for key in ("tallies", "dossiers"):
+    for key in ("tallies", "raads", "dossiers"):
         if key in data:
             items = [f"    {json.dumps(item, ensure_ascii=False)}" for item in data[key]]
             lines.append(f'  "{key}": [' + ("\n" + ",\n".join(items) + "\n  ]" if items else "]") + ",")
@@ -126,6 +132,8 @@ def load(data: bytes, *, today: int) -> Data:
             out.counts = reader.tallies(value)
         elif key == "dossiers":
             out.files = reader.dossiers(value, today)
+        elif key == "raads":
+            out.raads = reader.raads(value)
         else:
             reader.ignored.append(key)
     if reader.problems:
@@ -229,6 +237,19 @@ class _Reader:
                 files.append((user, enlisted, days))
         return files
 
+    def raads(self, value: Any) -> list[tuple[int, int]]:
+        scores: dict[int, int] = {}
+        for here, item in self.items("raads", value, ("user", "score")):
+            user = self.user(f"{here}.user", item["user"])
+            score = item["score"]
+            if type(score) is not int or not MIN_SCORE <= score <= MAX_SCORE:
+                self.problem(f"{here}.score", f"a whole number from {MIN_SCORE} to {MAX_SCORE}")
+            elif user in scores:
+                self.problems.append(f"user {user} has two RAADS-R scores")
+            elif user is not None:
+                scores[user] = score
+        return list(scores.items())
+
     def totals(self, where: str, value: Any) -> Totals | None:
         if not isinstance(value, dict):
             self.problem(where, "an object")
@@ -282,6 +303,13 @@ def describe(store: Store, guild_id: int, data: Data, now: float) -> tuple[list[
             changes.append(line + (f", replacing {plural(replacing, 'file')} this bot has" if replacing else ""))
             if not s.dossiers_enabled:
                 notes.append("Dossiers are off in this server: the files are kept, but not recorded or shown.")
+    if data.raads:
+        current = dict(store.raads_board(guild_id))
+        changed = [user for user, score in data.raads if current.get(user) != score]
+        if changed:
+            replacing = sum(user in current for user in changed)
+            line = f"RAADS-R scores: {people(len(changed))}"
+            changes.append(line + (f", replacing the scores of {people(replacing)}" if replacing else ""))
     return changes, notes
 
 
@@ -302,4 +330,4 @@ def plural(n: int, word: str) -> str:
 
 
 def apply(store: Store, guild_id: int, data: Data) -> None:
-    store.import_data(guild_id, paused_until=data.paused_until, counts=data.counts, files=data.files)
+    store.import_data(guild_id, paused_until=data.paused_until, counts=data.counts, files=data.files, raads=data.raads)
