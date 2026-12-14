@@ -287,7 +287,8 @@ def test_migration_from_schema_2(tmp_path):
     s.close()
     db = sqlite3.connect(path)
     db.executescript(
-        "DROP TABLE raads_scores; DROP TABLE dossier_days; DROP TABLE dossier_agents; PRAGMA user_version = 2;"
+        "DROP TABLE sync_seen; DROP TABLE sync_versions; DROP TABLE sync_cursor; DROP TABLE raads_scores; "
+        "DROP TABLE dossier_days; DROP TABLE dossier_agents; PRAGMA user_version = 2;"
     )
     db.close()
     s = Store(path)

@@ -1,0 +1,1792 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "a peer's count adds one, and the same message from another peer adds nothing",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 2,
+              "last": 1764999500
+            }
+          ]
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "count",
+                "tally": "js",
+                "user": "123456789012345678",
+                "message": "1446724505698304000",
+                "at": 1764999940
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739189956608000",
+          "author": "900000000000000003",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "count",
+                "tally": "js",
+                "user": "123456789012345678",
+                "message": "1446724505698304000",
+                "at": 1764999940
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 3,
+              "last": 1764999940
+            }
+          ]
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    },
+    {
+      "name": "a message this bot counted itself isn't counted again",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 1,
+              "last": 1764999940
+            }
+          ]
+        },
+        "counted": [
+          [
+            "js",
+            "1446724505698304000"
+          ]
+        ]
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "count",
+                "tally": "js",
+                "user": "123456789012345678",
+                "message": "1446724505698304000",
+                "at": 1764999940
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 1,
+              "last": 1764999940
+            }
+          ]
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    },
+    {
+      "name": "counts add up whatever the cooldown, keeping the later time",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 5,
+              "last": 1764999990
+            }
+          ]
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "count",
+                "tally": "js",
+                "user": "123456789012345678",
+                "message": "1446724509892608000",
+                "at": 1764999700
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 6,
+              "last": 1764999990
+            }
+          ]
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    },
+    {
+      "name": "a message counted for one tally still counts for another",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 1,
+              "last": 1764999940
+            }
+          ],
+          "pets": []
+        },
+        "counted": [
+          [
+            "js",
+            "1446724505698304000"
+          ]
+        ]
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "count",
+                "tally": "js",
+                "user": "123456789012345678",
+                "message": "1446724505698304000",
+                "at": 1764999940
+              },
+              {
+                "type": "count",
+                "tally": "pets",
+                "user": "123456789012345678",
+                "message": "1446724505698304000",
+                "at": 1764999940
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 1,
+              "last": 1764999940
+            }
+          ],
+          "pets": [
+            {
+              "user": "123456789012345678",
+              "count": 1,
+              "last": 1764999940
+            }
+          ]
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    },
+    {
+      "name": "counts for messages over 14 days old do nothing",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "count",
+                "tally": "js",
+                "user": "123456789012345678",
+                "message": "1441303783014400000",
+                "at": 1763704000
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    },
+    {
+      "name": "this bot's own messages apply, and other authors' don't",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000001",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 50
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739189956608000",
+          "author": "900000000000000009",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "raads",
+                "user": "223456789012345678",
+                "score": 60
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {
+          "123456789012345678": 50
+        }
+      }
+    },
+    {
+      "name": "messages for another server or format, or that aren't JSON, are ignored",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "2",
+            "events": [
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 1
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739189956608000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 2,
+            "server": "1",
+            "events": [
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 2
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739194150912000",
+          "author": "900000000000000002",
+          "text": "{\"ciabot_sync\": 1, \"server\": \"1\", \"events\": ["
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    },
+    {
+      "name": "the newest version wins, whatever order messages are read in",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739202539520000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 10
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739194150912000",
+          "author": "900000000000000003",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 20
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {
+          "123456789012345678": 10
+        }
+      }
+    },
+    {
+      "name": "a later event in the same message wins",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 30
+              },
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 40
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {
+          "123456789012345678": 40
+        }
+      }
+    },
+    {
+      "name": "a null score deletes it",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        },
+        "raads": {
+          "123456789012345678": 100,
+          "223456789012345678": 5
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": null
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {
+          "223456789012345678": 5
+        }
+      }
+    },
+    {
+      "name": "counts replace a tally's counts, and older ones are ignored",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 9,
+              "last": 1764999100
+            }
+          ]
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739194150912000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "counts",
+                "tally": "js",
+                "counts": [
+                  {
+                    "user": "223456789012345678",
+                    "count": 4,
+                    "last": 1764999960
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739189956608000",
+          "author": "900000000000000003",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "counts",
+                "tally": "js",
+                "counts": [
+                  {
+                    "user": "323456789012345678",
+                    "count": 1,
+                    "last": 1764999970
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "223456789012345678",
+              "count": 4,
+              "last": 1764999960
+            }
+          ]
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    },
+    {
+      "name": "a count still adds after counts replace the tally's",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "counts",
+                "tally": "js",
+                "counts": [
+                  {
+                    "user": "123456789012345678",
+                    "count": 2,
+                    "last": 1764999900
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739189956608000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "count",
+                "tally": "js",
+                "user": "123456789012345678",
+                "message": "1446724522475520000",
+                "at": 1764999950
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 3,
+              "last": 1764999950
+            }
+          ]
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    },
+    {
+      "name": "an event for a tally the server doesn't have is skipped, and the rest applies",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "count",
+                "tally": "nope",
+                "user": "123456789012345678",
+                "message": "1446724505698304000",
+                "at": 1764999940
+              },
+              {
+                "type": "counts",
+                "tally": "nope",
+                "counts": []
+              },
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 5
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {
+          "123456789012345678": 5
+        }
+      }
+    },
+    {
+      "name": "invalid and unknown events are skipped, and the rest applies",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 300
+              },
+              {
+                "type": "hug",
+                "user": "123456789012345678"
+              },
+              "not an event",
+              {
+                "type": "count",
+                "tally": "js",
+                "user": "alice",
+                "message": "1446724505698304000",
+                "at": 1764999940
+              },
+              {
+                "type": "raads",
+                "user": "223456789012345678",
+                "score": 7
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {
+          "223456789012345678": 7
+        }
+      }
+    },
+    {
+      "name": "record adds a message's totals to an enlisted person's day, once",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1764740800,
+            "days": []
+          }
+        ]
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "record",
+                "user": "123456789012345678",
+                "message": "1446724505698304000",
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 1
+                  }
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739189956608000",
+          "author": "900000000000000003",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "record",
+                "user": "123456789012345678",
+                "message": "1446724505698304000",
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 1
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1764740800,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 1
+                  }
+                }
+              }
+            ]
+          }
+        ],
+        "raads": {}
+      }
+    },
+    {
+      "name": "record does nothing for someone without a file, or a message this bot recorded",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1764740800,
+            "days": []
+          }
+        ],
+        "recorded": [
+          "1446724509892608000"
+        ]
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "record",
+                "user": "223456789012345678",
+                "message": "1446724505698304000",
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 1
+                  }
+                }
+              },
+              {
+                "type": "record",
+                "user": "123456789012345678",
+                "message": "1446724509892608000",
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 1
+                  }
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1764740800,
+            "days": []
+          }
+        ],
+        "raads": {}
+      }
+    },
+    {
+      "name": "dossier with null deletes the file and its days",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1764740800,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 1
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "dossier",
+                "user": "123456789012345678",
+                "enlisted": null
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    },
+    {
+      "name": "dossier without days opens a file or moves when they enlisted, keeping their days",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1764740800,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 1
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "dossier",
+                "user": "123456789012345678",
+                "enlisted": 1764568000
+              },
+              {
+                "type": "dossier",
+                "user": "223456789012345678",
+                "enlisted": 1764999940
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1764568000,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 1
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "user": "223456789012345678",
+            "enlisted": 1764999940,
+            "days": []
+          }
+        ],
+        "raads": {}
+      }
+    },
+    {
+      "name": "dossier with days replaces them",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1764740800,
+            "days": [
+              {
+                "day": 20428,
+                "totals": {
+                  "messages": 1,
+                  "hours": [
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                  ],
+                  "channels": {
+                    "500": 1
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "dossier",
+                "user": "123456789012345678",
+                "enlisted": 1764740800,
+                "days": [
+                  {
+                    "day": 20427,
+                    "totals": {
+                      "messages": 2
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1764740800,
+            "days": [
+              {
+                "day": 20427,
+                "totals": {
+                  "messages": 2
+                }
+              }
+            ]
+          }
+        ],
+        "raads": {}
+      }
+    },
+    {
+      "name": "pause sets the pause, and an older one is ignored",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739189956608000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "pause",
+                "pause": "forever"
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000003",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "pause",
+                "pause": null
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": "forever",
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    },
+    {
+      "name": "settings replace the settings and make the tallies exactly the file's",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 3,
+              "last": 1764999940
+            }
+          ],
+          "pets": [
+            {
+              "user": "223456789012345678",
+              "count": 1,
+              "last": 1764999940
+            }
+          ]
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "settings",
+                "file": "format = 1\nbypass_prefix = \"!!\"\n\n[[tallies]]\nname = \"pets\"\nreaction = \"🐾\"\nwords = { word = [\"cat\"] }\n"
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "pets": [
+            {
+              "user": "223456789012345678",
+              "count": 1,
+              "last": 1764999940
+            }
+          ]
+        },
+        "dossiers": [],
+        "raads": {},
+        "settings": {
+          "bypass_prefix": "!!"
+        }
+      }
+    },
+    {
+      "name": "a settings file this bot refuses is skipped",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "settings",
+                "file": "format = 1\nbase_chance = 500\n"
+              },
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 3
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": []
+        },
+        "dossiers": [],
+        "raads": {
+          "123456789012345678": 3
+        },
+        "settings": {
+          "base_chance": 20
+        }
+      }
+    },
+    {
+      "name": "state makes the server exactly the sender's",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "pause": "forever",
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 3,
+              "last": 1764999940
+            }
+          ],
+          "pets": []
+        },
+        "dossiers": [
+          {
+            "user": "123456789012345678",
+            "enlisted": 1764913600,
+            "days": []
+          },
+          {
+            "user": "223456789012345678",
+            "enlisted": 1764913600,
+            "days": []
+          }
+        ],
+        "raads": {
+          "123456789012345678": 1,
+          "223456789012345678": 2
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739185762304000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "state",
+                "settings": "format = 1\n\n[[tallies]]\nname = \"js\"\nreaction = \"👀\"\nwords = { substring = [\"js\"] }\n",
+                "data": {
+                  "ciabot_data": 1,
+                  "pause": null,
+                  "tallies": [
+                    {
+                      "name": "js",
+                      "counts": [
+                        {
+                          "user": "323456789012345678",
+                          "count": 1,
+                          "last": 1764999995
+                        }
+                      ]
+                    }
+                  ],
+                  "dossiers": [
+                    {
+                      "user": "223456789012345678",
+                      "enlisted": 1764827200,
+                      "days": []
+                    }
+                  ],
+                  "raads": [
+                    {
+                      "user": "323456789012345678",
+                      "score": 9
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "323456789012345678",
+              "count": 1,
+              "last": 1764999995
+            }
+          ]
+        },
+        "dossiers": [
+          {
+            "user": "223456789012345678",
+            "enlisted": 1764827200,
+            "days": []
+          }
+        ],
+        "raads": {
+          "323456789012345678": 9
+        }
+      }
+    },
+    {
+      "name": "events older than a state are ignored, but counts for new messages still add",
+      "self": "900000000000000001",
+      "peers": [
+        "900000000000000002",
+        "900000000000000003"
+      ],
+      "now": 1765000000,
+      "before": {
+        "tallies": {
+          "js": []
+        }
+      },
+      "messages": [
+        {
+          "id": "1446739202539520000",
+          "author": "900000000000000002",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "state",
+                "settings": "format = 1\n\n[[tallies]]\nname = \"js\"\nreaction = \"👀\"\nwords = { substring = [\"js\"] }\n",
+                "data": {
+                  "ciabot_data": 1,
+                  "pause": null,
+                  "tallies": [
+                    {
+                      "name": "js",
+                      "counts": []
+                    }
+                  ],
+                  "dossiers": [],
+                  "raads": []
+                }
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739198345216000",
+          "author": "900000000000000003",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "raads",
+                "user": "123456789012345678",
+                "score": 50
+              },
+              {
+                "type": "pause",
+                "pause": "forever"
+              }
+            ]
+          }
+        },
+        {
+          "id": "1446739194150912000",
+          "author": "900000000000000003",
+          "file": {
+            "ciabot_sync": 1,
+            "server": "1",
+            "events": [
+              {
+                "type": "count",
+                "tally": "js",
+                "user": "123456789012345678",
+                "message": "1446724539252736000",
+                "at": 1764999930
+              }
+            ]
+          }
+        }
+      ],
+      "want": {
+        "pause": null,
+        "tallies": {
+          "js": [
+            {
+              "user": "123456789012345678",
+              "count": 1,
+              "last": 1764999930
+            }
+          ]
+        },
+        "dossiers": [],
+        "raads": {}
+      }
+    }
+  ]
+}

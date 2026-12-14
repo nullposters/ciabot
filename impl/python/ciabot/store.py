@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
 import json
@@ -9,7 +10,7 @@ import logging
 import re
 import sqlite3
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
@@ -120,7 +121,33 @@ MIGRATIONS = [
         PRIMARY KEY (guild_id, user_id)
     );
     """,
+    # Sync with other bots (spec 13): the messages counted or recorded, the version of the newest
+    # event applied for each thing, and the newest sync message applied.
+    """
+    CREATE TABLE sync_seen (
+        guild_id   INTEGER NOT NULL,
+        kind       TEXT NOT NULL,
+        key        TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, kind, key, message_id)
+    ) WITHOUT ROWID;
+    CREATE TABLE sync_versions (
+        guild_id   INTEGER NOT NULL,
+        thing      TEXT NOT NULL,
+        message_id INTEGER NOT NULL,
+        position   INTEGER NOT NULL,
+        PRIMARY KEY (guild_id, thing)
+    );
+    CREATE TABLE sync_cursor (
+        guild_id   INTEGER PRIMARY KEY,
+        message_id INTEGER NOT NULL
+    );
+    """,
 ]
+
+# What a change to a server's records looks like to the sync (spec 13.3): a dict with "kind" (settings,
+# pause, count, counts, record, dossier or raads) and what that kind needs.
+Change = dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -531,6 +558,23 @@ class Store:
         self._tallies: dict[int, list[Tally]] = {}
         # Each server's enlisted people and when they enlisted, loaded on first use.
         self._agents: dict[int, dict[int, float]] = {}
+        # Told about every change to a server's records (sync.py, spec 13.3), unless they came from
+        # applying sync messages.
+        self.listener: Callable[[int, Change], None] | None = None
+        self._quiet = 0
+
+    def _changed(self, guild_id: int, kind: str, **details: Any) -> None:
+        if self.listener is not None and not self._quiet:
+            self.listener(guild_id, {"kind": kind, **details})
+
+    @contextlib.contextmanager
+    def quietly(self) -> Generator[None]:
+        """Changes made inside aren't passed to the listener: they came from another bot."""
+        self._quiet += 1
+        try:
+            yield
+        finally:
+            self._quiet -= 1
 
     def close(self) -> None:
         self.db.close()
@@ -571,13 +615,18 @@ class Store:
 
     def update_guild(self, guild_id: int, change: Callable[[GuildSettings], Any]) -> GuildSettings:
         """Applies a change to a copy, validates it and saves it. On any error nothing changes."""
-        updated = copy.deepcopy(self.ensure_guild(guild_id))
+        before = self.ensure_guild(guild_id)
+        updated = copy.deepcopy(before)
         change(updated)
         updated.validate()
         with self.db:
             self.db.execute("BEGIN")
             self._write_guild(updated)
         self._guilds[guild_id] = updated
+        if updated.paused_until != before.paused_until:
+            self._changed(guild_id, "pause")
+        if dataclasses.replace(updated, paused_until=0) != dataclasses.replace(before, paused_until=0):
+            self._changed(guild_id, "settings")
         return updated
 
     def _write_guild(self, settings: GuildSettings) -> None:
@@ -619,6 +668,7 @@ class Store:
                     self._write_tally(tally)
         self._guilds[settings.guild_id] = settings
         self._tallies.pop(settings.guild_id, None)
+        self._changed(settings.guild_id, "settings")
 
     # Tallies
 
@@ -644,22 +694,30 @@ class Store:
             self.db.execute("BEGIN")
             self._write_tally(tally)
         self._tallies.pop(tally.guild_id, None)
+        self._changed(tally.guild_id, "settings")
 
     def delete_tally(self, guild_id: int, name: str) -> bool:
         with self.db:
             self.db.execute("BEGIN")
             deleted = self.db.execute("DELETE FROM tallies WHERE guild_id = ? AND name = ?", (guild_id, name)).rowcount
         self._tallies.pop(guild_id, None)
+        if deleted:
+            self._changed(guild_id, "settings")
         return bool(deleted)
 
     def reset_tally(self, guild_id: int, name: str) -> None:
         with self.db:
             self.db.execute("BEGIN")
             self.db.execute("DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", (guild_id, name))
+        self._changed(guild_id, "counts", tally=name)
 
-    def count(self, tally: Tally, user_id: int, now: float | None = None) -> bool:
-        """Adds one to the user's count, unless they're within the tally's cooldown. Call once per message."""
+    def count(self, tally: Tally, user_id: int, now: float | None = None, message_id: int | None = None) -> bool:
+        """Adds one to the user's count, unless they're within the tally's cooldown. Call once per
+        message; with its ID, the sync remembers it was counted, and a message another bot counted
+        already isn't counted again (spec 13.4)."""
         now = time.time() if now is None else now
+        if message_id is not None and self.seen(tally.guild_id, "count", tally.name, message_id):
+            return False
         with self.db:
             self.db.execute("BEGIN")
             row = self.db.execute(
@@ -673,6 +731,10 @@ class Store:
                 "ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, last_at = excluded.last_at",
                 (tally.guild_id, tally.name, user_id, now),
             )
+            if message_id is not None:
+                self._remember(tally.guild_id, "count", tally.name, message_id)
+        if message_id is not None:
+            self._changed(tally.guild_id, "count", tally=tally.name, user=user_id, message=message_id, at=now)
         return True
 
     def leaderboard(self, guild_id: int, name: str, limit: int = 10) -> list[tuple[int, int]]:
@@ -764,6 +826,7 @@ class Store:
                 (guild_id, user_id, now),
             )
         self.agents(guild_id)[user_id] = now
+        self._changed(guild_id, "dossier", user=user_id, days=False)
         return True
 
     def forget(self, guild_id: int, user_id: int) -> bool:
@@ -774,13 +837,27 @@ class Store:
                 "DELETE FROM dossier_agents WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
             ).rowcount
         self._agents.pop(guild_id, None)
+        if deleted:
+            self._changed(guild_id, "dossier", user=user_id, days=False)
         return bool(deleted)
 
-    def record(self, guild_id: int, user_id: int, day: int, activity: Activity) -> None:
+    def record(self, guild_id: int, user_id: int, day: int, activity: Activity, message_id: int | None = None) -> None:
         """Adds a message to its author's totals for the day (days since the Unix epoch, UTC), and
-        drops their days that have left the window. Does nothing for someone without a file."""
+        drops their days that have left the window. Does nothing for someone without a file. With the
+        message's ID, the sync remembers it was recorded, and a message another bot recorded already
+        isn't recorded again (spec 13.4)."""
         if self.enlisted_at(guild_id, user_id) is None:
             return
+        if message_id is not None and self.seen(guild_id, "record", "", message_id):
+            return
+        added = Totals()
+        added.add(activity)
+        self.add_day(guild_id, user_id, day, added, message_id)
+        if message_id is not None:
+            self._changed(guild_id, "record", user=user_id, message=message_id, day=day, totals=added)
+
+    def add_day(self, guild_id: int, user_id: int, day: int, added: Totals, message_id: int | None = None) -> None:
+        """Adds totals to someone's day, and drops their days that have left the window."""
         with self.db:
             self.db.execute("BEGIN")
             row = self.db.execute(
@@ -788,7 +865,9 @@ class Store:
                 (guild_id, user_id, day),
             ).fetchone()
             totals = Totals.from_json(row["totals"]) if row else Totals()
-            totals.add(activity)
+            totals.merge(added)
+            if message_id is not None:
+                self._remember(guild_id, "record", "", message_id)
             self.db.execute(
                 "INSERT INTO dossier_days (guild_id, user_id, day, totals) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT (guild_id, user_id, day) DO UPDATE SET totals = excluded.totals",
@@ -815,6 +894,13 @@ class Store:
         with self.db:
             self.db.execute("BEGIN")
             return self.db.execute("DELETE FROM dossier_days WHERE day <= ?", (today - WINDOW_DAYS,)).rowcount
+
+    def dossier_days(self, guild_id: int, user_id: int) -> dict[int, Totals]:
+        """Someone's totals by day, all the days kept."""
+        rows = self.db.execute(
+            "SELECT day, totals FROM dossier_days WHERE guild_id = ? AND user_id = ? ORDER BY day", (guild_id, user_id)
+        ).fetchall()
+        return {r["day"]: Totals.from_json(r["totals"]) for r in rows}
 
     def dossier_files(self, guild_id: int) -> list[tuple[int, float, dict[int, Totals]]]:
         """Every file in a server: (user ID, when they enlisted, their totals by day), by user ID."""
@@ -846,6 +932,7 @@ class Store:
                 "ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score",
                 (guild_id, user_id, score),
             )
+        self._changed(guild_id, "raads", user=user_id)
 
     def raads_board(self, guild_id: int, limit: int | None = None) -> list[tuple[int, int]]:
         """A server's scores as (user ID, score): highest first, then lower user IDs (spec 12.1)."""
@@ -859,11 +946,12 @@ class Store:
         """Deletes someone's score in a server. False if they had none."""
         with self.db:
             self.db.execute("BEGIN")
-            return bool(
-                self.db.execute(
-                    "DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
-                ).rowcount
-            )
+            deleted = self.db.execute(
+                "DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+            ).rowcount
+        if deleted:
+            self._changed(guild_id, "raads", user=user_id)
+        return bool(deleted)
 
     def tally_counts(self, guild_id: int, name: str) -> list[tuple[int, int, float]]:
         """A tally's counts: (user ID, count, when they were last counted), by user ID."""
@@ -918,6 +1006,15 @@ class Store:
             )
         self._guilds[guild_id] = settings
         self._agents.pop(guild_id, None)
+        if paused_until is not None:
+            self._changed(guild_id, "pause")
+        for name in counts or {}:
+            if self.tally(guild_id, name) is not None:
+                self._changed(guild_id, "counts", tally=name)
+        for user, _, _ in files or []:
+            self._changed(guild_id, "dossier", user=user, days=True)
+        for user, _ in raads or []:
+            self._changed(guild_id, "raads", user=user)
 
     def top_tally(self, guild_id: int, user_id: int) -> tuple[str, int] | None:
         """Someone's highest tally count, as (tally, count)."""
@@ -927,3 +1024,98 @@ class Store:
             (guild_id, user_id),
         ).fetchone()
         return (row["tally"], row["count"]) if row else None
+
+    # Sync (spec 13): applying other bots' changes, and what the sync remembers.
+
+    def add_count(self, guild_id: int, tally: str, user_id: int, at: float, message_id: int) -> None:
+        """A message another bot counted: one more, whatever the cooldown, and the later last time."""
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute(
+                "INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?) "
+                "ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, "
+                "last_at = MAX(last_at, excluded.last_at)",
+                (guild_id, tally, user_id, at),
+            )
+            self._remember(guild_id, "count", tally, message_id)
+
+    def set_enlisted(self, guild_id: int, user_id: int, at: float) -> None:
+        """Opens someone's file at that time, or moves when they enlisted; their days stay."""
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute(
+                "INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?) "
+                "ON CONFLICT (guild_id, user_id) DO UPDATE SET enlisted_at = excluded.enlisted_at",
+                (guild_id, user_id, at),
+            )
+        self._agents.pop(guild_id, None)
+
+    def keep_only(self, guild_id: int, tallies: set[str], agents: set[int], raads: set[int]) -> None:
+        """Clears the counts of other tallies, and deletes other people's files and scores."""
+        with self.db:
+            self.db.execute("BEGIN")
+            for name, table, column in (
+                ("tallies", "tally_counts", "tally"),
+                ("agents", "dossier_agents", "user_id"),
+                ("raads", "raads_scores", "user_id"),
+            ):
+                kept = {"tallies": tallies, "agents": agents, "raads": raads}[name]
+                rows = self.db.execute(f"SELECT DISTINCT {column} FROM {table} WHERE guild_id = ?", (guild_id,))
+                gone = [(guild_id, r[0]) for r in rows.fetchall() if r[0] not in kept]
+                self.db.executemany(f"DELETE FROM {table} WHERE guild_id = ? AND {column} = ?", gone)
+        self._agents.pop(guild_id, None)
+
+    def _remember(self, guild_id: int, kind: str, key: str, message_id: int) -> None:
+        self.db.execute(
+            "INSERT OR IGNORE INTO sync_seen (guild_id, kind, key, message_id) VALUES (?, ?, ?, ?)",
+            (guild_id, kind, key, message_id),
+        )
+
+    def seen(self, guild_id: int, kind: str, key: str, message_id: int) -> bool:
+        return (
+            self.db.execute(
+                "SELECT 1 FROM sync_seen WHERE guild_id = ? AND kind = ? AND key = ? AND message_id = ?",
+                (guild_id, kind, key, message_id),
+            ).fetchone()
+            is not None
+        )
+
+    def remember(self, guild_id: int, kind: str, key: str, message_id: int) -> None:
+        with self.db:
+            self.db.execute("BEGIN")
+            self._remember(guild_id, kind, key, message_id)
+
+    def forget_seen(self, before_message_id: int) -> int:
+        """Forgets the messages older than this ID; returns how many."""
+        with self.db:
+            self.db.execute("BEGIN")
+            return self.db.execute("DELETE FROM sync_seen WHERE message_id < ?", (before_message_id,)).rowcount
+
+    def version(self, guild_id: int, thing: str) -> tuple[int, int] | None:
+        row = self.db.execute(
+            "SELECT message_id, position FROM sync_versions WHERE guild_id = ? AND thing = ?", (guild_id, thing)
+        ).fetchone()
+        return None if row is None else (row["message_id"], row["position"])
+
+    def set_version(self, guild_id: int, thing: str, version: tuple[int, int]) -> None:
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute(
+                "INSERT INTO sync_versions (guild_id, thing, message_id, position) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (guild_id, thing) DO UPDATE SET message_id = excluded.message_id, "
+                "position = excluded.position",
+                (guild_id, thing, *version),
+            )
+
+    def sync_cursor(self, guild_id: int) -> int | None:
+        row = self.db.execute("SELECT message_id FROM sync_cursor WHERE guild_id = ?", (guild_id,)).fetchone()
+        return None if row is None else row["message_id"]
+
+    def set_sync_cursor(self, guild_id: int, message_id: int) -> None:
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute(
+                "INSERT INTO sync_cursor (guild_id, message_id) VALUES (?, ?) ON CONFLICT (guild_id) "
+                "DO UPDATE SET message_id = MAX(message_id, excluded.message_id)",
+                (guild_id, message_id),
+            )

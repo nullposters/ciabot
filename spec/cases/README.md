@@ -26,6 +26,7 @@ get censored, and what the censored message looks like).
 | [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
 | [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. **planned (#156)**: Go runs it once section 11 is built. |
 | [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. **planned (#181)** for section 12. |
+| [`sync.json`](sync.json) | Sync with other bots: which sync messages a bot applies, and what each event does to the server. **planned (#193)** for section 13. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -671,3 +672,22 @@ imported, and the server MUST end up with exactly the scores in `want`, which an
 write as `raads` (in any order). `ignored` lists the ignored key paths (none when left out). With
 `"invalid": true` the file MUST be refused and no score changes. Go's data file runner
 (`data_file.json`) doesn't know `raads` yet, which is why these cases live here.
+
+## `sync.json`
+
+Each case applies sync messages (section 13.4) to server `1`, from a bot whose own user ID is
+`self` and whose `CIABOT_SYNC_PEERS` is `peers`, at the time `now` (Unix seconds; "today" is its
+day). The server starts as `before`, written like the `imports` of `data_file.json`: `pause`,
+`tallies` as a map from tally name to its counts, and `dossiers`. The server has exactly the
+tallies named in `before.tallies`, each with that name as its one word. `raads` maps user IDs to
+their scores. `counted` lists the `[tally, message ID]` pairs the bot has counted, and `recorded`
+the message IDs it has recorded.
+
+Then each of `messages` is read in order, as a message in the sync channel with ID `id` from the
+user `author`, with a `sync.json` attachment holding `file` (as JSON) or `text` (as is). The
+message IDs are real Discord IDs, so the time a message was sent is in them. Afterwards the server
+MUST be as `want` says: `pause`, `tallies` (every tally of the server, as a map), `dossiers`
+(everyone enlisted) and `raads` (every score, as a map) are compared as `data_file.json` compares
+them, and each key in `settings`, when given, has this value in an export of the settings file.
+Applying sync messages sends none.
+

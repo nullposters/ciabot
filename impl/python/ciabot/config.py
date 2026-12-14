@@ -80,6 +80,26 @@ def _raads_url() -> str:
         raise ConfigError(f"CIABOT_RAADS_URL {e}") from e
 
 
+def _sync() -> tuple[int | None, tuple[int, ...]]:
+    """CIABOT_SYNC_CHANNEL and CIABOT_SYNC_PEERS (spec 2.1 and 13): both or neither."""
+    from .sync import read_peers
+
+    channel = _optional_int("CIABOT_SYNC_CHANNEL")
+    raw_peers = os.getenv("CIABOT_SYNC_PEERS", "").strip()
+    if channel is None and not raw_peers:
+        return None, ()
+    if channel is None:
+        raise ConfigError("CIABOT_SYNC_PEERS is set, so CIABOT_SYNC_CHANNEL must be too")
+    if not 0 < channel < 2**63:
+        raise ConfigError(f"CIABOT_SYNC_CHANNEL must be a channel ID, got {channel}")
+    if not raw_peers:
+        raise ConfigError("CIABOT_SYNC_CHANNEL is set, so CIABOT_SYNC_PEERS must be too")
+    try:
+        return channel, read_peers(raw_peers)
+    except ValueError as e:
+        raise ConfigError(f"CIABOT_SYNC_PEERS: {e}") from e
+
+
 def db_path_from_env() -> Path:
     return Path(os.getenv("CIABOT_DB") or "data/ciabot.db")
 
@@ -118,6 +138,9 @@ class Config:
     announce_channel_id: int | None = None
     # The page /cia raads take links to (spec 12), or "" for none.
     raads_url: str = ""
+    # The private channel to sync the shared server through, and the other bots (spec 13); None for off.
+    sync_channel_id: int | None = None
+    sync_peers: tuple[int, ...] = ()
 
     @classmethod
     def from_env(cls) -> Config:
@@ -134,6 +157,7 @@ class Config:
                 "a non-production bot only acts in that channel"
             )
 
+        sync_channel_id, sync_peers = _sync()
         announce_channel_id = _optional_int("CIABOT_ANNOUNCE_CHANNEL_ID")
         if announce_channel_id is not None and announce_channel_id <= 0:
             raise ConfigError(f"CIABOT_ANNOUNCE_CHANNEL_ID must be a channel ID, got {announce_channel_id}")
@@ -154,4 +178,6 @@ class Config:
             openrouter_models=_openrouter_models(),
             announce_channel_id=announce_channel_id,
             raads_url=_raads_url(),
+            sync_channel_id=sync_channel_id,
+            sync_peers=sync_peers,
         )

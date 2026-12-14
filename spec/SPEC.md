@@ -50,6 +50,8 @@ Process-wide configuration comes only from the environment.
 | `CIABOT_DEV_GUILD_ID` | no | A server ID. When set, slash commands are registered in that one server only (appears instantly) instead of globally. When unset, once per run for each server the bot is in or joins, remove any server-only slash commands the bot still has there (left over from running with this set), so commands don't show twice; servers with none are not written to. Not a valid non-zero ID: refuse to start. |
 
 | `CIABOT_COMMAND_NAME` | no | **planned (#94)**. The name of the bot's own commands (section 6): `/<name>` for anyone and `/<name>-admin` for mods. Default: `cia`. Surrounding whitespace is trimmed and the value is lowercased; it MUST then be 1 to 26 of `a-z`, `0-9`, `-`, `_` (Discord's 32-character limit, leaving room for `-admin`), and MUST NOT be `tally` or `leaderboard`. One name for every server the bot is in. |
+| `CIABOT_SYNC_CHANNEL` | no | **planned (#193)**. The ID of a private text channel in the server to sync with other bots (section 13). Set with `CIABOT_SYNC_PEERS`, or neither: one without the other, or a value that isn't a valid non-zero ID, refuses to start. |
+| `CIABOT_SYNC_PEERS` | no | **planned (#193)**. The user IDs of the other bots to sync with (section 13), comma-separated, with whitespace around each trimmed. At least one, each a valid non-zero ID, at most 25. |
 | `CIABOT_RAADS_URL` | no | **planned (#181)**. A web page where people can take the RAADS-R, which `/cia raads take` links to (section 12). Surrounding whitespace is trimmed. Empty or unset: no link. Otherwise it MUST start with `https://` (any case) followed by at least one rune, have no whitespace, `<` or `>`, and be at most 500 runes. One link for every server the bot is in. |
 
 Invalid configuration MUST stop the bot at startup with a clear message naming the bad variable.
@@ -643,6 +645,7 @@ short friendly message (details go to the log, never to the user).
 | `/cia raads forget` | anyone | planned (#181) | Delete your score in this server (section 12). |
 | `/cia raads take` | anyone | planned (#181) | Link to a page where you can take the RAADS-R (section 12). |
 | `/cia raads leaderboard` | anyone | planned (#187) | Show this server's RAADS-R leaderboard privately (section 12.1). |
+| `/cia-admin sync push` | mods | planned (#193) | Make every synced bot exactly like this one (section 13.5). |
 | `/cia dossier enlist\|forget` | anyone | planned (#146) | Open or delete your own file (section 10.1). |
 | `/cia dossier view [agent:] [share:]` | anyone | planned (#146) | Show your file or someone's (section 10.4), visible to the channel with `share:true`. |
 
@@ -792,13 +795,13 @@ Bot permissions needed:
 | View Channels | see messages |
 | Send Messages | command replies and embed-fix replies |
 | Send Messages in Threads | embed-fix replies in threads (section 8) |
-| Read Message History | act on messages and reply quotes |
+| Read Message History | act on messages and reply quotes, and catch up on sync messages (section 13) |
 | Manage Messages | delete other users' messages |
 | Manage Webhooks | create the per-channel webhook for replays |
 | Add Reactions | tally reactions |
 | Use External Emojis | custom emoji reactions |
 | Embed Links | embed-fix replies show a preview (section 8) |
-| Attach Files | embed-fix replies carry uploaded videos (section 8.8) |
+| Attach Files | embed-fix replies carry uploaded videos (section 8.8), and sync messages carry `sync.json` (section 13) |
 
 Administrator also works but is not needed and not recommended: a leaked token for an Administrator
 bot hands over the whole server. Implementations MUST check for the specific permissions rather
@@ -1322,7 +1325,127 @@ first 10 and number them from 1. Reply with `RAADS-R leaderboard` on the first l
 per entry in the form `1. <@ID> — N`, using the member's ID and score. If nobody has a saved
 score, reply `Nobody has saved a RAADS-R score in this server yet.`
 
-## 13. Changing the spec
+## 13. Sync
+
+**planned (#193)**
+
+Several bots, each run by its own operator, can share a server. Sync keeps everything they save for
+that one server the same on every bot: the settings and tallies (section 2.3), and everything a data
+file carries (section 2.5): the pause, tally counts, dossiers and RAADS-R scores. Webhooks and what
+an implementation keeps only in memory are not synced. Only the server that holds the sync channel
+is synced. A bot's other servers are never sent or changed.
+
+### 13.1 Setup
+
+`CIABOT_SYNC_CHANNEL` (section 2.1) names a text channel, and `CIABOT_SYNC_PEERS` lists the user IDs
+of the other bots to sync with. Each operator sets both, naming the same channel. When the bot is
+ready, it checks the channel:
+
+- The channel MUST exist and be a text channel in a server the bot is in.
+- That server's `@everyone` role MUST NOT be able to view it, after the channel's permission
+  overwrites, because sync messages carry dossiers and scores.
+- The bot MUST be able to view it, send messages, attach files and read its history.
+
+If a check fails, the bot logs an error naming the problem and does no syncing until it restarts.
+Its other work goes on as normal.
+
+### 13.2 Sync messages
+
+A bot sends its changes as messages in the sync channel, each with one attachment named `sync.json`
+of at most 8 MiB, and text that pings nobody. The attachment is a UTF-8 JSON object:
+
+| Key | JSON type | Holds |
+|---|---|---|
+| `ciabot_sync` | number | `1`. |
+| `server` | string | The synced server's ID, as a decimal string. |
+| `events` | array of objects | The changes, in order: at most 1000. Each has a `type` and the keys below. |
+
+User IDs, message IDs and times are written as in data files: IDs as decimal strings, times as Unix
+seconds that MAY have fractions. `counts`, `days` and `totals` are written as data files write them.
+
+| `type` | Keys | Means |
+|---|---|---|
+| `settings` | `file`: a settings file (section 2.3), as a string | The server's settings and tallies are exactly the file's. |
+| `pause` | `pause`: as in a data file | The pause is this. |
+| `count` | `tally`, `user`, `message`, `at` | The message `message`, sent by `user` at `at`, counted once for the tally (section 5.3). |
+| `counts` | `tally`, `counts` | The tally's counts are exactly these. |
+| `record` | `user`, `message`, `day`, `totals` | The message `message` added `totals` to the dossier day `day` of `user` (section 10.2). |
+| `dossier` | `user`, `enlisted`, and optionally `days` | `enlisted` `null`: the person has no file. Otherwise they enlisted at `enlisted`. With `days`, their days are exactly these; without it, their days stay as they are. |
+| `raads` | `user`, `score` | The person's RAADS-R score is `score` (0 through 240), or none for `null`. |
+| `state` | `settings`: a settings file, as a string; `data`: a data file (section 2.5), as an object | The server is exactly this (section 13.5). |
+
+### 13.3 Sending
+
+Whenever the synced server's records change on a bot, by a command, an import or a message it
+counts or records, the bot sends an event for the change:
+
+- **Settings or tallies changed**, by any command or a settings import (a tally deleted included):
+  `settings`, with the server's settings file as `/cia-admin export` would write it.
+- **The pause changed:** `pause`.
+- **A message counted for a tally:** `count`. **A message recorded in a dossier:** `record`, with
+  only that message's totals.
+- **A tally's counts reset:** `counts`, with none.
+- **Someone enlisted:** `dossier` with `enlisted` and no `days`. **Someone deleted their file:**
+  `dossier` with `enlisted` `null`.
+- **A RAADS-R score saved or deleted:** `raads`.
+- **A data file imported:** `pause` when the file has one, `counts` for each tally it changes,
+  `dossier` with `days` for each person in it, and `raads` for each score in it.
+
+A bot MAY gather changes for up to 10 seconds into one message. In each message, `count` and
+`record` events come first. The other events carry the value when the message is sent, and a bot
+MAY send only the last event for each thing they name (section 13.4). Changes the bot makes by
+applying sync messages are not sent again. A message that fails to send is tried again, at least
+once a minute, until it goes out or the bot stops.
+
+### 13.4 Applying
+
+The bot reads every message in the sync channel that is from itself or from a bot in
+`CIABOT_SYNC_PEERS`, and has a `sync.json` whose `ciabot_sync` is `1` and whose `server` is the
+channel's server. Everything else in the channel is ignored. It applies each such message once, its
+own included, events in order. An event that is invalid, or that names a tally the server doesn't
+have, is skipped and logged. The rest of the message still applies, and an unknown `type` is
+skipped without a log. A `sync.json` that isn't valid JSON, or is over 8 MiB, is ignored whole.
+
+An event's **version** is its message's ID, then its position in `events`. A higher version is newer.
+
+- **`count` and `record`** add up, once per message. The bot remembers, for at least 14 days, each
+  message it counted for each tally and each message it recorded, whether it did so itself or
+  through an event. An event for a message it remembers does nothing, and neither does counting or
+  recording such a message itself (section 5.3, 10.2). Otherwise, `count` adds 1 to
+  the person's count and makes their last count time the later of theirs and `at`, cooldown or not,
+  and `record` adds `totals` to the person's day, if they have a file and the day is in the window.
+  Events for messages more than 14 days old (by message ID) do nothing.
+- **The other events** set a value. Each names one thing: the settings, the pause, one tally's
+  counts, one person's file, or one person's RAADS-R score. The bot remembers the version of the
+  newest event it applied for each thing, and applies an event only if it is newer. `settings`
+  imports the file as `/cia-admin import` would, except that the server's tallies become exactly
+  the file's, so a tally missing from the file is deleted with its counts. A file this bot refuses
+  skips the event. `counts`, `dossier` and `raads` replace that one thing, as importing a data file
+  does, and `dossier` with `null` deletes the file and everything in it.
+
+The bot remembers the newest sync message it applied. Once ready, it reads the channel's messages
+after that one, oldest first, and applies them, then goes on to apply new messages as they arrive.
+The first time, with nothing remembered, it starts after the newest message in the channel and
+applies none of the earlier ones.
+
+### 13.5 Pushing
+
+**`/cia-admin sync push`** (mods) sends one `state` event with this bot's settings file and its data
+file (everything section 2.5 says an export writes). It works only in the synced server, while sync
+is running. Anywhere else it replies `Sync isn't set up for this server.`, and with a data file over
+8 MiB it is refused like an export. Otherwise it replies `Sent this bot's settings and data to the
+other bots. Every bot will match this one once it reads them.`
+
+A `state` event is newer than every earlier event of every kind. Each bot, the sender included,
+imports `settings` as a `settings` event would. It then imports `data` as a data file, and deletes
+what the file leaves out: the counts of tallies not in it, the files of people not in it, and the
+scores of people not in it. Afterwards an event older than the `state` event is not applied, except
+`count` and `record` events for messages the bot doesn't remember.
+
+Push from one bot once, after setting up sync, so every bot starts from the same records, and again
+whenever bots have drifted apart.
+
+## 14. Changing the spec
 
 A PR that changes behavior updates this file and adds or adjusts cases in `spec/cases/` in the same
 PR. A PR that builds a **planned** section removes its marker and adds cases for it. When an

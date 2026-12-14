@@ -23,6 +23,7 @@ from ciabot.settings_file import FileError, as_data
 from ciabot.settings_file import load as load_settings
 from ciabot.settings_file import read as read_settings
 from ciabot.store import DEFAULT_TOPIC_THRESHOLD, MAX_TERMS, Exclusion, GuildSettings, Store, Tally, default_tallies
+from ciabot.sync import Sync
 from ciabot.tallies import counted, parse_reaction
 from ciabot.topics import STOPWORDS, candidates, plain_text, scorable
 
@@ -54,6 +55,7 @@ DATA_FILE = load("data_file.json", sections=("imports", "invalid"))
 EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
 DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests"))
 RAADS = load("raads.json", ("cases", "links", "data_files"))
+SYNC = load("sync.json")
 TOPICS = load(
     "topics.json",
     ("plain_text", "candidates", "keyword_redact", "counting", "invalid_tallies", "valid_tallies", "settings_files"),
@@ -387,6 +389,7 @@ def test_every_case_file_is_run():
         "data_file.json",
         "topics.json",
         "raads.json",
+        "sync.json",
     }
 
 
@@ -632,3 +635,38 @@ def test_invalid_topic_tallies(case):
 @pytest.mark.parametrize("case", TOPICS["valid_tallies"], ids=lambda c: c["name"])
 def test_valid_topic_tallies(case):
     topic_tally(case["tally"]).validate()
+
+
+def no_send(text, body):
+    raise AssertionError("applying sync messages sends nothing")
+
+
+@pytest.mark.parametrize("case", SYNC["cases"], ids=lambda c: c["name"])
+def test_sync(case):
+    now, before, want = case["now"], case["before"], case["want"]
+    store = data_server(before, now)
+    for user, score in before.get("raads", {}).items():
+        store.set_raads(1, int(user), score)
+    for tally, message in before.get("counted", []):
+        store.remember(1, "count", tally, int(message))
+    for message in before.get("recorded", []):
+        store.remember(1, "record", "", int(message))
+    sync = Sync(store, 1, int(case["self"]), tuple(int(p) for p in case["peers"]), no_send)
+    for m in case["messages"]:
+        if not sync.accepts(int(m["author"])):
+            continue
+        text = m["text"] if "text" in m else json.dumps(m["file"], ensure_ascii=False)
+        payload = sync.read(text.encode())
+        if payload is not None:
+            sync.apply(int(m["id"]), payload, now)
+    got = json.loads(data_file.dump(store, 1, now=now))
+    assert got["pause"] == want["pause"]
+    assert {t["name"]: by(t["counts"], "user") for t in got["tallies"]} == {
+        name: by(counts, "user") for name, counts in want["tallies"].items()
+    }
+    assert dossier_rows(got["dossiers"]) == dossier_rows(want["dossiers"])
+    assert {r["user"]: r["score"] for r in got["raads"]} == want["raads"]
+    settings = as_data(store.guild(1), store.tallies(1))
+    for key, value in want.get("settings", {}).items():
+        assert settings[key] == value, key
+    assert not sync.pending
