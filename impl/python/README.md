@@ -146,8 +146,9 @@ The assessment line can be written by a language model instead of the template, 
 
 Each person can keep their own RAADS-R total (a self-reported number from 0 to 240) in each server. `/cia raads set score:` saves it, replacing the one before; `/cia raads view` shows it; `/cia raads forget` deletes it. The bot asks none of the questionnaire's questions and says nothing about what a score means. `/cia raads take` links to a page where you can take it, if the bot's operator set one with `CIABOT_RAADS_URL`; your answers go to that site, never to the bot, and you save the total yourself with `set`.
 
-- **Only you.** Every reply is visible only to you, and nobody else can see or delete your score, mods included: there's no way to name another person. A score belongs to one server, and the bot keeps no history of old ones.
-- **Kept out of everything else.** Scores never appear in logs, dossiers, leaderboards or [exports](#moving-to-another-bot-account), and importing a settings or data file leaves them as they are. Moving to another bot account doesn't take them along.
+- **Not private.** `/cia raads leaderboard` shows anyone in the server the top 10 saved scores, highest first, and `set` says so when it saves yours. Every saved score is on it, ones saved before the leaderboard existed included; there's no opting out. `forget` is the only way off.
+- **Only yours to change.** The replies are visible only to you and ping nobody. Nobody else can change or delete your score, mods included: there's no way to name another person. A score belongs to one server, and the bot keeps no history of old ones.
+- **What else holds them.** [Data files](#moving-to-another-bot-account) carry every saved score, so they move to another bot account. They never appear in logs, dossiers or tally leaderboards, and a settings file leaves them as they are.
 
 ## Commands
 
@@ -159,10 +160,10 @@ Each person can keep their own RAADS-R total (a self-reported number from 0 to 2
 | `/cia help` | How to use the bot, and every command |
 | `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia dossier enlist\|forget\|view` | [Dossiers](#dossiers): `enlist` opens a file on you, `forget` deletes it, `view [agent:] [share:]` shows yours or someone's |
-| `/cia raads set\|view\|forget\|take` | [RAADS-R scores](#raads-r-scores): `set score:` saves yours (0 to 240), `view` shows it, `forget` deletes it, `take` links to a page where you can take the RAADS-R. Only you see the replies |
+| `/cia raads set\|view\|forget\|take\|leaderboard` | [RAADS-R scores](#raads-r-scores): `set score:` saves yours (0 to 240), `view` shows it, `forget` deletes it, `take` links to a page where you can take the RAADS-R, `leaderboard` shows the server's top 10 scores. Only you see the replies |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
-| `/cia-admin export [data:] [dossiers:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with the pause and tally counts, and `dossiers:true` adds the dossiers to it (see [Moving to another bot account](#moving-to-another-bot-account)) |
+| `/cia-admin export [data:] [dossiers:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with the pause, tally counts and RAADS-R scores, and `dossiers:true` adds the dossiers to it (see [Moving to another bot account](#moving-to-another-bot-account)) |
 | `/cia-admin import file` | Loads a settings or data file from `export`. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
 | `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions`, `dossiers` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics)). The reply shows each old and new value |
 | `/cia-admin exclude add\|remove\|list` | Leave a user or role out of features (see [Leaving people out](#leaving-people-out)). `add who` leaves them out of everything, or of one feature with `features:`; `remove who` lets them back into everything, or into one feature. Up to 500 |
@@ -230,10 +231,11 @@ The names and units are the spec's: chances in whole percents, random chances in
 
 ### Moving to another bot account
 
-When someone else takes over running the bot for your server, the settings file isn't enough: it leaves out the pause and what the bot has recorded. `/cia-admin export data:true` also sends `cia-data.json`, which holds:
+When someone else takes over running the bot for your server, the settings file isn't enough: it leaves out the pause and what the bot has recorded. The spec says a data file carries everything a feature saves for a server; no feature can keep its records out. `/cia-admin export data:true` also sends `cia-data.json`, which holds:
 
 - **The pause**, if the bot is paused.
 - **Every tally's counts**: who, how many, and when each person was last counted, so leaderboards and cooldowns carry over.
+- **Every [RAADS-R score](#raads-r-scores)** saved in the server.
 - **Dossiers**, only with `dossiers:true`: who enlisted and when, and each day's totals still in the 90-day window. They're people's activity, so only give them to whoever runs the bot for this server. Enlisting tells people their file can move this way.
 
 On the new bot, import the settings file first, then the data file, each with `/cia-admin import`. Importing the data file replaces only what it holds:
@@ -241,6 +243,7 @@ On the new bot, import the settings file first, then the data file, each with `/
 - **The pause** becomes the file's.
 - **Each tally in the file** gets exactly the file's counts. The new bot's own counts for that tally are replaced, not added to, so importing the same file twice is harmless. A tally the server doesn't have is skipped and listed: that's why the settings go first. Tallies not in the file keep their counts.
 - **Each person in the file** gets exactly their file from it. People not in it keep theirs, and a data file without dossiers leaves every file alone.
+- **Each RAADS-R score in the file** replaces that person's. People not in it keep theirs, and a data file without `raads` leaves every score alone.
 
 Like settings files, unknown keys are ignored and listed, and any mistake rejects the whole file. It can be up to 8 MB. Webhooks aren't moved: each bot account makes its own, and their tokens shouldn't travel. What only lives in memory (sticker cooldowns, permission warnings) starts fresh.
 
@@ -441,7 +444,7 @@ exclusions, dossiers, topics and RAADS-R scores (spec sections 2, 3, 4, 5.3, 5.4
 
 **Ahead of the mainline.** [Dossiers](#dossiers) as spec section 10 describes them are planned in the spec but not built in Go yet (#146). Go has dossiers of its own (#179, #180) that work differently and aren't in the spec: mods turn them on for everyone in the server at once, there's no enlisting or leaving by yourself, and they're recorded only in chosen channels. The two don't share files or settings. Until Go builds section 10, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features` (spec 2.3 allows this), so implementations without dossiers read the file the same way. Go ignores and lists the keys it doesn't have yet, like `exclusions` and `dossiers`.
 
-**Ahead of the mainline.** [RAADS-R scores](#raads-r-scores) (spec section 12) are planned in the spec but not built in Go yet (#181). They're never in settings or data files, so files move between the two the same way.
+**Ahead of the mainline.** [RAADS-R scores](#raads-r-scores) (spec section 12) are planned in the spec but not built in Go yet (#181). Data files from this bot hold them under `raads`; the Go bot ignores that key and lists it, so it gets everything else.
 
 **Not in the spec yet.** [`/cia-admin tally edit` and `edit-topic`](#tallies), forms for changing a tally's settings at once (#162).
 

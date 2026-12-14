@@ -111,7 +111,7 @@ MIGRATIONS = [
     );
     CREATE INDEX dossier_days_by_day ON dossier_days (day);
     """,
-    # RAADS-R scores (spec 12): one per person per server, which only that person can reach.
+    # RAADS-R scores (spec 12): one per person per server.
     """
     CREATE TABLE raads_scores (
         guild_id INTEGER NOT NULL,
@@ -826,8 +826,9 @@ class Store:
             days.setdefault(row["user_id"], {})[row["day"]] = Totals.from_json(row["totals"])
         return [(user, at, days.get(user, {})) for user, at in sorted(self.agents(guild_id).items())]
 
-    # RAADS-R scores (spec 12). Nothing else reads this table: exports, imports, dossiers and
-    # leaderboards leave it alone, and nothing logs a score.
+    # RAADS-R scores (spec 12). Everyone in the server sees them on the RAADS-R leaderboard, and data
+    # files carry them (spec 2.5); dossiers and tally leaderboards leave them alone, and nothing logs
+    # a score.
 
     def raads(self, guild_id: int, user_id: int) -> int | None:
         """Someone's saved score in a server, or None."""
@@ -845,6 +846,14 @@ class Store:
                 "ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score",
                 (guild_id, user_id, score),
             )
+
+    def raads_board(self, guild_id: int, limit: int | None = None) -> list[tuple[int, int]]:
+        """A server's scores as (user ID, score): highest first, then lower user IDs (spec 12.1)."""
+        rows = self.db.execute(
+            "SELECT user_id, score FROM raads_scores WHERE guild_id = ? ORDER BY score DESC, user_id LIMIT ?",
+            (guild_id, -1 if limit is None else limit),
+        ).fetchall()
+        return [(r["user_id"], r["score"]) for r in rows]
 
     def forget_raads(self, guild_id: int, user_id: int) -> bool:
         """Deletes someone's score in a server. False if they had none."""
@@ -871,10 +880,11 @@ class Store:
         paused_until: float | None = None,
         counts: dict[str, list[tuple[int, int, float]]] | None = None,
         files: list[tuple[int, float, dict[int, Totals]]] | None = None,
+        raads: list[tuple[int, int]] | None = None,
     ) -> None:
         """Moves in a data file, all at once: the pause (None keeps it), each named tally's counts,
-        made exactly these, and each person's file, made exactly this. Tallies the server doesn't
-        have and people left out are untouched."""
+        made exactly these, each person's file, made exactly this, and each person's RAADS-R score.
+        Tallies the server doesn't have and people left out are untouched."""
         settings = self.ensure_guild(guild_id)
         if paused_until is not None:
             settings = copy.deepcopy(settings)
@@ -901,6 +911,11 @@ class Store:
                     "INSERT INTO dossier_days (guild_id, user_id, day, totals) VALUES (?, ?, ?, ?)",
                     [(guild_id, user, day, totals.to_json()) for day, totals in days.items()],
                 )
+            self.db.executemany(
+                "INSERT INTO raads_scores (guild_id, user_id, score) VALUES (?, ?, ?) "
+                "ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score",
+                [(guild_id, user, score) for user, score in raads or []],
+            )
         self._guilds[guild_id] = settings
         self._agents.pop(guild_id, None)
 

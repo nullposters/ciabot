@@ -53,7 +53,7 @@ SETTINGS_FILE = load("settings_file.json")
 DATA_FILE = load("data_file.json", sections=("imports", "invalid"))
 EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
 DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests"))
-RAADS = load("raads.json", ("cases", "links"))
+RAADS = load("raads.json", ("cases", "links", "data_files"))
 TOPICS = load(
     "topics.json",
     ("plain_text", "candidates", "keyword_redact", "counting", "invalid_tallies", "valid_tallies", "settings_files"),
@@ -401,6 +401,30 @@ def test_raads(case, tmp_path):
             assert got == step["want"], f"step {i}"
             # Every reply goes through reply(), which sends it ephemerally (test_raads checks that).
             assert step["ephemeral"] is True, f"step {i}"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("case", RAADS["data_files"], ids=lambda c: c["name"])
+def test_raads_data_files(case, tmp_path):
+    store = Store(tmp_path / "ciabot.db")
+    try:
+        store.ensure_guild(1)
+        for user, score in case.get("before", {}).items():
+            store.set_raads(1, int(user), score)
+        text = json.dumps(case["file"]).encode()
+        if case.get("invalid"):
+            with pytest.raises(data_file.DataError):
+                data_file.load(text, today=DATA_NOW // DAY)
+            assert {str(u): s for u, s in store.raads_board(1)} == case.get("before", {})
+            return
+        data = data_file.load(text, today=DATA_NOW // DAY)
+        assert sorted(data.ignored) == sorted(case.get("ignored", []))
+        data_file.apply(store, 1, data)
+        assert {str(u): s for u, s in store.raads_board(1)} == case["want"]
+        exported = json.loads(data_file.dump(store, 1, dossiers=False, now=DATA_NOW))["raads"]
+        assert {e["user"]: e["score"] for e in exported} == case["want"]
+        assert len(exported) == len(case["want"])
     finally:
         store.close()
 

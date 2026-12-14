@@ -16,7 +16,7 @@
           "user": "10",
           "command": "set",
           "score": 0,
-          "want": "Saved your RAADS-R score: 0.",
+          "want": "Saved your RAADS-R score: 0. Anyone in this server can see it with `/cia raads leaderboard`.",
           "ephemeral": true
         },
         {
@@ -31,7 +31,7 @@
           "user": "10",
           "command": "set",
           "score": 240,
-          "want": "Saved your RAADS-R score: 240.",
+          "want": "Saved your RAADS-R score: 240. Anyone in this server can see it with `/cia raads leaderboard`.",
           "ephemeral": true
         },
         {
@@ -72,7 +72,7 @@
           "user": "10",
           "command": "set",
           "score": 77,
-          "want": "Saved your RAADS-R score: 77.",
+          "want": "Saved your RAADS-R score: 77. Anyone in this server can see it with `/cia raads leaderboard`.",
           "ephemeral": true
         },
         {
@@ -152,14 +152,14 @@
       ]
     },
     {
-      "name": "members and servers have independent private records",
+      "name": "members and servers have independent records",
       "steps": [
         {
           "server": "1",
           "user": "10",
           "command": "set",
           "score": 51,
-          "want": "Saved your RAADS-R score: 51.",
+          "want": "Saved your RAADS-R score: 51. Anyone in this server can see it with `/cia raads leaderboard`.",
           "ephemeral": true
         },
         {
@@ -181,7 +181,7 @@
           "user": "20",
           "command": "set",
           "score": 64,
-          "want": "Saved your RAADS-R score: 64.",
+          "want": "Saved your RAADS-R score: 64. Anyone in this server can see it with `/cia raads leaderboard`.",
           "ephemeral": true
         },
         {
@@ -189,7 +189,7 @@
           "user": "10",
           "command": "set",
           "score": 83,
-          "want": "Saved your RAADS-R score: 83.",
+          "want": "Saved your RAADS-R score: 83. Anyone in this server can see it with `/cia raads leaderboard`.",
           "ephemeral": true
         },
         {
@@ -238,7 +238,7 @@
           "user": "10",
           "command": "set",
           "score": 120,
-          "want": "Saved your RAADS-R score: 120.",
+          "want": "Saved your RAADS-R score: 120. Anyone in this server can see it with `/cia raads leaderboard`.",
           "ephemeral": true
         },
         {
@@ -296,6 +296,311 @@
           "ephemeral": true
         }
       ]
+    },
+    {
+      "name": "every saved score is on the leaderboard, zero included",
+      "steps": [
+        {
+          "server": "1",
+          "user": "20",
+          "command": "leaderboard",
+          "want": "Nobody has saved a RAADS-R score in this server yet.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 0,
+          "want": "Saved your RAADS-R score: 0. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "20",
+          "command": "leaderboard",
+          "want": "RAADS-R leaderboard\n1. <@10> — 0",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "leaderboard",
+          "want": "RAADS-R leaderboard\n1. <@10> — 0",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "forget",
+          "want": "Deleted your RAADS-R score.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "20",
+          "command": "leaderboard",
+          "want": "Nobody has saved a RAADS-R score in this server yet.",
+          "ephemeral": true
+        }
+      ]
+    },
+    {
+      "name": "the leaderboard shows the latest score and a rejected set changes nothing",
+      "steps": [
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 75,
+          "want": "Saved your RAADS-R score: 75. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 241,
+          "want": "Enter a whole number from 0 to 240.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "leaderboard",
+          "want": "RAADS-R leaderboard\n1. <@10> — 75",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 80,
+          "want": "Saved your RAADS-R score: 80. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 80.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "leaderboard",
+          "want": "RAADS-R leaderboard\n1. <@10> — 80",
+          "ephemeral": true
+        }
+      ]
+    },
+    {
+      "name": "each server has its own leaderboard",
+      "steps": [
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 51,
+          "want": "Saved your RAADS-R score: 51. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "2",
+          "user": "10",
+          "command": "set",
+          "score": 83,
+          "want": "Saved your RAADS-R score: 83. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "20",
+          "command": "leaderboard",
+          "want": "RAADS-R leaderboard\n1. <@10> — 51",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "forget",
+          "want": "Deleted your RAADS-R score.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "20",
+          "command": "leaderboard",
+          "want": "Nobody has saved a RAADS-R score in this server yet.",
+          "ephemeral": true
+        },
+        {
+          "server": "2",
+          "user": "20",
+          "command": "leaderboard",
+          "want": "RAADS-R leaderboard\n1. <@10> — 83",
+          "ephemeral": true
+        }
+      ]
+    },
+    {
+      "name": "higher scores first, then lower user IDs",
+      "steps": [
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 80,
+          "want": "Saved your RAADS-R score: 80. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "2",
+          "command": "set",
+          "score": 80,
+          "want": "Saved your RAADS-R score: 80. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "3",
+          "command": "set",
+          "score": 90,
+          "want": "Saved your RAADS-R score: 90. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "4",
+          "command": "set",
+          "score": 240,
+          "want": "Saved your RAADS-R score: 240. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "30",
+          "command": "leaderboard",
+          "want": "RAADS-R leaderboard\n1. <@4> — 240\n2. <@3> — 90\n3. <@2> — 80\n4. <@10> — 80",
+          "ephemeral": true
+        }
+      ]
+    },
+    {
+      "name": "only the top 10 are shown",
+      "steps": [
+        {
+          "server": "1",
+          "user": "1",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "2",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "3",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "4",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "5",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "6",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "7",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "8",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "9",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "11",
+          "command": "set",
+          "score": 50,
+          "want": "Saved your RAADS-R score: 50. Anyone in this server can see it with `/cia raads leaderboard`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "30",
+          "command": "leaderboard",
+          "want": "RAADS-R leaderboard\n1. <@1> — 50\n2. <@2> — 50\n3. <@3> — 50\n4. <@4> — 50\n5. <@5> — 50\n6. <@6> — 50\n7. <@7> — 50\n8. <@8> — 50\n9. <@9> — 50\n10. <@10> — 50",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "1",
+          "command": "forget",
+          "want": "Deleted your RAADS-R score.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "30",
+          "command": "leaderboard",
+          "want": "RAADS-R leaderboard\n1. <@2> — 50\n2. <@3> — 50\n3. <@4> — 50\n4. <@5> — 50\n5. <@6> — 50\n6. <@7> — 50\n7. <@8> — 50\n8. <@9> — 50\n9. <@10> — 50\n10. <@11> — 50",
+          "ephemeral": true
+        }
+      ]
     }
   ],
   "links": [
@@ -347,6 +652,185 @@
     {
       "name": "angle brackets",
       "value": "https://raads.example/<test>",
+      "invalid": true
+    }
+  ],
+  "data_files": [
+    {
+      "name": "the file's scores replace only the people in it",
+      "before": {
+        "123456789012345678": 40,
+        "223456789012345678": 200
+      },
+      "file": {
+        "ciabot_data": 1,
+        "tallies": [],
+        "raads": [
+          {
+            "user": "123456789012345678",
+            "score": 0
+          },
+          {
+            "user": "323456789012345678",
+            "score": 120
+          }
+        ]
+      },
+      "want": {
+        "123456789012345678": 0,
+        "223456789012345678": 200,
+        "323456789012345678": 120
+      }
+    },
+    {
+      "name": "a file without raads keeps every score",
+      "before": {
+        "123456789012345678": 40
+      },
+      "file": {
+        "ciabot_data": 1,
+        "tallies": []
+      },
+      "want": {
+        "123456789012345678": 40
+      }
+    },
+    {
+      "name": "an empty list changes nothing",
+      "before": {
+        "123456789012345678": 40
+      },
+      "file": {
+        "ciabot_data": 1,
+        "raads": []
+      },
+      "want": {
+        "123456789012345678": 40
+      }
+    },
+    {
+      "name": "unknown keys in a score are ignored and listed",
+      "before": {},
+      "file": {
+        "ciabot_data": 1,
+        "raads": [
+          {
+            "user": "123456789012345678",
+            "score": 240,
+            "note": "x"
+          }
+        ]
+      },
+      "want": {
+        "123456789012345678": 240
+      },
+      "ignored": [
+        "raads[0].note"
+      ]
+    },
+    {
+      "name": "a score over 240",
+      "file": {
+        "ciabot_data": 1,
+        "raads": [
+          {
+            "user": "123456789012345678",
+            "score": 241
+          }
+        ]
+      },
+      "invalid": true
+    },
+    {
+      "name": "a negative score",
+      "file": {
+        "ciabot_data": 1,
+        "raads": [
+          {
+            "user": "123456789012345678",
+            "score": -1
+          }
+        ]
+      },
+      "invalid": true
+    },
+    {
+      "name": "a score with a fraction",
+      "file": {
+        "ciabot_data": 1,
+        "raads": [
+          {
+            "user": "123456789012345678",
+            "score": 1.5
+          }
+        ]
+      },
+      "invalid": true
+    },
+    {
+      "name": "a score as text",
+      "file": {
+        "ciabot_data": 1,
+        "raads": [
+          {
+            "user": "123456789012345678",
+            "score": "42"
+          }
+        ]
+      },
+      "invalid": true
+    },
+    {
+      "name": "a missing score",
+      "file": {
+        "ciabot_data": 1,
+        "raads": [
+          {
+            "user": "123456789012345678"
+          }
+        ]
+      },
+      "invalid": true
+    },
+    {
+      "name": "a user ID as a number",
+      "file": {
+        "ciabot_data": 1,
+        "raads": [
+          {
+            "user": 123,
+            "score": 1
+          }
+        ]
+      },
+      "invalid": true
+    },
+    {
+      "name": "a person with two scores",
+      "file": {
+        "ciabot_data": 1,
+        "raads": [
+          {
+            "user": "123456789012345678",
+            "score": 1
+          },
+          {
+            "user": "123456789012345678",
+            "score": 2
+          }
+        ]
+      },
+      "invalid": true
+    },
+    {
+      "name": "raads that isn't a list",
+      "file": {
+        "ciabot_data": 1,
+        "raads": {
+          "user": "123456789012345678",
+          "score": 1
+        }
+      },
       "invalid": true
     }
   ]

@@ -189,6 +189,7 @@ a **data file**: a UTF-8 JSON object of at most 8 MiB. Its keys:
 | `pause` | `null`, `"forever"` or number | The pause: none, until resumed (`paused_forever`), or `paused_until` in Unix seconds. |
 | `tallies` | array of objects | Each with `name` (string, a tally name as in section 5.1) and `counts`: an array of objects with `user` (a user ID as a decimal string), `count` (an integer, at least 1) and `last` (the time of their last counted message, section 5.3, in Unix seconds). |
 | `dossiers` | array of objects | Each with `user` (a user ID as a decimal string), `enlisted` (when they enlisted, in Unix seconds) and `days`: an array of objects with `day` (an integer, section 10.2) and `totals`. |
+| `raads` | array of objects | **planned (#181)**. Each with `user` (a user ID as a decimal string) and `score` (an integer from 0 through 240): the member's saved RAADS-R score (section 12). |
 
 A day's `totals` is an object with `messages`, `scored` and `redactions` (integers, at least 0),
 `hours` (24 integers, at least 0, hour 0 first), and `interests`, `channels` and `replies` (objects
@@ -196,11 +197,15 @@ mapping an interest, or a channel or user ID as a decimal string, to an integer,
 section 10.2 counts them. Keys left out are zero or empty. Times are numbers and MAY have fractions;
 an implementation MAY keep them to the whole second, rounding down.
 
-**Exporting** writes `ciabot_data`, `pause` (`null` when not paused), and `tallies` with every
-tally of the server and all its counts. Only when asked to (`dossiers:true`) does it write
-`dossiers`: every person enlisted in the server, with or without recorded days, and their days in
-the window. Nothing else is written: no webhooks, and nothing an implementation only keeps in
-memory.
+**Exporting** writes `ciabot_data`, `pause` (`null` when not paused), `tallies` with every
+tally of the server and all its counts, and `raads` with every RAADS-R score saved in the server.
+When asked to (`dossiers:true`) it also writes `dossiers`: every person enlisted in the server,
+with or without recorded days, and their days in the window. Nothing else is written: no webhooks,
+and nothing an implementation only keeps in memory.
+
+Everything a feature saves for a server MUST be something the data file can carry, so a server can
+always be moved whole. No feature may keep its records out of an export: a new feature that saves
+anything for a server adds a key here in the same PR.
 
 **Importing** applies a data file to the server's latest saved state:
 
@@ -213,12 +218,15 @@ memory.
    days; days before the window are dropped. People not in it keep their files, and without
    `dossiers` no file changes. An implementation without dossiers (section 10) ignores the key and
    lists it.
-4. Keys the implementation doesn't know, at any level, are ignored and listed by their path, like
+4. Each person in `raads` gets exactly the file's score. People not in it keep theirs, and without
+   `raads` no score changes. An implementation without RAADS-R scores (section 12) ignores the key
+   and lists it.
+5. Keys the implementation doesn't know, at any level, are ignored and listed by their path, like
    `tallies[0].colour`. A `ciabot_data` above the implementation's is refused.
-5. A missing key in an object of `tallies`, `counts`, `dossiers` or `days` (all their keys are
-   required), a value of the wrong type or range, a tally listed twice, a user counted twice in one tally, a
-   person with two dossiers, or a day listed twice in one dossier refuses the whole file, and the
-   reply lists every problem.
+6. A missing key in an object of `tallies`, `counts`, `dossiers`, `days` or `raads` (all their keys
+   are required), a value of the wrong type or range, a tally listed twice, a user counted twice in
+   one tally, a person with two dossiers, a day listed twice in one dossier, or a person with two
+   scores refuses the whole file, and the reply lists every problem.
 
 Everything the file changes is saved together, in one change.
 
@@ -634,7 +642,7 @@ short friendly message (details go to the log, never to the user).
 | `/cia raads view` | anyone | planned (#181) | Show your current score privately (section 12). |
 | `/cia raads forget` | anyone | planned (#181) | Delete your score in this server (section 12). |
 | `/cia raads take` | anyone | planned (#181) | Link to a page where you can take the RAADS-R (section 12). |
-| `/cia raads leaderboard [join:]` | anyone | planned (#187) | View this server's RAADS-R leaderboard privately, join it or leave it (section 12.1). |
+| `/cia raads leaderboard` | anyone | planned (#187) | Show this server's RAADS-R leaderboard privately (section 12.1). |
 | `/cia dossier enlist\|forget` | anyone | planned (#146) | Open or delete your own file (section 10.1). |
 | `/cia dossier view [agent:] [share:]` | anyone | planned (#146) | Show your file or someone's (section 10.4), visible to the channel with `share:true`. |
 
@@ -1279,9 +1287,11 @@ tomorrow yesterday tonight time day week year im ive dont cant wont didnt doesnt
 A member can save one self-reported RAADS-R total per server. The bot stores it across restarts.
 It keeps no history, asks no questionnaire questions and offers no interpretation of the score. It
 can link to a page elsewhere where people take the questionnaire; the bot never sees their answers.
+A saved score is not private: anyone in the server can see it on the leaderboard (section 12.1).
 
 - `/cia raads set score:` takes a required integer from 0 through 240 inclusive. Save it under the
-  server ID and caller's user ID, replacing any previous score, and reply `Saved your RAADS-R score: N.`
+  server ID and caller's user ID, replacing any previous score, and reply
+  ``Saved your RAADS-R score: N. Anyone in this server can see it with `/cia raads leaderboard`.``
   For a missing, non-integer or out-of-range score, leave the record unchanged and reply
   `Enter a whole number from 0 to 240.`
 - `/cia raads view` replies `Your RAADS-R score: N.` Substitute the saved number for `N` in both replies.
@@ -1294,38 +1304,22 @@ can link to a page elsewhere where people take the questionnaire; the bot never 
   changes the saved score.
 
 Every RAADS-R reply, including errors, MUST be ephemeral and MUST NOT ping anyone. Members can
-only manage their own score and participation in the current server. No command in this group
-takes a target user, even for mods. The opt-in leaderboard (section 12.1) is the only way to see
-another member's score. Scores and participation MUST stay out of logs, dossiers, tally
-leaderboards and exports. Importing settings or data MUST leave both unchanged.
+only change or delete their own score in the current server. No command in this group takes a
+target user, even for mods. Scores MUST stay out of logs, dossiers and tally leaderboards. Data
+files carry them (section 2.5); importing a settings file leaves them unchanged.
 
-### 12.1 Opt-in leaderboard
+### 12.1 Leaderboard
 
 **planned (#187)**
 
-Anyone in the server can use `/cia raads leaderboard`, even without a saved score. The description
-of the optional boolean `join` MUST say that joining lets anyone in this server see your name and
-current score.
+Anyone in the server can use `/cia raads leaderboard`, even without a saved score. It takes no
+options and changes nothing. It lists every member with a saved score in this server: there is no
+joining or leaving it, and the only way off it is `/cia raads forget`.
 
-- Omit `join` to view the leaderboard without changing participation.
-- `join:true` adds the caller's saved score and replies `You joined this server's RAADS-R leaderboard.`
-  Without a score, reply `No RAADS-R score saved in this server.` and leave the caller off the list.
-- `join:false` removes the caller, keeps their score and replies
-  `You left this server's RAADS-R leaderboard.` This also works without a saved score.
-
-Joining or leaving again gives the same reply. Each member has at most one entry per server.
-Participation survives restarts and applies only to the score the member chose to share. Scores
-saved before this feature was added stay private until the member joins. Every successful `set`
-makes the score private, even if the number is unchanged. `forget` deletes the score and its entry.
-A rejected `set` leaves participation unchanged, as do `view` and `take`.
-
-Show only members who joined in this server. Sort by score from highest to lowest, including
-zero, then by lower numeric user ID. Take the first 10 and number them from 1. Reply with
-`RAADS-R leaderboard` on the first line, then one line per entry in the form `1. <@ID> — N`,
-using the member's ID and score. If nobody has joined, reply
-`Nobody has joined this server's RAADS-R leaderboard yet.`
-
-See the [planned leaderboard cases](cases/README.md#raads-r-leaderboard).
+Sort by score from highest to lowest, including zero, then by lower numeric user ID. Take the
+first 10 and number them from 1. Reply with `RAADS-R leaderboard` on the first line, then one line
+per entry in the form `1. <@ID> — N`, using the member's ID and score. If nobody has a saved
+score, reply `Nobody has saved a RAADS-R score in this server yet.`
 
 ## 13. Changing the spec
 
