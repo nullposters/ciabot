@@ -1,4 +1,4 @@
-"""Data files: the pause, tally counts and dossiers, for moving a server to another bot account."""
+"""Data files: the pause, tally counts, RAADS-R scores and dossiers, for moving a server to another bot account."""
 
 import json
 from collections import Counter
@@ -11,7 +11,7 @@ from ciabot.dossiers import WINDOW_DAYS, Activity, Totals
 from ciabot.store import FOREVER, Store, Tally
 
 from .conftest import GUILD_ID, make_config
-from .test_commands import attachment, guild_interaction, press, run_command
+from .test_commands import attachment, command, guild_interaction, press, run_command
 
 NOW = 1_765_000_000.0
 TODAY = int(NOW // 86400)
@@ -49,18 +49,19 @@ def target(tmp_path):
     s.close()
 
 
-def export(store, dossiers=False):
-    return data_file.dump(store, GUILD_ID, dossiers=dossiers, now=NOW)
+def export(store):
+    return data_file.dump(store, GUILD_ID, now=NOW)
 
 
-def move(source, target, dossiers=False):
-    data = data_file.load(export(source, dossiers).encode(), today=TODAY)
+def move(source, target):
+    data = data_file.load(export(source).encode(), today=TODAY)
     data_file.apply(target, GUILD_ID, data)
     return data
 
 
-def test_dump_is_json_with_everything_but_dossiers(source):
+def test_dump_is_json_with_everything(source):
     raw = json.loads(export(source))
+    assert [f["user"] for f in raw.pop("dossiers")] == [str(A)]  # test_dump_dossiers checks the rest
     assert raw == {
         "ciabot_data": 1,
         "pause": NOW + 3600,
@@ -84,10 +85,10 @@ def test_dump_pause_values(source):
     assert json.loads(export(source))["pause"] is None
 
 
-def test_dump_dossiers_when_asked(source):
+def test_dump_dossiers(source):
     source.record(GUILD_ID, A, TODAY - WINDOW_DAYS, Activity(1, 500))  # already past the window
     source.enlist(GUILD_ID, C, now=NOW)
-    files = json.loads(export(source, dossiers=True))["dossiers"]
+    files = json.loads(export(source))["dossiers"]
     assert [(f["user"], f["enlisted"], [d["day"] for d in f["days"]]) for f in files] == [
         (str(A), NOW - 30 * 86400, [TODAY - 1, TODAY]),
         (str(C), NOW, []),
@@ -98,7 +99,7 @@ def test_dump_dossiers_when_asked(source):
 def test_moving_to_another_bot(source, target):
     target.count(target.tally(GUILD_ID, "js"), C, now=NOW)  # the new bot's own count goes
     source.enlist(GUILD_ID, C, now=NOW - 86400)  # enlisted, nothing recorded yet: still moves
-    move(source, target, dossiers=True)
+    move(source, target)
     assert target.agents(GUILD_ID) == {A: NOW - 30 * 86400, C: NOW - 86400}
     assert target.guild(GUILD_ID).paused_until == NOW + 3600
     assert target.tally_counts(GUILD_ID, "js") == source.tally_counts(GUILD_ID, "js")
@@ -109,7 +110,10 @@ def test_moving_to_another_bot(source, target):
 
 def test_import_without_dossiers_keeps_them(source, target):
     target.enlist(GUILD_ID, C, now=NOW)
-    data = move(source, target)
+    raw = json.loads(export(source))
+    del raw["dossiers"]
+    data = data_file.load(json.dumps(raw).encode(), today=TODAY)
+    data_file.apply(target, GUILD_ID, data)
     assert data.files is None
     assert target.enlisted_at(GUILD_ID, C) == NOW and target.enlisted_at(GUILD_ID, A) is None
 
@@ -118,7 +122,7 @@ def test_dossiers_replace_only_the_people_in_the_file(source, target):
     target.enlist(GUILD_ID, A, now=NOW)
     target.record(GUILD_ID, A, TODAY, Activity(9, 509))
     target.enlist(GUILD_ID, C, now=NOW)
-    move(source, target, dossiers=True)
+    move(source, target)
     assert target.dossier(GUILD_ID, A, TODAY).channels == Counter({500: 1, 501: 1})
     assert target.enlisted_at(GUILD_ID, C) == NOW
 
@@ -138,7 +142,7 @@ def test_tallies_left_out_or_missing(source, target):
 
 def test_describe(source, target):
     target.count(target.tally(GUILD_ID, "js"), C, now=NOW)
-    data = data_file.load(export(source, dossiers=True).encode(), today=TODAY)
+    data = data_file.load(export(source).encode(), today=TODAY)
     changes, notes = data_file.describe(target, GUILD_ID, data, NOW)
     assert changes == [
         f"Pause: none → until <t:{int(NOW + 3600)}:f>",
@@ -262,10 +266,10 @@ def test_export_command(tree, store):
     text, kwargs = run_command(tree, "cia-admin export", guild_interaction(), True)
     assert [f.filename for f in kwargs["files"]] == ["cia-settings.toml", "cia-data.json"]
     assert "import the settings file there first, then the data file" in text
-    assert "dossiers" not in json.loads(kwargs["files"][1].fp.read())
-    text, kwargs = run_command(tree, "cia-admin export", guild_interaction(), False, True)
-    assert "only give them to someone running the bot here" in text
+    assert "only give it to someone running the bot here" in text
+    # Spec 2.5: dossiers are always in it, with no option to leave them out.
     assert json.loads(kwargs["files"][1].fp.read())["dossiers"][0]["user"] == str(A)
+    assert [p.name for p in command(tree, "cia-admin export").parameters] == ["data"]
 
 
 def test_import_data_command(tree, store):

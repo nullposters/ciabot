@@ -422,7 +422,7 @@ def test_raads_data_files(case, tmp_path):
         assert sorted(data.ignored) == sorted(case.get("ignored", []))
         data_file.apply(store, 1, data)
         assert {str(u): s for u, s in store.raads_board(1)} == case["want"]
-        exported = json.loads(data_file.dump(store, 1, dossiers=False, now=DATA_NOW))["raads"]
+        exported = json.loads(data_file.dump(store, 1, now=DATA_NOW))["raads"]
         assert {e["user"]: e["score"] for e in exported} == case["want"]
         assert len(exported) == len(case["want"])
     finally:
@@ -527,7 +527,7 @@ def test_data_file_import(case):
     store = data_server(case["before"], now)
     data = data_file.load(json.dumps(case["file"]).encode(), today=now // DAY)
     data_file.apply(store, 1, data)
-    got = json.loads(data_file.dump(store, 1, dossiers=True, now=now))
+    got = json.loads(data_file.dump(store, 1, now=now))
     assert got["pause"] == want["pause"]
     assert {t["name"]: by(t["counts"], "user") for t in got["tallies"]} == {
         name: by(counts, "user") for name, counts in want["tallies"].items()

@@ -163,7 +163,7 @@ Each person can keep their own RAADS-R total (a self-reported number from 0 to 2
 | `/cia raads set\|view\|forget\|take\|leaderboard` | [RAADS-R scores](#raads-r-scores): `set score:` saves yours (0 to 240), `view` shows it, `forget` deletes it, `take` links to a page where you can take the RAADS-R, `leaderboard` shows the server's top 10 scores. Only you see the replies |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
-| `/cia-admin export [data:] [dossiers:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with the pause, tally counts and RAADS-R scores, and `dossiers:true` adds the dossiers to it (see [Moving to another bot account](#moving-to-another-bot-account)) |
+| `/cia-admin export [data:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with everything the bot recorded: the pause, tally counts, RAADS-R scores and dossiers (see [Moving to another bot account](#moving-to-another-bot-account)) |
 | `/cia-admin import file` | Loads a settings or data file from `export`. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
 | `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions`, `dossiers` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics)). The reply shows each old and new value |
 | `/cia-admin exclude add\|remove\|list` | Leave a user or role out of features (see [Leaving people out](#leaving-people-out)). `add who` leaves them out of everything, or of one feature with `features:`; `remove who` lets them back into everything, or into one feature. Up to 500 |
@@ -236,7 +236,9 @@ When someone else takes over running the bot for your server, the settings file 
 - **The pause**, if the bot is paused.
 - **Every tally's counts**: who, how many, and when each person was last counted, so leaderboards and cooldowns carry over.
 - **Every [RAADS-R score](#raads-r-scores)** saved in the server.
-- **Dossiers**, only with `dossiers:true`: who enlisted and when, and each day's totals still in the 90-day window. They're people's activity, so only give them to whoever runs the bot for this server. Enlisting tells people their file can move this way.
+- **Dossiers**: who enlisted and when, and each day's totals still in the 90-day window. Enlisting tells people their file can move this way.
+
+There's no option to leave any of it out. The file holds people's activity and scores, so only give it to whoever runs the bot for this server.
 
 On the new bot, import the settings file first, then the data file, each with `/cia-admin import`. Importing the data file replaces only what it holds:
 

@@ -198,10 +198,10 @@ section 10.2 counts them. Keys left out are zero or empty. Times are numbers and
 an implementation MAY keep them to the whole second, rounding down.
 
 **Exporting** writes `ciabot_data`, `pause` (`null` when not paused), `tallies` with every
-tally of the server and all its counts, and `raads` with every RAADS-R score saved in the server.
-When asked to (`dossiers:true`) it also writes `dossiers`: every person enlisted in the server,
-with or without recorded days, and their days in the window. Nothing else is written: no webhooks,
-and nothing an implementation only keeps in memory.
+tally of the server and all its counts, `raads` with every RAADS-R score saved in the server, and
+`dossiers`: every person enlisted in the server, with or without recorded days, and their days in
+the window. An implementation without dossiers (section 10) or RAADS-R (section 12) leaves that key
+out. Nothing else is written: no webhooks, and nothing an implementation only keeps in memory.
 
 Everything a feature saves for a server MUST be something the data file can carry, so a server can
 always be moved whole. No feature may keep its records out of an export: a new feature that saves
@@ -613,7 +613,7 @@ short friendly message (details go to the log, never to the user).
 | `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances (with the random chances, planned #119), number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on (and whether tallies and reactions are on, planned #119), and whether dossiers are on with how many people enlisted (planned, #146), and (planned, #156) the topic model's state (section 11.1) when the implementation has a model or `random_mode` is `keywords`. |
 | `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
 | `/cia-admin resume` | mods | built | End a pause. |
-| `/cia-admin export [data:] [dossiers:]` | mods | built (`dossiers` planned, #146) | Send the server's settings and tallies as a settings file (section 2.3), and with `data` or `dossiers` its data file (section 2.5). |
+| `/cia-admin export [data:]` | mods | built | Send the server's settings and tallies as a settings file (section 2.3), and with `data` its data file (section 2.5). |
 | `/cia-admin import file:` | mods | built | Load a settings file or a data file, after showing what would change. |
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
 | `/cia-admin words add-bulk words: [match:]` | mods | planned (#103) | Add many trigger words at once, comma-separated. |
@@ -723,13 +723,14 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   refused. **`dossiers remove-interest text:`** removes one, compared case-insensitively, and offers
   them as autocomplete; a built-in interest, or one the server doesn't have, is refused.
   **`dossiers interests`** lists the built-in interests and the server's own.
-- **`export [data:] [dossiers:]`** replies with the server's settings file (section
+- **`export [data:]`** replies with the server's settings file (section
   2.3) attached. It MAY be named `<command name>-settings.toml`, like `cia-settings.toml`. With
-  `data:true` the server's data file (section 2.5) is attached too, without
-  dossiers; with `dossiers:true` it is attached with them. It MAY be named `<command
+  `data:true` the server's data file (section 2.5) is attached too, with everything section 2.5
+  says an export writes; there is no option to leave anything out. It MAY be named `<command
   name>-data.json`. The reply then says to import the settings file first and the data file after,
-  and with dossiers, that they are people's activity, to be given only to whoever runs the bot for
-  the server. A data file over 8 MiB is refused.
+  and, from an implementation with dossiers or RAADS-R, that the file holds people's activity and
+  scores, to be given only to whoever runs the bot for the server. A data file over 8 MiB is
+  refused.
 - **`import file:`** reads the attached file as section 2.3 says, or, when its first
   character after an optional byte order mark and whitespace is `{`, as a data file
   (section 2.5). Both kinds then work the same way. A file that can't
