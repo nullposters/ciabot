@@ -162,6 +162,9 @@ activation uses Discord's REST roster endpoint. The gateway continues using its 
 - `/cia-admin dossier set-topic` takes a topic name and two to eight example phrases separated
   by `|`. Start the [local MiniLM worker](dossier-worker/README.md) to classify topics. Cases
   still show activity when no topic worker is configured or available.
+- `/cia-admin dossier topic-emoji name:Cheese emoji:🧀` sets a reaction for an existing topic.
+  Use `emoji:off` to clear it. Examples and counts stay intact. The bot reacts on each new
+  winning hit, including the first one. The two-hit minimum only affects the dossier view.
 - `/cia dossier view` opens your file privately by default. Use `user:` to select another
   person and `share:true` to post activity from the designated sharing channel there.
 - `/cia-admin dossier deactivate` stops collection and viewing. Daily totals expire after 90
