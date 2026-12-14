@@ -53,7 +53,7 @@ SETTINGS_FILE = load("settings_file.json")
 DATA_FILE = load("data_file.json", sections=("imports", "invalid"))
 EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
 DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests"))
-RAADS = load("raads.json")
+RAADS = load("raads.json", ("cases", "links"))
 TOPICS = load(
     "topics.json",
     ("plain_text", "candidates", "keyword_redact", "counting", "invalid_tallies", "valid_tallies", "settings_files"),
@@ -396,12 +396,22 @@ def test_raads(case, tmp_path):
     try:
         for i, step in enumerate(case["steps"]):
             # A missing score is passed as None, the way the handler gets one Discord didn't send.
-            got = raads.run(store, int(step["server"]), int(step["user"]), step["command"], step.get("score"))
+            server, user = int(step["server"]), int(step["user"])
+            got = raads.run(store, server, user, step["command"], step.get("score"), link=case.get("link", ""))
             assert got == step["want"], f"step {i}"
             # Every reply goes through reply(), which sends it ephemerally (test_raads checks that).
             assert step["ephemeral"] is True, f"step {i}"
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("case", RAADS["links"], ids=lambda c: c["name"])
+def test_raads_links(case):
+    if case.get("invalid"):
+        with pytest.raises(ValueError):
+            raads.read_link(case["value"])
+    else:
+        assert raads.read_link(case["value"]) == case["want"]
 
 
 def dossier_totals(raw):

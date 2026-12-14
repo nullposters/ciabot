@@ -71,7 +71,7 @@ def test_command_names(tree):
     # Spec 6: /cia has nothing that changes settings. Dossiers (spec 10) and RAADS-R scores
     # (spec 12) are each person's own business.
     dossier = {f"cia dossier {c}" for c in ("enlist", "forget", "view")}
-    raads = {f"cia raads {c}" for c in ("set", "view", "forget")}
+    raads = {f"cia raads {c}" for c in ("set", "view", "forget", "take")}
     everyone = {"cia status", "cia help", "cia leaderboard", *dossier, *raads}
     assert {n for n in names if n.startswith("cia ")} == everyone
     assert {f"cia-admin dossiers {c}" for c in ("add-interest", "remove-interest", "interests")} <= names

@@ -25,7 +25,7 @@ get censored, and what the censored message looks like).
 | [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, and which server interests are refused. **planned (#146)**: Go runs it once section 10 is built. |
 | [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
 | [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. **planned (#156)**: Go runs it once section 11 is built. |
-| [`raads.json`](raads.json) | RAADS-R scores, private replies, validation and isolation by server and member. **planned (#181)** for section 12. |
+| [`raads.json`](raads.json) | RAADS-R scores, private replies, validation and isolation by server and member, and the `take` link. **planned (#181)** for section 12. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
@@ -656,4 +656,8 @@ Each case starts with an empty store. Run its `steps` in order against the same 
 gives the `server` and `user` IDs, the `command` under `/cia raads` and, for `set`, the raw `score`
 argument. Pass malformed inputs directly to the handler when Discord would reject them first.
 Check the exact reply text (`want`) and the `ephemeral` flag on every step. Later reads check the
-effects of earlier writes and refusals.
+effects of earlier writes and refusals. A case with a `link` runs with `CIABOT_RAADS_URL` set to it;
+without one, the variable is unset.
+
+`links` checks reading `CIABOT_RAADS_URL`: each entry's raw `value` either gives the link `want`
+(`""` for no link) or, with `"invalid": true`, stops the bot at startup.

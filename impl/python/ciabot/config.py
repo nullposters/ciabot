@@ -70,6 +70,16 @@ def _openrouter_models() -> tuple[str, ...]:
     return models
 
 
+def _raads_url() -> str:
+    """CIABOT_RAADS_URL: where /cia raads take sends people (spec 2.1 and 12), or "" for nowhere."""
+    from .raads import read_link
+
+    try:
+        return read_link(os.getenv("CIABOT_RAADS_URL", ""))
+    except ValueError as e:
+        raise ConfigError(f"CIABOT_RAADS_URL {e}") from e
+
+
 def db_path_from_env() -> Path:
     return Path(os.getenv("CIABOT_DB") or "data/ciabot.db")
 
@@ -106,6 +116,8 @@ class Config:
     openrouter_models: tuple[str, ...] = ()
     # Where the bot says so when it starts on a build it hasn't announced (announce.py), or None.
     announce_channel_id: int | None = None
+    # The page /cia raads take links to (spec 12), or "" for none.
+    raads_url: str = ""
 
     @classmethod
     def from_env(cls) -> Config:
@@ -141,4 +153,5 @@ class Config:
             openrouter_key=os.getenv("CIABOT_OPENROUTER_KEY", "").strip(),
             openrouter_models=_openrouter_models(),
             announce_channel_id=announce_channel_id,
+            raads_url=_raads_url(),
         )

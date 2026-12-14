@@ -144,7 +144,7 @@ The assessment line can be written by a language model instead of the template, 
 
 ### RAADS-R scores
 
-Each person can keep their own RAADS-R total (a self-reported number from 0 to 240) in each server. `/cia raads set score:` saves it, replacing the one before; `/cia raads view` shows it; `/cia raads forget` deletes it. The bot asks none of the questionnaire's questions and says nothing about what a score means.
+Each person can keep their own RAADS-R total (a self-reported number from 0 to 240) in each server. `/cia raads set score:` saves it, replacing the one before; `/cia raads view` shows it; `/cia raads forget` deletes it. The bot asks none of the questionnaire's questions and says nothing about what a score means. `/cia raads take` links to a page where you can take it, if the bot's operator set one with `CIABOT_RAADS_URL`; your answers go to that site, never to the bot, and you save the total yourself with `set`.
 
 - **Only you.** Every reply is visible only to you, and nobody else can see or delete your score, mods included: there's no way to name another person. A score belongs to one server, and the bot keeps no history of old ones.
 - **Kept out of everything else.** Scores never appear in logs, dossiers, leaderboards or [exports](#moving-to-another-bot-account), and importing a settings or data file leaves them as they are. Moving to another bot account doesn't take them along.
@@ -159,7 +159,7 @@ Each person can keep their own RAADS-R total (a self-reported number from 0 to 2
 | `/cia help` | How to use the bot, and every command |
 | `/cia leaderboard tally` | The top 10, under the tally's header, for everyone to see |
 | `/cia dossier enlist\|forget\|view` | [Dossiers](#dossiers): `enlist` opens a file on you, `forget` deletes it, `view [agent:] [share:]` shows yours or someone's |
-| `/cia raads set\|view\|forget` | [RAADS-R scores](#raads-r-scores): `set score:` saves yours (0 to 240), `view` shows it, `forget` deletes it. Only you see the replies |
+| `/cia raads set\|view\|forget\|take` | [RAADS-R scores](#raads-r-scores): `set score:` saves yours (0 to 240), `view` shows it, `forget` deletes it, `take` links to a page where you can take the RAADS-R. Only you see the replies |
 | `/cia-admin pause duration:2h` | Pauses redaction in this server: `30m`, `1h30m`, `2d 12h`, `2w` (units `s`, `m`, `h`, `d`, `w`, up to 100 years) or `forever`. Tallies keep counting |
 | `/cia-admin resume` | Ends a pause |
 | `/cia-admin export [data:] [dossiers:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with the pause and tally counts, and `dossiers:true` adds the dossiers to it (see [Moving to another bot account](#moving-to-another-bot-account)) |
@@ -424,6 +424,7 @@ Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_N
 | `CIABOT_OPENROUTER_KEY` | no | An [OpenRouter](https://openrouter.ai) key, so mods can have a model [write dossier assessments](#written-by-a-model). Off when unset. OpenRouter bills it for every assessment written |
 | `CIABOT_OPENROUTER_MODELS` | no | The OpenRouter models mods may pick, separated by commas, like `meta-llama/llama-3.3-70b-instruct,mistralai/mistral-small-3.2-24b-instruct`. Empty: any model OpenRouter lists |
 | `CIABOT_ANNOUNCE_CHANNEL_ID` | no | A channel ID: when the bot comes up on a new build, it [posts there once](#on-a-server-oracle-cloud-a-raspberry-pi-or-any-vps) with the commit and the pull requests merged since the last build it announced. The bot needs View Channel and Send Messages there |
+| `CIABOT_RAADS_URL` | no | An `https://` page where people can take the RAADS-R; [`/cia raads take`](#raads-r-scores) links to it. Empty: no link. |
 | `CIABOT_MODEL_DIR` | no | Where the model's files are kept; the image sets `/app/models`, and outside Docker it's `data/models` |
 
 To copy a user, server or channel ID, turn on **Developer Mode** in Discord (User Settings, then Advanced), then right-click it and choose **Copy ID**.

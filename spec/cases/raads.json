@@ -228,6 +228,126 @@
           "ephemeral": true
         }
       ]
+    },
+    {
+      "name": "take links to the configured page and changes nothing",
+      "link": "https://raads.example/test",
+      "steps": [
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 120,
+          "want": "Saved your RAADS-R score: 120.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "take",
+          "want": "Take the RAADS-R at <https://raads.example/test>, then save your total with `/cia raads set`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 120.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "forget",
+          "want": "Deleted your RAADS-R score.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "take",
+          "want": "Take the RAADS-R at <https://raads.example/test>, then save your total with `/cia raads set`.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "No RAADS-R score saved in this server.",
+          "ephemeral": true
+        }
+      ]
+    },
+    {
+      "name": "take without a link says so",
+      "steps": [
+        {
+          "server": "1",
+          "user": "10",
+          "command": "take",
+          "want": "This bot has no RAADS-R link set up.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "No RAADS-R score saved in this server.",
+          "ephemeral": true
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "name": "unset or blank is no link",
+      "value": "  ",
+      "want": ""
+    },
+    {
+      "name": "whitespace around it is trimmed",
+      "value": " https://raads.example/test?lang=en \n",
+      "want": "https://raads.example/test?lang=en"
+    },
+    {
+      "name": "the scheme is matched in any case",
+      "value": "HTTPS://raads.example/",
+      "want": "HTTPS://raads.example/"
+    },
+    {
+      "name": "exactly 500 runes",
+      "value": "https://raads.example/éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "want": "https://raads.example/éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+    },
+    {
+      "name": "over 500 runes",
+      "value": "https://raads.example/ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "invalid": true
+    },
+    {
+      "name": "http is refused",
+      "value": "http://raads.example/test",
+      "invalid": true
+    },
+    {
+      "name": "the scheme alone",
+      "value": "https://",
+      "invalid": true
+    },
+    {
+      "name": "not a URL",
+      "value": "raads.example/test",
+      "invalid": true
+    },
+    {
+      "name": "whitespace inside",
+      "value": "https://raads.example/the test",
+      "invalid": true
+    },
+    {
+      "name": "angle brackets",
+      "value": "https://raads.example/<test>",
+      "invalid": true
     }
   ]
 }
