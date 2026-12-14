@@ -68,10 +68,12 @@ def test_command_names(tree):
         assert {f"cia-admin {group} list"} <= names
     assert {"cia-admin channels allow", "cia-admin channels deny", "cia-admin channels clear"} <= names
     assert {"cia-admin tally create", "cia-admin tally words-add", "cia-admin tally cooldown"} <= names
-    # Spec 6: /cia has nothing that changes settings. Dossiers (spec 10) are each person's
-    # own business.
+    # Spec 6: /cia has nothing that changes settings. Dossiers (spec 10) and RAADS-R scores
+    # (spec 12) are each person's own business.
     dossier = {f"cia dossier {c}" for c in ("enlist", "forget", "view")}
-    assert {n for n in names if n.startswith("cia ")} == {"cia status", "cia help", "cia leaderboard", *dossier}
+    raads = {f"cia raads {c}" for c in ("set", "view", "forget")}
+    everyone = {"cia status", "cia help", "cia leaderboard", *dossier, *raads}
+    assert {n for n in names if n.startswith("cia ")} == everyone
     assert {f"cia-admin dossiers {c}" for c in ("add-interest", "remove-interest", "interests")} <= names
     # Everything sits under the two groups: one for anyone, one for mods.
     assert {c.name for c in tree.get_commands()} == {"cia", "cia-admin"}

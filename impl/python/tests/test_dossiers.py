@@ -31,7 +31,7 @@ from ciabot.dossiers import (
     upper,
 )
 from ciabot.settings_file import as_data, load, read
-from ciabot.store import FEATURES, Exclusion, GuildSettings, Store
+from ciabot.store import FEATURES, MIGRATIONS, Exclusion, GuildSettings, Store
 from ciabot.topics import Topics
 
 from .conftest import GUILD_ID, fake_embed, make_channel, make_config, make_message, make_thread, run
@@ -286,10 +286,12 @@ def test_migration_from_schema_2(tmp_path):
     s = Store(path)
     s.close()
     db = sqlite3.connect(path)
-    db.executescript("DROP TABLE dossier_days; DROP TABLE dossier_agents; PRAGMA user_version = 2;")
+    db.executescript(
+        "DROP TABLE raads_scores; DROP TABLE dossier_days; DROP TABLE dossier_agents; PRAGMA user_version = 2;"
+    )
     db.close()
     s = Store(path)
-    assert s.db.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert s.db.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS)
     assert s.enlist(GUILD_ID, AGENT)
     s.close()
 

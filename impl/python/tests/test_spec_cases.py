@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from ciabot import data_file
+from ciabot import data_file, raads
 from ciabot.commands import bulk_add, bulk_entries
 from ciabot.dossiers import File, Totals, closest, interest_problems, interests, render
 from ciabot.embeds import DEFAULT_RULES, Rule, fake_query, find_fixes, fix_text, has_tracking, parse_host, parse_site
@@ -53,6 +53,7 @@ SETTINGS_FILE = load("settings_file.json")
 DATA_FILE = load("data_file.json", sections=("imports", "invalid"))
 EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
 DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests"))
+RAADS = load("raads.json")
 TOPICS = load(
     "topics.json",
     ("plain_text", "candidates", "keyword_redact", "counting", "invalid_tallies", "valid_tallies", "settings_files"),
@@ -385,7 +386,22 @@ def test_every_case_file_is_run():
         "dossiers.json",
         "data_file.json",
         "topics.json",
+        "raads.json",
     }
+
+
+@pytest.mark.parametrize("case", RAADS["cases"], ids=lambda c: c["name"])
+def test_raads(case, tmp_path):
+    store = Store(tmp_path / "ciabot.db")
+    try:
+        for i, step in enumerate(case["steps"]):
+            # A missing score is passed as None, the way the handler gets one Discord didn't send.
+            got = raads.run(store, int(step["server"]), int(step["user"]), step["command"], step.get("score"))
+            assert got == step["want"], f"step {i}"
+            # Every reply goes through reply(), which sends it ephemerally (test_raads checks that).
+            assert step["ephemeral"] is True, f"step {i}"
+    finally:
+        store.close()
 
 
 def dossier_totals(raw):

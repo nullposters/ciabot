@@ -1,0 +1,134 @@
+"""The RAADS-R tracker (spec 12). The shared cases in spec/cases/raads.json run in test_spec_cases."""
+
+import logging
+
+import pytest
+from discord import AppCommandOptionType
+
+from ciabot import data_file, raads
+from ciabot.bot import CiaBot
+from ciabot.settings_file import dump, load, read
+from ciabot.store import Store
+
+from .conftest import GUILD_ID, make_config, make_interaction, run
+from .test_commands import command
+
+NOW = 1_765_000_000.0
+ME, MOD, OTHER = 123456789012345678, 223456789012345678, 323456789012345678
+# A score that shows up nowhere else in these servers' files.
+SCORE = 187
+
+
+@pytest.fixture
+def tree(tmp_path, store):
+    return CiaBot(make_config(tmp_path), store).tree
+
+
+def ask(tree, path, *args, user=ME, manage_messages=False, guild_id=GUILD_ID):
+    interaction = make_interaction(user, manage_messages=manage_messages, guild_id=guild_id)
+    run(command(tree, path).callback(interaction, *args))
+    sent = interaction.response.send_message.call_args
+    return sent.args[0], sent.kwargs
+
+
+@pytest.mark.parametrize("score", [None, -1, 241, 1.5, 240.0, "42", True, False, [1]])
+def test_invalid_scores_change_nothing(store, score):
+    store.set_raads(GUILD_ID, ME, 77)
+    assert raads.run(store, GUILD_ID, ME, "set", score) == "Enter a whole number from 0 to 240."
+    assert store.raads(GUILD_ID, ME) == 77
+
+
+def test_invalid_score_saves_nothing(store):
+    assert raads.run(store, GUILD_ID, ME, "set", 300) == "Enter a whole number from 0 to 240."
+    assert store.raads(GUILD_ID, ME) is None
+
+
+def test_unknown_command(store):
+    with pytest.raises(ValueError):
+        raads.run(store, GUILD_ID, ME, "share")
+
+
+def test_discord_only_offers_whole_numbers_from_0_to_240(tree):
+    [score] = command(tree, "cia raads set").parameters
+    assert (score.name, score.type, score.required) == ("score", AppCommandOptionType.integer, True)
+    assert (score.min_value, score.max_value) == (0, 240)
+    # Nobody else's score is reachable: no target user, no sharing.
+    assert command(tree, "cia raads view").parameters == []
+    assert command(tree, "cia raads forget").parameters == []
+
+
+def test_commands_reply_only_to_the_caller(tree, store):
+    for path, args, want in [
+        ("cia raads view", (), "No RAADS-R score saved in this server."),
+        ("cia raads set", (SCORE,), f"Saved your RAADS-R score: {SCORE}."),
+        ("cia raads view", (), f"Your RAADS-R score: {SCORE}."),
+        ("cia raads forget", (), "Deleted your RAADS-R score."),
+        ("cia raads forget", (), "No RAADS-R score saved in this server."),
+    ]:
+        text, kwargs = ask(tree, path, *args)
+        assert (text, kwargs["ephemeral"]) == (want, True)
+
+
+def test_mods_only_reach_their_own(tree, store):
+    store.set_raads(GUILD_ID, ME, SCORE)
+    text, _ = ask(tree, "cia raads view", user=MOD, manage_messages=True)
+    assert text == "No RAADS-R score saved in this server."
+    text, _ = ask(tree, "cia raads forget", user=MOD, manage_messages=True)
+    assert text == "No RAADS-R score saved in this server."
+    assert store.raads(GUILD_ID, ME) == SCORE
+
+
+def test_scores_survive_a_restart(tmp_path):
+    s = Store(tmp_path / "ciabot.db")
+    s.set_raads(GUILD_ID, ME, 0)
+    s.close()
+    s = Store(tmp_path / "ciabot.db")
+    assert s.raads(GUILD_ID, ME) == 0
+    s.close()
+
+
+def exports(store):
+    settings = store.ensure_guild(GUILD_ID)
+    tallies = store.tallies(GUILD_ID)
+    return dump(settings, tallies), data_file.dump(store, GUILD_ID, dossiers=True, now=NOW)
+
+
+def test_scores_stay_out_of_exports(store):
+    store.ensure_guild(GUILD_ID)
+    store.enlist(GUILD_ID, ME, now=NOW)
+    store.count(store.tally(GUILD_ID, "js"), ME, now=NOW)
+    before = exports(store)
+    store.set_raads(GUILD_ID, ME, SCORE)
+    assert exports(store) == before
+    assert all("raads" not in text.lower() for text in before)
+
+
+def test_imports_leave_scores_alone(store, tmp_path):
+    source = Store(tmp_path / "source.db")
+    source.ensure_guild(GUILD_ID)
+    source.enlist(GUILD_ID, ME, now=NOW)
+    source.count(source.tally(GUILD_ID, "js"), ME, now=NOW)
+    settings_text, data_text = exports(source)
+    source.close()
+
+    store.ensure_guild(GUILD_ID)
+    store.set_raads(GUILD_ID, ME, SCORE)
+    store.set_raads(GUILD_ID, OTHER, 0)
+    loaded = load(read(settings_text.encode()), store.guild(GUILD_ID), store.tallies(GUILD_ID))
+    store.import_settings(loaded.settings, loaded.tallies)
+    data_file.apply(store, GUILD_ID, data_file.load(data_text.encode(), today=int(NOW // 86400)))
+    assert (store.raads(GUILD_ID, ME), store.raads(GUILD_ID, OTHER)) == (SCORE, 0)
+
+
+def test_dossier_forget_leaves_the_score(store):
+    store.enlist(GUILD_ID, ME, now=NOW)
+    store.set_raads(GUILD_ID, ME, SCORE)
+    assert store.forget(GUILD_ID, ME)
+    assert store.raads(GUILD_ID, ME) == SCORE
+
+
+def test_scores_stay_out_of_logs(tree, store, caplog):
+    caplog.set_level(logging.DEBUG)
+    for path, args in [("cia raads set", (SCORE,)), ("cia raads view", ()), ("cia raads forget", ())]:
+        ask(tree, path, *args)
+    assert str(SCORE) not in caplog.text
