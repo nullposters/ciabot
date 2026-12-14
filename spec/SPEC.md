@@ -166,8 +166,8 @@ message is **excluded from** a feature when an `exclusions` entry for their user
 the roles they have in the server, has that feature. Excluded from:
 
 - `redaction`: their messages are never redacted, randomly or not (section 4.1, item 9);
-- `tallies`: their messages don't count and get no tally reaction (section 5.3), and leaderboards
-  leave them out (section 5.4);
+- `tallies`: their messages don't count and get no tally reaction (section 5.3), and tally
+  leaderboards leave them out (section 5.4);
 - `embeds`: their messages get no embed fix of any kind: no reply, no replacement, no sticker, no
   upload (section 8.3);
 - `reactions`: their messages get no reactions to people (section 9.2), whatever the rules say;
@@ -590,10 +590,11 @@ All commands are slash commands, usable in servers only (not in DMs). **Mods** a
 Discord's Manage Messages permission: mod commands set `default_member_permissions` to Manage
 Messages, so server admins can re-assign them per role in Server Settings → Integrations. Discord
 applies permissions per top-level command, so commands for anyone and mod commands are separate
-top-level commands: `/cia` for anyone and `/cia-admin` for mods, each with subcommands. Tallies are
-`/cia-admin tally …` and the leaderboard is `/cia leaderboard` (planned, #121: they used to be the
-top-level commands `/tally` and `/leaderboard`). `/cia` and `/cia-admin` are the default names: with
-`CIABOT_COMMAND_NAME` (section 2.1, planned #94) they are `/<name>` and `/<name>-admin`, everywhere
+top-level commands: `/cia` for anyone and `/cia-admin` for mods, each with subcommands. Mods manage
+tallies with `/cia-admin tally …` and anyone can see a tally's leaderboard with `/cia leaderboard`
+(planned, #121). These used to be the top-level commands `/tally` and `/leaderboard`.
+`/cia` and `/cia-admin` are the defaults. With `CIABOT_COMMAND_NAME` (section 2.1, planned #94)
+the bot uses `/<name>` and `/<name>-admin` everywhere
 this document says `/cia` and `/cia-admin`, including where a reply or help text names a command.
 Registering the commands replaces the ones registered before, so a renamed command doesn't linger
 under its old name. Replies are ephemeral unless noted, never ping anyone, and on failure show a
@@ -633,6 +634,7 @@ short friendly message (details go to the log, never to the user).
 | `/cia raads view` | anyone | planned (#181) | Show your current score privately (section 12). |
 | `/cia raads forget` | anyone | planned (#181) | Delete your score in this server (section 12). |
 | `/cia raads take` | anyone | planned (#181) | Link to a page where you can take the RAADS-R (section 12). |
+| `/cia raads leaderboard [join:]` | anyone | planned (#187) | View this server's RAADS-R leaderboard privately, join it or leave it (section 12.1). |
 | `/cia dossier enlist\|forget` | anyone | planned (#146) | Open or delete your own file (section 10.1). |
 | `/cia dossier view [agent:] [share:]` | anyone | planned (#146) | Show your file or someone's (section 10.4), visible to the channel with `share:true`. |
 
@@ -1291,9 +1293,39 @@ can link to a page elsewhere where people take the questionnaire; the bot never 
   shows no preview. Without one it replies `This bot has no RAADS-R link set up.` Neither reply
   changes the saved score.
 
-Every reply, including errors, MUST be ephemeral. Only the caller's own record in the current
-server is accessible, even for mods. There is no target user or sharing option. Scores MUST stay
-out of logs, dossiers, leaderboards and exports. Importing settings or data MUST leave scores alone.
+Every RAADS-R reply, including errors, MUST be ephemeral and MUST NOT ping anyone. Members can
+only manage their own score and participation in the current server. No command in this group
+takes a target user, even for mods. The opt-in leaderboard (section 12.1) is the only way to see
+another member's score. Scores and participation MUST stay out of logs, dossiers, tally
+leaderboards and exports. Importing settings or data MUST leave both unchanged.
+
+### 12.1 Opt-in leaderboard
+
+**planned (#187)**
+
+Anyone in the server can use `/cia raads leaderboard`, even without a saved score. The description
+of the optional boolean `join` MUST say that joining lets anyone in this server see your name and
+current score.
+
+- Omit `join` to view the leaderboard without changing participation.
+- `join:true` adds the caller's saved score and replies `You joined this server's RAADS-R leaderboard.`
+  Without a score, reply `No RAADS-R score saved in this server.` and leave the caller off the list.
+- `join:false` removes the caller, keeps their score and replies
+  `You left this server's RAADS-R leaderboard.` This also works without a saved score.
+
+Joining or leaving again gives the same reply. Each member has at most one entry per server.
+Participation survives restarts and applies only to the score the member chose to share. Scores
+saved before this feature was added stay private until the member joins. Every successful `set`
+makes the score private, even if the number is unchanged. `forget` deletes the score and its entry.
+A rejected `set` leaves participation unchanged, as do `view` and `take`.
+
+Show only members who joined in this server. Sort by score from highest to lowest, including
+zero, then by lower numeric user ID. Take the first 10 and number them from 1. Reply with
+`RAADS-R leaderboard` on the first line, then one line per entry in the form `1. <@ID> — N`,
+using the member's ID and score. If nobody has joined, reply
+`Nobody has joined this server's RAADS-R leaderboard yet.`
+
+See the [planned leaderboard cases](cases/README.md#raads-r-leaderboard).
 
 ## 13. Changing the spec
 
