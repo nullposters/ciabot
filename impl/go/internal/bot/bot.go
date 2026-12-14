@@ -3,15 +3,18 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/disgoorg/disgo"
 	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/cache"
+	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/disgo/handler"
@@ -40,14 +43,45 @@ const closeTimeout = 10 * time.Second
 // The caller owns st and closes it after Run returns. build is the running binary, for the
 // new-build announcement (cfg.AnnounceChannelID).
 func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logger, build Build) error {
+	// Sync needs to see which other bots are online, which takes the privileged Presence Intent
+	// (spec section 13.6). If Discord refuses it, go on without: syncing still works.
+	err := run(ctx, cfg, st, log, build, cfg.SyncChannelID != 0)
+	if errors.Is(err, errPresenceRefused) {
+		acts := "acts on every message in the synced server"
+		if !cfg.SyncAct {
+			acts = "still acts on none, with " + config.EnvSyncAct + "=false"
+		}
+		log.Error("Discord refused the Presence Intent. Turn it on for the bot in the Discord Developer Portal: "+
+			"until then this bot can't see which other bots are online",
+			slog.String("meanwhile", "it "+acts))
+		err = run(ctx, cfg, st, log, build, false)
+	}
+	return err
+}
+
+// run is one connection's lifetime. presences asks for the Presence Intent, and returns
+// errPresenceRefused if Discord closes the gateway over a disallowed intent.
+func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logger, build Build, presences bool) error {
 	fatal := make(chan error, 1)
+	intents := Intents
+	cacheFlags := cache.FlagGuilds | cache.FlagChannels | cache.FlagRoles | cache.FlagMembers
+	gatewayOpts := []gateway.ConfigOpt{}
+	if presences {
+		intents = append(slices.Clone(intents), gateway.IntentGuildPresences)
+		cacheFlags |= cache.FlagPresences
+	}
+	if cfg.SyncChannelID != 0 && !cfg.SyncAct {
+		// A bot that never acts shows Idle, so the others leave it out of the turns.
+		gatewayOpts = append(gatewayOpts, gateway.WithPresenceOpts(gateway.WithOnlineStatus(discord.OnlineStatusIdle)))
+	}
+	synced := &syncedGuild{}
 	var client *disgobot.Client
 	client, err := disgo.New(cfg.Token,
 		// disgo logs REST endpoint URLs, which hold webhook tokens: redact them.
 		disgobot.WithLogger(redactSecrets(log)),
 		disgobot.WithRestClientConfigOpts(rest.WithHTTPClient(restHTTPClient())),
-		disgobot.WithGatewayConfigOpts(
-			gateway.WithIntents(Intents...),
+		disgobot.WithGatewayConfigOpts(append(gatewayOpts,
+			gateway.WithIntents(intents...),
 			// disgo calls this when it won't reconnect: a non-resumable close code,
 			// a failed reconnect, or our own Close during shutdown (ctx is done then).
 			gateway.WithCloseHandler(func(_ gateway.Gateway, err error, _ bool) {
@@ -59,14 +93,18 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 				default:
 				}
 			}),
-		),
+		)...),
 		// Guilds, channels, roles and the bot's own member are enough for permission
-		// checks; skip other members, presences and messages to keep memory small.
+		// checks; skip other members and messages to keep memory small. With sync, the
+		// presences of the other bots are kept too, and nobody else's.
 		disgobot.WithCacheConfigOpts(
-			cache.WithCaches(cache.FlagGuilds, cache.FlagChannels, cache.FlagRoles, cache.FlagMembers),
+			cache.WithCaches(cacheFlags),
 			cache.WithMemberCachePolicy(isSelf(&client)),
+			cache.WithPresenceCachePolicy(func(p discord.Presence) bool {
+				return slices.Contains(cfg.SyncPeers, p.PresenceUser.ID)
+			}),
 		),
-		disgobot.WithEventListeners(router(st, log, cfg.DossierGuilds)),
+		disgobot.WithEventListeners(routerFor(st, log, cfg.DossierGuilds, synced)),
 		// Set up new servers (default settings and tallies) as the bot sees them.
 		disgobot.WithEventListenerFunc(func(e *events.GuildReady) { ensureGuild(ctx, st, e.GuildID, log) }),
 		disgobot.WithEventListenerFunc(func(e *events.GuildJoin) { ensureGuild(ctx, st, e.GuildID, log) }),
@@ -103,9 +141,35 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 			once.Do(func() { go a.run(ctx) })
 		}))
 	}
-	stopPipeline := startPipeline(ctx, client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log, cfg)
+	var acts func(incoming) bool
+	stopSync := func() {}
+	if cfg.SyncChannelID != 0 {
+		runner := newSyncRunner(cfg, client, st, redactSecrets(log), synced, presences)
+		acts = runner.actsOn
+		// Sync outlives ctx: it stops after the pipeline, below, so the last counts still go out.
+		stopSync = runner.listen(context.WithoutCancel(ctx), client)
+	} else {
+		// Counted messages are remembered either way; without sync nothing else forgets them.
+		go func() {
+			forget := time.NewTicker(syncForgetEvery)
+			defer forget.Stop()
+			for {
+				if err := st.ForgetSeen(ctx, snowflake.New(time.Now().Add(-syncRemember-24*time.Hour))); err != nil && ctx.Err() == nil {
+					log.Error("forget old counted messages", slog.Any("err", err))
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-forget.C:
+				}
+			}
+		}()
+	}
+	stopPipeline := startPipeline(ctx, client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log, cfg, acts)
 	defer func() {
+		// The pipeline first: what its last messages count still goes out to the other bots.
 		stopPipeline()
+		stopSync()
 		closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
 		client.Close(closeCtx)
@@ -117,6 +181,9 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 	}
 
 	if err := client.OpenGateway(ctx); err != nil {
+		if presences && disallowedIntents(err) {
+			return errPresenceRefused
+		}
 		return stoppedEarly(ctx, fmt.Errorf("open gateway: %w", err))
 	}
 
@@ -125,6 +192,9 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 		log.Info("shutting down")
 		return nil
 	case err := <-fatal:
+		if presences && disallowedIntents(err) {
+			return errPresenceRefused
+		}
 		return fmt.Errorf("gateway closed and will not reconnect: %w", err)
 	}
 }

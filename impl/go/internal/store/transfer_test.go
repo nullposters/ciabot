@@ -21,7 +21,7 @@ func TestImportSettingsReplacesTallies(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"js", "dotnet"} {
-		if _, _, err := s.Increment(ctx, 1, name, 7, t0); err != nil {
+		if _, _, err := s.Increment(ctx, 1, name, 7, t0, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -97,7 +97,7 @@ func TestImportData(t *testing.T) {
 	if _, err := s.EnsureGuild(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Increment(ctx, 1, "js", 9, t0); err != nil {
+	if _, _, err := s.Increment(ctx, 1, "js", 9, t0, 0); err != nil {
 		t.Fatal(err)
 	}
 	last := time.Unix(t0.Unix()-60, 0)

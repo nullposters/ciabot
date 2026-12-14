@@ -92,6 +92,10 @@ type pipeline struct {
 	now      func() time.Time
 	log      *slog.Logger
 	hooks    []messageHook
+	// acts, when set, reports whether this bot is the one to act on a message. In a server synced
+	// with other bots, one of them acts on each message and the rest leave it alone entirely
+	// (spec section 13.6).
+	acts func(in incoming) bool
 
 	// channelLocks serializes webhook setup per channel, so two messages at once don't create
 	// two webhooks.
@@ -119,6 +123,9 @@ func newPipeline(st *store.Store, api discordAPI, channels channelSource, log *s
 // and never reach the channel.
 func (p *pipeline) handle(ctx context.Context, in incoming) {
 	if !considered(in.Message) {
+		return
+	}
+	if p.acts != nil && !p.acts(in) {
 		return
 	}
 	out := p.coverUp(ctx, in)
@@ -318,8 +325,11 @@ func safeErr(err error) error {
 // so slow REST calls don't hold up the gateway. The returned stop function stops taking new
 // messages and waits for the ones in flight; call it before closing the client. When ctx is done,
 // video uploads in flight stop and fall back to links, so the wait stays short.
-func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store, videos videoFetcher, log *slog.Logger, cfg config.Config) (stop func()) {
+//
+// acts, when not nil, picks the messages this bot acts on (pipeline.acts).
+func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store, videos videoFetcher, log *slog.Logger, cfg config.Config, acts func(incoming) bool) (stop func()) {
 	p := newPipeline(st, client.Rest, newCacheChannels(client.Caches, client.Rest), redactSecrets(log))
+	p.acts = acts
 	tallies := &tallyCounter{tallies: st, api: client.Rest, now: time.Now, log: p.log}
 	fixer := &embedFixer{
 		settings: st, channels: p.channels, api: client.Rest, log: p.log,

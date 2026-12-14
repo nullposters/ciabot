@@ -74,6 +74,7 @@ func TestAdminCommandCreate(t *testing.T) {
 		"pause": nil, "resume": nil, "set": nil, "export": nil, "import": nil,
 		"words":    {"add", "remove", "list"},
 		"styles":   {"add", "remove", "list"},
+		"sync":     {"push"},
 		"channels": {"allow", "deny", "clear", "list"},
 		"embeds":   {"add", "remove", "list"},
 		"dossier":  {"activate", "deactivate", "add-user", "remove-user", "set-topic", "topic-emoji", "remove-topic", "topics"},

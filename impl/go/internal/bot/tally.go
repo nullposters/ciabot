@@ -125,7 +125,7 @@ func matchingTallies(tallies []store.Tally, text string) []store.Tally {
 // tallyStore is the part of the store the tally counter uses.
 type tallyStore interface {
 	Tallies(ctx context.Context, guildID snowflake.ID) ([]store.Tally, error)
-	Increment(ctx context.Context, guildID snowflake.ID, tally string, userID snowflake.ID, at time.Time) (int, bool, error)
+	Increment(ctx context.Context, guildID snowflake.ID, tally string, userID snowflake.ID, at time.Time, messageID snowflake.ID) (int, bool, error)
 }
 
 // reactionAPI is the part of Discord's REST API the tally counter uses.
@@ -173,7 +173,7 @@ func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 		at = c.now()
 	}
 	for _, t := range matched {
-		count, counted, err := c.tallies.Increment(ctx, in.GuildID, t.Name, m.Author.ID, at)
+		count, counted, err := c.tallies.Increment(ctx, in.GuildID, t.Name, m.Author.ID, at, m.ID)
 		if err != nil {
 			log.Error("tallies: count", slog.String("tally", t.Name), slog.Any("err", err))
 		} else {

@@ -36,12 +36,13 @@ var channelTypes = []discord.ChannelType{
 	discord.ChannelTypeGuildMedia,
 }
 
-func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands) slashCommand {
+func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, synced *syncedGuild) slashCommand {
 	a := admin{st: st, log: log, now: time.Now, pending: &pendingImports{}, fetch: fetchAttachment}
 	return slashCommand{
 		create: adminCommandCreate(),
 		routes: func(r handler.Router) {
 			r.Route("/dossier", dossiers.adminRoutes)
+			r.Command("/sync/push", syncPushHandler(synced))
 			r.Command("/pause", a.mutate("pause", func(d discord.SlashCommandInteractionData, now time.Time) settingsChange {
 				return pauseChange(d.String("duration"), now)
 			}))
@@ -127,6 +128,13 @@ func adminCommandCreate() discord.SlashCommandCreate {
 			sub("pause", "Pause redaction for a while, or forever",
 				str("duration", "How long: 30m, 2h, 1d12h, 2w, or forever", true, 50)),
 			sub("resume", "End a pause"),
+			discord.ApplicationCommandOptionSubCommandGroup{
+				Name:        "sync",
+				Description: "Keeps the other bots in this server in step",
+				Options: []discord.ApplicationCommandOptionSubCommand{
+					sub("push", "Makes every synced bot in this server exactly like this one"),
+				},
+			},
 			discord.ApplicationCommandOptionSubCommandGroup{
 				Name:        "words",
 				Description: "Trigger words",

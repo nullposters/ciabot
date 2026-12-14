@@ -344,7 +344,7 @@ func TestLeaderboard(t *testing.T) {
 	for i := range leaderboardSize + 2 {
 		user := snowflake.ID(100 + i)
 		for range i + 1 {
-			if _, _, err := st.Increment(ctx, guild, "js", user, at); err != nil {
+			if _, _, err := st.Increment(ctx, guild, "js", user, at, 0); err != nil {
 				t.Fatal(err)
 			}
 		}

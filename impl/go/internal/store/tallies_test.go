@@ -149,7 +149,7 @@ func TestTallyNotFound(t *testing.T) {
 		"UpdateTally": s.UpdateTally(ctx, guild, Tally{Name: "nope", Words: []Word{{Text: "x"}}, Reaction: "x"}),
 		"DeleteTally": s.DeleteTally(ctx, guild, "nope"),
 		"ResetTally":  s.ResetTally(ctx, guild, "nope"),
-		"Increment":   func() error { _, _, err := s.Increment(ctx, guild, "nope", 1, t0); return err }(),
+		"Increment":   func() error { _, _, err := s.Increment(ctx, guild, "nope", 1, t0, 0); return err }(),
 		"Leaderboard": func() error { _, err := s.Leaderboard(ctx, guild, "nope", 10); return err }(),
 	}
 	for name, err := range checks {
@@ -216,7 +216,7 @@ func TestIncrementCountsOncePerCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 1; i <= 3; i++ {
-		n, counted, err := s.Increment(ctx, guild, "dotnet", 42, t0.Add(time.Duration(i)*time.Second))
+		n, counted, err := s.Increment(ctx, guild, "dotnet", 42, t0.Add(time.Duration(i)*time.Second), 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,7 +224,7 @@ func TestIncrementCountsOncePerCall(t *testing.T) {
 			t.Errorf("call %d: Increment = (%d, %v), want (%d, true)", i, n, counted, i)
 		}
 	}
-	n, _, err := s.Increment(ctx, guild, "dotnet", 43, t0)
+	n, _, err := s.Increment(ctx, guild, "dotnet", 43, t0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestIncrementCooldown(t *testing.T) {
 		{t0.Add(100 * time.Second), 2, false}, // 40s after the last counted one
 	}
 	for i, st := range steps {
-		n, counted, err := s.Increment(ctx, guild, "dotnet", 42, st.at)
+		n, counted, err := s.Increment(ctx, guild, "dotnet", 42, st.at, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -264,7 +264,7 @@ func TestIncrementCooldown(t *testing.T) {
 	}
 
 	// The cooldown is per user.
-	n, counted, err := s.Increment(ctx, guild, "dotnet", 43, t0.Add(time.Second))
+	n, counted, err := s.Increment(ctx, guild, "dotnet", 43, t0.Add(time.Second), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +288,7 @@ func TestLeaderboard(t *testing.T) {
 	inc := func(tally string, user snowflake.ID, times int, at time.Time) {
 		t.Helper()
 		for range times {
-			if _, _, err := s.Increment(ctx, guild, tally, user, at); err != nil {
+			if _, _, err := s.Increment(ctx, guild, tally, user, at, 0); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -332,7 +332,7 @@ func TestLeaderboardTieOnTimeUsesUserID(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, u := range []snowflake.ID{9, 3, 7} {
-		if _, _, err := s.Increment(ctx, guild, "dotnet", u, t0); err != nil {
+		if _, _, err := s.Increment(ctx, guild, "dotnet", u, t0, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -352,7 +352,7 @@ func TestResetTallyKeepsConfig(t *testing.T) {
 	if err := s.CreateTally(ctx, guild, dotnet()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Increment(ctx, guild, "dotnet", 42, t0); err != nil {
+	if _, _, err := s.Increment(ctx, guild, "dotnet", 42, t0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ResetTally(ctx, guild, "dotnet"); err != nil {
@@ -372,7 +372,7 @@ func TestResetTallyKeepsConfig(t *testing.T) {
 	if !reflect.DeepEqual(got, dotnet()) {
 		t.Errorf("tally config changed by reset: %+v", got)
 	}
-	n, _, err := s.Increment(ctx, guild, "dotnet", 42, t0)
+	n, _, err := s.Increment(ctx, guild, "dotnet", 42, t0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +387,7 @@ func TestDeleteTallyRemovesCounts(t *testing.T) {
 	if err := s.CreateTally(ctx, guild, dotnet()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Increment(ctx, guild, "dotnet", 42, t0); err != nil {
+	if _, _, err := s.Increment(ctx, guild, "dotnet", 42, t0, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.DeleteTally(ctx, guild, "dotnet"); err != nil {
@@ -412,7 +412,7 @@ func TestUpdateTallyKeepsCounts(t *testing.T) {
 	if err := s.CreateTally(ctx, guild, dotnet()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Increment(ctx, guild, "dotnet", 42, t0); err != nil {
+	if _, _, err := s.Increment(ctx, guild, "dotnet", 42, t0, 0); err != nil {
 		t.Fatal(err)
 	}
 	tl := dotnet()
@@ -454,7 +454,7 @@ func TestModifyTally(t *testing.T) {
 	if err := s.CreateTally(ctx, guild, dotnet()); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.Increment(ctx, guild, "dotnet", 7, t0); err != nil {
+	if _, _, err := s.Increment(ctx, guild, "dotnet", 7, t0, 0); err != nil {
 		t.Fatal(err)
 	}
 
