@@ -79,6 +79,13 @@ func dossierAdminOptions() discord.ApplicationCommandOptionSubCommandGroup {
 					MaxLength: ptr(dossierExampleLimit * (dossierExampleLen + 3)),
 				},
 			}},
+			{Name: "topic-emoji", Description: "Set or clear a topic's reaction without editing its examples", Options: []discord.ApplicationCommandOption{
+				name,
+				discord.ApplicationCommandOptionString{
+					Name: "emoji", Description: "An emoji to react with, or off to clear it", Required: true,
+					MaxLength: ptr(store.MaxReactionLen),
+				},
+			}},
 			{Name: "remove-topic", Description: "Remove a topic from classification and display", Options: []discord.ApplicationCommandOption{name}},
 			{Name: "topics", Description: "List the server's dossier topics"},
 		},
@@ -104,6 +111,7 @@ func (d *dossierCommands) adminRoutes(r handler.Router) {
 	r.Command("/add-user", d.admin("add-user", d.addUser))
 	r.Command("/remove-user", d.admin("remove-user", d.removeUser))
 	r.Command("/set-topic", d.admin("set-topic", d.setTopic))
+	r.Command("/topic-emoji", d.admin("topic-emoji", d.topicEmoji))
 	r.Command("/remove-topic", d.admin("remove-topic", d.removeTopic))
 	r.Command("/topics", d.admin("topics", d.topics))
 }
@@ -310,8 +318,8 @@ func (d *dossierCommands) setTopic(ctx context.Context, e *handler.CommandEvent,
 	}
 	index := dossierTopicIndex(settings.Topics, topic.Name)
 	if index != -1 {
-		topic.Name = settings.Topics[index].Name
-		settings.Topics[index] = topic
+		settings.Topics[index].Examples = topic.Examples
+		topic = settings.Topics[index]
 	} else if len(settings.Topics) < dossierTopicLimit {
 		settings.Topics = append(settings.Topics, topic)
 	} else {
@@ -322,6 +330,42 @@ func (d *dossierCommands) setTopic(ctx context.Context, e *handler.CommandEvent,
 	}
 	return fmt.Sprintf("Saved **%s** with %s. Updated examples apply to new activity.",
 		escapeMarkdown(topic.Name), pluralCount(len(topic.Examples), "example")), nil
+}
+
+func (d *dossierCommands) topicEmoji(ctx context.Context, e *handler.CommandEvent, guild snowflake.ID) (string, error) {
+	data := e.SlashCommandInteractionData()
+	emoji, err := parseDossierTopicEmoji(data.String("emoji"))
+	if err != nil {
+		return "", err
+	}
+	settings, err := d.st.DossierSettings(ctx, guild)
+	if err != nil {
+		return "", err
+	}
+	index := dossierTopicIndex(settings.Topics, strings.TrimSpace(data.String("name")))
+	if index == -1 {
+		return "", userErrorf("That dossier topic doesn't exist.")
+	}
+	topic := &settings.Topics[index]
+	topic.Emoji = emoji
+	if err := d.st.SetDossierTopics(ctx, guild, settings.Topics); err != nil {
+		return "", err
+	}
+	if emoji == "" {
+		return fmt.Sprintf("Cleared the reaction for **%s**.", escapeMarkdown(topic.Name)), nil
+	}
+	return fmt.Sprintf("New hits for **%s** will react with %s.", escapeMarkdown(topic.Name), emoji), nil
+}
+
+func parseDossierTopicEmoji(input string) (string, error) {
+	if strings.EqualFold(strings.TrimSpace(input), "off") {
+		return "", nil
+	}
+	reactions, err := parseReaction(input)
+	if err != nil || len(reactions) != 1 {
+		return "", userErrorf("Use one emoji, one custom emoji, or off.")
+	}
+	return reactions[0], nil
 }
 
 func (d *dossierCommands) removeTopic(ctx context.Context, e *handler.CommandEvent, guild snowflake.ID) (string, error) {
@@ -347,12 +391,24 @@ func (d *dossierCommands) topics(ctx context.Context, _ *handler.CommandEvent, g
 	if len(settings.Topics) == 0 {
 		return "This server has no dossier topics. Add one with `/cia-admin dossier set-topic`.", nil
 	}
-	var b strings.Builder
-	b.WriteString("**Dossier topics**\n")
+	var detail, compact strings.Builder
+	detail.WriteString("**Dossier topics**\n")
+	compact.WriteString("**Dossier topics**\n")
 	for _, topic := range settings.Topics {
-		fmt.Fprintf(&b, "• %s · %s\n", escapeMarkdown(topic.Name), pluralCount(len(topic.Examples), "example"))
+		line := fmt.Sprintf("• %s · %s", escapeMarkdown(topic.Name), pluralCount(len(topic.Examples), "example"))
+		detail.WriteString(line)
+		fmt.Fprintf(&compact, "• %s", escapeMarkdown(topic.Name))
+		if topic.Emoji != "" {
+			fmt.Fprintf(&detail, " · %s", topic.Emoji)
+			compact.WriteString(" · reaction on")
+		}
+		detail.WriteByte('\n')
+		compact.WriteByte('\n')
 	}
-	return b.String(), nil
+	if utf8.RuneCountInString(detail.String()) > maxReplyLen {
+		return compact.String(), nil
+	}
+	return detail.String(), nil
 }
 
 func parseDossierTopic(name, input string) (store.DossierTopic, error) {

@@ -333,7 +333,7 @@ func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store
 	}
 	p.hooks = append(p.hooks, tallies.hook)
 	dossierCtx, cancelDossiers := context.WithCancel(ctx)
-	dossiers := &dossierCollector{store: st, channels: p.channels, guilds: cfg.DossierGuilds, log: p.log}
+	dossiers := &dossierCollector{store: st, api: client.Rest, channels: p.channels, guilds: cfg.DossierGuilds, log: p.log}
 	var dossierWG sync.WaitGroup
 	dossierWG.Go(func() { dossiers.prune(dossierCtx) })
 	if len(cfg.DossierGuilds) > 0 {

@@ -16,6 +16,7 @@ const DossierWindowDays = 90
 type DossierTopic struct {
 	Name     string   `json:"name"`
 	Examples []string `json:"examples"`
+	Emoji    string   `json:"emoji,omitempty"`
 }
 
 type DossierSettings struct {
@@ -182,9 +183,11 @@ func (s *Store) RecordDossierActivity(ctx context.Context, a DossierActivity) ([
 }
 
 // RecordDossierScore supplements an existing message receipt. Tasks queued before
-// deactivation or removal cannot recreate activity.
-func (s *Store) RecordDossierScore(ctx context.Context, a DossierActivity, topic string) error {
-	return s.inTx(ctx, func(tx *sql.Tx) error {
+// deactivation or removal cannot recreate activity. A newly counted hit returns
+// the currently configured emoji, if any, after committing the count.
+func (s *Store) RecordDossierScore(ctx context.Context, a DossierActivity, topic string) (string, error) {
+	var emoji string
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		changed, err := dossierChanged(tx.ExecContext(ctx, `UPDATE dossier_receipts SET scored=1
 			WHERE guild_id=? AND user_id=? AND message_id=? AND scored=0 AND EXISTS
 			(SELECT 1 FROM dossier_guilds WHERE guild_id=? AND active_since>0 AND active_since<=?)`,
@@ -203,9 +206,23 @@ func (s *Store) RecordDossierScore(ctx context.Context, a DossierActivity, topic
 		totals.Scored++
 		if topic != "" {
 			totals.Topics[topic]++
+			cfg, err := readDossierSettings(ctx, tx, a.Guild)
+			if err != nil {
+				return err
+			}
+			for _, configured := range cfg.Topics {
+				if configured.Name == topic {
+					emoji = configured.Emoji
+					break
+				}
+			}
 		}
 		return writeDossierDay(ctx, tx, a, day, totals)
 	})
+	if err != nil {
+		return "", err
+	}
+	return emoji, nil
 }
 
 func newDossierSummary() DossierSummary {

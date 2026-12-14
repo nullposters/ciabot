@@ -36,7 +36,7 @@ func TestDossierCollectionLifecycle(t *testing.T) {
 		t.Fatalf("duplicate = %+v, %v", topics, err)
 	}
 	for range 2 {
-		if err := s.RecordDossierScore(ctx, a, topic.Name); err != nil {
+		if _, err := s.RecordDossierScore(ctx, a, topic.Name); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -72,7 +72,7 @@ func TestDossierCollectionLifecycle(t *testing.T) {
 	if ok, err := s.RemoveDossierMember(ctx, guild, user); !ok || err != nil {
 		t.Fatalf("remove = %t, %v", ok, err)
 	}
-	if err := s.RecordDossierScore(ctx, hidden, topic.Name); err != nil {
+	if _, err := s.RecordDossierScore(ctx, hidden, topic.Name); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := s.AddDossierMember(ctx, guild, user, later); !ok || err != nil {

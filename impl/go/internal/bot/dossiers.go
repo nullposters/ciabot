@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/nullposters/ciabot/impl/go/internal/dossiertopics"
@@ -18,13 +19,15 @@ const dossierScoreTimeout = 3 * time.Second
 const dossierPruneInterval = time.Hour
 
 type dossierScoreTask struct {
-	activity store.DossierActivity
-	text     string
-	topics   []dossiertopics.Topic
+	activity                     store.DossierActivity
+	targetChannel, targetMessage snowflake.ID
+	text                         string
+	topics                       []dossiertopics.Topic
 }
 
 type dossierCollector struct {
 	store     *store.Store
+	api       reactionAPI
 	channels  channelSource
 	guilds    []snowflake.ID
 	client    *dossiertopics.Client
@@ -65,7 +68,16 @@ func (c *dossierCollector) hook(ctx context.Context, in incoming, out outcome) {
 	if c.client == nil || len(topics) == 0 || m.Content == "" {
 		return
 	}
-	task := dossierScoreTask{activity: activity, text: m.Content, topics: make([]dossiertopics.Topic, len(topics))}
+	task := dossierScoreTask{
+		activity: activity, text: m.Content, topics: make([]dossiertopics.Topic, len(topics)),
+		targetChannel: m.ChannelID, targetMessage: m.ID,
+	}
+	if out.Replay != nil {
+		task.targetMessage = out.Replay.ID
+		if out.Replay.ChannelID != 0 {
+			task.targetChannel = out.Replay.ChannelID
+		}
+	}
 	for i, topic := range topics {
 		task.topics[i] = dossiertopics.Topic{Name: topic.Name, Examples: topic.Examples}
 	}
@@ -89,11 +101,33 @@ func (c *dossierCollector) score(ctx context.Context) {
 			}
 			switch result.State {
 			case dossiertopics.Match, dossiertopics.NoMatch:
-				if err := c.store.RecordDossierScore(ctx, task.activity, result.Topic); err != nil && ctx.Err() == nil {
-					c.log.Warn("record dossier topic count", slog.Any("err", err))
-				}
+				c.recordScore(ctx, task, result.Topic)
 			}
 		}
+	}
+}
+
+func (c *dossierCollector) recordScore(ctx context.Context, task dossierScoreTask, topic string) {
+	emoji, err := c.store.RecordDossierScore(ctx, task.activity, topic)
+	if err != nil {
+		if ctx.Err() == nil {
+			c.log.Warn("record dossier topic count", slog.Any("err", err))
+		}
+		return
+	}
+	if emoji == "" {
+		return
+	}
+
+	reactionCtx, cancel := context.WithTimeout(ctx, dossierScoreTimeout)
+	defer cancel()
+	if err := c.api.AddReaction(task.targetChannel, task.targetMessage, apiEmoji(emoji), rest.WithCtx(reactionCtx)); err != nil && ctx.Err() == nil {
+		c.log.Warn("dossier topic reaction failed",
+			slog.String("guild_id", task.activity.Guild.String()),
+			slog.String("channel_id", task.targetChannel.String()),
+			slog.String("message_id", task.targetMessage.String()),
+			slog.String("missing", permissionHint(err, "Add Reactions")),
+			slog.Any("err", safeErr(err)))
 	}
 }
 
