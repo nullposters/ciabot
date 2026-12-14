@@ -628,6 +628,9 @@ short friendly message (details go to the log, never to the user).
 | `/cia-admin tally reset` | mods | built, moving (#121) | Clear counts, keep configuration. |
 | `/cia-admin tally list` | mods | built, moving (#121) | List the server's tallies. |
 | `/cia leaderboard tally:` | anyone | built, moving (#121) | Show the leaderboard (section 5.4), visible to the channel. |
+| `/cia raads set score:` | anyone | planned (#181) | Save or replace your RAADS-R total in this server (section 12). |
+| `/cia raads view` | anyone | planned (#181) | Show your current score privately (section 12). |
+| `/cia raads forget` | anyone | planned (#181) | Delete your score in this server (section 12). |
 | `/cia dossier enlist\|forget` | anyone | planned (#146) | Open or delete your own file (section 10.1). |
 | `/cia dossier view [agent:] [share:]` | anyone | planned (#146) | Show your file or someone's (section 10.4), visible to the channel with `share:true`. |
 
@@ -1265,7 +1268,27 @@ good bad new old know think want wanna need make made say said see saw look goin
 tomorrow yesterday tonight time day week year im ive dont cant wont didnt doesnt isnt thats
 ```
 
-## 12. Changing the spec
+## 12. RAADS-R tracker
+
+**planned (#181)**
+
+A member can save one self-reported RAADS-R total per server. The bot stores it across restarts.
+It keeps no history, asks no questionnaire questions and offers no interpretation of the score.
+
+- `/cia raads set score:` takes a required integer from 0 through 240 inclusive. Save it under the
+  server ID and caller's user ID, replacing any previous score, and reply `Saved your RAADS-R score: N.`
+  For a missing, non-integer or out-of-range score, leave the record unchanged and reply
+  `Enter a whole number from 0 to 240.`
+- `/cia raads view` replies `Your RAADS-R score: N.` Substitute the saved number for `N` in both replies.
+- `/cia raads forget` deletes the record and replies `Deleted your RAADS-R score.`
+- With no record, both `view` and `forget` reply `No RAADS-R score saved in this server.`
+  A score of zero counts as a saved score.
+
+Every reply, including errors, MUST be ephemeral. Only the caller's own record in the current
+server is accessible, even for mods. There is no target user or sharing option. Scores MUST stay
+out of logs, dossiers, leaderboards and exports. Importing settings or data MUST leave scores alone.
+
+## 13. Changing the spec
 
 A PR that changes behavior updates this file and adds or adjusts cases in `spec/cases/` in the same
 PR. A PR that builds a **planned** section removes its marker and adds cases for it. When an

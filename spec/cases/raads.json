@@ -1,0 +1,233 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "name": "zero and 240 are valid and forgetting a replacement leaves no history",
+      "steps": [
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "No RAADS-R score saved in this server.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 0,
+          "want": "Saved your RAADS-R score: 0.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 0.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 240,
+          "want": "Saved your RAADS-R score: 240.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 240.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "forget",
+          "want": "Deleted your RAADS-R score.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "No RAADS-R score saved in this server.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "forget",
+          "want": "No RAADS-R score saved in this server.",
+          "ephemeral": true
+        }
+      ]
+    },
+    {
+      "name": "invalid scores leave the saved score unchanged",
+      "steps": [
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 77,
+          "want": "Saved your RAADS-R score: 77.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "want": "Enter a whole number from 0 to 240.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 77.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": -1,
+          "want": "Enter a whole number from 0 to 240.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 77.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 241,
+          "want": "Enter a whole number from 0 to 240.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 77.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 1.5,
+          "want": "Enter a whole number from 0 to 240.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 77.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": "42",
+          "want": "Enter a whole number from 0 to 240.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 77.",
+          "ephemeral": true
+        }
+      ]
+    },
+    {
+      "name": "members and servers have independent private records",
+      "steps": [
+        {
+          "server": "1",
+          "user": "10",
+          "command": "set",
+          "score": 51,
+          "want": "Saved your RAADS-R score: 51.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "20",
+          "command": "view",
+          "want": "No RAADS-R score saved in this server.",
+          "ephemeral": true
+        },
+        {
+          "server": "2",
+          "user": "10",
+          "command": "forget",
+          "want": "No RAADS-R score saved in this server.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "20",
+          "command": "set",
+          "score": 64,
+          "want": "Saved your RAADS-R score: 64.",
+          "ephemeral": true
+        },
+        {
+          "server": "2",
+          "user": "10",
+          "command": "set",
+          "score": 83,
+          "want": "Saved your RAADS-R score: 83.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 51.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "forget",
+          "want": "Deleted your RAADS-R score.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "10",
+          "command": "view",
+          "want": "No RAADS-R score saved in this server.",
+          "ephemeral": true
+        },
+        {
+          "server": "1",
+          "user": "20",
+          "command": "view",
+          "want": "Your RAADS-R score: 64.",
+          "ephemeral": true
+        },
+        {
+          "server": "2",
+          "user": "10",
+          "command": "view",
+          "want": "Your RAADS-R score: 83.",
+          "ephemeral": true
+        }
+      ]
+    }
+  ]
+}
