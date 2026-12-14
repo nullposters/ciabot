@@ -19,7 +19,7 @@ actor DiscordCommands {
     ) {
         self.client = client
         transfer = SettingsTransfer(client: client, store: store, download: download, diagnostic: diagnostic)
-        dispatch = CommandDispatch(commandName: settings.commandName, store: store, topicModel: topicModel)
+        dispatch = CommandDispatch(commandName: settings.commandName, store: store, topicModel: topicModel, raadsURL: settings.raadsURL)
         devGuildID = settings.devGuildID
         self.diagnostic = diagnostic
     }
@@ -101,7 +101,8 @@ actor DiscordCommands {
                 }
             }
             let member = dossier ? Self.dossierMember(for: request, interaction: interaction) : nil
-            response = try await dispatch.handle(request, stickers: stickers, dossierMember: member, deferBoard: { [client] in
+            let caller = (interaction.member?.user ?? interaction.user).flatMap { UInt64($0.id.rawValue) }
+            response = try await dispatch.handle(request, stickers: stickers, dossierMember: member, caller: caller, deferBoard: { [client] in
                 try await boardAcknowledgement.send(client: client, interaction: interaction)
             }, memberRoles: { user in await self.roles(of: user, guild: request.guildID) })
             if await boardAcknowledgement.sent { deferred = true }

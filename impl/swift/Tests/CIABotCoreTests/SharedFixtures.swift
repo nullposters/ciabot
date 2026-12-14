@@ -71,6 +71,7 @@ private func sharedFixtureCatalog() throws {
         "replay.json": ["max_length", "cases"],
         "tally.json": ["default_tallies", "counting", "reactions"],
         "url.json": ["cases"],
+        "raads.json": ["cases", "links"],
     ]
     let files = try FileManager.default.contentsOfDirectory(at: SharedFixtures.directory, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "json" }

@@ -1,6 +1,6 @@
 # CIABot Swift rewrite
 
-CIABot uses DiscordBM to handle guild messages and slash commands. It redacts messages, fixes previews, counts tallies, adds reactions and keeps opt-in dossiers. Guild configuration, counts and daily activity totals persist in SQLite. The [shared behavior spec](../../spec/SPEC.md) defines the rules.
+CIABot uses DiscordBM to handle guild messages and slash commands. It redacts messages, fixes previews, counts tallies, adds reactions, keeps opt-in dossiers and saves private RAADS-R scores. Guild configuration, counts and daily activity totals persist in SQLite. The [shared behavior spec](../../spec/SPEC.md) defines the rules.
 
 ## Install on Discord
 
@@ -21,7 +21,7 @@ Before deleting the original, CIABot reads both messages in the source channel. 
 
 ## Run locally
 
-Use Swift 6.4.2 to match Linux CI. From this directory, run `swift test --force-resolved-versions` to exercise all 16 shared fixture files, SQLite tests and offline Discord adapter tests. On macOS with Command Line Tools, if Swift cannot find TestingMacros, use `swift test --force-resolved-versions -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`.
+Use Swift 6.4.2 to match Linux CI. From this directory, run `swift test --force-resolved-versions` to exercise all 17 shared fixture files, SQLite tests and offline Discord adapter tests. On macOS with Command Line Tools, if Swift cannot find TestingMacros, use `swift test --force-resolved-versions -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`.
 
 To run your own instance, enable Message Content Intent on your Discord test application and invite it to a test server with the scopes and permissions above. Set `CIABOT_DEV_GUILD_ID` to the test server ID for guild-only command registration. To keep the bot token in a private local file, create `impl/swift/.env` with these assignments and replace the placeholder with your test token.
 
@@ -113,3 +113,7 @@ Dossiers start disabled. Once a moderator enables them with `/fbi-admin set doss
 `/fbi-admin export` sends private TOML settings and tally definitions. Add `data:true` for JSON counts and pause state. Both files reflect the same database snapshot. `dossiers:true` also includes enlisted people's activity. Give that file only to the operator of the bot for this server.
 
 Use `/fbi-admin import` for the settings file first (256 KiB maximum), then the data file (8 MiB maximum). Review each preview before confirming. A supplied tally list deletes omitted tallies and their counts. Data replaces only listed known tallies and listed people's files. The initiating moderator has ten minutes to confirm or cancel in the original server and channel. Confirmation rechecks the moderator's access to the command and the latest saved state. If access cannot be verified, nothing is saved. Restarting the bot expires pending previews.
+
+## RAADS-R scores
+
+Each member can save one self-reported RAADS-R total (0 to 240) per server with `/fbi raads set score:`, read it with `/fbi raads view` and delete it with `/fbi raads forget`. Every reply is private, and no command reaches another member's score, moderators included. The bot asks no questionnaire questions and offers no interpretation. Set `CIABOT_RAADS_URL` to an `https://` page where people can take the RAADS-R, and `/fbi raads take` links to it privately. Without it, `take` says no link is set up. Scores live in their own table, so exports, imports, dossiers and leaderboards never include or change them.
