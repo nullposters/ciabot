@@ -260,6 +260,7 @@ def test_pause_and_disable(bot, store):
     run(bot.on_message(msg))
     assert msg.channel.webhook.sent == []
     store.update_guild(GUILD_ID, lambda s: (setattr(s, "paused_until", 0), setattr(s, "enabled", False)))
+    msg = make_message("secret js")
     run(bot.on_message(msg))
     assert msg.channel.webhook.sent == []
     # Pausing and turning redaction off don't stop tallies.

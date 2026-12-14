@@ -117,6 +117,11 @@ def load(data: bytes, *, today: int) -> Data:
         raise DataError("the file isn't UTF-8 text") from e
     except json.JSONDecodeError as e:
         raise DataError(f"it isn't valid JSON: {e}") from e
+    return from_object(raw, today=today)
+
+
+def from_object(raw: Any, *, today: int) -> Data:
+    """Checks a data file that's already parsed, like one inside a sync message (spec 13)."""
     if not isinstance(raw, dict) or type(raw.get(KIND)) is not int:
         raise DataError(f'it isn\'t a data file: it needs `"{KIND}": {FORMAT}` at the top')
     if raw[KIND] > FORMAT:

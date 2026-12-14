@@ -70,6 +70,7 @@ from .store import (
     Tally,
     ValidationError,
 )
+from .sync import Sync, SyncError
 from .tallies import parse_reaction, show_reaction, spell
 from .topics import Topics
 
@@ -95,6 +96,10 @@ FeatureChoice = Literal["everything", "redaction", "tallies", "embeds", "reactio
 ListChannel = discord.TextChannel | discord.VoiceChannel | discord.StageChannel | discord.ForumChannel
 
 MODS = discord.Permissions(manage_messages=True)
+
+
+SYNC_OFF = "Sync isn't set up for this server."
+SYNC_PUSHED = "Sent this bot's settings and data to the other bots. Every bot will match this one once it reads them."
 
 
 class UserError(Exception):
@@ -753,6 +758,7 @@ def register_commands(
     config: Config,
     topics: Callable[[], tuple[Topics | None, str]] = lambda: (None, "off"),
     assessor: Assessor | None = None,
+    sync: Callable[[], Sync | None] = lambda: None,
 ) -> None:
     """topics gives the topic model, if loaded, and its state: off, loading, ready or failed.
     assessor writes dossier assessments with OpenRouter, when the operator set it up."""
@@ -1076,6 +1082,23 @@ def register_commands(
         update(interaction, change)
         when = f"until `/{admin_name} resume`" if seconds is None else f"until <t:{int(until)}:f> (<t:{int(until)}:R>)"
         await reply(interaction, f"Redaction is paused {when}. Tallies keep counting.")
+
+    # Spec 13.5.
+    sync_group = app_commands.Group(
+        name="sync", description="Keeps the other bots in this server in step", parent=admin
+    )
+
+    @sync_group.command(name="push", description="Makes every synced bot in this server exactly like this one")
+    async def sync_push(interaction: discord.Interaction):
+        running = sync()
+        if running is None or guild_id(interaction) != running.guild_id:
+            raise UserError(SYNC_OFF)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            await running.push(time.time())
+        except SyncError as e:
+            raise UserError(f"Not sent: {e}.") from e
+        await reply(interaction, SYNC_PUSHED)
 
     @admin.command(name="resume", description="Ends a pause")
     async def resume(interaction: discord.Interaction):

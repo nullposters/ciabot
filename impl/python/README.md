@@ -165,6 +165,7 @@ Each person can keep their own RAADS-R total (a self-reported number from 0 to 2
 | `/cia-admin resume` | Ends a pause |
 | `/cia-admin export [data:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with everything the bot recorded: the pause, tally counts, RAADS-R scores and dossiers (see [Moving to another bot account](#moving-to-another-bot-account)) |
 | `/cia-admin import file` | Loads a settings or data file from `export`. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
+| `/cia-admin sync push` | Makes every bot this one [syncs with](#syncing-with-other-bots) exactly like this one: settings, tallies and everything recorded |
 | `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions`, `dossiers` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics)). The reply shows each old and new value |
 | `/cia-admin exclude add\|remove\|list` | Leave a user or role out of features (see [Leaving people out](#leaving-people-out)). `add who` leaves them out of everything, or of one feature with `features:`; `remove who` lets them back into everything, or into one feature. Up to 500 |
 | `/cia-admin dossiers model [model]` | Has an OpenRouter model write files' assessments, or, with no model, goes back to the template. Needs `CIABOT_OPENROUTER_KEY`; see [Written by a model](#written-by-a-model) |
@@ -408,6 +409,23 @@ Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_N
 - **By channel:** give each its own channels with `channels allow` or `channels deny`, and `channels scope covers:everything` so the list covers tallies, embed fixes and reactions too.
 - **A test bot:** `IS_PRODUCTION=false` and `DEBUG_CHANNEL_ID` keep it in one channel; set the same `DEBUG_CHANNEL_ID` on the real bot and it stays out of that channel.
 
+Splitting work by feature or channel changes settings, so it doesn't work between bots that [sync](#syncing-with-other-bots): their settings are kept the same.
+
+### Syncing with other bots
+
+When bots run by different people share a server, they can keep everything they save for it the same: the settings and tallies, the pause, tally counts, dossiers and RAADS-R scores (spec section 13, not in the spec's other implementations yet, #193). Each bot posts its changes in a private channel of that server as small `sync.json` files, and applies the ones from the bots it's told to trust. Only that one server is synced; the bot's other servers stay its own.
+
+1. Make a text channel that `@everyone` can't see, and give every bot View Channel, Send Messages, Attach Files and Read Message History there. The bot checks this when it starts, and doesn't sync if anyone else can read the channel: the files carry dossiers and scores.
+2. On every bot, set `CIABOT_SYNC_CHANNEL` to the channel's ID and `CIABOT_SYNC_PEERS` to the other bots' user IDs, and restart it.
+3. On the bot whose records should win, run `/cia-admin sync push` once. Every bot, that one included, becomes exactly like it. Run it again whenever the bots have drifted apart.
+
+From then on:
+
+- **Messages are counted once.** Every bot sees every message, so each counts and records it itself, and a message already counted by another bot isn't counted again. A bot that was down catches up when it starts, from the sync channel's history, and gets the counts of the messages it missed from the others.
+- **The newest change wins.** A setting, a pause, a person's RAADS-R score or dossier changed on two bots at once ends up the same on both: whichever change reached the channel last.
+- **Changes go out within a few seconds**, gathered into one message. If the channel can't be written to, they're kept and tried again.
+- **Nothing else is moved:** each bot keeps its own webhooks, and what it only keeps in memory.
+
 ## Environment variables
 
 | Variable | Required | Meaning |
@@ -430,6 +448,8 @@ Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_N
 | `CIABOT_OPENROUTER_MODELS` | no | The OpenRouter models mods may pick, separated by commas, like `meta-llama/llama-3.3-70b-instruct,mistralai/mistral-small-3.2-24b-instruct`. Empty: any model OpenRouter lists |
 | `CIABOT_ANNOUNCE_CHANNEL_ID` | no | A channel ID: when the bot comes up on a new build, it [posts there once](#on-a-server-oracle-cloud-a-raspberry-pi-or-any-vps) with the commit and the pull requests merged since the last build it announced. The bot needs View Channel and Send Messages there |
 | `CIABOT_RAADS_URL` | no | An `https://` page where people can take the RAADS-R; [`/cia raads take`](#raads-r-scores) links to it. Empty: no link. |
+| `CIABOT_SYNC_CHANNEL` | no | The ID of the private channel to [sync with other bots](#syncing-with-other-bots) through. Set it together with `CIABOT_SYNC_PEERS`, or neither |
+| `CIABOT_SYNC_PEERS` | no | The other bots' user IDs, separated by commas (up to 25). Only their sync messages, and this bot's own, are applied |
 | `CIABOT_MODEL_DIR` | no | Where the model's files are kept; the image sets `/app/models`, and outside Docker it's `data/models` |
 
 To copy a user, server or channel ID, turn on **Developer Mode** in Discord (User Settings, then Advanced), then right-click it and choose **Copy ID**.
@@ -439,12 +459,14 @@ To copy a user, server or channel ID, turn on **Developer Mode** in Discord (Use
 Matching, URL detection, which messages are looked at, chances, draw order, the censored text,
 random redaction, the replay text, tally counting and reactions, embed fixes, reactions to people,
 the feature switches, the channel scope, the command layout, bulk trigger words, settings files,
-exclusions, dossiers, topics and RAADS-R scores (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 10, 11 and 12) follow the spec exactly and pass every shared case. Where this bot differs from
+exclusions, dossiers, topics, RAADS-R scores and sync (spec sections 2, 3, 4, 5.3, 5.4, 5.5, 6, 8, 9, 10, 11, 12 and 13) follow the spec exactly and pass every shared case. Where this bot differs from
 [SPEC.md](../../spec/SPEC.md):
 
 **Ahead of the mainline.** [Topics](#topics) (spec section 11: keyword redaction, `random_mode`, topic tallies and `/cia-admin tally topic|test`) are planned in the spec but not built in Go yet (#156). Until they are, [settings files](#settings-files) write `random_mode`, and a tally's `topic` and `topic_threshold`, only when they're set, so exports still load there (spec 2.3 allows this).
 
 **Ahead of the mainline.** [Dossiers](#dossiers) as spec section 10 describes them are planned in the spec but not built in Go yet (#146). Go has dossiers of its own (#179, #180) that work differently and aren't in the spec: mods turn them on for everyone in the server at once, there's no enlisting or leaving by yourself, and they're recorded only in chosen channels. The two don't share files or settings. Until Go builds section 10, settings files write `dossiers_enabled` and `dossier_interests` only when they're set, and an exclusion from everything without its `features` (spec 2.3 allows this), so implementations without dossiers read the file the same way. Go ignores and lists the keys it doesn't have yet, like `exclusions` and `dossiers`.
+
+**Ahead of the mainline.** [Sync](#syncing-with-other-bots) (spec section 13) is planned in the spec but not built in Go or Swift yet (#193), so only bots running this one can sync with each other for now.
 
 **Ahead of the mainline.** [RAADS-R scores](#raads-r-scores) (spec section 12) are planned in the spec but not built in Go yet (#181). Data files from this bot hold them under `raads`; the Go bot ignores that key and lists it, so it gets everything else.
 

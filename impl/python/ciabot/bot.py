@@ -27,6 +27,9 @@ from .reactions import drawn
 from .redaction import redact
 from .replay import ReplyTo, replay_text
 from .store import CachedWebhook, GuildSettings, Store
+from .sync import FILENAME as SYNC_FILENAME
+from .sync import MAX_SIZE as SYNC_MAX_SIZE
+from .sync import REMEMBER_S, Sync, first_id_at
 from .tallies import counted, parse_reaction
 from .topics import Topics
 from .topics import load as load_topics
@@ -42,6 +45,8 @@ WEBHOOK_NAME = "CIABot"
 WARNING_INTERVAL = 3600
 # How often days past the dossier window are deleted, in seconds.
 PRUNE_INTERVAL = 3600
+# How often changes go out to the other bots (spec 13.3 allows up to 10 seconds).
+SYNC_INTERVAL = 5
 # Discord error code: the bot has no access to that server (not in it, or no applications.commands scope).
 MISSING_ACCESS = 50001
 # Bounds the new-build announcement's post.
@@ -207,7 +212,12 @@ class CiaBot(discord.Client):
         if assessor is None and config.openrouter_key:
             assessor = Assessor(config.openrouter_key, config.openrouter_models)
         self.assessor = assessor
-        register_commands(self.tree, store, config, lambda: (self.topics, self.topics_state), assessor)
+        # Sync with other bots in a shared server (spec 13): None until the sync channel checks out.
+        self.sync: Sync | None = None
+        self._sync_started = False
+        register_commands(
+            self.tree, store, config, lambda: (self.topics, self.topics_state), assessor, lambda: self.sync
+        )
         # The new-build announcement (announce.py): when this process started, and whether it has
         # tried yet. Ready comes again after a reconnect that can't resume; it announces once.
         self.started = time.time()
@@ -244,6 +254,11 @@ class CiaBot(discord.Client):
             await asyncio.sleep(PRUNE_INTERVAL)
 
     def prune_dossiers(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        try:
+            self.store.forget_seen(first_id_at(now - REMEMBER_S - 86400))
+        except Exception:
+            logger.exception("Could not forget old synced messages")
         try:
             deleted = self.store.prune_dossiers(int((time.time() if now is None else now) // 86400))
         except Exception:
@@ -314,6 +329,9 @@ class CiaBot(discord.Client):
             self.store.ensure_guild(guild.id)
             self.clear_stale_commands(guild)
         logger.info("Logged in as %s (ID: %s) in %d servers", self.user, self.user and self.user.id, len(self.guilds))
+        if self.config.sync_channel_id and not self._sync_started:
+            self._sync_started = True
+            self.in_background(self.start_sync(self.config.sync_channel_id))
         if self.config.announce_channel_id and not self._announce_tried:
             self._announce_tried = True
             self.in_background(self.announce_build(self.config.announce_channel_id))
@@ -381,7 +399,82 @@ class CiaBot(discord.Client):
             return False
         return settings.redacts_in(channel_ids(channel))
 
+    def sync_problem(self, channel_id: int) -> tuple[discord.TextChannel | None, str | None]:
+        """The sync channel, or why it can't be used (spec 13.1)."""
+        channel = self.get_channel(channel_id)
+        if not isinstance(channel, discord.TextChannel):
+            return None, "it isn't a text channel this bot can see"
+        if channel.permissions_for(channel.guild.default_role).view_channel:
+            return None, "@everyone can see it, and sync messages carry dossiers and RAADS-R scores"
+        mine = channel.permissions_for(channel.guild.me)
+        needed = ("view_channel", "send_messages", "attach_files", "read_message_history")
+        missing = [name.replace("_", " ") for name in needed if not getattr(mine, name)]
+        if missing:
+            return None, f"this bot is missing {', '.join(missing)} there"
+        return channel, None
+
+    async def start_sync(self, channel_id: int) -> None:
+        """Checks the sync channel, applies what was sent while this bot was away, then sends this
+        bot's changes every few seconds (spec 13)."""
+        channel, problem = self.sync_problem(channel_id)
+        if channel is None or self.user is None:
+            logger.error("Not syncing: the sync channel %s can't be used: %s", channel_id, problem)
+            return
+
+        async def send(text: str, body: bytes) -> None:
+            file = discord.File(io.BytesIO(body), filename=SYNC_FILENAME)
+            await channel.send(text, file=file, allowed_mentions=discord.AllowedMentions.none())
+
+        guild_id = channel.guild.id
+        self.store.ensure_guild(guild_id)
+        sync = Sync(self.store, guild_id, self.user.id, self.config.sync_peers, send)
+        self.sync = sync
+        try:
+            cursor = self.store.sync_cursor(guild_id)
+            if cursor is None:
+                # The first time: nothing sent before now applies (spec 13.4).
+                latest = [m async for m in channel.history(limit=1)]
+                cursor = latest[0].id if latest else 0
+                self.store.set_sync_cursor(guild_id, cursor)
+            async for message in channel.history(limit=None, after=discord.Object(id=cursor), oldest_first=True):
+                await self.read_sync(message)
+        except discord.HTTPException:
+            logger.exception("Could not read the sync channel's history; going on with new messages")
+        logger.info("Syncing server %s with %d other bots", guild_id, len(self.config.sync_peers))
+        while True:
+            await asyncio.sleep(SYNC_INTERVAL)
+            if sync.pending:
+                await sync.flush(time.time())
+
+    async def read_sync(self, message: discord.Message) -> None:
+        """Applies a message in the sync channel, if it's a sync message from this bot or a peer."""
+        sync = self.sync
+        if sync is None or not sync.accepts(message.author.id):
+            return
+        attachment = next((a for a in message.attachments if a.filename == SYNC_FILENAME), None)
+        if attachment is None:
+            return
+        if attachment.size > SYNC_MAX_SIZE:
+            logger.warning("Ignored sync message %s: its sync.json is too big", message.id)
+            return
+        try:
+            data = await attachment.read()
+        except discord.HTTPException:
+            logger.exception("Could not read sync message %s", message.id)
+            return
+        payload = sync.read(data)
+        if payload is None:
+            logger.warning("Ignored sync message %s: its sync.json isn't one for this server", message.id)
+            return
+        try:
+            sync.apply(message.id, payload, time.time())
+        except Exception:
+            logger.exception("Could not apply sync message %s", message.id)
+
     async def on_message(self, message: discord.Message) -> None:
+        if message.channel.id == self.config.sync_channel_id:
+            await self.read_sync(message)
+            return
         if not_looked_at(message) or isinstance(message.channel, discord.GroupChannel):
             return
         if not self.in_instance_scope(message.channel):
@@ -403,7 +496,7 @@ class CiaBot(discord.Client):
         if settings.tallies_enabled and "tallies" not in out:
             sent_at = message.created_at.timestamp()
             for tally in await self.counted_tallies(message):
-                self.store.count(tally, message.author.id, now=sent_at)
+                self.store.count(tally, message.author.id, now=sent_at, message_id=message.id)
                 try:
                     reactions.append(reaction_emoji(tally.reaction))
                     tally_reactions.append(tally.reaction)
@@ -665,7 +758,7 @@ class CiaBot(discord.Client):
         # A thread counts toward its channel.
         channel_id = getattr(message.channel, "parent_id", None) or message.channel.id
         activity = Activity(sent.hour, channel_id, scored, interest, replied_to, redacted)
-        self.store.record(guild_id, message.author.id, int(sent.timestamp() // 86400), activity)
+        self.store.record(guild_id, message.author.id, int(sent.timestamp() // 86400), activity, message.id)
 
     async def counted_tallies(self, message: discord.Message) -> list:
         """The tallies a message counts for (spec 5.3): by their words, and, with the topic model,
