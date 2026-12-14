@@ -76,6 +76,7 @@ func TestAdminCommandCreate(t *testing.T) {
 		"styles":   {"add", "remove", "list"},
 		"channels": {"allow", "deny", "clear", "list"},
 		"embeds":   {"add", "remove", "list"},
+		"dossier":  {"activate", "deactivate", "add-user", "remove-user", "set-topic", "remove-topic", "topics"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("subcommands = %v, want %v", got, want)
@@ -91,6 +92,8 @@ func TestRouterHandlesAdminCommands(t *testing.T) {
 		"/cia-admin/styles/add", "/cia-admin/styles/remove", "/cia-admin/styles/list",
 		"/cia-admin/channels/allow", "/cia-admin/channels/deny", "/cia-admin/channels/clear", "/cia-admin/channels/list",
 		"/cia-admin/embeds/add", "/cia-admin/embeds/remove", "/cia-admin/embeds/list",
+		"/cia-admin/dossier/activate", "/cia-admin/dossier/deactivate", "/cia-admin/dossier/add-user",
+		"/cia-admin/dossier/remove-user", "/cia-admin/dossier/set-topic", "/cia-admin/dossier/remove-topic", "/cia-admin/dossier/topics",
 		"/cia-admin/export", "/cia-admin/import",
 	} {
 		if !r.Match(p, discord.InteractionTypeApplicationCommand, slash) {

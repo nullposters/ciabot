@@ -18,6 +18,8 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
+	"github.com/nullposters/ciabot/impl/go/internal/dossiertopics"
 	"github.com/nullposters/ciabot/impl/go/internal/match"
 	"github.com/nullposters/ciabot/impl/go/internal/redact"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
@@ -316,7 +318,7 @@ func safeErr(err error) error {
 // so slow REST calls don't hold up the gateway. The returned stop function stops taking new
 // messages and waits for the ones in flight; call it before closing the client. When ctx is done,
 // video uploads in flight stop and fall back to links, so the wait stays short.
-func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store, videos videoFetcher, log *slog.Logger) (stop func()) {
+func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store, videos videoFetcher, log *slog.Logger, cfg config.Config) (stop func()) {
 	p := newPipeline(st, client.Rest, newCacheChannels(client.Caches, client.Rest), redactSecrets(log))
 	tallies := &tallyCounter{tallies: st, api: client.Rest, now: time.Now, log: p.log}
 	fixer := &embedFixer{
@@ -329,7 +331,24 @@ func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store
 			return defaultUploadLimit
 		},
 	}
-	p.hooks = append(p.hooks, tallies.hook, fixer.hook)
+	p.hooks = append(p.hooks, tallies.hook)
+	dossierCtx, cancelDossiers := context.WithCancel(ctx)
+	dossiers := &dossierCollector{store: st, channels: p.channels, guilds: cfg.DossierGuilds, log: p.log}
+	var dossierWG sync.WaitGroup
+	dossierWG.Go(func() { dossiers.prune(dossierCtx) })
+	if len(cfg.DossierGuilds) > 0 {
+		if cfg.DossierSocket != "" {
+			dossiers.client = dossiertopics.NewClient(cfg.DossierSocket)
+			dossiers.threshold = defaultDossierThreshold
+			if cfg.DossierThreshold != nil {
+				dossiers.threshold = *cfg.DossierThreshold
+			}
+			dossiers.queue = make(chan dossierScoreTask, dossierQueueSize)
+			dossierWG.Go(func() { dossiers.score(dossierCtx) })
+		}
+		p.hooks = append(p.hooks, dossiers.hook)
+	}
+	p.hooks = append(p.hooks, fixer.hook)
 	var (
 		mu      sync.Mutex
 		stopped bool
@@ -354,6 +373,8 @@ func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store
 		stopped = true
 		mu.Unlock()
 		wg.Wait()
+		cancelDossiers()
+		dossierWG.Wait()
 	}
 }
 

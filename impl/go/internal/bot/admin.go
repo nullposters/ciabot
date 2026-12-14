@@ -36,11 +36,12 @@ var channelTypes = []discord.ChannelType{
 	discord.ChannelTypeGuildMedia,
 }
 
-func adminCommand(st *store.Store, log *slog.Logger) slashCommand {
+func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands) slashCommand {
 	a := admin{st: st, log: log, now: time.Now, pending: &pendingImports{}, fetch: fetchAttachment}
 	return slashCommand{
 		create: adminCommandCreate(),
 		routes: func(r handler.Router) {
+			r.Route("/dossier", dossiers.adminRoutes)
 			r.Command("/pause", a.mutate("pause", func(d discord.SlashCommandInteractionData, now time.Time) settingsChange {
 				return pauseChange(d.String("duration"), now)
 			}))
@@ -118,6 +119,7 @@ func adminCommandCreate() discord.SlashCommandCreate {
 		// in Server Settings > Integrations.
 		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageMessages),
 		Options: []discord.ApplicationCommandOption{
+			dossierAdminOptions(),
 			sub("export", "Send this server's settings and tallies as a file to edit or import",
 				discord.ApplicationCommandOptionBool{Name: "data", Description: "Also send the pause and tally counts, to move the server to another bot account"}),
 			sub("import", "Load settings and tallies, or data, after showing what changes",

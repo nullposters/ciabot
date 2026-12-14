@@ -44,14 +44,19 @@ func TestCommands(t *testing.T) {
 
 	var subs []string
 	for _, opt := range cia.Options {
-		sub, ok := opt.(discord.ApplicationCommandOptionSubCommand)
-		if !ok {
-			t.Fatalf("option %v is %T, want a subcommand", opt, opt)
+		switch option := opt.(type) {
+		case discord.ApplicationCommandOptionSubCommand:
+			subs = append(subs, option.Name)
+		case discord.ApplicationCommandOptionSubCommandGroup:
+			for _, sub := range option.Options {
+				subs = append(subs, option.Name+"/"+sub.Name)
+			}
+		default:
+			t.Fatalf("option %v is %T, want a subcommand or group", opt, opt)
 		}
-		subs = append(subs, sub.Name)
 	}
-	if !slices.Equal(subs, []string{"status"}) {
-		t.Errorf("subcommands = %v, want [status]", subs)
+	if !slices.Equal(subs, []string{"status", "dossier/view"}) {
+		t.Errorf("subcommands = %v, want [status dossier/view]", subs)
 	}
 	// /cia is for everyone: no default_member_permissions.
 	if !cia.DefaultMemberPermissions.IsZero() {

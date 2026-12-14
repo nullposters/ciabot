@@ -48,7 +48,7 @@ func TestOpenCreatesSchema(t *testing.T) {
 		}
 		tables = append(tables, n)
 	}
-	want := []string{"guild_settings", "tallies", "tally_counts", "webhooks"}
+	want := []string{"dossier_days", "dossier_guilds", "dossier_members", "dossier_receipts", "guild_settings", "tallies", "tally_counts", "webhooks"}
 	if !slices.Equal(tables, want) {
 		t.Errorf("tables = %v, want %v", tables, want)
 	}

@@ -28,6 +28,9 @@ runs (`.env` is gitignored).
 |---|---|---|
 | `DISCORD_TOKEN` | yes | Bot token. Never logged. |
 | `CIABOT_DB` | no | SQLite database file. Default `$STATE_DIRECTORY/ciabot.db` when systemd sets `STATE_DIRECTORY`, else `./ciabot.db`. |
+| `CIABOT_DOSSIER_GUILDS` | no | Comma-separated server IDs that may activate Go dossiers. Empty leaves dossiers unavailable. |
+| `CIABOT_DOSSIER_SOCKET` | no | Absolute Unix socket path for the local dossier topic worker. Without it, activity still counts. |
+| `CIABOT_DOSSIER_THRESHOLD` | no | Minimum topic cosine score, from 0 to 1. Defaults to 0.35. |
 | `CIABOT_DEV_GUILD_ID` | no | Register slash commands in this one server (instant) instead of globally (can take a while to appear). For development. Without it, the bot removes any server-only commands left over from dev mode in each server it is in, so commands don't show twice. |
 | `CIABOT_YTDLP` | no | Path to yt-dlp for video uploads, or `off` to switch uploads off. Default: `yt-dlp` next to the binary, then on `PATH`. |
 | `CIABOT_ANNOUNCE_CHANNEL_ID` | no | A channel ID. When the bot starts on a build it hasn't announced, it posts there once: the release and commit, the previous build, whether it is a signed release, and when it came up. Restarts on the same build post nothing. The last announced version is kept in `announced-version` next to the database. The bot needs View Channel and Send Messages there. |
@@ -144,3 +147,29 @@ if the token ever leaks.
 Mods are members with Manage Messages; server admins can change who may use `/cia-admin` and
 `/tally` in Server Settings > Integrations. Every server starts with the `js` tally. Exact
 behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6 and 8.
+
+## Dossiers
+
+Dossiers are off by default. To pilot them, add the test server ID to `CIABOT_DOSSIER_GUILDS` and
+enable **Server Members Intent** for the application in the Discord Developer Portal. Initial
+activation uses Discord's REST roster endpoint. The gateway continues using its normal intents.
+
+- `/cia-admin dossier activate share_channel:#channel` announces collection and enrolls the
+  eligible human members who are already in the server. The sharing channel collects activity,
+  and up to four more text or announcement channels can be selected.
+- Use `/cia-admin dossier add-user user:@member` for members who join later. Use
+  `remove-user` to stop collection and delete that member's file. Reactivation preserves the roster.
+- `/cia-admin dossier set-topic` takes a topic name and two to eight example phrases separated
+  by `|`. Start the [local MiniLM worker](dossier-worker/README.md) to classify topics. Cases
+  still show activity when no topic worker is configured or available.
+- `/cia dossier view` opens your file privately by default. Use `user:` to select another
+  person and `share:true` to post activity from the designated sharing channel there.
+- `/cia-admin dossier deactivate` stops collection and viewing. Daily totals expire after 90
+  UTC calendar days. The bot stores aggregate activity and IDs for message deduplication.
+
+Go uses server activation and a roster. Python continues to use its own per-member enlistment.
+Dossier data and activation are outside the generic settings and data transfer files.
+
+Before the first rollout, back up the CIABot SQLite database. The dossier migration adds
+schema version 2. Rolling back to a binary that predates that migration requires a database
+compatible with that binary, such as the pre-upgrade backup.

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/disgoorg/snowflake/v2"
@@ -21,7 +23,10 @@ const (
 	// EnvAnnounceChannelID is a channel the bot posts to when it starts on a new build.
 	EnvAnnounceChannelID = "CIABOT_ANNOUNCE_CHANNEL_ID"
 	// EnvStateDirectory is set by systemd when the unit has StateDirectory=.
-	EnvStateDirectory = "STATE_DIRECTORY"
+	EnvStateDirectory   = "STATE_DIRECTORY"
+	EnvDossierGuilds    = "CIABOT_DOSSIER_GUILDS"
+	EnvDossierSocket    = "CIABOT_DOSSIER_SOCKET"
+	EnvDossierThreshold = "CIABOT_DOSSIER_THRESHOLD"
 )
 
 // DefaultDBName is the database file name used when CIABOT_DB is not set.
@@ -43,6 +48,12 @@ type Config struct {
 	// AnnounceChannelID, when non-zero, is where the bot says so when it starts on a build it
 	// hasn't announced before.
 	AnnounceChannelID snowflake.ID
+	// DossierGuilds is the operator's allowlist. An empty list disables dossiers.
+	DossierGuilds []snowflake.ID
+	// DossierSocket is the optional local topic worker's Unix socket.
+	DossierSocket string
+	// DossierThreshold overrides the minimum cosine score when populated.
+	DossierThreshold *float64
 }
 
 // Load builds a Config from getenv (os.Getenv in production).
@@ -76,6 +87,29 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 
+	if raw := strings.TrimSpace(getenv(EnvDossierGuilds)); raw != "" {
+		for _, field := range strings.Split(raw, ",") {
+			id, err := snowflake.Parse(strings.TrimSpace(field))
+			if err != nil || id == 0 {
+				errs = append(errs, fmt.Errorf("%s must contain comma-separated Discord server IDs", EnvDossierGuilds))
+				break
+			}
+			cfg.DossierGuilds = append(cfg.DossierGuilds, id)
+		}
+	}
+	cfg.DossierSocket = strings.TrimSpace(getenv(EnvDossierSocket))
+	if cfg.DossierSocket != "" && !filepath.IsAbs(cfg.DossierSocket) {
+		errs = append(errs, fmt.Errorf("%s must be an absolute socket path", EnvDossierSocket))
+	}
+
+	if raw := strings.TrimSpace(getenv(EnvDossierThreshold)); raw != "" {
+		threshold, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(threshold) || threshold < 0 || threshold > 1 {
+			errs = append(errs, fmt.Errorf("%s must be between 0 and 1", EnvDossierThreshold))
+		} else {
+			cfg.DossierThreshold = &threshold
+		}
+	}
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}

@@ -66,7 +66,7 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 			cache.WithCaches(cache.FlagGuilds, cache.FlagChannels, cache.FlagRoles, cache.FlagMembers),
 			cache.WithMemberCachePolicy(isSelf(&client)),
 		),
-		disgobot.WithEventListeners(router(st, log)),
+		disgobot.WithEventListeners(router(st, log, cfg.DossierGuilds)),
 		// Set up new servers (default settings and tallies) as the bot sees them.
 		disgobot.WithEventListenerFunc(func(e *events.GuildReady) { ensureGuild(ctx, st, e.GuildID, log) }),
 		disgobot.WithEventListenerFunc(func(e *events.GuildJoin) { ensureGuild(ctx, st, e.GuildID, log) }),
@@ -103,7 +103,7 @@ func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 			once.Do(func() { go a.run(ctx) })
 		}))
 	}
-	stopPipeline := startPipeline(ctx, client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log)
+	stopPipeline := startPipeline(ctx, client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log, cfg)
 	defer func() {
 		stopPipeline()
 		closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
