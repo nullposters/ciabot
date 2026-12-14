@@ -139,7 +139,8 @@ package struct CommandDefinitions: Sendable {
         // A raw-input cap on such fields would reject valid formatted input before it can be normalized.
         roots = [
             CommandRootDefinition(kind: .general, name: commandName, description: "View server settings, leaderboards and dossiers",
-                                groupDescriptions: ["dossier": "Manage consent and read agent dossiers"], routes: [
+                                groupDescriptions: ["dossier": "Manage consent and read agent dossiers",
+                                                    "raads": "Your own RAADS-R score, only visible to you"], routes: [
                 route("status", "Show redaction, tally and embed settings"),
                 route("leaderboard", "Show a tally's leaderboard", tally),
                 route("dossier enlist", "Enlist to keep a dossier of your activity totals"),
@@ -147,6 +148,11 @@ package struct CommandDefinitions: Sendable {
                 route("dossier view", "Read an enlisted agent's dossier",
                       Option("agent", "Member whose dossier to read", .user, required: false),
                       Option("share", "Share this dossier in the channel", .boolean, required: false)),
+                route("raads set", "Save your RAADS-R score in this server (only you can see it)",
+                      Option("score", "Your RAADS-R total, from 0 to 240", .integer, range: RaadsCommands.scores)),
+                route("raads view", "Show your saved RAADS-R score (only to you)"),
+                route("raads forget", "Delete your saved RAADS-R score in this server"),
+                route("raads take", "Link to a page where you can take the RAADS-R"),
             ]),
             CommandRootDefinition(kind: .admin, name: commandName + "-admin", description: "Manage server settings", groupDescriptions: [
                 "words": "Manage trigger words", "styles": "Manage redaction styles", "channels": "Manage channel selection",
@@ -249,7 +255,11 @@ package struct CommandDefinitions: Sendable {
                 problems.append("Missing required option \(option.name).")
             }
         }
-        if !problems.isEmpty { throw CommandInputError(problems.joined(separator: "\n")) }
+        if !problems.isEmpty {
+            // Spec §12 gives one reply for a missing, non-integer or out-of-range score.
+            if definition.kind == .general, path == ["raads", "set"] { throw CommandInputError(RaadsCommands.invalid) }
+            throw CommandInputError(problems.joined(separator: "\n"))
+        }
         return CommandRequest(guildID: guildID, root: definition.kind, commandName: commandName, path: path, options: options, focused: focused)
     }
 }

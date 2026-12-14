@@ -6,6 +6,7 @@ package struct StartupSettings: CustomStringConvertible {
         case invalidDevGuildID
         case invalidCommandName
         case reservedCommandName
+        case invalidRaadsURL
 
         package var description: String {
             switch self {
@@ -17,6 +18,8 @@ package struct StartupSettings: CustomStringConvertible {
                 "CIABOT_COMMAND_NAME must be 1 to 26 characters using a-z, 0-9, hyphens or underscores."
             case .reservedCommandName:
                 "Choose a different CIABOT_COMMAND_NAME. The names tally and leaderboard are reserved."
+            case .invalidRaadsURL:
+                "CIABOT_RAADS_URL must be an https:// link of at most 500 characters without spaces, < or >."
             }
         }
     }
@@ -25,6 +28,8 @@ package struct StartupSettings: CustomStringConvertible {
     package let databasePath: String
     package let devGuildID: UInt64?
     package let commandName: String
+    /// The page `/cia raads take` links to, or an empty string for none (spec §2.1, §12).
+    package let raadsURL: String
 
     package var description: String { "StartupSettings" }
 
@@ -56,6 +61,11 @@ package struct StartupSettings: CustomStringConvertible {
             throw .reservedCommandName
         }
         commandName = name
+
+        guard let link = RaadsCommands.link(environment["CIABOT_RAADS_URL"] ?? "") else {
+            throw .invalidRaadsURL
+        }
+        raadsURL = link
     }
 
     private static func resolveDatabasePath(_ environment: [String: String]) -> String {

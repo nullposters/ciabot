@@ -11,7 +11,8 @@ private func completeCommandTree(name: String) throws {
     #expect(guildOnly)
     #expect(definitions.roots.filter(\.requiresManageMessages).map(\.name) == ["\(name)-admin"])
     let expected: [[String]] = [
-        ["status", "leaderboard tally", "dossier enlist", "dossier forget", "dossier view agent? share?"],
+        ["status", "leaderboard tally", "dossier enlist", "dossier forget", "dossier view agent? share?",
+         "raads set score", "raads view", "raads forget", "raads take"],
         ["pause duration", "resume", "export data? dossiers?", "import file", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
          "styles add text", "styles remove text", "styles list",
          "set base_chance? escalation? max_chance? random_chance? random_word_chance? random_mode? bypass_prefix? enabled? tallies? dossiers? reactions? embeds? embeds_mode? tracking_mode?",
@@ -72,6 +73,7 @@ private func commandOptionMetadata() {
                 #expect(option.autocomplete == (["tally", "sticker"].contains(option.name) || (route.path == ["dossiers", "remove-interest"] && option.name == "text")))
                 switch option.name {
                 case "threshold": #expect(option.kind == .integer && option.minValue == 1 && option.maxValue == 100)
+                case "score": #expect(option.kind == .integer && option.minValue == 0 && option.maxValue == 240)
                 case "random_chance", "random_word_chance":
                     #expect(option.kind == .number && option.minValue == 0 && option.maxValue == 100)
                 case "base_chance", "max_chance", "escalation", "chance":

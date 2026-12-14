@@ -99,6 +99,7 @@ package actor GuildStore {
                 )
                 """)
             try await createDossierTables()
+            try await createRaadsTable()
         }
     }
 
