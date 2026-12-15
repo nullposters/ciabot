@@ -2,3 +2,5 @@
 /ciabot/build-info.txt
 # The updater's state, its Python environment and the bot's requests (deploy/updater.py).
 /.deploy/
+# mutmut's working copy and results.
+/mutants/

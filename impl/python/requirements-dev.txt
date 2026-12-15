@@ -2,3 +2,4 @@
 ruff==0.17.6
 ty==1.4.0
 shellcheck-py==0.11.0.1
+mutmut==3.10.0

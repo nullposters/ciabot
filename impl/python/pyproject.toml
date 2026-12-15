@@ -16,3 +16,10 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+# Mutation testing (README: Mutation testing). tools/mutation.py runs mutmut, which mutates the bot's
+# code and runs the tests that cover each change, from a copy of this folder in mutants/.
+[tool.mutmut]
+source_paths = ["ciabot/"]
+pytest_add_cli_args_test_selection = ["tests/"]
+also_copy = ["deploy/", ".env.template", "README.md", "Dockerfile", "docker-compose.yml"]
