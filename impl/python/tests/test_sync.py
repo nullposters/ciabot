@@ -73,11 +73,14 @@ def test_message_ids_and_times():
 
 
 def test_counted_and_recorded_messages_go_out_first(store, synced, wire):
-    store.update_guild(GUILD_ID, lambda s: setattr(s, "bypass_prefix", "!!"))
-    store.count(store.tally(GUILD_ID, "js"), A, now=NOW - 5, message_id=555)
     store.enlist(GUILD_ID, A, now=NOW - 60)
+    assert flush(synced)
+    wire.sent.clear()
+    store.count(store.tally(GUILD_ID, "js"), A, now=NOW - 5, message_id=555)
     store.record(GUILD_ID, A, TODAY, Activity(5, 500), message_id=556)
     store.count(store.tally(GUILD_ID, "js"), A, now=NOW - 5)  # no ID: not from a message
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "bypass_prefix", "!!"))
+    store.enlist(GUILD_ID, B, now=NOW - 30)
     assert flush(synced)
     assert len(wire.sent) == 1
     text = wire.sent[0][2]
@@ -88,7 +91,7 @@ def test_counted_and_recorded_messages_go_out_first(store, synced, wire):
     assert events[1]["user"] == str(A) and events[1]["message"] == "556" and events[1]["day"] == TODAY
     assert events[1]["totals"]["messages"] == 1 and events[1]["totals"]["channels"] == {"500": 1}
     assert 'bypass_prefix = "!!"' in events[2]["file"]
-    assert events[3] == {"type": "dossier", "user": str(A), "enlisted": NOW - 60}
+    assert events[3] == {"type": "dossier", "user": str(B), "enlisted": NOW - 30}
     assert json.loads(wire.sent[0][3])["server"] == str(GUILD_ID)
     assert not synced.pending
 
@@ -779,3 +782,47 @@ def test_a_state_drops_dossier_days_before_the_window(store, synced):
     ]
     synced.apply(message_id(NOW), state, NOW)
     assert list(store.dossier_days(GUILD_ID, A)) == [TODAY]
+
+
+def test_things_go_out_in_the_order_they_first_changed(store, synced, wire):
+    # A tally made, its counts imported, then the tally edited again: the settings that make the
+    # tally must still come before its counts, or peers skip the counts for a tally they don't have.
+    tally = copy.deepcopy(store.tally(GUILD_ID, "js"))
+    tally.name = "new"
+    store.save_tally(tally, new=True)
+    store.import_data(GUILD_ID, counts={"new": [(A, 3, NOW - 5)]})
+    tally.header = "New"
+    store.save_tally(tally)
+    assert flush(synced)
+    assert [e["type"] for e in wire.events()] == ["settings", "counts"]
+
+
+def test_a_tally_made_before_a_count_goes_out_in_a_message_before_it(store, synced, wire):
+    tally = copy.deepcopy(store.tally(GUILD_ID, "js"))
+    tally.name = "new"
+    store.save_tally(tally, new=True)
+    store.count(store.tally(GUILD_ID, "new"), A, now=NOW - 5, message_id=555)
+    store.enlist(GUILD_ID, B, now=NOW - 4)
+    store.record(GUILD_ID, B, TODAY, Activity(5, 500), message_id=556)
+    store.count(store.tally(GUILD_ID, "new"), A, now=NOW - 3, message_id=557)
+    assert flush(synced)
+    assert [[e["type"] for e in json.loads(m[3])["events"]] for m in wire.sent] == [
+        ["settings"],
+        ["count", "dossier"],
+        ["record", "count"],
+    ]
+    assert not synced.pending
+
+
+def test_a_peer_gets_the_count_of_a_tally_made_in_the_same_batch(store, synced, wire, tmp_path):
+    peer = Store(tmp_path / "peer.db")
+    peer.ensure_guild(GUILD_ID)
+    receiving = Sync(peer, GUILD_ID, PEER, (SELF,), wire.sender(PEER))
+    tally = copy.deepcopy(store.tally(GUILD_ID, "js"))
+    tally.name = "new"
+    store.save_tally(tally, new=True)
+    store.count(store.tally(GUILD_ID, "new"), A, now=NOW - 5, message_id=message_id(NOW - 5))
+    assert flush(synced)
+    for i, (_, _, _, body) in enumerate(wire.sent):
+        receiving.apply(message_id(NOW, i), receiving.read(body), NOW)
+    assert peer.leaderboard(GUILD_ID, "new") == store.leaderboard(GUILD_ID, "new") != []

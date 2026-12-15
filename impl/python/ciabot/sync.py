@@ -120,6 +120,8 @@ class Sync:
         # Changes not sent yet: messages counted or recorded, in order, then the things set.
         self._adds: list[Change] = []
         self._sets: dict[str, Change] = {}
+        # Earlier changes, each batch to go in its own messages before these (see changed).
+        self._earlier: list[tuple[list[Change], dict[str, Change]]] = []
         # Messages built but not sent yet, oldest first: a failed send is tried again first.
         self._outbox: deque[tuple[str, bytes]] = deque()
         store.listener = self.changed
@@ -130,17 +132,22 @@ class Sync:
         if guild_id != self.guild_id:
             return
         if change["kind"] in ("count", "record"):
+            if self._sets:
+                # A message's counts and records go first (spec 13.3), so a tally or a file made
+                # since the last message goes out in one before, or peers would skip this.
+                self._earlier.append((self._adds, self._sets))
+                self._adds, self._sets = [], {}
             self._adds.append(change)
             return
         key = thing(change)
         if change["kind"] == "dossier" and key in self._sets:
             change = {**change, "days": change["days"] or self._sets[key]["days"]}
-        self._sets.pop(key, None)
+        # Keeps the place it first changed in: settings that make a tally stay before its counts.
         self._sets[key] = change
 
     @property
     def pending(self) -> bool:
-        return bool(self._adds or self._sets or self._outbox)
+        return bool(self._earlier or self._adds or self._sets or self._outbox)
 
     def _event(self, change: Change, now: float) -> dict[str, Any] | None:
         """The event for a change, with the value it has now."""
@@ -195,11 +202,13 @@ class Sync:
 
     def build(self, now: float) -> None:
         """Turns the changes so far into messages to send: added-up events first (spec 13.3)."""
-        changes = [*self._adds, *self._sets.values()]
-        self._adds, self._sets = [], {}
-        events = [e for e in (self._event(c, now) for c in changes) if e is not None]
-        for i in range(0, len(events), MAX_EVENTS):
-            self._outbox.append(self._payload(events[i : i + MAX_EVENTS]))
+        batches = [*self._earlier, (self._adds, self._sets)]
+        self._earlier, self._adds, self._sets = [], [], {}
+        for adds, sets in batches:
+            changes = [*adds, *sets.values()]
+            events = [e for e in (self._event(c, now) for c in changes) if e is not None]
+            for i in range(0, len(events), MAX_EVENTS):
+                self._outbox.append(self._payload(events[i : i + MAX_EVENTS]))
 
     async def flush(self, now: float) -> bool:
         """Sends everything waiting, oldest first. False if a send failed: it's tried again next time."""
