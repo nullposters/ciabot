@@ -20,6 +20,7 @@ import copy
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 import tomli_w
@@ -162,7 +163,7 @@ def read(data: bytes) -> dict[str, Any]:
     if len(data) > MAX_FILE_SIZE:
         raise FileError(f"the file is over {MAX_FILE_SIZE // 1024} KB")
     try:
-        text = data.decode("utf-8-sig")
+        text = data.decode("utf-8-sig")  # pragma: no mutate (codec names ignore case)
     except UnicodeDecodeError as e:
         raise FileError("the file isn't UTF-8 text") from e
     try:
@@ -230,7 +231,7 @@ def _dossier_entries(reader: _Reader, s: GuildSettings, loaded: Loaded) -> None:
         for name, value in entries:
             match = find_interest(name, extra, built_in=key == "dossier_reactions")
             if match is None:
-                if find_interest(name, extra) is not None:
+                if find_interest(name) is not None:  # a built-in interest
                     reader.problems.append(
                         f"`{key}`: `{name}` is built in, and only this server's own interests have examples"
                     )
@@ -296,19 +297,17 @@ class _Reader:
             if isinstance(value, list):
                 self.problems.append(f"`{where}` must be a list of tables")
             return None
-        tables, ok = [], True
+        before = len(self.problems)
         for i, item in enumerate(value):
             here = f"{where}[{i + 1}]"
             for key in item.keys() - keys.keys():
                 self.ignored.append(f"{here}.{key}")
             for key in required - item.keys():
                 self.problems.append(f"`{here}` needs `{key}`")
-                ok = False
             for key, (kind, what) in keys.items():
-                if key in item and not self.check(f"{here}.{key}", item[key], kind, what):
-                    ok = False
-            tables.append(item)
-        return tables if ok else None
+                if key in item:
+                    self.check(f"{here}.{key}", item[key], kind, what)
+        return value if len(self.problems) == before else None
 
     def tallies(self, value: Any, guild_id: int) -> list[Tally] | None:
         tables = self.table_list(
@@ -369,26 +368,19 @@ def _bool(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
         setattr(s, key, value)
 
 
-def _percent(scale: int):
+def _percent(scale: int, reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
     """Whole percents (scale 100) or hundredths of a percent (scale 10000), stored as fractions."""
-
-    def handle(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
-        what = "a whole percent" if scale == 100 else "a whole number of hundredths of a percent"
-        if reader.check(key, value, int, what):
-            setattr(s, key, value / scale)
-
-    return handle
+    what = "a whole percent" if scale == 100 else "a whole number of hundredths of a percent"
+    if reader.check(key, value, int, what):
+        setattr(s, key, value / scale)
 
 
-def _choice(choices: tuple[str, ...]):
-    def handle(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
-        if reader.check(key, value, str, f"one of {', '.join(choices)}"):
-            if value in choices:
-                setattr(s, key, value)
-            else:
-                reader.problems.append(f"`{key}` must be one of {', '.join(choices)}")
-
-    return handle
+def _choice(choices: tuple[str, ...], reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
+    if reader.check(key, value, str, f"one of {', '.join(choices)}"):
+        if value in choices:
+            setattr(s, key, value)
+        else:
+            reader.problems.append(f"`{key}` must be one of {', '.join(choices)}")
 
 
 def _int(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None:
@@ -522,20 +514,20 @@ def _exclusions(reader: _Reader, key: str, value: Any, s: GuildSettings) -> None
 
 _SETTINGS = {
     "enabled": _bool,
-    "base_chance": _percent(100),
-    "escalation": _percent(100),
-    "max_chance": _percent(100),
-    "random_chance": _percent(10000),
-    "random_word_chance": _percent(10000),
-    "random_mode": _choice(RANDOM_MODES),
+    "base_chance": partial(_percent, 100),
+    "escalation": partial(_percent, 100),
+    "max_chance": partial(_percent, 100),
+    "random_chance": partial(_percent, 10000),
+    "random_word_chance": partial(_percent, 10000),
+    "random_mode": partial(_choice, RANDOM_MODES),
     "bypass_prefix": _bypass_prefix,
     "styles": _styles,
-    "channel_mode": _choice(CHANNEL_MODES),
+    "channel_mode": partial(_choice, CHANNEL_MODES),
     "channels": _channels,
-    "channels_cover": _choice(CHANNELS_COVER),
+    "channels_cover": partial(_choice, CHANNELS_COVER),
     "tallies_enabled": _bool,
     "embeds_enabled": _bool,
-    "embeds_mode": _choice(EMBEDS_MODES),
+    "embeds_mode": partial(_choice, EMBEDS_MODES),
     "reactions_enabled": _bool,
     "dossiers_enabled": _bool,
     "dossier_interests": _interests,

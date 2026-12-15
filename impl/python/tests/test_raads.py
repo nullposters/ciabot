@@ -50,8 +50,34 @@ def test_invalid_score_saves_nothing(store):
 
 
 def test_unknown_command(store):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as e:
         raads.run(store, GUILD_ID, ME, "share")
+    assert str(e.value) == "unknown RAADS-R command 'share'"
+
+
+def test_take_without_a_link(store):
+    assert raads.run(store, GUILD_ID, ME, "take") == "This bot has no RAADS-R link set up."
+
+
+@pytest.mark.parametrize(
+    ("raw", "problem"),
+    [
+        ("http://raads.example", "must start with https://"),
+        ("https://", "must start with https://"),
+        ("https://raads.example/a b", "can't hold whitespace, < or >"),
+        ("https://raads.example/<b>", "can't hold whitespace, < or >"),
+        ("https://raads.example/" + "a" * 479, "can be at most 500 characters"),
+    ],
+)
+def test_link_problems(raw, problem):
+    with pytest.raises(ValueError) as e:
+        raads.read_link(raw)
+    assert str(e.value) == problem
+
+
+@pytest.mark.parametrize("raw", ["https://raads.example/" + "a" * 478, " https://eXample.org/XX "])
+def test_links(raw):
+    assert raads.read_link(raw) == raw.strip()
 
 
 def test_discord_only_offers_whole_numbers_from_0_to_240(tree):
