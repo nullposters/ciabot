@@ -1182,7 +1182,7 @@ def register_commands(
         """The file applied over the server's latest settings, and notes on what was left out."""
         server_id = guild_id(interaction)
         try:
-            loaded = load(raw, store.guild(server_id), store.tallies(server_id))
+            loaded = load(raw, store.guild(server_id))
         except FileError as e:
             raise UserError(f"Not imported: {e}.") from e
         notes = []

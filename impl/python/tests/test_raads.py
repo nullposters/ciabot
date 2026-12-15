@@ -189,7 +189,7 @@ def test_settings_imports_leave_scores_alone(store, tmp_path):
     store.ensure_guild(GUILD_ID)
     store.set_raads(GUILD_ID, ME, SCORE)
     store.set_raads(GUILD_ID, OTHER, 0)
-    loaded = load(read(settings_text.encode()), store.guild(GUILD_ID), store.tallies(GUILD_ID))
+    loaded = load(read(settings_text.encode()), store.guild(GUILD_ID))
     store.import_settings(loaded.settings, loaded.tallies)
     assert (store.raads(GUILD_ID, ME), store.raads(GUILD_ID, OTHER)) == (SCORE, 0)
 

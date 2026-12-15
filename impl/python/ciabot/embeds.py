@@ -45,7 +45,7 @@ class Rule:
         """A stored rule. One stored before upload existed gets its site's default (spec 8.1)."""
         site = parse_site(str(raw["site"]))
         upload = raw["upload"] if "upload" in raw else default_upload(site)
-        return cls(site, parse_host(str(raw["host"]), site), bool(raw.get("keep_query", False)), bool(upload))
+        return cls(site, parse_host(str(raw["host"]), site), bool(raw.get("keep_query")), bool(upload))
 
     @property
     def fixer(self) -> str:
@@ -105,23 +105,23 @@ class _Fixed:
 
 
 def _inside(pos: int, spans: list[tuple[int, int]]) -> bool:
-    return any(start <= pos < end for start, end in spans)
+    # A link never starts on the ` or || that opens a span, so start < pos would do as well.
+    return any(start <= pos < end for start, end in spans)  # pragma: no mutate
 
 
 def spoiler_spans(text: str, code: list[tuple[int, int]]) -> list[tuple[int, int]]:
     """||spoilers||, found left to right outside code: a || opens one and the next || closes it."""
-    marks = []
-    i = 0
-    while i < len(text):
-        span = next((s for s in code if s[0] == i), None)
-        if span:
-            i = span[1]
-        elif text.startswith("||", i):
-            marks.append(i)
-            i += 2
+    spans = []
+    opening = None
+    for m in re.finditer(r"\|\|", text):
+        if _inside(m.start(), code):
+            continue
+        if opening is None:
+            opening = m.start()
         else:
-            i += 1
-    return [(marks[k], marks[k + 1] + 2) for k in range(0, len(marks) - 1, 2)]
+            spans.append((opening, m.end()))
+            opening = None
+    return spans
 
 
 def trim(link: str) -> str:
@@ -148,7 +148,7 @@ def _fix(link: str, rules: Iterable[Rule]) -> _Fixed | None:
     rest = link[scheme.end() :]
     parts = re.match(r"([^/?#]*)([^?#]*)(\?[^#]*)?", rest)
     assert parts is not None  # Every group allows an empty match.
-    authority, path, query = parts.groups()
+    authority, path, query = parts.groups("")
     host = authority.lower()
     if "@" in host or ":" in host or path in ("", "/"):
         return None
@@ -156,8 +156,8 @@ def _fix(link: str, rules: Iterable[Rule]) -> _Fixed | None:
     if not matching:
         return None
     rule = max(matching, key=lambda r: len(r.site))
-    kept = (query or "") if rule.keep_query else ""
-    junk = query if not rule.keep_query and len(query or "") > 1 else None
+    kept = query if rule.keep_query else ""
+    junk = query if not rule.keep_query and len(query) > 1 else None
     return _Fixed(f"https://{rule.host}{path}{kept}", junk, rule, f"https://{host}{path}{kept}")
 
 
@@ -189,19 +189,13 @@ def _posted(fixed: _Fixed, rng: random.Random | None) -> str:
     return fixed.link + fake_query(fixed.junk, rng) if fixed.junk and rng else fixed.link
 
 
-def fix_link(link: str, rules: Iterable[Rule]) -> str | None:
-    """The fixed link for a link that a rule matches (spec 8.2), else None."""
-    fixed = _fix(link, rules)
-    return fixed.link if fixed else None
-
-
 def _fixable(text: str) -> Iterable[re.Match]:
     """The links in text that section 8.2 doesn't skip: not in code, after <, or in a spoiler."""
     code = code_spans(text)
     spoilers = spoiler_spans(text, code)
     for m in URL.finditer(text):
         start = m.start()
-        if not (_inside(start, code) or (start > 0 and text[start - 1] == "<") or _inside(start, spoilers)):
+        if not (_inside(start, code) or text.endswith("<", 0, start) or _inside(start, spoilers)):
             yield m
 
 
@@ -220,7 +214,7 @@ def find_fixes(text: str, rules: Sequence[Rule], rng: random.Random | None = Non
     all_fixed = True
     for m in URL.finditer(text):
         start = m.start()
-        if _inside(start, code) or (start > 0 and text[start - 1] == "<"):
+        if _inside(start, code) or text.endswith("<", 0, start):
             continue  # shows no preview
         fixed = None if _inside(start, spoilers) else _fix(m.group(), rules)
         if fixed is None:
@@ -244,7 +238,7 @@ def fix_text(text: str, rules: Sequence[Rule], rng: random.Random | None = None)
     punctuation after it stays; skipped and unfixable links stay as written. No limit of 5.
     Given rng, tracking junk is faked, each link with its own draws (spec 8.7)."""
     parts: list[str] = []
-    end = 0
+    end = 0  # pragma: no mutate (text[None:start] slices the same)
     for m in _fixable(text):
         start = m.start()
         fixed = _fix(m.group(), rules)
@@ -262,7 +256,7 @@ def _domain(value: str) -> str:
     domain = value.strip().lower()
     if scheme := _SCHEME.match(domain):
         domain = domain[scheme.end() :]
-    domain = domain.split("/", 1)[0]
+    domain = domain.partition("/")[0]
     if not domain:
         raise ValueError("the site or host can't be empty")
     if len(domain) > MAX_DOMAIN_LENGTH or not _DOMAIN.fullmatch(domain):

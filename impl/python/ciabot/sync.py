@@ -45,7 +45,7 @@ def score(message_id: int, user_id: int) -> int:
     """A candidate's score for a message (spec 13.6): the first 8 bytes of SHA-256 of
     "<message ID>:<user ID>", big-endian."""
     digest = hashlib.sha256(f"{message_id}:{user_id}".encode()).digest()
-    return int.from_bytes(digest[:8], "big")
+    return int.from_bytes(digest[:8], "big")  # pragma: no mutate (big is also the default)
 
 
 def acting_bot(message_id: int, candidates: Iterable[int]) -> int | None:
@@ -61,6 +61,12 @@ class SyncError(ValueError):
 def message_time(message_id: int) -> float:
     """When a Discord message was sent, from its ID."""
     return ((message_id >> 22) + DISCORD_EPOCH_MS) / 1000
+
+
+def _day(t: float) -> int:
+    """The day of a time, in days since the Unix epoch (UTC)."""
+    # / would give the same day but for a fraction of a microsecond before midnight.
+    return int(t // 86400)  # pragma: no mutate
 
 
 def first_id_at(t: float) -> int:
@@ -174,7 +180,7 @@ class Sync:
         enlisted = self.store.enlisted_at(g, user)
         event: dict[str, Any] = {"type": "dossier", "user": str(user), "enlisted": enlisted}
         if enlisted is not None and change["days"]:
-            today = int(now // 86400)
+            today = _day(now)
             days = self.store.dossier_days(g, user)
             event["days"] = [
                 {"day": d, "totals": t.as_dict()} for d, t in sorted(days.items()) if d > today - WINDOW_DAYS
@@ -239,7 +245,7 @@ class Sync:
         if len(data) > MAX_SIZE:
             return None
         try:
-            raw = json.loads(data.decode("utf-8-sig"))
+            raw = json.loads(data.decode("utf-8-sig"))  # pragma: no mutate (codec names ignore case)
         except (UnicodeDecodeError, json.JSONDecodeError):
             return None
         if not isinstance(raw, dict) or raw.get(KIND) != FORMAT or raw.get("server") != str(self.guild_id):
@@ -262,17 +268,16 @@ class Sync:
         self.store.remember(g, "sync", "", message_id)
         self.store.set_sync_cursor(g, message_id)
 
-    def _newer(self, key: str, version: tuple[int, int]) -> bool:
-        for known in (self.store.version(self.guild_id, key), self.store.version(self.guild_id, FLOOR)):
-            if known is not None and version <= known:
-                return False
-        return True
+    def _newer(self, version: tuple[int, int], *keys: str) -> bool:
+        """Whether version is newer than the last push and the things named."""
+        known = [self.store.version(self.guild_id, key) for key in (FLOOR, *keys)]
+        return all(k is None or version > k for k in known)
 
     def _apply(self, event: Any, version: tuple[int, int], now: float) -> None:
         if not isinstance(event, dict):
             raise SyncError("an event must be an object")
         kind = event.get("type")
-        g, today = self.guild_id, int(now // 86400)
+        g, today = self.guild_id, _day(now)
         if kind == "count":
             name = _text(event, "tally")
             user, message, at = _id(event, "user"), _id(event, "message"), _time(event, "at")
@@ -286,18 +291,14 @@ class Sync:
             day = event.get("day")
             if type(day) is not int or day < 0:
                 raise SyncError("`day` must be a whole number")
-            files = data_file.from_object(
-                {
-                    "ciabot_data": 1,
-                    "dossiers": [
-                        {"user": str(user), "enlisted": 0, "days": [{"day": day, "totals": event.get("totals")}]}
-                    ],
-                },
-                today=today,
-            ).files
+            # Read as a one-day file: when they enlisted doesn't matter, only the day comes back.
+            days = [{"day": day, "totals": event.get("totals")}]
+            file = {"user": str(user), "enlisted": 0, "days": days}  # pragma: no mutate
+            files = data_file.from_object({"ciabot_data": 1, "dossiers": [file]}, today=today).files
             if message_time(message) < now - REMEMBER_S or self.store.seen(g, "record", "", message):
                 return
-            totals = (files or [(0, 0, {})])[0][2].get(day)
+            assert files  # the one file, or from_object raised
+            totals = files[0][2].get(day)
             if totals is None or day > today or self.store.enlisted_at(g, user) is None:
                 return
             self.store.add_day(g, user, day, totals, message)
@@ -309,17 +310,16 @@ class Sync:
 
     def _set(self, kind: str, event: dict[str, Any], version: tuple[int, int], today: int) -> None:
         g = self.guild_id
+        key = kind
         if kind == "settings":
             loaded = self._settings(event.get("file"))
-            key = "settings"
         elif kind == "pause":
-            paused = data_file.from_object({"ciabot_data": 1, "pause": event.get("pause")}, today=today).paused_until
-            key = "pause"
+            pause = {"ciabot_data": 1, "pause": event.get("pause")}
+            paused = data_file.from_object(pause, today=today).paused_until  # pragma: no mutate (today is for days)
         elif kind == "counts":
             name = _text(event, "tally")
-            counts = data_file.from_object(
-                {"ciabot_data": 1, "tallies": [{"name": name, "counts": event.get("counts")}]}, today=today
-            ).counts
+            tallies = {"ciabot_data": 1, "tallies": [{"name": name, "counts": event.get("counts")}]}
+            counts = data_file.from_object(tallies, today=today).counts  # pragma: no mutate (today is for days)
             if self.store.tally(g, name) is None:
                 raise SyncError(f"this server has no tally {name}")
             key = f"counts:{name}"
@@ -338,7 +338,7 @@ class Sync:
                 if enlisted is not None and "days" in event:
                     file = {"user": str(user), "enlisted": enlisted, "days": event["days"]}
                     files = data_file.from_object({"ciabot_data": 1, "dossiers": [file]}, today=today).files
-        if not self._newer(key, version):
+        if not self._newer(version, key):
             return
         if kind == "settings":
             self.store.import_settings(loaded.settings, loaded.tallies or [])
@@ -362,13 +362,12 @@ class Sync:
     def _settings(self, text: Any) -> settings_file.Loaded:
         if not isinstance(text, str):
             raise SyncError("`file` must be a settings file, as text")
-        g = self.guild_id
-        return settings_file.load(settings_file.read(text.encode()), self.store.guild(g), self.store.tallies(g))
+        return settings_file.load(settings_file.read(text.encode()), self.store.guild(self.guild_id))
 
     def _state(self, event: dict[str, Any], version: tuple[int, int], today: int) -> None:
         """Makes the server exactly like the sender (spec 13.5)."""
         g = self.guild_id
-        if not self._newer(FLOOR, version):
+        if not self._newer(version):
             return
         loaded = self._settings(event.get("settings"))
         data = data_file.from_object(event.get("data"), today=today)

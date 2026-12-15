@@ -383,7 +383,7 @@ def test_settings_file_round_trip():
     s = GuildSettings(GUILD_ID, dossiers_enabled=True, dossier_interests=["zelda", "rust"])
     data = as_data(s, [])
     assert (data["dossiers_enabled"], data["dossier_interests"]) == (True, ["zelda", "rust"])
-    loaded = load(read(b'format = 1\ndossiers_enabled = true\ndossier_interests = [" zelda "]\n'), GuildSettings(1), [])
+    loaded = load(read(b'format = 1\ndossiers_enabled = true\ndossier_interests = [" zelda "]\n'), GuildSettings(1))
     assert (loaded.settings.dossiers_enabled, loaded.settings.dossier_interests) == (True, ["zelda"])
 
 
@@ -651,10 +651,10 @@ def test_export_stays_portable():
     s = GuildSettings(GUILD_ID, dossiers_enabled=True, dossier_interests=["zelda"], exclusions=[some])
     text = dump(s, [])
     assert "dossiers_enabled = true" in text and 'dossier_interests = [\n    "zelda",\n]' in text
-    loaded = load(read(text.encode()), GuildSettings(1), [])
+    loaded = load(read(text.encode()), GuildSettings(1))
     assert loaded.settings.exclusions == [some] and loaded.settings.dossier_interests == ["zelda"]
     # Read back, an exclusion without features covers everything.
-    again = load(read(plain.encode()), GuildSettings(1), [])
+    again = load(read(plain.encode()), GuildSettings(1))
     assert again.settings.exclusions[0].features == frozenset(FEATURES)
 
 

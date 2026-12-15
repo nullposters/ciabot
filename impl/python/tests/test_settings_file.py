@@ -40,13 +40,13 @@ def custom() -> tuple[GuildSettings, list[Tally]]:
     return s, tallies
 
 
-def roundtrip(text, settings=None, tallies=None):
-    return load(read(text.encode()), settings or GuildSettings(1), tallies or [])
+def roundtrip(text, settings=None):
+    return load(read(text.encode()), settings or GuildSettings(1))
 
 
 def test_everything_round_trips():
     s, tallies = custom()
-    loaded = roundtrip(dump(s, tallies), GuildSettings(1), [])
+    loaded = roundtrip(dump(s, tallies), GuildSettings(1))
     assert loaded.settings == s and loaded.tallies == tallies and loaded.ignored == []
     default = GuildSettings(1)
     assert roundtrip(dump(default, [])).settings == default
@@ -78,11 +78,11 @@ def test_the_file_uses_the_spec_names_and_units():
 
 def test_keys_left_out_keep_their_values():
     s, tallies = custom()
-    loaded = roundtrip('format = 1\n[words]\nword = ["  dirty   bomb "]\n', s, tallies)
+    loaded = roundtrip('format = 1\n[words]\nword = ["  dirty   bomb "]\n', s)
     assert loaded.settings.triggers == [Term("dirty bomb")]
     assert loaded.tallies is None
     assert loaded.settings.styles == s.styles and loaded.settings.tracking_sticker == 77
-    assert roundtrip("format = 1\ntallies = []\n", s, tallies).tallies == []
+    assert roundtrip("format = 1\ntallies = []\n", s).tallies == []
     # A tally in the file is complete: its left-out keys get their defaults.
     loaded = roundtrip('format = 1\n[[tallies]]\nname = " JS "\nreaction = "bad"\nwords = {substring = ["js"]}\n')
     assert loaded.tallies == [Tally(1, "js", [Term("js", "substring")], "🇧🇦🇩")]
@@ -333,7 +333,7 @@ def test_switching_the_channel_list_to_all_needs_it_empty():
 
 def test_loading_leaves_the_current_settings_alone():
     s, tallies = custom()
-    loaded = roundtrip("format = 1\nenabled = true\n", s, tallies).settings
+    loaded = roundtrip("format = 1\nenabled = true\n", s).settings
     s.styles.append("changed later")
     s.embed_fixes.clear()
     assert loaded.styles == ["[REDACTED]", 'say "hi" \\ ███'] and len(loaded.embed_fixes) == 2

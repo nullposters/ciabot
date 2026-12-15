@@ -178,7 +178,7 @@ def read(data: bytes) -> dict[str, Any]:
     return raw
 
 
-def load(raw: dict[str, Any], settings: GuildSettings, tallies: list[Tally]) -> Loaded:
+def load(raw: dict[str, Any], settings: GuildSettings) -> Loaded:
     """Applies a parsed settings file over a copy of the server's current settings. Raises FileError
     listing every problem: types and values the file itself gets wrong, then the settings rules
     (spec 2.2 and 5.1), which the store checks again when saving."""

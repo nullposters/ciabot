@@ -400,11 +400,11 @@ def test_settings_file_has_the_model_only_when_picked():
     assert "dossier_model" not in dump(GuildSettings(GUILD_ID), tallies)
     text = dump(GuildSettings(GUILD_ID, dossier_model="anthropic/claude-haiku"), tallies)
     assert 'dossier_model = "anthropic/claude-haiku"' in text
-    loaded = load(read(text.encode()), GuildSettings(GUILD_ID), tallies)
+    loaded = load(read(text.encode()), GuildSettings(GUILD_ID))
     assert loaded.settings.dossier_model == "anthropic/claude-haiku"
-    assert load(read(b'format = 1\ndossier_model = ""\n'), loaded.settings, tallies).settings.dossier_model == ""
+    assert load(read(b'format = 1\ndossier_model = ""\n'), loaded.settings).settings.dossier_model == ""
     with pytest.raises(ValueError):
-        load(read(b'format = 1\ndossier_model = "not valid"\n'), GuildSettings(GUILD_ID), tallies)
+        load(read(b'format = 1\ndossier_model = "not valid"\n'), GuildSettings(GUILD_ID))
 
 
 def test_config(monkeypatch):
