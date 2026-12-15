@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import logging
 import math
-from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Protocol
@@ -54,8 +53,9 @@ class Embed(Protocol):
 
 
 def _unit(vector: Sequence[float]) -> list[float]:
-    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
-    return [x / norm for x in vector]
+    norm = math.sqrt(sum(x * x for x in vector))
+    # A zero vector stays zero: it's close to nothing.
+    return [x / norm if norm else 0.0 for x in vector]
 
 
 def _dot(a: Sequence[float], b: Sequence[float]) -> float:
@@ -74,12 +74,10 @@ def scorable(text: str) -> bool:
 
 
 def _core(text: str, start: int, end: int) -> tuple[int, int]:
-    """A word run without the punctuation around it: "(pizza!)" -> "pizza"."""
-    while start < end and not is_word_char(text[start]):
-        start += 1
-    while end > start and not is_word_char(text[end - 1]):
-        end -= 1
-    return start, end
+    """A word run without the punctuation around it: "(pizza!)" -> "pizza". Empty when it's all
+    punctuation."""
+    core = [i for i in range(start, end) if is_word_char(text[i])]
+    return (core[0], core[-1] + 1) if core else (start, start)
 
 
 def candidates(text: str) -> dict[str, list[tuple[int, int]]]:
@@ -102,7 +100,7 @@ class Topics:
 
     def __init__(self, embed: Embed) -> None:
         self._embed = embed
-        self._cache: OrderedDict[str, list[float]] = OrderedDict()
+        self._cache: dict[str, list[float]] = {}
 
     def vectors(self, texts: Sequence[str]) -> list[list[float]]:
         """Unit vectors for texts, from the cache where possible."""
@@ -111,7 +109,7 @@ class Topics:
             for text, vector in zip(missing, self._embed(missing), strict=True):
                 self._cache[text] = _unit(vector)
             while len(self._cache) > MAX_CACHED:
-                self._cache.popitem(last=False)
+                del self._cache[next(iter(self._cache))]  # the oldest
         return [self._cache[t] if t in self._cache else _unit(self._embed([t])[0]) for t in texts]
 
     def keywords(self, text: str) -> list[list[tuple[int, int]]]:
@@ -122,21 +120,19 @@ class Topics:
             return []
         words = list(found)
         message, *vectors = self.vectors([plain_text(text), *words])
-        scores = {word: _dot(message, v) for word, v in zip(words, vectors, strict=True)}
-        # Ties go to the word that appears first.
-        ranked = sorted(words, key=lambda w: -scores[w])
-        return [found[w] for w in ranked]
+        # Ties go to the word that appears first: sorted() keeps their order.
+        ranked = sorted(range(len(words)), key=lambda i: -_dot(message, vectors[i]))
+        return [found[words[i]] for i in ranked]
 
     def scores(self, text: str, topics: Sequence[Sequence[str]]) -> list[float] | None:
         """How close the message is to each topic, from -1 to 1: its best match among the topic's
         examples. None when the message is too short to say."""
         if not scorable(text):
             return None
-        plain = plain_text(text)
         examples = [e for topic in topics for e in topic]
-        message, *vectors = self.vectors([plain, *examples])
-        by_example = dict(zip(examples, vectors, strict=True))
-        return [max((_dot(message, by_example[e]) for e in topic), default=-1.0) for topic in topics]
+        message, *vectors = self.vectors([plain_text(text), *examples])
+        similarity = {e: _dot(message, vectors[i]) for i, e in enumerate(examples)}
+        return [max((similarity[e] for e in topic), default=-1.0) for topic in topics]
 
 
 def load(model: str, cache_dir: Path, threads: int = 2) -> Topics | None:
