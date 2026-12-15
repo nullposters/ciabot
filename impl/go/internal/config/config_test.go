@@ -220,3 +220,34 @@ func TestLoadSync(t *testing.T) {
 		})
 	}
 }
+func TestLoadSyncRoles(t *testing.T) {
+	vars := map[string]string{EnvToken: testToken, EnvSyncChannel: "67890", EnvSyncPeers: "10"}
+	cfg, err := Load(env(vars))
+	if err != nil || cfg.SyncRoles != nil || cfg.SyncRoleGuild != 0 {
+		t.Fatalf("handshake defaults: %+v, %v", cfg, err)
+	}
+	vars[EnvSyncRoleGuild] = "12345"
+	if _, err := Load(env(vars)); err == nil {
+		t.Fatal("accepted scope without roles")
+	}
+	vars[EnvSyncRoles] = "video"
+	cfg, err = Load(env(vars))
+	if err != nil || cfg.SyncRoleGuild != 12345 || !reflect.DeepEqual(cfg.SyncRoles, []string{"video"}) {
+		t.Fatalf("handshake config: %+v, %v", cfg, err)
+	}
+	vars[EnvSyncRoles] = "none"
+	cfg, err = Load(env(vars))
+	if err != nil || cfg.SyncRoles == nil || len(cfg.SyncRoles) != 0 {
+		t.Fatalf("observer config: %+v, %v", cfg, err)
+	}
+	vars[EnvSyncRoleGuild] = "0"
+	if _, err := Load(env(vars)); err == nil {
+		t.Fatal("accepted invalid guild")
+	}
+	vars[EnvSyncRoleGuild] = "12345"
+	delete(vars, EnvSyncChannel)
+	delete(vars, EnvSyncPeers)
+	if _, err := Load(env(vars)); err == nil {
+		t.Fatal("accepted handshake without sync transport")
+	}
+}

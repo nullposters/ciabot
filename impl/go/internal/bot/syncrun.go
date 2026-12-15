@@ -74,8 +74,10 @@ type syncGuildInfo interface {
 
 // syncRunner runs sync for the configured channel.
 type syncRunner struct {
-	channel snowflake.ID
-	peers   []snowflake.ID
+	channel   snowflake.ID
+	roleGuild snowflake.ID
+	roles     []string
+	peers     []snowflake.ID
 	// act is CIABOT_SYNC_ACT: whether this bot takes turns acting on messages.
 	act bool
 	// presences is whether the bot can see the other bots' status. Without it every peer counts
@@ -189,6 +191,8 @@ func (r *syncRunner) run(ctx context.Context) {
 	defer r.synced.set(0)
 	defer r.sync.Store(nil)
 
+	stopRoles := r.startRoles(ctx, guildID, s.self)
+	defer stopRoles()
 	r.forget(ctx)
 	r.read(ctx, s)
 	r.log.Info("syncing with other bots",
@@ -406,6 +410,8 @@ const syncReadyDelay = 30 * time.Second
 func newSyncRunner(cfg config.Config, client *disgobot.Client, st *store.Store, log *slog.Logger, synced *syncedGuild, presences bool) *syncRunner {
 	return &syncRunner{
 		channel:   cfg.SyncChannelID,
+		roleGuild: cfg.SyncRoleGuild,
+		roles:     cfg.SyncRoles,
 		peers:     cfg.SyncPeers,
 		act:       cfg.SyncAct,
 		presences: presences,

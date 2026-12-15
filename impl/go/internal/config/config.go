@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/nullposters/ciabot/impl/go/internal/syncroles"
 )
 
 // Environment variable names.
@@ -32,7 +33,9 @@ const (
 	EnvSyncChannel = "CIABOT_SYNC_CHANNEL"
 	EnvSyncPeers   = "CIABOT_SYNC_PEERS"
 	// EnvSyncAct is whether this bot takes turns acting on messages in the synced server.
-	EnvSyncAct = "CIABOT_SYNC_ACT"
+	EnvSyncAct       = "CIABOT_SYNC_ACT"
+	EnvSyncRoleGuild = "CIABOT_SYNC_ROLE_GUILD"
+	EnvSyncRoles     = "CIABOT_SYNC_ROLES"
 )
 
 // MaxSyncPeers is the most bots CIABOT_SYNC_PEERS can list.
@@ -69,7 +72,9 @@ type Config struct {
 	SyncPeers     []snowflake.ID
 	// SyncAct is whether the bot takes turns acting on messages in the synced server (spec
 	// section 13.6). True unless CIABOT_SYNC_ACT is false.
-	SyncAct bool
+	SyncAct       bool
+	SyncRoleGuild snowflake.ID
+	SyncRoles     []string
 }
 
 // Load builds a Config from getenv (os.Getenv in production).
@@ -127,6 +132,7 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 	errs = append(errs, cfg.loadSync(getenv)...)
+	errs = append(errs, cfg.loadSyncRoles(getenv)...)
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
@@ -175,6 +181,23 @@ func (c *Config) loadSync(getenv func(string) string) []error {
 		c.SyncChannelID, c.SyncPeers = channel, peers
 	}
 	return errs
+}
+
+func (c *Config) loadSyncRoles(getenv func(string) string) []error {
+	rawGuild := strings.TrimSpace(getenv(EnvSyncRoleGuild))
+	roles, err := syncroles.Parse(getenv(EnvSyncRoles))
+	if err != nil {
+		return []error{fmt.Errorf("%s: %w", EnvSyncRoles, err)}
+	}
+	if rawGuild == "" && roles == nil {
+		return nil
+	}
+	guild, ok := parseID(rawGuild)
+	if !ok || roles == nil || c.SyncChannelID == 0 {
+		return []error{fmt.Errorf("%s and %s must be set with %s and %s", EnvSyncRoles, EnvSyncRoleGuild, EnvSyncChannel, EnvSyncPeers)}
+	}
+	c.SyncRoleGuild, c.SyncRoles = guild, roles
+	return nil
 }
 
 // parseID reads a Discord ID: decimal digits, not zero, and small enough to store.

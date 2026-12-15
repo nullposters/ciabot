@@ -186,6 +186,14 @@ spec:
 - Its own dossier recording (below) is gated like everything else: it records a message only when
   it is the bot acting on it.
 
+### Role handshake proof of concept
+
+In the private sync channel, set `CIABOT_SYNC_ROLE_GUILD` to its server ID and
+`CIABOT_SYNC_ROLES=video` to announce video intent. `dossiers` claims dossier collection and
+aggregation, and `none` observes with an empty claim. Bots refresh the claim every five minutes and
+log the resolved owners. The handshake is opt-in and does not change message handling. See
+[the wire contract](../../spec/SPEC.md#137-role-handshake-startup-proof-of-concept).
+
 ## Dossiers
 
 Dossiers are off by default. To pilot them, add the test server ID to `CIABOT_DOSSIER_GUILDS` and

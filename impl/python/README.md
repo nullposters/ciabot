@@ -504,6 +504,8 @@ From then on:
 | `CIABOT_SYNC_PEERS` | no | The other bots' user IDs, separated by commas (up to 25). Only their sync messages, and this bot's own, are applied |
 | `CIABOT_UPDATES` | no | On a server set up with `deploy/setup-server.sh`: `release` (the default) installs [each release](#updates); `build` builds the checkout when it changes (the default with `CIABOT_TOPICS=false` or `CIABOT_FFMPEG=false`); `off` installs nothing |
 | `CIABOT_DEPLOY_FEED`, `CIABOT_DEPLOY_FEED_AUTHOR` | no | Both or neither: the channel where the repository's feed posts releases, and the ID of the webhook or bot that posts them. A [release posted there](#updates) gets installed at once, and the owner gets `/cia-deploy` in that server |
+| `CIABOT_SYNC_ROLE_GUILD` | no | Expected server ID for the opt-in [role handshake](../../spec/SPEC.md#137-role-handshake-startup-proof-of-concept). Set with `CIABOT_SYNC_ROLES`. |
+| `CIABOT_SYNC_ROLES` | no | Comma-separated claims (`dossiers`, `video`), or `none` to observe. Startup logs show role ownership. This does not change which bot acts. |
 | `CIABOT_SYNC_ACT` | no | `false` keeps this bot from ever acting on messages in the [synced server](#syncing-with-other-bots), leaving them to the others; it shows as Idle. Default `true` |
 | `CIABOT_MODEL_DIR` | no | Where the model's files are kept; the image sets `/app/models`, and outside Docker it's `data/models` |
 

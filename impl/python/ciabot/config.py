@@ -100,6 +100,23 @@ def _sync() -> tuple[int | None, tuple[int, ...]]:
         raise ConfigError(f"CIABOT_SYNC_PEERS: {e}") from e
 
 
+def _sync_roles(channel: int | None) -> tuple[int | None, tuple[str, ...] | None]:
+    from .sync_roles import parse_roles
+
+    guild = _optional_int("CIABOT_SYNC_ROLE_GUILD")
+    try:
+        roles = parse_roles(os.getenv("CIABOT_SYNC_ROLES", ""))
+    except ValueError as exc:
+        raise ConfigError(f"CIABOT_SYNC_ROLES: {exc}") from exc
+    if guild is None and roles is None:
+        return None, None
+    if guild is None or not 0 < guild < 2**63 or roles is None or channel is None:
+        raise ConfigError(
+            "CIABOT_SYNC_ROLE_GUILD and CIABOT_SYNC_ROLES must be set with CIABOT_SYNC_CHANNEL and CIABOT_SYNC_PEERS"
+        )
+    return guild, roles
+
+
 def _deploy_feed() -> tuple[int | None, int | None]:
     """CIABOT_DEPLOY_FEED and CIABOT_DEPLOY_FEED_AUTHOR (deploy.py): both or neither."""
     channel = _optional_int("CIABOT_DEPLOY_FEED")
@@ -169,6 +186,8 @@ class Config:
     sync_peers: tuple[int, ...] = ()
     # Whether this bot takes turns acting on the synced server's messages (spec 13.6).
     sync_act: bool = True
+    sync_role_guild_id: int | None = None
+    sync_roles: tuple[str, ...] | None = None
     # The channel where the repository's feed posts releases, and the webhook or bot that posts them
     # (deploy.py): a release posted there has the server's updater check at once. None for off.
     deploy_feed_id: int | None = None
@@ -190,6 +209,7 @@ class Config:
             )
 
         sync_channel_id, sync_peers = _sync()
+        sync_role_guild_id, sync_roles = _sync_roles(sync_channel_id)
         deploy_feed_id, deploy_feed_author = _deploy_feed()
         announce_channel_id = _optional_int("CIABOT_ANNOUNCE_CHANNEL_ID")
         if announce_channel_id is not None and announce_channel_id <= 0:
@@ -214,6 +234,8 @@ class Config:
             sync_channel_id=sync_channel_id,
             sync_peers=sync_peers,
             sync_act=_sync_act(),
+            sync_role_guild_id=sync_role_guild_id,
+            sync_roles=sync_roles,
             deploy_feed_id=deploy_feed_id,
             deploy_feed_author=deploy_feed_author,
         )
