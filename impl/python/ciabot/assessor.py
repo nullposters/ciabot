@@ -89,7 +89,8 @@ class Assessor:
         self.allowed = tuple(allowed)
         self._session = session or (lambda: aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=TIMEOUT)))
         self._clock = clock
-        self._models: list[str] = []
+        # Read only after the first fetch, which _fetched_at makes due at once.
+        self._models: list[str] = []  # pragma: no mutate
         self._fetched_at = -math.inf  # never
         self._lock = asyncio.Lock()
         self._cache: OrderedDict[tuple[str, str], str] = OrderedDict()

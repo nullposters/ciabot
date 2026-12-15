@@ -670,6 +670,55 @@ def test_import_leaves_out_what_this_server_lacks(tree, store):
     assert "which empties the channel list: the bot works everywhere" in text
 
 
+def test_import_notes_say_exactly_what_was_left_out(tree, store):
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "tracking_sticker", 5))  # not one of the server's
+    file = attachment(
+        "format = 1\nbase_chance = 30\ncolour = 1\nflavour = 2\nchannel_mode = 'deny'\nchannels = [1]\n"
+        "dossier_channels = [3]\n\n"
+        "[[dossier_examples]]\ninterest = 'Rust'\nexamples = ['cargo']\n\n"
+        "[[dossier_reactions]]\ninterest = 'Rust'\nreaction = '🦀'\n"
+    )
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(stickers=[]), file)
+    notes = [line for line in text.split("\n") if line.startswith(("Ignored", "Left out"))]
+    assert notes == [
+        "Ignored, as this bot doesn't know them: `colour`, `flavour`.",
+        "Left out 1 channel this server doesn't have, which empties the channel list: the bot works everywhere.",
+        "Left out 1 dossier channel this server doesn't have, which empties the list: dossiers record in every "
+        "channel.",
+        "Left out examples and reactions for interests this server won't have.",
+    ]  # and not the sticker already set: the file didn't name one
+    press(kwargs["view"], "Import")
+    s = store.guild(GUILD_ID)
+    assert s.base_chance == 0.3  # imported
+    assert (s.channel_mode, s.channels, s.dossier_channels, s.tracking_sticker) == ("all", set(), set(), 5)
+
+
+def test_import_keeps_a_sticker_the_server_has(tree, store):
+    file = attachment("format = 1\ntracking_sticker = 9\n")
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(stickers=[9]), file)
+    assert "Left out the tracking sticker" not in text
+    press(kwargs["view"], "Import")
+    assert store.guild(GUILD_ID).tracking_sticker == 9
+    text, _ = run_command(tree, "cia-admin import", guild_interaction(stickers=[]), file)
+    assert "\nLeft out the tracking sticker: it isn't one of this server's stickers.\n" in text
+
+
+def test_import_without_the_server_at_hand_leaves_nothing_out(tree, store):
+    # Discord can leave a server out of an interaction: nothing is checked against it then.
+    interaction = guild_interaction()
+    interaction.guild = None
+    file = attachment(
+        "format = 1\nchannel_mode = 'allow'\nchannels = [1]\ndossier_channels = [2]\n"
+        "exclusions = [{ role = 3 }]\ntracking_sticker = 4\n"
+    )
+    text, kwargs = run_command(tree, "cia-admin import", interaction, file)
+    assert "Left out" not in text
+    press(kwargs["view"], "Import")
+    s = store.guild(GUILD_ID)
+    assert (s.channels, s.dossier_channels, s.tracking_sticker) == ({1}, {2}, 4)
+    assert [(e.kind, e.id) for e in s.exclusions] == [("role", 3)]
+
+
 def test_import_errors_and_no_ops(tree, store):
     bad = run_command(tree, "cia-admin import", guild_interaction(), attachment("format = 1\nbase_chance = 'x'\n"))
     assert bad[0] == "ERROR: Not imported: `base_chance` must be a whole percent."

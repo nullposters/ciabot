@@ -96,7 +96,8 @@ def dump(store: Store, guild_id: int, *, now: float) -> str:
     # One tally or file per line: small enough to send, and still readable.
     lines = [f'  "{KIND}": {FORMAT}', f'  "pause": {json.dumps(pause)}']
     for key, items in (("tallies", tallies), ("raads", raads), ("dossiers", dossiers)):
-        shown = [f"    {json.dumps(item, ensure_ascii=False)}" for item in items]
+        # ensure_ascii=None would be false too.
+        shown = [f"    {json.dumps(item, ensure_ascii=False)}" for item in items]  # pragma: no mutate
         lines.append(f'  "{key}": [' + ("\n" + ",\n".join(shown) + "\n  ]" if shown else "]"))
     return "{\n" + ",\n".join(lines) + "\n}\n"
 

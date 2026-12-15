@@ -1034,3 +1034,24 @@ def test_fixtures_hold_no_real_address():
         text = path.read_text()
         for m in re.finditer(r"[a-z][a-z0-9+.-]*://[^\"\s/]*", text, re.IGNORECASE):
             assert m.group(0).lower() in ("https://cdn.test", "https://www.site.test"), (path.name, m.group(0))
+
+
+def test_a_64_bit_size_is_read_whole():
+    # 2**56 more than the box holds: reading only its low seven bytes would make it fit.
+    size = (1 << 56) + 24
+    data = b"\x00\x00\x00\x01moov" + struct.pack(">Q", size) + bytes(8)
+    assert media._next_box(memoryview(data)) is None
+    data = b"\x00\x00\x00\x01moov" + struct.pack(">Q", 24) + bytes(8)
+    assert media._next_box(memoryview(data))[0] == b"moov"
+
+
+def test_the_smallest_size_over_the_limit_is_reported():
+    def f(id_, height, size):
+        return Format(
+            id=id_, url="https://cdn.test/" + id_, protocol="https", vcodec="h264", acodec="aac",
+            width=height, height=height, tbr=100, filesize=size,
+        )  # fmt: skip
+
+    # The better file is the smaller one here, so the smallest isn't the last one seen.
+    got, too_big, _ = candidates([f("hd", 720, 2000), f("sd", 480, 3000)], 1000)
+    assert got == [] and too_big == 2000

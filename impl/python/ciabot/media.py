@@ -411,17 +411,21 @@ def ffmpeg_cookies(cookies: list[Cookie], host: str) -> str:
 # The MP4 header
 
 
+def _big_endian(data: memoryview) -> int:
+    return int.from_bytes(data, "big")  # pragma: no mutate (big is also the default)
+
+
 def _next_box(data: memoryview) -> tuple[bytes, memoryview, memoryview] | None:
     """The box data starts with: its type, what's inside it, and what follows it. A box begins with
     its size in 32 bits (1: the size follows the type in 64 bits; 0: it runs to the end) and its
     type. None at the end, and for a size smaller than the box's own start or bigger than what's
     left: nothing after it can be trusted. Data too short for a box's start reads as a size that
     doesn't fit it."""
-    size, start = int.from_bytes(data[:4], "big"), 8
+    size, start = _big_endian(data[:4]), 8
     if size == 0:
         size = len(data)
     elif size == 1:
-        size, start = int.from_bytes(data[8:16], "big"), 16
+        size, start = _big_endian(data[8:16]), 16
     if not start <= size <= len(data):
         return None
     return bytes(data[4:8]), data[start:size], data[size:]
@@ -857,7 +861,7 @@ def encode_source(
     def usable(f: Format) -> bool:
         if f.watermarked or f.width > MAX_ENCODE_SIDE or f.height > MAX_ENCODE_SIDE:
             return False
-        size = f.size or sizes.get(f.id, 0) or f.tbr * 125 * max(secs, 0)
+        size = f.size or sizes.get(f.id) or f.tbr * 125 * max(secs, 0)
         return size <= MAX_ENCODE_SOURCE
 
     def easy(f: Format) -> bool:

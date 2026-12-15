@@ -447,7 +447,9 @@ crashes counts as caught, and `tests/conftest.py` caps each worker's memory, so 
 while allocating fails instead of exhausting the machine.
 
 CI runs it on every pull request that changes the bot's code, for the functions the pull request
-changes, and fails on any survivor. mutmut works on a copy of this folder in `mutants/`
+changes, and fails on any survivor. Only survivors in the innermost function around a change count:
+a slash command defined inside `register_commands` is judged on its own, not with every other command
+in it. mutmut works on a copy of this folder in `mutants/`
 (gitignored); `python -m mutmut browse` explores the last run's results.
 
 ### Several bots in one server

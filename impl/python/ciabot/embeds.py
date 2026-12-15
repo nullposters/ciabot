@@ -195,7 +195,7 @@ def _fixable(text: str) -> Iterable[re.Match]:
     spoilers = spoiler_spans(text, code)
     for m in URL.finditer(text):
         start = m.start()
-        if not (_inside(start, code) or text.endswith("<", 0, start) or _inside(start, spoilers)):
+        if not (_inside(start, code) or text[start - 1 : start] == "<" or _inside(start, spoilers)):
             yield m
 
 
@@ -214,7 +214,7 @@ def find_fixes(text: str, rules: Sequence[Rule], rng: random.Random | None = Non
     all_fixed = True
     for m in URL.finditer(text):
         start = m.start()
-        if _inside(start, code) or text.endswith("<", 0, start):
+        if _inside(start, code) or text[start - 1 : start] == "<":
             continue  # shows no preview
         fixed = None if _inside(start, spoilers) else _fix(m.group(), rules)
         if fixed is None:

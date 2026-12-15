@@ -566,7 +566,6 @@ class Store:
         # For ":memory:" this is the current directory, which is there already.
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), isolation_level=None)
-        self.db.row_factory = sqlite3.Row
         self.db.execute("""PRAGMA journal_mode = WAL""")
         self.db.execute("""PRAGMA busy_timeout = 5000""")
         self.db.execute("""PRAGMA foreign_keys = ON""")
