@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import io
 import logging
+import math
 import random
 import re
 import time
@@ -20,6 +21,18 @@ from .announce import ANNOUNCED_FILE, BUILD_INFO, announcement, read_announced, 
 from .assessor import Assessor
 from .commands import register_commands
 from .config import Config
+from .deploy import ANNOUNCED_FILE as DEPLOY_ANNOUNCED_FILE
+from .deploy import (
+    HEARTBEAT_INTERVAL,
+    Updater,
+    beat,
+    deploy_commands,
+    mentions_release,
+    owner_check,
+    rollback_announcement,
+    rollback_to_announce,
+)
+from .deploy import read_announced as read_deploy_announced
 from .dossiers import Activity, closest, interests
 from .embeds import Fixes, find_fixes, fix_text, has_tracking
 from .media import ENCODE_BUDGET, OFF, Fetcher, MediaError, Reencode, Video, find_tools
@@ -227,6 +240,9 @@ class CiaBot(discord.Client):
         self.started = time.time()
         self.build_info_path = BUILD_INFO
         self._announce_tried = False
+        # The server's updater (deploy.py), and the server /<name>-deploy is registered in, if any.
+        self.updater = Updater()
+        self.deploy_guild_id: int | None = None
 
     async def connect(self, *, reconnect: bool = True) -> None:
         """Connects, and goes on without the Presence Intent if Discord refuses it (spec 13.6). A
@@ -252,7 +268,42 @@ class CiaBot(discord.Client):
         self.in_background(self.prune_dossiers_hourly())
         if self.videos:
             self.in_background(self.check_ytdlp())
+        self.in_background(self.heartbeat())
+        await self.add_deploy_commands()
         await self.sync_commands()
+
+    async def heartbeat(self) -> None:
+        """Touches the health check's file while connected to Discord (deploy.py)."""
+        while True:
+            if self.is_ready() and not self.is_closed() and math.isfinite(self.latency):
+                beat()
+            await asyncio.sleep(HEARTBEAT_INTERVAL)
+
+    async def add_deploy_commands(self) -> None:
+        """/<name>-deploy, in the release feed's server, when the server's updater is there (deploy.py)."""
+        if not self.config.deploy_feed_id:
+            return
+        if not self.updater.available:
+            logger.warning(
+                "CIABOT_DEPLOY_FEED is set, but the updater's folder isn't mounted at %s: run "
+                "deploy/setup-server.sh again. Releases in the feed won't be installed until the hourly check.",
+                self.updater.dir,
+            )
+            return
+        try:
+            channel = await self.fetch_channel(self.config.deploy_feed_id)
+            is_owner = await owner_check(self)
+        except discord.HTTPException as e:
+            logger.error("Can't see the release feed channel %s: %s", self.config.deploy_feed_id, e)
+            return
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            logger.error("The release feed channel %s isn't in a server", self.config.deploy_feed_id)
+            return
+        self.deploy_guild_id = guild.id
+        self.tree.add_command(
+            deploy_commands(self.config.command_name, self.updater, is_owner), guild=discord.Object(id=guild.id)
+        )
 
     def in_background(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.create_task(work)
@@ -321,6 +372,11 @@ class CiaBot(discord.Client):
             return
         where = f"in server {guild.id}" if guild else "globally"
         logger.info("Synced %d slash commands %s", len(synced), where)
+        if self.deploy_guild_id and self.deploy_guild_id != self.config.guild_id:
+            try:
+                await self.tree.sync(guild=discord.Object(id=self.deploy_guild_id))
+            except discord.HTTPException as e:
+                logger.error("Couldn't register /%s-deploy: %s", self.config.command_name, e)
 
     def clear_stale_commands(self, guild: discord.abc.Snowflake) -> None:
         """In global mode, removes server-only commands left over from running with CIABOT_GUILD_ID, so
@@ -335,10 +391,11 @@ class CiaBot(discord.Client):
     async def _clear_stale_commands(self, guild: discord.abc.Snowflake) -> None:
         try:
             async with asyncio.timeout(30):
-                stale = await self.tree.fetch_commands(guild=guild)
+                registered = await self.tree.fetch_commands(guild=guild)
+                # Global mode adds no server-only commands but /<name>-deploy (deploy.py).
+                stale = [c for c in registered if self.tree.get_command(c.name, guild=guild) is None]
                 if not stale:
                     return
-                # Global mode never adds server-only commands, so this sends an empty list.
                 await self.tree.sync(guild=guild)
         except (discord.HTTPException, TimeoutError) as e:
             self._commands_checked.discard(guild.id)  # try again on the next on_ready
@@ -357,9 +414,28 @@ class CiaBot(discord.Client):
         elif self.sync is not None:
             # After a reconnect that couldn't resume, look the peers up again.
             self.in_background(self.find_peers(self.sync.guild_id))
+        beat()
         if self.config.announce_channel_id and not self._announce_tried:
             self._announce_tried = True
-            self.in_background(self.announce_build(self.config.announce_channel_id))
+            self.in_background(self.announce(self.config.announce_channel_id))
+
+    async def announce(self, channel_id: int) -> None:
+        await self.announce_build(channel_id)
+        await self.announce_rollback(channel_id)
+
+    async def announce_rollback(self, channel_id: int) -> None:
+        """Says so when the updater rolled back to this bot (deploy.py), once per rollback."""
+        file = self.config.db_path.parent / DEPLOY_ANNOUNCED_FILE
+        event = rollback_to_announce(self.updater.state(), read_deploy_announced(file))
+        if event is None:
+            return
+        try:
+            async with asyncio.timeout(ANNOUNCE_TIMEOUT):
+                channel = self.get_partial_messageable(channel_id)
+                await channel.send(rollback_announcement(event), allowed_mentions=discord.AllowedMentions.none())
+            write_announced(file, str(event["id"]))
+        except (discord.HTTPException, TimeoutError, OSError) as e:
+            logger.warning("Couldn't announce the rollback in channel %s: %s", channel_id, e)
 
     async def announce_build(self, channel_id: int) -> None:
         """Posts the new-build announcement unless this build was announced already. The build is
@@ -472,6 +548,19 @@ class CiaBot(discord.Client):
             if sync.pending:
                 await sync.flush(time.time())
 
+    def read_feed(self, message: discord.Message) -> None:
+        """A release posted in the repository's feed has the updater check now (deploy.py)."""
+        if message.author.id != self.config.deploy_feed_author or not mentions_release(message):
+            return
+        if not self.updater.available:
+            return
+        try:
+            self.updater.ask("check")
+        except OSError as e:
+            logger.warning("Couldn't ask the updater to check for the new release: %s", e)
+            return
+        logger.info("A release was posted in the feed; asked the updater to check")
+
     async def find_peers(self, guild_id: int) -> None:
         """Caches the peers in the synced server with their status, which presence updates then keep
         current. Without the members intent, discord.py caches no other members on its own."""
@@ -535,6 +624,9 @@ class CiaBot(discord.Client):
             logger.exception("Could not apply sync message %s", message.id)
 
     async def on_message(self, message: discord.Message) -> None:
+        if message.channel.id == self.config.deploy_feed_id:
+            self.read_feed(message)
+            return
         if message.channel.id == self.config.sync_channel_id:
             await self.read_sync(message)
             return

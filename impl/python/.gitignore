@@ -1,2 +1,4 @@
 # Written by deploy/build-info.sh before each image build.
 /ciabot/build-info.txt
+# The updater's state, its Python environment and the bot's requests (deploy/updater.py).
+/.deploy/

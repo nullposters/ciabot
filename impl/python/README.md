@@ -190,6 +190,7 @@ Each person can keep their own RAADS-R total (a self-reported number from 0 to 2
 | `/cia-admin tally skip-urls name enabled` | Whether messages with a link count for the tally |
 | `/cia-admin tally words-add\|words-remove\|reaction\|header\|cooldown` | Change one thing about a tally. `header` with no text clears it. `words-add` skips words the tally already has and says which. With a cooldown (`cooldown duration:1h`, up to `1w`; `off` for none), each person counts at most once per that long |
 | `/cia-admin tally reset\|delete\|list` | Reset clears the counts and keeps the settings |
+| `/cia-deploy status\|update\|hold\|resume\|rollback` | For the bot's owner, in the [release feed](#updates)'s server only: what's installed, install the newest release now, stop or restart updates, go back to the previous install |
 
 Lists too long for one message come as an attached text file. Pausing or turning redaction off (`/cia-admin set enabled:False`) doesn't stop tallies, embed fixes or reactions; they have their own switches (`tallies`, `embeds`, `reactions`).
 
@@ -269,15 +270,15 @@ The bot only makes outgoing connections, so the machine needs no open ports (oth
 
 ### On a server: Oracle Cloud, a Raspberry Pi or any VPS
 
-`deploy/setup-server.sh` (in this folder, `impl/python`) sets up a Linux machine, and it's safe to run again. It does seven things:
+`deploy/setup-server.sh` (in this folder, `impl/python`) sets up a Linux machine, and it's safe to run again. It does these things:
 
 - installs Docker and starts it at boot;
 - adds a swap file on machines with under 2 GB of RAM;
 - creates `.env` the first time, and later adds to it any setting that's new in `.env.template` (empty or at its default, with its comment; nothing you set changes);
-- installs GitHub's signing key, so updates deploy only what was merged on GitHub (see below);
-- builds the image from your checkout and starts the bot;
+- installs GitHub's signing key, so the checkout follows only what was merged on GitHub (see below);
+- sets up the updater and installs the newest release, or builds your checkout (see [Updates](#updates));
 - limits the bot's network access (see below);
-- adds a cron job that fetches new commits every 10 minutes and rebuilds and restarts the bot only when `impl/python` changed.
+- has systemd run the updater every hour, and whenever the bot asks.
 
 ```sh
 git clone https://github.com/nullposters/ciabot.git ~/ciabot
@@ -295,36 +296,16 @@ cd ~/ciabot/impl/python && docker compose logs -f
 
 If bad code ever reached the bot, the worst it could do is misuse the Discord token: reset it in the Developer Portal and redeploy. The setup script checks that Discord stays reachable and turns the rules off again, with a warning, if it doesn't. Set `CIABOT_SKIP_EGRESS=1` to skip them altogether.
 
-**Updates.** Nothing is published: the server builds the image from its own checkout. `deploy/update.sh` (run by cron) fast-forwards the checkout and rebuilds only when something under `impl/python` changed, so the server runs whatever was last merged into the branch it follows. Merges to `main` need a human approval and a code owner's review.
-
-**Only what GitHub merged.** Every pull request merged on GitHub becomes a commit that GitHub signs with its own key; a commit pushed straight to the branch from anywhere else isn't signed by it. Before checking anything out, `update.sh` checks that every new commit on the branch's first-parent history (the merges, not the commits inside each pull request) carries GitHub's signature, and deploys nothing otherwise. So stolen push access, or a branch rule left off, can't get code onto the server without going through a pull request on GitHub.
-
-- `setup-server.sh` installs the key with `deploy/signatures.sh install`: it downloads [github.com/web-flow.gpg](https://github.com/web-flow.gpg) and keeps it only if it's the key pinned in the script (`968479A1AFF927E37D1A566BB5690EEEBB952194`, GitHub's since January 2024). It lives in `~/.config/ciabot/github-gnupg`, outside the checkout, so no commit can swap it. Set `CIABOT_SKIP_SIGNATURES=1` to leave this out; without the key, updates aren't checked.
-- On a server set up before this, run `deploy/setup-server.sh` again (or just `deploy/signatures.sh install`).
-- `deploy/signatures.sh status` says whether updates are checked and whether the checked-out commit is signed.
-- A refused update is logged once in `~/ciabot-update.log`, naming the commit, and the bot keeps running the last build. Look at it with `git show <commit>`. If it's fine, deploy it by hand: `git merge --ff-only '@{upstream}' && deploy/build-info.sh && docker compose up --detach --build`. Updates after it are checked as usual.
-- **Trusting a maintainer.** A maintainer who pushes straight to the branch signs with their own key, not GitHub's, so their commit stops updates. To deploy their commits too, add their key: `deploy/signatures.sh trust <fingerprint> https://github.com/<their GitHub name>.gpg`. The fingerprint is the full 40 characters; for a commit they signed, `git verify-commit --raw <commit> 2>&1 | awk '$2 ~ /^(ERR|VALID)SIG$/ {print $NF}'` shows it, and the key must be in the file. It's kept in `~/.config/ciabot/github-gnupg.trusted`, next to GitHub's key, so a commit can't add one. `deploy/signatures.sh status` lists them, `deploy/signatures.sh untrust <fingerprint>` removes one, and the build announcement says when a maintainer's key, not GitHub, signed the build. This gives up some of the protection above: anyone who gets that person's signing key can put code on the server without a pull request.
-- If GitHub ever changes its key, updates stop the same way. Check the new key against GitHub's announcement, put its fingerprint in `deploy/signatures.sh`, and run `deploy/signatures.sh install` again. To approve each update by hand instead, pin a commit with `git checkout <commit>`: on a detached checkout the cron job does nothing, and you update with `git checkout <newer commit> && deploy/build-info.sh && docker compose up --detach --build`.
-
-**Announcing updates.** Set `CIABOT_ANNOUNCE_CHANNEL_ID` to a channel's ID, and the first time the bot comes up on a new build it posts there once, without pinging anyone:
-
-- the build: the newest commit that changed `impl/python`, linked;
-- the build it last announced;
-- the pull requests merged into `impl/python` in between, each linked with its title (as many as fit in one message, then a link to the whole comparison on GitHub);
-- whether GitHub, or a maintainer's key the server trusts, signed the build, when the server has GitHub's key (see above);
-- when it came up.
-
-Restarts on the same build post nothing, and neither do merges that don't touch `impl/python`. The last build announced is kept in `announced-version` next to the database, written only once the post is up: if the post fails, the bot logs why and tries again at its next start. The bot needs View Channel and Send Messages in that channel. The history comes from your checkout: `deploy/build-info.sh` writes it into the image before each build (`update.sh` and `setup-server.sh` run it), and an image built without it runs as usual and doesn't announce. `docker compose exec ciabot python -m ciabot build` shows the build and the message the bot would post for it. The Go version announces its releases the same way.
-
 **A dev bot next to the real one.** Clone the repo a second time into another folder, for example `~/ciabot-dev`, and run its setup script. In that folder's `.env`, set:
 
 - the dev bot's token;
 - a checkout of the branch you're testing (`git clone -b <branch> ...`);
 - `IS_PRODUCTION=false` and `DEBUG_CHANNEL_ID`;
 - `COMPOSE_PROJECT_NAME=ciabot-dev`;
-- `CIABOT_BRIDGE=br-ciabot-dev`.
+- `CIABOT_BRIDGE=br-ciabot-dev`;
+- `CIABOT_UPDATES=build`, so it builds its branch rather than installing releases from `main`.
 
-Each folder then gets its own containers, database and cron line.
+Each folder then gets its own containers, database and updater (`ciabot-update-ciabot-dev`).
 
 **Backups.** Take a consistent copy while the bot runs, then copy it out:
 
@@ -334,6 +315,45 @@ docker compose cp ciabot:/data/backup.db ./ciabot-backup.db
 ```
 
 To restore: `docker compose stop`, then `docker compose cp ./ciabot-backup.db ciabot:/data/ciabot.db`, then `docker compose start`.
+
+#### Updates
+
+Each merge into `main` that changes the Python bot becomes a release: GitHub Actions builds the image for amd64 and arm64 (Oracle's Ampere VMs, a Raspberry Pi), pushes it to `ghcr.io/nullposters/ciabot-python`, and publishes a release `py-r<N>` that names it by digest ([python-release.yml](../../.github/workflows/python-release.yml)). The server installs releases with `deploy/updater.py`:
+
+- **When.** systemd runs it every hour, and within seconds when the bot asks: a post naming a `py-r<N>` release in the repository's Discord feed (see below), or the owner's `/cia-deploy update`. Nothing connects in to the server; it asks GitHub.
+- **Only what was built from `main`.** Before pulling an image, it checks the release's build provenance attestation: it must be signed, through Sigstore, for this repository's release workflow running on `main`. A release made by hand, an image pushed from anywhere else or a workflow run on another branch is refused. The server needs no GitHub token, and nothing is built on it.
+- **Health check and rollback.** It backs up the database (to `before-update.db`, next to it), starts the new image and waits up to 3 minutes for its health check: the bot touches a file every 20 seconds while it's connected to Discord. If that doesn't pass, the previous image comes back, with the database from before if the new one changed its schema, and the release is skipped from then on. With `CIABOT_ANNOUNCE_CHANNEL_ID` set, the bot that came back says so there. A Discord outage during an update looks the same, so `/cia-deploy update` installs a skipped release anyway.
+- **By hand.** `deploy/update.sh status` shows what's installed and what happened last; `deploy/update.sh update`, `rollback`, `hold` and `resume` do what `/cia-deploy` does. The log is in `journalctl -u ciabot-update-ciabot`.
+- **Building here instead.** The released image has the topic model and ffmpeg. With `CIABOT_TOPICS=false` or `CIABOT_FFMPEG=false` (a Raspberry Pi with little memory), or with `CIABOT_UPDATES=build`, the updater builds your checkout whenever `impl/python` changes, as it did before releases, with the same health check and rollback. `CIABOT_UPDATES=off` installs nothing.
+- **The checkout** (the deploy scripts and the compose file, and the code in build mode) still follows its branch, checked as described under "Only what GitHub merged" below. `docker compose` commands typed in the folder run the installed image: `setup-server.sh` adds `.deploy/compose.yml` to `COMPOSE_FILE` in `.env`.
+
+**The release feed and `/cia-deploy`.** Set `CIABOT_DEPLOY_FEED` to the channel where the repository's feed posts new releases, and `CIABOT_DEPLOY_FEED_AUTHOR` to the ID of the webhook or bot that posts them (in **Server Settings → Integrations → Webhooks**, or right-click the poster with Developer Mode on). The bot needs View Channel and Read Message History there. A post by that poster naming a `py-r<N>` release has the updater check at once; everything else there is ignored. The post is only a nudge: what gets installed is still checked as above. In that server, the bot's owner (or the team that owns its app) also gets `/cia-deploy`:
+
+- `status`: what's running, what ran before, when the updater last checked and what it did;
+- `update`: install the newest release now, even one that was rolled back;
+- `hold` and `resume`: stop installing anything, and start again;
+- `rollback`: go back to the previous install, and skip the current one from then on.
+
+**Moving a server to release updates.** Run `git pull` in the checkout, then `deploy/setup-server.sh`. It adds the new settings to `.env` and makes `.deploy`, which holds the updater's state, its Python environment (with `sigstore`) and the folder the bot leaves its requests in. Then it installs the newest release, keeping the image you ran before for a rollback, and replaces the old cron job with the `ciabot-update-ciabot` timer.
+
+**Only what GitHub merged.** Every pull request merged on GitHub becomes a commit that GitHub signs with its own key; a commit pushed straight to the branch from anywhere else isn't signed by it. Before moving the checkout, the updater checks that every new commit on the branch's first-parent history (the merges, not the commits inside each pull request) carries GitHub's signature, and deploys nothing otherwise. So stolen push access, or a branch rule left off, can't get code onto the server without going through a pull request on GitHub.
+
+- `setup-server.sh` installs the key with `deploy/signatures.sh install`: it downloads [github.com/web-flow.gpg](https://github.com/web-flow.gpg) and keeps it only if it's the key pinned in the script (`968479A1AFF927E37D1A566BB5690EEEBB952194`, GitHub's since January 2024). It lives in `~/.config/ciabot/github-gnupg`, outside the checkout, so no commit can swap it. Set `CIABOT_SKIP_SIGNATURES=1` to leave this out; without the key, updates aren't checked.
+- On a server set up before this, run `deploy/setup-server.sh` again (or just `deploy/signatures.sh install`).
+- `deploy/signatures.sh status` says whether updates are checked and whether the checked-out commit is signed.
+- A refused commit is logged once in the updater's log (`journalctl -u ciabot-update-ciabot`), naming it, and the checkout stays where it was. Look at it with `git show <commit>`. If it's fine, take it by hand with `git merge --ff-only '@{upstream}'`; in build mode the next run builds it. Commits after it are checked as usual.
+- **Trusting a maintainer.** A maintainer who pushes straight to the branch signs with their own key, not GitHub's, so their commit stops updates. To deploy their commits too, add their key: `deploy/signatures.sh trust <fingerprint> https://github.com/<their GitHub name>.gpg`. The fingerprint is the full 40 characters; for a commit they signed, `git verify-commit --raw <commit> 2>&1 | awk '$2 ~ /^(ERR|VALID)SIG$/ {print $NF}'` shows it, and the key must be in the file. It's kept in `~/.config/ciabot/github-gnupg.trusted`, next to GitHub's key, so a commit can't add one. `deploy/signatures.sh status` lists them, `deploy/signatures.sh untrust <fingerprint>` removes one, and the build announcement says when a maintainer's key, not GitHub, signed the build. This gives up some of the protection above: anyone who gets that person's signing key can put code on the server without a pull request.
+- If GitHub ever changes its key, updates stop the same way. Check the new key against GitHub's announcement, put its fingerprint in `deploy/signatures.sh`, and run `deploy/signatures.sh install` again. To approve each build by hand instead, set `CIABOT_UPDATES=build` and pin a commit with `git checkout <commit>`: the updater doesn't move a detached checkout, and builds what's checked out when it changes, so `git checkout <newer commit> && deploy/update.sh` updates.
+
+**Announcing updates.** Set `CIABOT_ANNOUNCE_CHANNEL_ID` to a channel's ID, and the first time the bot comes up on a new build it posts there once, without pinging anyone:
+
+- the build: the newest commit that changed `impl/python`, linked;
+- the build it last announced;
+- the pull requests merged into `impl/python` in between, each linked with its title (as many as fit in one message, then a link to the whole comparison on GitHub);
+- whether GitHub, or a maintainer's key the server trusts, signed the build, when the server has GitHub's key (see above);
+- when it came up.
+
+Restarts on the same build post nothing, and neither do merges that don't touch `impl/python`. The last build announced is kept in `announced-version` next to the database, written only once the post is up: if the post fails, the bot logs why and tries again at its next start. The bot needs View Channel and Send Messages in that channel. The history comes from the checkout the image was built from: `deploy/build-info.sh` writes it into the image before each build (the release workflow runs it, and so does the updater in build mode), and an image built without it runs as usual and doesn't announce. After a [rollback](#updates), the bot that came back also posts once, saying from what and why. `docker compose exec ciabot python -m ciabot build` shows the build and the message the bot would post for it. The Go version announces its releases the same way.
 
 #### Oracle Cloud notes
 
@@ -458,6 +478,8 @@ From then on:
 | `CIABOT_RAADS_URL` | no | An `https://` page where people can take the RAADS-R; [`/cia raads take`](#raads-r-scores) links to it. Empty: no link. |
 | `CIABOT_SYNC_CHANNEL` | no | The ID of the private channel to [sync with other bots](#syncing-with-other-bots) through. Set it together with `CIABOT_SYNC_PEERS`, or neither |
 | `CIABOT_SYNC_PEERS` | no | The other bots' user IDs, separated by commas (up to 25). Only their sync messages, and this bot's own, are applied |
+| `CIABOT_UPDATES` | no | On a server set up with `deploy/setup-server.sh`: `release` (the default) installs [each release](#updates); `build` builds the checkout when it changes (the default with `CIABOT_TOPICS=false` or `CIABOT_FFMPEG=false`); `off` installs nothing |
+| `CIABOT_DEPLOY_FEED`, `CIABOT_DEPLOY_FEED_AUTHOR` | no | Both or neither: the channel where the repository's feed posts releases, and the ID of the webhook or bot that posts them. A [release posted there](#updates) gets installed at once, and the owner gets `/cia-deploy` in that server |
 | `CIABOT_SYNC_ACT` | no | `false` keeps this bot from ever acting on messages in the [synced server](#syncing-with-other-bots), leaving them to the others; it shows as Idle. Default `true` |
 | `CIABOT_MODEL_DIR` | no | Where the model's files are kept; the image sets `/app/models`, and outside Docker it's `data/models` |
 
@@ -480,6 +502,8 @@ exclusions, dossiers, topics, RAADS-R scores and sync (spec sections 2, 3, 4, 5.
 **Ahead of the mainline.** [RAADS-R scores](#raads-r-scores) (spec section 12) are planned in the spec but not built in Go yet (#181). Data files from this bot hold them under `raads`; the Go bot ignores that key and lists it, so it gets everything else.
 
 **Not in the spec yet.** [`/cia-admin tally edit` and `edit-topic`](#tallies), forms for changing a tally's settings at once (#162).
+
+**Not in the spec.** [Release updates](#updates): the health check, the release feed and `/cia-deploy` are about how this bot is run, which the spec leaves to each implementation. The Go version has [its own signed pull deploy](../go/deploy/PULL-DEPLOY.md).
 
 **Not in the spec yet.** [Dossier assessments written by a model](#written-by-a-model) (`/cia-admin dossiers model`, `CIABOT_OPENROUTER_KEY`) are an experiment (#160). In [settings files](#settings-files), its key, `dossier_model`, is written only when a model is picked, and other implementations ignore it.
 

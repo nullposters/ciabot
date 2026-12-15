@@ -1,5 +1,6 @@
-# On a server: deploy/setup-server.sh. By hand: `docker compose up --detach --build`.
-# The image is built from this folder; nothing is published anywhere.
+# On a server: deploy/setup-server.sh, which installs released images (deploy/updater.py) through
+# .deploy/compose.yml on top of this file. By hand: `docker compose up --detach --build`, which
+# builds the image from this folder.
 # Fixed project name, so the container and volume are named ciabot-* whatever the folder is called.
 # For a second (dev) copy on the same machine, set COMPOSE_PROJECT_NAME and CIABOT_BRIDGE in its .env.
 name: ciabot

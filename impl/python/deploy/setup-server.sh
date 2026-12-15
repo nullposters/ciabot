@@ -1,6 +1,7 @@
 #!/bin/sh
 # Sets up a Linux server (an Oracle Cloud VM, a Raspberry Pi, any VPS) to run CIABot:
-# Docker, the bot's container (built here), network limits for it, and a cron job that keeps it updated.
+# Docker, the bot's container (the newest release, or built here), network limits for it, and the
+# updater that keeps it current (deploy/updater.py).
 # Safe to run again. Run it as your normal
 # user (it uses sudo where needed) from the cloned repository:
 #
@@ -71,10 +72,45 @@ if [ "${CIABOT_SKIP_SIGNATURES:-}" != 1 ]; then
     deploy/signatures.sh status
 fi
 
-# 5. Build the image from this checkout and start the bot.
-say "Building and starting the bot"
-deploy/build-info.sh || rm -f ciabot/build-info.txt
-$DOCKER compose up --detach --build --remove-orphans
+# 5. The updater (deploy/updater.py): a Python environment with sigstore, to check releases'
+#    attestations, and .deploy, the folder it shares with the bot. Then it installs the newest
+#    release (or with CIABOT_UPDATES=build, or the topic model or ffmpeg left out, builds this
+#    checkout) and starts the bot.
+say "Setting up the updater"
+mkdir -p .deploy/requests
+chmod 755 .deploy
+# The bot's container runs as its own user and leaves requests here (the release feed, /cia-deploy).
+chmod 777 .deploy/requests
+if ! .deploy/venv/bin/python -c 'import sigstore' > /dev/null 2>&1; then
+    rm -rf .deploy/venv
+    if ! python3 -m venv .deploy/venv > /dev/null 2>&1; then
+        rm -rf .deploy/venv
+        sudo apt-get install --yes python3-venv > /dev/null
+        python3 -m venv .deploy/venv
+    fi
+fi
+.deploy/venv/bin/pip install --quiet --disable-pip-version-check --requirement deploy/updater-requirements.txt
+
+say "Installing the bot"
+# Docker's group applies from the next login; until then, sg runs the updater with it.
+updated=0
+if [ "$DOCKER" = docker ]; then
+    deploy/update.sh update || updated=$?
+else
+    sg docker -c "deploy/update.sh update" || updated=$?
+fi
+deploy/update.sh status
+if [ -f .deploy/compose.yml ]; then
+    # docker compose commands typed here then run the installed image too.
+    if ! grep -q '^COMPOSE_FILE=' .env; then
+        printf '\n# Written by setup-server.sh: run the image the updater installed (.deploy/compose.yml).\nCOMPOSE_FILE=docker-compose.yml:.deploy/compose.yml\n' >> .env
+    fi
+    [ "$updated" = 0 ] || say "WARNING: the update failed (see above); the bot runs what it ran before."
+else
+    say "Nothing installed (see above), so building this checkout and starting the bot"
+    deploy/build-info.sh || rm -f ciabot/build-info.txt
+    $DOCKER compose --file docker-compose.yml up --detach --build --remove-orphans
+fi
 
 # 6. Limit where the bot's container can connect (see deploy/egress-rules.sh).
 #    Set CIABOT_SKIP_EGRESS=1 to leave this out.
@@ -142,8 +178,50 @@ if [ -f /etc/default/ciabot-exit-node ] && ! cmp -s deploy/exit-node.sh /usr/loc
     sudo systemctl restart ciabot-exit-node.service
 fi
 
-# 8. Updates: every 10 minutes, fetch new commits and rebuild if impl/python changed.
-cron_line="*/10 * * * * $REPO_DIR/deploy/update.sh >> $HOME/ciabot-update.log 2>&1"
-(crontab -l 2> /dev/null | grep -vF "$REPO_DIR/deploy/update.sh" || true; echo "$cron_line") | crontab -
+# 8. Updates (README: Updates): systemd runs deploy/update.sh every hour, and as soon as the bot
+#    leaves a request in .deploy/requests (the repository's feed posted a release, or its owner used
+#    /cia-deploy). One set of units per compose project, so a dev copy has its own.
+project=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' .env | tail -n 1)
+unit="ciabot-update-${project:-ciabot}"
+sudo tee "/etc/systemd/system/$unit.service" > /dev/null << UNIT
+[Unit]
+Description=Update CIABot in $REPO_DIR
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=$ME
+ExecStart=$REPO_DIR/deploy/update.sh
+TimeoutStartSec=1h
+UNIT
+sudo tee "/etc/systemd/system/$unit.timer" > /dev/null << UNIT
+[Unit]
+Description=Update CIABot in $REPO_DIR every hour
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target
+UNIT
+sudo tee "/etc/systemd/system/$unit.path" > /dev/null << UNIT
+[Unit]
+Description=Update CIABot in $REPO_DIR when the bot asks
+
+[Path]
+DirectoryNotEmpty=$REPO_DIR/.deploy/requests
+Unit=$unit.service
+
+[Install]
+WantedBy=paths.target
+UNIT
+sudo systemctl daemon-reload
+sudo systemctl enable --now "$unit.timer" "$unit.path" > /dev/null 2>&1
+# The cron job from before release updates.
+(crontab -l 2> /dev/null | grep -vF "$REPO_DIR/deploy/update.sh" || true) | crontab -
+say "Updates: deploy/update.sh status shows what's installed; journalctl -u $unit has the log."
 
 say "CIABot is running. Logs: cd $REPO_DIR && docker compose logs -f"
