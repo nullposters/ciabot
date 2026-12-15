@@ -322,7 +322,7 @@ Each merge into `main` that changes the Python bot becomes a release: GitHub Act
 
 - **When.** systemd runs it every hour, and within seconds when the bot asks: a post naming a `py-r<N>` release in the repository's Discord feed (see below), or the owner's `/cia-deploy update`. Nothing connects in to the server; it asks GitHub.
 - **Only what was built from `main`.** Before pulling an image, it checks the release's build provenance attestation: it must be signed, through Sigstore, for this repository's release workflow running on `main`. A release made by hand, an image pushed from anywhere else or a workflow run on another branch is refused. The server needs no GitHub token, and nothing is built on it.
-- **Health check and rollback.** It backs up the database (to `before-update.db`, next to it), starts the new image and waits up to 3 minutes for its health check: the bot touches a file every 20 seconds while it's connected to Discord. If that doesn't pass, the previous image comes back, with the database from before if the new one changed its schema, and the release is skipped from then on. With `CIABOT_ANNOUNCE_CHANNEL_ID` set, the bot that came back says so there. A Discord outage during an update looks the same, so `/cia-deploy update` installs a skipped release anyway.
+- **Health check and rollback.** It backs up the database (to `before-attempt.db`, next to it), starts the new image and waits up to 3 minutes for its health check: the bot touches a file every 20 seconds while it's connected to Discord. If that doesn't pass, the previous image comes back, with the database from before if the new one changed its schema, and the release is skipped from then on. If it does, the backup becomes `before-update.db`, which a later rollback puts back, so a failed install never replaces it. When the backup couldn't be made, nothing is put back, and the rollback's message says so. With `CIABOT_ANNOUNCE_CHANNEL_ID` set, the bot that came back says so there. A Discord outage during an update looks the same, so `/cia-deploy update` installs a skipped release anyway.
 - **By hand.** `deploy/update.sh status` shows what's installed and what happened last; `deploy/update.sh update`, `rollback`, `hold` and `resume` do what `/cia-deploy` does. The log is in `journalctl -u ciabot-update-ciabot`.
 - **Building here instead.** The released image has the topic model and ffmpeg. With `CIABOT_TOPICS=false` or `CIABOT_FFMPEG=false` (a Raspberry Pi with little memory), or with `CIABOT_UPDATES=build`, the updater builds your checkout whenever `impl/python` changes, as it did before releases, with the same health check and rollback. `CIABOT_UPDATES=off` installs nothing.
 - **The checkout** (the deploy scripts and the compose file, and the code in build mode) still follows its branch, checked as described under "Only what GitHub merged" below. `docker compose` commands typed in the folder run the installed image: `setup-server.sh` adds `.deploy/compose.yml` to `COMPOSE_FILE` in `.env`.
@@ -436,7 +436,8 @@ checks the tests in turn: it makes one small change to the code at a time (`>=` 
 ```sh
 python tools/mutation.py                      # the functions your branch changed since origin/main
 python tools/mutation.py matching redaction   # whole modules
-python tools/mutation.py --all                # everything: about 12,900 changes, hours
+python tools/mutation.py deploy.updater       # the server's updater, named in full
+python tools/mutation.py --all                # everything: about 14,800 changes, hours
 ```
 
 It shows each survivor's change and exits 1 if there are any. For each one, add a test that fails
@@ -446,10 +447,11 @@ say why in a comment and end the line with `# pragma: no mutate`. A mutant that 
 crashes counts as caught, and `tests/conftest.py` caps each worker's memory, so one that loops
 while allocating fails instead of exhausting the machine.
 
-CI runs it on every pull request that changes the bot's code, for the functions the pull request
-changes, and fails on any survivor. Only survivors in the innermost function around a change count:
+CI runs it on every pull request that changes the bot's code or `deploy/updater.py`, for the
+functions the pull request changes, and fails on any survivor. Only survivors in the innermost function around a change count:
 a slash command defined inside `register_commands` is judged on its own, not with every other command
-in it. mutmut works on a copy of this folder in `mutants/`
+in it. `tests/test_updater.py` loads the updater as `deploy.updater`, the name mutmut gives it, so
+mutmut runs its tests against the updater's changes. mutmut works on a copy of this folder in `mutants/`
 (gitignored); `python -m mutmut browse` explores the last run's results.
 
 ### Several bots in one server

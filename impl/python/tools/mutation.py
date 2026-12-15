@@ -5,6 +5,7 @@ missing, or the change makes no difference.
     python tools/mutation.py                      # the functions changed since origin/main
     python tools/mutation.py --base origin/x      # ... since another branch
     python tools/mutation.py matching redaction   # whole modules
+    python tools/mutation.py deploy.updater       # ... named in full outside ciabot/
     python tools/mutation.py --all                # everything: hours
 
 For a branch, mutmut changes the whole of each top-level function or method with a changed line,
@@ -26,10 +27,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent  # impl/python
 PACKAGE = "ciabot"
+# What mutmut mutates (pyproject.toml: [tool.mutmut]): the bot's package and the server's updater.
+SOURCES = tomllib.loads((ROOT / "pyproject.toml").read_text())["tool"]["mutmut"]["source_paths"]
 # Statuses that mean the tests never noticed the change.
 MISSED = ("survived", "no tests", "suspicious", "not checked")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", re.M)
@@ -84,7 +88,7 @@ def changed_functions(base: str) -> tuple[list[str], dict[str, set[tuple[int, in
     since = git("merge-base", base, "HEAD").strip()
     patterns = []
     scopes: dict[str, set[tuple[int, int]]] = {}
-    for rel in git("diff", "--relative", "--name-only", "--diff-filter=AMR", since, "--", f"{PACKAGE}/").split():
+    for rel in git("diff", "--relative", "--name-only", "--diff-filter=AMR", since, "--", *SOURCES).split():
         if not rel.endswith(".py"):
             continue
         lines = changed_lines(git("diff", "-U0", since, "--", rel))
@@ -154,11 +158,12 @@ def main() -> int:
     if args.all:
         patterns = []
     elif args.modules:
-        patterns = [f"{PACKAGE}.{m.removeprefix(PACKAGE + '.')}.*" for m in args.modules]
+        # A bare name is one of the bot's modules; a dotted one, such as deploy.updater, is named in full.
+        patterns = [f"{m}.*" if "." in m else f"{PACKAGE}.{m}.*" for m in args.modules]
     else:
         patterns, scopes = changed_functions(args.base)
         if not patterns:
-            summary(["## Mutation testing", "", f"No function in {PACKAGE}/ changed since {args.base}."])
+            summary(["## Mutation testing", "", f"No function in {', '.join(SOURCES)} changed since {args.base}."])
             return 0
     # A fresh copy each time: mutmut keeps results between runs, and a test changed since then
     # could leave an old result standing.
