@@ -170,6 +170,22 @@ HEADER = mp4("avc1")[: -len(box("mdat", b"frames"))]
         (FTYP + wide("moov", VIDEO), "hvc1"),
         (FTYP + to_end("moov", VIDEO), "hvc1"),
         (FTYP + moov(VIDEO) + box("sidx", bytes(32)) + box("moof", bytes(64)) + box("mdat", b"frames"), "hvc1"),
+        (FTYP + box("free") + moov(box("udta"), VIDEO), "hvc1"),  # empty boxes are boxes too
+        (FTYP + moov(box("trak", box("mdia", box("mdhd", bytes(24)))), VIDEO), "hvc1"),  # no handler: not video
+        (
+            box(
+                "moov",
+                box(
+                    "trak",
+                    box(
+                        "mdia",
+                        box("hdlr", bytes(8), b"vide"),
+                        box("minf", box("stbl", box("stsd", bytes(8), box("avc1")))),
+                    ),
+                ),
+            ),
+            "avc1",
+        ),  # every box as short as it can be
         (b"", None),
         (b"the whole video", None),
         (bytes(4096), None),
@@ -266,6 +282,8 @@ def test_is_h264():
         ("a=\x7f; b=2", [Cookie("b", "2")]),
         ("a=1; Domain=.one.test; b=\x00; Domain=.two.test; Path=/b", [Cookie("a", "1", ".one.test")]),
         ("a=1; Domain=.x.test evil; Path=/\tp", [Cookie("a", "1")]),
+        ("a=1; Path=/p; Domain=.x.test", [Cookie("a", "1", ".x.test", "/p")]),
+        ('a="x y"; b=2', [Cookie("a", "x y"), Cookie("b", "2")]),  # a space ends nothing
     ],
 )
 def test_parse_cookies(raw, want):
@@ -290,6 +308,13 @@ def test_parse_cookies(raw, want):
         ('"\\\\101"', "\\101"),
         ("a\\054b", "a\\054b"),
         ('"sp ace (x)<y>@"', "sp ace (x)<y>@"),
+        ('"\\101"', "A"),
+        ('"a\\101"', "aA"),
+        ('"\\X12"', "X12"),
+        ('"\\0a7"', "0a7"),
+        ('"\\0X7"', "0X7"),
+        ('"\\00X"', "00X"),
+        ('"\\377"', "\ufffd"),  # not UTF-8
     ],
 )
 def test_unquote_cookie(value, want):
@@ -316,6 +341,15 @@ def test_cookie_header_and_ffmpeg_cookies():
         ),
     ]:
         assert ffmpeg_cookies(parse_cookies(raw), host) == want, raw
+
+
+def test_input_args_without_a_host():
+    # A cookie with no domain of its own is kept to the format's host: with none, it's left out.
+    for url in ("https:///x.mp4", "https://[cdn.test/x.mp4"):
+        assert input_args(Format(url=url, cookies="a=1")) == [
+            *("-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1"),
+            *("-i", url),
+        ]
 
 
 def test_input_args():
@@ -495,6 +529,26 @@ def test_candidates_skip_known_too_big(limit, want, too_big):
     assert [c.format.id for c in got] == want and big == too_big
 
 
+def test_format_from_json_drops_values_of_other_types():
+    assert Format.from_json({}) == Format()
+    raw = {
+        "format_id": None,
+        "url": None,
+        "protocol": None,
+        "http_headers": ["User-Agent"],
+        "vcodec": 1,
+        "acodec": False,
+        "width": "720",
+        "height": None,
+        "tbr": True,
+        "cookies": 5,
+        "format_note": ["watermarked"],
+        "filesize": "100",
+        "quality": True,
+    }
+    assert Format.from_json(raw) == Format()
+
+
 def test_size():
     assert Format(filesize=1e30).size > 100 << 20
     assert Format(filesize=-5).size == 0 and Format().size == 0
@@ -517,12 +571,22 @@ def test_dash_skips_other_codecs():
     video, audio, refused = dash(fs)
     assert ids(video) == ["avc-hi", "h264", "avc-lo"]
     assert audio is not None and audio.id == "a" and refused
-    assert not dash(fs[4:])[2]
+    assert dash(fs[4:])[2] is False
     picked = pick_rung(video, audio, 10, 10 << 20)
     assert picked is not None and picked.id == "avc-hi"
     # A rendition that names no codec isn't copied: there's no file whose header could say.
     video, _, refused = dash([rung("site", "H.264", 500), rung("empty", "", 900), rung("unknown", "unknown", 800)])
     assert ids(video) == ["site"] and refused
+
+
+def test_dash_takes_files_only():
+    def sound(id_, tbr):
+        return Format(id=id_, url="https://cdn.test/" + id_, protocol="https", vcodec="none", acodec="aac", tbr=tbr)
+
+    hls = Format(id="hls", url="https://cdn.test/v.m3u8", protocol="m3u8_native", vcodec="avc1", acodec="none", tbr=900)
+    video, audio, refused = dash([hls, sound("a", 128), sound("b", 128), sound("lo", 64)])
+    # A stream isn't a rendition to copy; of two audio tracks alike, the first is taken.
+    assert video == [] and audio is not None and audio.id == "a" and refused is False
 
 
 @pytest.mark.parametrize("name", ["facebook_reel", "facebook_no_dash"])
@@ -918,6 +982,23 @@ def test_stderr_tail():
         assert write_tail(most, "Set-COOKIE: a\n", "x" * (3 * most) + "\n", secret).text() == ""
     got = write_tail(len(mention) + len(secret), "x\n", mention, secret).text()
     assert got == mention + secret and last_line(got) == "set option"
+
+
+def test_stderr_tail_edges():
+    # Exactly as much as it keeps: nothing is gone, so no line lost its start.
+    assert write_tail(5, "ab\ncd").text() == "ab\ncd"
+    # What's left starts with a line break: only that goes.
+    assert write_tail(6, "xx\nlast\n").text() == "last\n"
+    # A mention of cookies that starts right where the output was cut is kept, and still ends it.
+    got = write_tail(len("cookies: a\n"), "x\n", "cookies: a\n").text()
+    assert got == "cookies: a\n" and last_line(got) == ""
+    t = StderrTail(100)
+    t.write(b"bad \xff byte\n")
+    assert t.text() == "bad \ufffd byte\n"
+
+
+def test_last_line_is_short():
+    assert last_line("frame=1\n" + "x" * 400 + "\n") == "x" * 300
 
 
 def test_tool_env_drops_the_secrets():
