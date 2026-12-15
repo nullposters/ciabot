@@ -138,16 +138,18 @@ class Http:
 
     def get(self, url: str, etag: str = "") -> tuple[int, bytes, str]:
         """The status, body and ETag; status 304 when etag still matches."""
-        headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
+        # Header names are case-insensitive (urllib recapitalizes them anyway): how they're cased can't matter.
+        headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}  # pragma: no mutate
         if etag:
-            headers["If-None-Match"] = etag
+            headers["If-None-Match"] = etag  # pragma: no mutate
         request = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 body = response.read(MAX_DOWNLOAD + 1)
                 if len(body) > MAX_DOWNLOAD:
                     raise UpdateError(f"{url} is too big")
-                return response.status, body, response.headers.get("ETag", "")
+                # response.headers looks names up case-insensitively.
+                return response.status, body, response.headers.get("ETag", "")  # pragma: no mutate
         except urllib.error.HTTPError as e:
             if e.code == 304:
                 return 304, b"", etag
@@ -193,7 +195,7 @@ def verify_attestation(digest: str, http: Http, log: Callable[[str], None]) -> N
             continue
         if kind != "application/vnd.in-toto+json":
             continue
-        if not str(statement.get("predicateType", "")).startswith("https://slsa.dev/provenance/"):
+        if not str(statement.get("predicateType")).startswith("https://slsa.dev/provenance/"):
             continue
         for subject in statement.get("subject") or []:
             if subject.get("name") == IMAGE and subject.get("digest", {}).get("sha256") == digest[len("sha256:") :]:
@@ -206,7 +208,7 @@ def read_env(path: Path) -> dict[str, str]:
     """The settings in .env, as docker compose reads the simple ones."""
     env: dict[str, str] = {}
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        lines = path.read_bytes().decode().splitlines()
     except FileNotFoundError:
         return env
     for line in lines:
@@ -282,26 +284,23 @@ class Updater:
 
     def load(self) -> State:
         try:
-            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+            # JSON from bytes is UTF-8, whatever the locale.
+            state = json.loads(self.state_path.read_bytes())
         except FileNotFoundError:
             state = {}
         except (OSError, ValueError) as e:
             self.log(f"Can't read {self.state_path}, starting over: {e}")
             state = {}
-        state.setdefault("format", 1)
-        state.setdefault("held", False)
-        state.setdefault("current", None)
-        state.setdefault("previous", None)
-        state.setdefault("skipped", [])
-        state.setdefault("last", None)
-        return state
+        defaults = {"format": 1, "held": False, "current": None, "previous": None, "skipped": [], "last": None}
+        return {**defaults, **state}
 
     def save(self, state: State) -> None:
         """In one step, readable by the bot's container (it shows it in /cia-deploy status)."""
         self.dir.mkdir(exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=self.dir, prefix=".state-")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            # json.dump writes ASCII, so the encoding doesn't matter.
+            with os.fdopen(fd, "w") as f:
                 json.dump(state, f, indent=2, sort_keys=True)
                 f.write("\n")
             os.chmod(tmp, 0o644)
@@ -335,20 +334,20 @@ class Updater:
 
     # Settings.
 
-    def settings(self) -> tuple[str, str, dict[str, str]]:
-        """The update mode, the compose project and .env."""
+    def settings(self) -> tuple[str, str]:
+        """The update mode and the compose project."""
         env = read_env(self.root / ".env")
         mode = (os.environ.get("CIABOT_UPDATES") or env.get("CIABOT_UPDATES") or "").strip().lower()
         if mode not in ("release", "build", "off"):
             if mode:
                 self.log(f"CIABOT_UPDATES={mode} isn't release, build or off, so using the default")
             # The released image has the topic model and ffmpeg; without either, build here.
-            slim = env.get("CIABOT_TOPICS", "").lower() == "false" or env.get("CIABOT_FFMPEG", "").lower() == "false"
+            slim = any(env[name].lower() == "false" for name in ("CIABOT_TOPICS", "CIABOT_FFMPEG") if name in env)
             mode = "build" if slim else "release"
         project = (os.environ.get("COMPOSE_PROJECT_NAME") or env.get("COMPOSE_PROJECT_NAME") or "ciabot").strip()
         if not PROJECT.fullmatch(project):
             raise UpdateError(f"COMPOSE_PROJECT_NAME={project} isn't a docker compose project name")
-        return mode, project, env
+        return mode, project
 
     # The run.
 
@@ -357,9 +356,9 @@ class Updater:
         with self.locked():
             state = self.load()
             actions = actions | self.take_requests()
-            failed = False
+            ok = True
             try:
-                mode, project, env = self.settings()
+                mode, project = self.settings()
                 state["mode"] = mode
                 if "hold" in actions and not state["held"]:
                     state["held"] = True
@@ -379,16 +378,16 @@ class Updater:
                     if mode == "release":
                         target = self.newest_release(state, force=force)
                     else:
-                        target = self.new_build(state, project, env, force=force)
+                        target = self.new_build(state, force=force)
                     if target:
-                        failed = not self.install(state, project, target)
+                        ok = self.install(state, project, target)
             except UpdateError as e:
                 self.event(state, "failed", f"Update failed: {e}")
-                failed = True
+                return 1
             finally:
                 state["checked_at"] = int(self.now())
                 self.save(state)
-            return 1 if failed else 0
+            return 0 if ok else 1
 
     def sync_checkout(self) -> None:
         """Fast-forwards the checkout (deploy scripts, the compose file, and in build mode the code), as
@@ -442,7 +441,7 @@ class Updater:
         # GitHub answers 304 while the list is unchanged; after a failure, ask again in full to retry.
         failed = (state.get("last") or {}).get("kind") == "failed"
         etag = "" if force or failed or not current else state.get("etag", "")
-        releases: list[dict] = []
+        releases: list[dict]
         for page in (1, 2, 3):
             url = f"{API}/repos/{REPO}/releases?per_page=30&page={page}"
             status, body, new_etag = self.http.get(url, etag if page == 1 else "")
@@ -454,7 +453,7 @@ class Updater:
                 listed = json.loads(body)
             except ValueError as e:
                 raise UpdateError("GitHub's release list isn't JSON") from e
-            releases = [r for r in listed if not r.get("draft") and TAG.fullmatch(str(r.get("tag_name", "")))]
+            releases = [r for r in listed if not r.get("draft") and TAG.fullmatch(str(r.get("tag_name")))]
             if releases or len(listed) < 30:
                 break
         if not releases:
@@ -482,7 +481,7 @@ class Updater:
             return None
         return {"label": label, "digest": info["digest"], "commit": info["commit"]}
 
-    def new_build(self, state: State, project: str, env: dict[str, str], *, force: bool) -> Entry | None:
+    def new_build(self, state: State, *, force: bool) -> Entry | None:
         """In build mode: the checkout's code, when it changed since the current install."""
         commit = self.cmd("git", "rev-parse", "HEAD").stdout.strip()
         label = f"b-{commit[:12]}"
@@ -503,7 +502,7 @@ class Updater:
         if target["digest"]:
             self.log(f"Installing {describe(target)}: checking its attestation")
             self._verify(target["digest"], self.http, self.log)
-            self.cmd("docker", "pull", "--quiet", f"{IMAGE}@{target['digest']}", timeout=1800)
+            self.cmd("docker", "pull", "--quiet", f"{IMAGE}@{target['digest']}")
             self.cmd("docker", "tag", f"{IMAGE}@{target['digest']}", tag)
         else:
             self.log(f"Building {describe(target)}")
@@ -538,7 +537,7 @@ class Updater:
             state["previous"] = old
             state["current"] = entry
             self.event(state, "installed", f"Installed {describe(entry)}", label=entry["label"], previous=describe(old))
-            self.prune(project, keep={entry["image"], old["image"] if old else ""})
+            self.prune(project, keep={entry["image"], old["image"]} if old else {entry["image"]})
             return True
         logs = self.compose("logs", "--no-color", "--tail", "15", SERVICE, check=False).stdout.strip()
         if logs:
@@ -609,7 +608,7 @@ class Updater:
 
     def write_overlay(self, image: str) -> None:
         self.dir.mkdir(exist_ok=True)
-        self.overlay.write_text(OVERLAY.format(image=image), encoding="utf-8")
+        self.overlay.write_bytes(OVERLAY.format(image=image).encode())
 
     def database(self, project: str, *, backup: bool = False) -> int | None:
         """The database's schema version, from the bot's container (backing it up first with backup),
@@ -652,7 +651,8 @@ class Updater:
                     cid,
                     check=False,
                 ).stdout.split()
-                status, health = (out + ["?", "?"])[:2]
+                # "?" when docker can't say (the container just went away); a missing health matches nothing.
+                status, health = (out + ["?", None])[:2]
                 if health == "healthy":
                     return True, ""
                 if health == "unhealthy":
