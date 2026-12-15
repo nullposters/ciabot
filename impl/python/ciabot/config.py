@@ -100,6 +100,22 @@ def _sync() -> tuple[int | None, tuple[int, ...]]:
         raise ConfigError(f"CIABOT_SYNC_PEERS: {e}") from e
 
 
+def _deploy_feed() -> tuple[int | None, int | None]:
+    """CIABOT_DEPLOY_FEED and CIABOT_DEPLOY_FEED_AUTHOR (deploy.py): both or neither."""
+    channel = _optional_int("CIABOT_DEPLOY_FEED")
+    author = _optional_int("CIABOT_DEPLOY_FEED_AUTHOR")
+    if channel is None and author is None:
+        return None, None
+    if channel is None:
+        raise ConfigError("CIABOT_DEPLOY_FEED_AUTHOR is set, so CIABOT_DEPLOY_FEED must be too")
+    if author is None:
+        raise ConfigError("CIABOT_DEPLOY_FEED is set, so CIABOT_DEPLOY_FEED_AUTHOR must be too")
+    for name, value in (("CIABOT_DEPLOY_FEED", channel), ("CIABOT_DEPLOY_FEED_AUTHOR", author)):
+        if not 0 < value < 2**63:
+            raise ConfigError(f"{name} must be an ID, got {value}")
+    return channel, author
+
+
 def _sync_act() -> bool:
     """CIABOT_SYNC_ACT (spec 2.1 and 13.6): true or false, nothing else."""
     raw = os.getenv("CIABOT_SYNC_ACT", "").strip().lower()
@@ -153,6 +169,10 @@ class Config:
     sync_peers: tuple[int, ...] = ()
     # Whether this bot takes turns acting on the synced server's messages (spec 13.6).
     sync_act: bool = True
+    # The channel where the repository's feed posts releases, and the webhook or bot that posts them
+    # (deploy.py): a release posted there has the server's updater check at once. None for off.
+    deploy_feed_id: int | None = None
+    deploy_feed_author: int | None = None
 
     @classmethod
     def from_env(cls) -> Config:
@@ -170,6 +190,7 @@ class Config:
             )
 
         sync_channel_id, sync_peers = _sync()
+        deploy_feed_id, deploy_feed_author = _deploy_feed()
         announce_channel_id = _optional_int("CIABOT_ANNOUNCE_CHANNEL_ID")
         if announce_channel_id is not None and announce_channel_id <= 0:
             raise ConfigError(f"CIABOT_ANNOUNCE_CHANNEL_ID must be a channel ID, got {announce_channel_id}")
@@ -193,4 +214,6 @@ class Config:
             sync_channel_id=sync_channel_id,
             sync_peers=sync_peers,
             sync_act=_sync_act(),
+            deploy_feed_id=deploy_feed_id,
+            deploy_feed_author=deploy_feed_author,
         )

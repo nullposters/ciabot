@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
+from discord import app_commands
 
 from ciabot.bot import CiaBot, reaction_emoji, upload_limit, video_fetcher, webhook_username
 from ciabot.embeds import Rule
@@ -390,7 +391,8 @@ def test_command_sync_failure_doesnt_stop_the_bot(tmp_path, store, caplog):
 
 def test_global_mode_clears_stale_guild_commands(tmp_path, store, caplog):
     b = CiaBot(make_config(tmp_path), store)
-    b.tree.fetch_commands = AsyncMock(side_effect=[["old", "old"], []])
+    old = SimpleNamespace(name="old")
+    b.tree.fetch_commands = AsyncMock(side_effect=[[old, old], []])
     b.tree.sync = AsyncMock(return_value=[])
     with_stale, without = discord.Object(id=1), discord.Object(id=2)
 
@@ -405,6 +407,22 @@ def test_global_mode_clears_stale_guild_commands(tmp_path, store, caplog):
     # Only the server that had some gets written to.
     b.tree.sync.assert_awaited_once_with(guild=with_stale)
     assert "Removed 2 old server-only slash commands from server 1" in caplog.text
+
+
+def test_the_deploy_command_isnt_stale(tmp_path, store):
+    """/cia-deploy is the one server-only command global mode registers (deploy.py)."""
+    b = CiaBot(make_config(tmp_path), store)
+    guild = discord.Object(id=1)
+    b.tree.add_command(app_commands.Group(name="cia-deploy", description="d"), guild=guild)
+    b.tree.fetch_commands = AsyncMock(return_value=[SimpleNamespace(name="cia-deploy")])
+    b.tree.sync = AsyncMock(return_value=[])
+
+    async def go():
+        b.clear_stale_commands(guild)
+        await asyncio.gather(*b._background)
+
+    run(go())
+    b.tree.sync.assert_not_awaited()
 
 
 def test_failed_stale_check_is_retried(tmp_path, store):

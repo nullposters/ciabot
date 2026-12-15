@@ -1,0 +1,175 @@
+# On every push to main that changes the Python bot: run its checks, then build its image for
+# linux/amd64 and linux/arm64, push it to GHCR, attest its build provenance and publish a release
+# py-r<N> that names the image by digest.
+#
+# Servers set up with impl/python/deploy/setup-server.sh install a release only after checking the
+# attestation: the image must have been built by this workflow, from main, in this repository
+# (impl/python/deploy/updater.py). Nothing here reaches into a server, and this workflow holds no
+# secrets: the servers hear about a release from the repository's Discord feed, or find it within the
+# hour.
+#
+# The tags are py-r<N>, so impl/go's updater, which takes only r<N>, never looks at them.
+name: Release python
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "impl/python/**"
+      - "!impl/python/**/*.md"
+      - "!impl/python/tests/**"
+      - ".github/workflows/python-release.yml"
+      - ".github/workflows/python.yml"
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+# One release at a time; a running release is never cancelled half-published. If pushes pile up, only
+# the newest waiting run is kept, so an in-between commit may get no release of its own.
+concurrency:
+  group: python-release
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/nullposters/ciabot-python
+
+jobs:
+  checks:
+    uses: ./.github/workflows/python.yml
+    permissions:
+      contents: read
+
+  # Each architecture on its own runner, so nothing is emulated. The images are pushed by digest
+  # only; the publish job joins them under one tag.
+  build:
+    needs: checks
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # build-info.sh reads the history of impl/python.
+          fetch-depth: 0
+          persist-credentials: false
+      # The commits the bot announces, and whether GitHub signed the newest (deploy/build-info.sh).
+      - name: Build info
+        working-directory: impl/python
+        env:
+          CIABOT_SIGNING_HOME: ${{ runner.temp }}/github-gnupg
+        run: |
+          # Without GitHub's key the announcement says the signature wasn't checked; the image still ships.
+          deploy/signatures.sh install || echo "::warning::Couldn't install GitHub's signing key"
+          deploy/build-info.sh
+          head -2 ciabot/build-info.txt
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: impl/python
+          platforms: ${{ matrix.platform }}
+          # The provenance that counts is the publish job's attestation of the joined image.
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Keep the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          echo "$DIGEST" > "$RUNNER_TEMP/digests/${PLATFORM//\//-}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/digests/*
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only job that writes: the joined image and its attestation (packages), the OIDC token for
+    # the Sigstore certificate (id-token), the attestation (attestations) and the release (contents).
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Join the architectures
+        id: join
+        run: |
+          tag="py-r${GITHUB_RUN_NUMBER}"
+          refs=""
+          for f in "$RUNNER_TEMP"/digests/*; do
+              refs="$refs $IMAGE@$(cat "$f")"
+          done
+          # shellcheck disable=SC2086 # one argument per image
+          docker buildx imagetools create --tag "$IMAGE:$tag" --tag "$IMAGE:latest" $refs
+          digest=$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -r .digest)
+          case $digest in sha256:????????????????????????????????????????????????????????????????) ;; *)
+              echo "Unexpected digest: $digest" >&2
+              exit 1 ;;
+          esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.join.outputs.digest }}
+          push-to-registry: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.join.outputs.tag }}
+          DIGEST: ${{ steps.join.outputs.digest }}
+        run: |
+          jq -n --arg tag "$TAG" --arg image "$IMAGE" --arg digest "$DIGEST" --arg commit "$GITHUB_SHA" \
+              '{format: 1, tag: $tag, image: $image, digest: $digest, commit: $commit}' > "$RUNNER_TEMP/image.json"
+          gh release create "$TAG" "$RUNNER_TEMP/image.json" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$TAG (Python bot)" \
+              --notes-file - <<NOTES
+          The Python bot's image, built from ${GITHUB_SHA} for linux/amd64 and linux/arm64:
+
+          \`\`\`
+          ${IMAGE}@${DIGEST}
+          \`\`\`
+
+          Servers set up with \`impl/python/deploy/setup-server.sh\` install it after checking its build
+          provenance. To check it yourself:
+
+          \`\`\`sh
+          gh attestation verify oci://${IMAGE}@${DIGEST} --repo ${GITHUB_REPOSITORY}
+          \`\`\`
+          NOTES

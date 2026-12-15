@@ -8,6 +8,8 @@ license = "MIT"
 [tool.ruff]
 line-length = 120
 target-version = "py311"
+# The updater runs on the server's own Python, which can be 3.10 (Ubuntu 22.04).
+per-file-target-version = { "deploy/*.py" = "py310" }
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM"]

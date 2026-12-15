@@ -48,4 +48,9 @@ COPY ciabot ./ciabot
 USER ciabot
 VOLUME /data
 
+# Healthy while the bot is connected to Discord: it touches this file every 20 seconds then. The
+# updater (deploy/updater.py) waits for this before keeping a new install.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=2m --retries=3 \
+    CMD ["sh", "-c", "test -n \"$(find /tmp/ciabot-alive -mmin -2 2>/dev/null)\""]
+
 CMD ["python", "-m", "ciabot"]

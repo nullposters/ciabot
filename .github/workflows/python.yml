@@ -3,7 +3,7 @@
 #   - Actions pinned to full commit SHAs (Dependabot keeps them current).
 #   - Runs every case in spec/cases/ (tests/test_spec_cases.py); a missing case file fails.
 #   - Path-filtered to impl/python and the shared spec.
-#   - No deploy, release or publish steps: only impl/go ships to the production bot.
+#   - No deploy, release or publish steps here: python-release.yml calls this before it publishes.
 name: CI python
 
 on:
@@ -12,6 +12,7 @@ on:
       - "impl/python/**"
       - "spec/**"
       - ".github/workflows/python.yml"
+  workflow_call:
 
 permissions:
   contents: read

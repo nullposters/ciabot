@@ -1,0 +1,3 @@
+# For deploy/updater.py on the server: checking the attestations of releases. setup-server.sh
+# installs it in .deploy/venv.
+sigstore==4.6.0

@@ -1,13 +1,21 @@
 #!/bin/sh
-# Fetches new commits for the branch this checkout follows and, only if impl/python changed,
-# rebuilds the image and restarts the bot. deploy/setup-server.sh runs this from cron every
-# 10 minutes. On a detached HEAD (a checkout pinned to one commit) it does nothing.
+# Keeps the bot up to date: deploy/updater.py does the work (README: Updates). setup-server.sh has
+# systemd run this every hour and whenever the bot asks. Arguments go to the updater: check (the
+# default), update, rollback, hold, resume or status.
+#
+# Until setup-server.sh has made .deploy/venv for the updater, this does what it did before release
+# updates: fetches new commits for the branch this checkout follows and, only if impl/python changed,
+# rebuilds the image and restarts the bot. On a detached HEAD (a checkout pinned to one commit) it
+# does nothing.
 #
 # With GitHub's signing key installed (deploy/signatures.sh install, which setup-server.sh runs),
 # new commits are checked out only if each one on the branch's first-parent history was signed by
 # GitHub, which every pull request merged on GitHub is.
 set -eu
 cd "$(dirname "$0")/.."
+if [ -x .deploy/venv/bin/python ]; then
+    exec .deploy/venv/bin/python deploy/updater.py "$@"
+fi
 git symbolic-ref -q HEAD > /dev/null || exit 0
 before=$(git rev-parse HEAD)
 if ! git fetch --quiet; then
