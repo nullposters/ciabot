@@ -826,3 +826,23 @@ def test_a_peer_gets_the_count_of_a_tally_made_in_the_same_batch(store, synced, 
     for i, (_, _, _, body) in enumerate(wire.sent):
         receiving.apply(message_id(NOW, i), receiving.read(body), NOW)
     assert peer.leaderboard(GUILD_ID, "new") == store.leaderboard(GUILD_ID, "new") != []
+
+
+def test_a_file_deleted_and_opened_again_in_one_batch_is_empty_on_peers(store, synced, wire, tmp_path):
+    peer = Store(tmp_path / "peer.db")
+    peer.ensure_guild(GUILD_ID)
+    receiving = Sync(peer, GUILD_ID, PEER, (SELF,), wire.sender(PEER))
+
+    def deliver():
+        assert flush(synced)
+        for m, _, _, body in wire.sent:
+            receiving.apply(m, receiving.read(body), NOW)
+
+    store.import_data(GUILD_ID, files=[(A, NOW - 60, {TODAY: Totals(messages=3)})])
+    deliver()
+    assert list(peer.dossier_days(GUILD_ID, A)) == [TODAY]
+    store.forget(GUILD_ID, A)
+    store.enlist(GUILD_ID, A, now=NOW - 10)
+    deliver()
+    assert peer.enlisted_at(GUILD_ID, A) == store.enlisted_at(GUILD_ID, A) == NOW - 10
+    assert peer.dossier_days(GUILD_ID, A) == store.dossier_days(GUILD_ID, A) == {}

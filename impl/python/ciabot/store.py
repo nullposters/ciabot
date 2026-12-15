@@ -883,7 +883,9 @@ class Store:
             ).rowcount
         self._agents.pop(guild_id, None)
         if deleted:
-            self._changed(guild_id, "dossier", user=user_id, days=False)
+            # Their days went too: if they enlist again before this goes out, peers must hear of
+            # an empty file, not just a new enlisting date (sync merges the two changes).
+            self._changed(guild_id, "dossier", user=user_id, days=True)
         return bool(deleted)
 
     def record(self, guild_id: int, user_id: int, day: int, activity: Activity, message_id: int | None = None) -> None:

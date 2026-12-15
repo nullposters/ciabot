@@ -539,8 +539,8 @@ def test_dossier_changes_are_passed_on(store):
     assert store.forget(1, 5) and not store.forget(1, 5)
     assert store.enlisted_at(1, 5) is None
     assert events == [
-        (1, {"kind": "dossier", "user": 5, "days": False}),
-        (1, {"kind": "dossier", "user": 5, "days": False}),
+        (1, {"kind": "dossier", "user": 5, "days": False}),  # enlisted: no days to send
+        (1, {"kind": "dossier", "user": 5, "days": True}),  # forgotten: the days went too
     ]
 
 
