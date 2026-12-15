@@ -20,7 +20,7 @@ import io
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
@@ -660,6 +660,12 @@ def describe_exclusions(s: GuildSettings) -> str | None:
     return f"Left out of some features: {' and '.join(parts)}." if parts else None
 
 
+def choices(names: Iterable[str], current: str = "") -> list[app_commands.Choice[str]]:
+    """Autocomplete choices: the names containing current, in any case. Discord takes at most 25."""
+    found = [n for n in names if current.lower() in n.lower()]
+    return [app_commands.Choice(name=n, value=n) for n in found[:25]]
+
+
 async def reply(interaction: discord.Interaction, text: str, *, public: bool = False, filename: str = "") -> None:
     """Sends text, or, when it doesn't fit in one message, its first line with the rest attached
     as a text file (spec 6.1)."""
@@ -667,7 +673,7 @@ async def reply(interaction: discord.Interaction, text: str, *, public: bool = F
     # After a defer, the answer goes out as a follow-up.
     send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
     if len(text) > MAX_MESSAGE_LENGTH:
-        first = text.split("\n", 1)[0][: MAX_MESSAGE_LENGTH - 40]
+        first = text.partition("\n")[0][: MAX_MESSAGE_LENGTH - 40]
         file = discord.File(io.BytesIO(text.encode()), filename=filename or "list.txt")
         await send(f"{first}\n(The full list is attached.)", file=file, ephemeral=not public, allowed_mentions=mentions)
     else:
@@ -830,16 +836,13 @@ def register_commands(
             raise UserError(f"Not saved: {e}.") from e
 
     async def tally_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        names = [t.name for t in store.tallies(guild_id(interaction)) if current.lower() in t.name]
-        return [app_commands.Choice(name=n, value=n) for n in names[:25]]
+        return choices((t.name for t in store.tallies(guild_id(interaction))), current)
 
     async def style_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        styles = [s for s in store.guild(guild_id(interaction)).styles if current.lower() in s.lower()]
-        return [app_commands.Choice(name=s[:100], value=s[:100]) for s in styles[:25]]
+        return choices(store.guild(guild_id(interaction)).styles, current)
 
     async def word_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        words = [t.text for t in store.guild(guild_id(interaction)).triggers if current.lower() in t.text.lower()]
-        return [app_commands.Choice(name=w[:100], value=w[:100]) for w in words[:25]]
+        return choices((t.text for t in store.guild(guild_id(interaction)).triggers), current)
 
     async def leaderboard_rows(interaction: discord.Interaction, t: Tally) -> list[tuple[int, int]]:
         """The top of a tally, leaving out people excluded from tallies. Their counts are kept, so
@@ -1288,7 +1291,8 @@ def register_commands(
         def prepare() -> tuple[data_file.Data, list[str], list[str]]:
             now = time.time()
             try:
-                data = data_file.load(content, today=int(now // 86400))
+                # Dividing with / instead picks the same days: they're whole numbers.
+                data = data_file.load(content, today=int(now // 86400))  # pragma: no mutate
             except data_file.DataError as e:
                 raise UserError(f"Not imported: {e}.") from e
             return data, *data_file.describe(store, server_id, data, now)
@@ -1411,8 +1415,7 @@ def register_commands(
             raise UserError(f"{str(e)[0].upper()}{str(e)[1:]}.") from e
 
     async def embed_sites(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        sites = [r.site for r in store.guild(guild_id(interaction)).embed_fixes if current.lower() in r.site]
-        return [app_commands.Choice(name=site, value=site) for site in sites[:25]]
+        return choices((r.site for r in store.guild(guild_id(interaction)).embed_fixes), current)
 
     @embeds.command(name="add", description="Fixes a site's links with an embed fixer, or changes its fixer")
     @app_commands.describe(
@@ -1659,13 +1662,10 @@ def register_commands(
         await reply(interaction, "\n".join(lines), filename="exclusions.txt")
 
     async def interest_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        own = [i for i in store.guild(guild_id(interaction)).dossier_interests if current.lower() in i.lower()]
-        return [app_commands.Choice(name=i, value=i) for i in own[:25]]
+        return choices(store.guild(guild_id(interaction)).dossier_interests, current)
 
     async def all_interest_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        names = [*INTERESTS, *store.guild(guild_id(interaction)).dossier_interests]
-        found = [n for n in names if current.lower() in n.lower()]
-        return [app_commands.Choice(name=n, value=n) for n in found[:25]]
+        return choices([*INTERESTS, *store.guild(guild_id(interaction)).dossier_interests], current)
 
     @dossiers_group.command(name="add-interest", description="Adds an interest, like a game's name")
     @app_commands.describe(
@@ -1799,8 +1799,8 @@ def register_commands(
         await reply(interaction, f"Removed the interest `{removed}`. Files stop showing it.")
 
     async def model_names(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-        names = await assessor.choices(current) if assessor else []
-        return [app_commands.Choice(name=n, value=n) for n in names]
+        # The assessor has picked the models matching current already.
+        return choices(await assessor.choices(current) if assessor else [])
 
     @dossiers_group.command(name="model", description="Has a language model write files' assessments, or stops")
     @app_commands.describe(model="An OpenRouter model; leave it out to go back to the template")
