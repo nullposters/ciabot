@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import logging
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -48,7 +49,7 @@ def decode(body: bytes, guild: int, channel: int) -> tuple[str, ...] | None:
     if len(body) > MAX_SIZE:
         return None
     try:
-        value = json.loads(body.decode("utf-8"))
+        value = json.loads(body.decode())
     except (ValueError, RecursionError):
         return None
     if not isinstance(value, dict):
@@ -117,9 +118,11 @@ async def run_roles(
     body = encode(guild, channel.id, roles)
     trusted = frozenset((*peers, self_id))
     registry = Registry()
-    cursor = 0
-    sent = float("-inf")
-    previous = None
+    # The time-based floor is already greater than either 0 or 1 since Discord's first lease.
+    cursor = 0  # pragma: no mutate
+    sent = -math.inf
+    # The alternate initial string is equally unequal to every owner dictionary.
+    previous = None  # pragma: no mutate
     while True:
         now = time.time()
         if now - sent >= REFRESH:
