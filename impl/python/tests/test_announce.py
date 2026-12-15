@@ -59,6 +59,7 @@ def test_change_of(subject, body, pr, title):
 
 def test_parse_build_info():
     build = parse_build_info(SAMPLE)
+    assert build == Build(build.history, signed=None, key="", maintainer=False)
     assert build.version == A
     assert [c.pr for c in build.history] == [12, 11, None, 9]
     assert build.history[0].title == "Add the thing"
@@ -76,6 +77,26 @@ def test_parse_build_info_refuses(text):
         parse_build_info(text)
 
 
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("something else\n", "doesn't start with 'ciabot-build 1'"),
+        (info(), "names no commit"),
+        (info("", "  "), "names no commit"),
+        (info(f"{A}\tx\t", "not-a-hash\tsubject"), "line 3 doesn't start with a commit hash"),
+        (info("", "signed nothex", f"{A}\tx\t"), "line 3: not a key fingerprint"),
+    ],
+)
+def test_parse_build_info_says_whats_wrong(text, message):
+    with pytest.raises(ValueError) as e:
+        parse_build_info(text)
+    assert str(e.value) == message
+
+
+def test_parse_build_info_skips_blank_lines():
+    assert [c.commit for c in parse_build_info(info(f"{A}\tx\t", "", "  ", f"{B}\ty\t")).history] == [A, B]
+
+
 KEY = "968479A1AFF927E37D1A566BB5690EEEBB952194"
 MAINTAINER = "FB607D789CE5D0C882E60C5FE8133FB4606B58E2"
 
@@ -91,8 +112,15 @@ def test_signature():
     assert "Signed by a maintainer's key the server trusts, `E8133FB4606B58E2`, not by GitHub" in text
     unsigned = parse_build_info(info("unsigned", f"{A}\tx\t"))
     assert unsigned.signed is False
-    assert "**Not signed by GitHub**" in announcement(unsigned, "", STARTED)
+    assert "\n**Not signed by GitHub** or a trusted maintainer: it wasn't merged on GitHub\n" in announcement(
+        unsigned, "", STARTED
+    )
     assert "GitHub's signature not checked" in announcement(parse_build_info(SAMPLE), "", STARTED)
+
+
+def test_signature_line_with_trailing_space():
+    build = parse_build_info(info(f"maintainer {MAINTAINER} ", f"{A}\tx\t"))
+    assert (build.signed, build.key, build.maintainer) == (True, MAINTAINER, True)
 
 
 @pytest.mark.parametrize("line", ["signed nothex", f"signed {KEY.lower()}", "maintainer", "maintainer x"])
@@ -105,14 +133,22 @@ def test_parse_build_info_takes_a_line_without_tabs():
     assert parse_build_info(info(A)).history == (Change(A, None, ""),)
 
 
+def test_parse_build_info_keeps_tabs_in_the_body():
+    build = parse_build_info(info(f"{A}\tMerge pull request #4 from me/f\tTab\there"))
+    assert build.history == (Change(A, 4, "Tab\there"),)
+
+
 def test_read_build_info(tmp_path, caplog):
     path = tmp_path / "build-info.txt"
     assert read_build_info(path) is None
     path.write_text("garbage")
     assert read_build_info(path) is None
-    assert "Can't read the build info" in caplog.text
+    assert caplog.messages == [f"Can't read the build info in {path}: doesn't start with 'ciabot-build 1'"]
     path.write_text(SAMPLE)
     assert read_build_info(path).version == A
+    # Titles are UTF-8, whatever the locale; a broken byte doesn't lose the build.
+    path.write_bytes(info(f"{A}\tCaf\u00e9 ").encode().replace(b" \n", b" \xff\n"))
+    assert read_build_info(path).history[0].title == "Caf\u00e9 \ufffd"
 
 
 def test_announced_file_round_trip(tmp_path):
@@ -124,6 +160,35 @@ def test_announced_file_round_trip(tmp_path):
     write_announced(path, B)
     assert read_announced(path) == B
     assert [p.name for p in tmp_path.iterdir()] == [ANNOUNCED_FILE]
+
+
+def test_announced_file_that_cant_be_read(tmp_path, caplog):
+    path = tmp_path / ANNOUNCED_FILE
+    path.write_bytes(b"\xff")
+    assert read_announced(path) == ""
+    assert caplog.messages == [
+        f"Can't read the last announced build in {path}, so announcing this one: "
+        "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"
+    ]
+
+
+def test_a_failed_write_keeps_the_old_file(tmp_path, monkeypatch):
+    path = tmp_path / ANNOUNCED_FILE
+    write_announced(path, A)
+    replaced = []
+
+    def fail(src, dst):
+        replaced.append(Path(src))
+        raise OSError("disk full")
+
+    monkeypatch.setattr("ciabot.announce.os.replace", fail)
+    with pytest.raises(OSError, match="disk full"):
+        write_announced(path, B)
+    # The new version was written beside the file, so the replace is one step on one disk.
+    [tmp] = replaced
+    assert tmp.parent == tmp_path and tmp.name.startswith(f".{ANNOUNCED_FILE}.tmp-")
+    assert [p.name for p in tmp_path.iterdir()] == [ANNOUNCED_FILE]
+    assert read_announced(path) == A
 
 
 def test_announcement_lists_the_pull_requests_since_the_last_one():
@@ -142,27 +207,34 @@ def test_announcement_lists_the_pull_requests_since_the_last_one():
     )
 
 
+HEAD = f"**CIABot (Python) is up on a new build:** commit [`aaaaaaa`](<{REPO_URL}/commit/{A}>)"
+TAIL = f"GitHub's signature not checked\nUp since <t:{STARTED}:f> (<t:{STARTED}:R>)"
+
+
 def test_first_announcement_has_no_list():
-    text = announcement(parse_build_info(SAMPLE), "", STARTED)
-    assert "Previous" not in text and "Merged" not in text
-    assert text.splitlines()[-1] == f"Up since <t:{STARTED}:f> (<t:{STARTED}:R>)"
+    assert announcement(parse_build_info(SAMPLE), "", STARTED) == f"{HEAD}\n{TAIL}"
 
 
 def test_previous_build_not_in_the_history():
-    text = announcement(parse_build_info(SAMPLE), "e" * 40, STARTED)
-    assert "Previous: commit [`eeeeeee`]" in text and "not in this build's history" in text
-    assert "Merged" not in text
+    assert announcement(parse_build_info(SAMPLE), "e" * 40, STARTED) == (
+        f"{HEAD}\nPrevious: commit [`eeeeeee`](<{REPO_URL}/commit/{'e' * 40}>) "
+        f"(not in this build's history: a rollback, or long ago)\n{TAIL}"
+    )
 
 
 def test_previous_build_that_isnt_a_commit():
     text = announcement(parse_build_info(SAMPLE), "r37-`abc`*", STARTED)
-    assert "Previous: `r37-'abc'*`" in text and "Merged" not in text
+    assert text == f"{HEAD}\nPrevious: `r37-'abc'*`\n{TAIL}"
+    # Only the first 40 characters of whatever is in the file.
+    text = announcement(parse_build_info(SAMPLE), "v" * 39 + "wxyz", STARTED)
+    assert text == f"{HEAD}\nPrevious: `{'v' * 39}w`\n{TAIL}"
 
 
 def test_nothing_merged_in_between():
     build = Build((Change(A, 3, "x"),))
-    text = announcement(build, A, STARTED)
-    assert "Nothing merged in between" in text
+    assert announcement(build, A, STARTED) == "\n".join(
+        [HEAD, f"Previous: commit [`aaaaaaa`](<{REPO_URL}/commit/{A}>)", "Nothing merged in between", TAIL]
+    )
 
 
 def test_titles_are_escaped_and_shortened():
@@ -171,6 +243,20 @@ def test_titles_are_escaped_and_shortened():
     line = text.splitlines()[3]
     assert line.startswith(f"- [#2](<{REPO_URL}/pull/2>) \\*\\*bold\\*\\* @everyone x")
     assert line.endswith("x…") and len(line) < 150
+
+
+@pytest.mark.parametrize(
+    ("title", "shown"),
+    [
+        ("x" * 90, "x" * 90),
+        ("x" * 91, "x" * 89 + "…"),
+        # Cut where the title had spaces: none are left before the ellipsis.
+        ("x" * 87 + "   yyy", "x" * 87 + "…"),
+    ],
+)
+def test_long_titles_are_cut_to_90_characters(title, shown):
+    text = announcement(Build((Change(A, 2, title), Change(B, 1, "old"))), B, STARTED)
+    assert text.splitlines()[3] == f"- [#2](<{REPO_URL}/pull/2>) {shown}"
 
 
 def test_long_lists_stop_under_discords_limit():
@@ -190,6 +276,61 @@ def test_a_list_that_just_fits_has_no_more_line():
     history = tuple(Change(f"{n:040x}", n, "short") for n in range(6, 0, -1))
     text = announcement(Build(history), history[-1].commit, STARTED)
     assert "more" not in text and text.count("- [#") == 5
+
+
+def expected_list(build: Build, listed: int) -> str:
+    """The announcement of build since its oldest commit, with its first `listed` changes shown."""
+    version, previous = build.version, build.history[-1].commit
+    changes = build.history[:-1]
+    lines = [f"- [#{c.pr}](<{REPO_URL}/pull/{c.pr}>) {c.title}" for c in changes[:listed]]
+    if listed < len(changes):
+        compare = f"{REPO_URL}/compare/{previous[:12]}...{version[:12]}"
+        lines.append(f"- …and [{len(changes) - listed} more](<{compare}>)")
+    return "\n".join(
+        [
+            f"**CIABot (Python) is up on a new build:** commit [`{version[:7]}`](<{REPO_URL}/commit/{version}>)",
+            f"Previous: commit [`{previous[:7]}`](<{REPO_URL}/commit/{previous}>)",
+            f"Merged since then ({len(changes)}):",
+            *lines,
+            TAIL,
+        ]
+    )
+
+
+def at_the_limit(last_titles: list[str], listed_last: int) -> tuple[Build, int]:
+    """A build whose list, ending in last_titles of which the first listed_last are shown, is exactly
+    as long as a message can be (one under MAX_MESSAGE): the first title's length is picked for that."""
+
+    def make(first: int, fillers: int) -> Build:
+        titles = ["a" * first, *["m" * 30] * fillers, *last_titles, "base"]
+        numbers = [100 + len(titles) - i for i in range(len(titles))]  # newest first
+        return Build(tuple(Change(f"{n:040x}", n, t) for n, t in zip(numbers, titles, strict=True)))
+
+    for fillers in range(30):
+        listed = 1 + fillers + listed_last
+        room = MAX_MESSAGE - 1 - len(expected_list(make(0, fillers), listed))
+        if 1 <= room < 90:  # a 90-character title is the longest left whole
+            return make(room, fillers), listed
+    raise AssertionError("no filler count fits")
+
+
+@pytest.mark.parametrize(
+    ("last_titles", "listed_last"),
+    [
+        # The last change just fits, with no "more" line after it.
+        (["z" * 90], 1),
+        # The change before a long last one just fits along with the "and 1 more" line after it.
+        (["y" * 30, "z" * 90], 1),
+    ],
+)
+def test_list_fills_the_message_exactly(last_titles, listed_last):
+    build, listed = at_the_limit(last_titles, listed_last)
+    text = announcement(build, build.history[-1].commit, STARTED)
+    assert text == expected_list(build, listed) and len(text) == MAX_MESSAGE - 1
+    # One character more in the first title, and the last change shown no longer fits.
+    first = build.history[0]
+    longer = Build((Change(first.commit, first.pr, first.title + "a"), *build.history[1:]))
+    assert announcement(longer, build.history[-1].commit, STARTED) == expected_list(longer, listed - 1)
 
 
 # The bot.
@@ -311,7 +452,7 @@ def test_build_command(tmp_path, capsys):
     assert out.startswith(f"Build: {A}\nNot announced yet") and "Merged since then (2):" in out
     (tmp_path / ANNOUNCED_FILE).write_text(A)
     assert build_command(db, path) == 0
-    assert "Already announced" in capsys.readouterr().out
+    assert capsys.readouterr().out == f"Build: {A}\nAlready announced; a restart posts nothing.\n"
 
 
 # deploy/build-info.sh, on a real repository.

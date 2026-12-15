@@ -68,23 +68,20 @@ def dump(store: Store, guild_id: int, *, now: float) -> str:
         pause = "forever"
     elif s.is_paused(now):
         pause = s.paused_until
-    data: dict[str, Any] = {
-        KIND: FORMAT,
-        "pause": pause,
-        "tallies": [
-            {
-                "name": t.name,
-                "counts": [
-                    {"user": str(user), "count": count, "last": last}
-                    for user, count, last in store.tally_counts(guild_id, t.name)
-                ],
-            }
-            for t in store.tallies(guild_id)
-        ],
-    }
-    data["raads"] = [{"user": str(user), "score": score} for user, score in sorted(store.raads_board(guild_id))]
-    today = int(now // 86400)
-    data["dossiers"] = [
+    tallies = [
+        {
+            "name": t.name,
+            "counts": [
+                {"user": str(user), "count": count, "last": last}
+                for user, count, last in store.tally_counts(guild_id, t.name)
+            ],
+        }
+        for t in store.tallies(guild_id)
+    ]
+    raads = [{"user": str(user), "score": score} for user, score in sorted(store.raads_board(guild_id))]
+    # Dividing with / instead picks the same days: they're whole numbers.
+    today = int(now // 86400)  # pragma: no mutate
+    dossiers = [
         {
             "user": str(user),
             "enlisted": enlisted_at,
@@ -97,13 +94,11 @@ def dump(store: Store, guild_id: int, *, now: float) -> str:
         for user, enlisted_at, days in store.dossier_files(guild_id)
     ]
     # One tally or file per line: small enough to send, and still readable.
-    lines = [f'  "{KIND}": {FORMAT},', f'  "pause": {json.dumps(pause)},']
-    for key in ("tallies", "raads", "dossiers"):
-        if key in data:
-            items = [f"    {json.dumps(item, ensure_ascii=False)}" for item in data[key]]
-            lines.append(f'  "{key}": [' + ("\n" + ",\n".join(items) + "\n  ]" if items else "]") + ",")
-    lines[-1] = lines[-1].rstrip(",")
-    return "{\n" + "\n".join(lines) + "\n}\n"
+    lines = [f'  "{KIND}": {FORMAT}', f'  "pause": {json.dumps(pause)}']
+    for key, items in (("tallies", tallies), ("raads", raads), ("dossiers", dossiers)):
+        shown = [f"    {json.dumps(item, ensure_ascii=False)}" for item in items]
+        lines.append(f'  "{key}": [' + ("\n" + ",\n".join(shown) + "\n  ]" if shown else "]"))
+    return "{\n" + ",\n".join(lines) + "\n}\n"
 
 
 def load(data: bytes, *, today: int) -> Data:
@@ -112,7 +107,8 @@ def load(data: bytes, *, today: int) -> Data:
     if len(data) > MAX_DATA_SIZE:
         raise DataError(f"the file is over {MAX_DATA_SIZE // (1024 * 1024)} MB")
     try:
-        raw = json.loads(data.decode("utf-8-sig"))
+        # Codec names ignore case, so "UTF-8-SIG" would do the same.
+        raw = json.loads(data.decode("utf-8-sig"))  # pragma: no mutate
     except UnicodeDecodeError as e:
         raise DataError("the file isn't UTF-8 text") from e
     except json.JSONDecodeError as e:
@@ -262,10 +258,12 @@ class _Reader:
         before = len(self.problems)
         self.ignored += [f"{where}.{k}" for k in value if k not in TOTAL_KEYS]
         for key in ("messages", "scored", "redactions"):
-            self.whole(f"{where}.{key}", value.get(key, 0))
-        hours = value.get("hours", [0] * 24)
-        if not isinstance(hours, list) or len(hours) != 24 or any(type(h) is not int or h < 0 for h in hours):
-            self.problem(f"{where}.hours", "24 whole numbers")
+            if key in value:
+                self.whole(f"{where}.{key}", value[key])
+        if "hours" in value:
+            hours = value["hours"]
+            if not isinstance(hours, list) or len(hours) != 24 or any(type(h) is not int or h < 0 for h in hours):
+                self.problem(f"{where}.hours", "24 whole numbers")
         for key in ("interests", "channels", "replies"):
             counts = value.get(key, {})
             if not isinstance(counts, dict) or any(type(n) is not int or n < 1 for n in counts.values()):
