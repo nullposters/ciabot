@@ -18,7 +18,9 @@ NOW = 1_800_000_000
 
 
 def test_shared_wire():
-    path = Path(__file__).resolve().parents[3] / "spec" / "roles-v1.json"
+    # mutmut runs this test from its own copy of the Python tree.
+    spec = next(parent / "spec" for parent in Path(__file__).resolve().parents if (parent / "spec" / "cases").is_dir())
+    path = spec / "roles-v1.json"
     body = path.read_bytes()
     expected = ("dossiers", "video")
     assert sync_roles.decode(body, GUILD, CHANNEL) == expected
