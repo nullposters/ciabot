@@ -124,7 +124,7 @@ func (r *syncRunner) readRoles(ctx context.Context, guild, self snowflake.ID, no
 
 func (r *syncRunner) readRoleMessage(ctx context.Context, guild, self snowflake.ID, message discord.Message, registry syncroles.Registry) error {
 	if message.ChannelID != r.channel || !message.Author.Bot || message.WebhookID != nil ||
-		(message.Author.ID != self && !slices.Contains(r.peers, message.Author.ID)) || len(message.Attachments) != 1 {
+		(message.Author.ID != self && !slices.Contains(r.rolePeers, message.Author.ID)) || len(message.Attachments) != 1 {
 		return nil
 	}
 	a := message.Attachments[0]

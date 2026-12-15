@@ -54,6 +54,7 @@ Process-wide configuration comes only from the environment.
 | `CIABOT_SYNC_PEERS` | no | **planned (#193)**. The user IDs of the other bots to sync with (section 13), comma-separated, with whitespace around each trimmed. At least one, each a valid non-zero ID, at most 25. |
 | `CIABOT_SYNC_ACT` | no | **planned (#193)**. Whether this bot takes turns acting on messages in the synced server (section 13.6): `true` (the default) or `false`, any case, with surrounding whitespace trimmed. Anything else refuses to start. Ignored without `CIABOT_SYNC_CHANNEL`. |
 | `CIABOT_SYNC_ROLE_GUILD` | no | Expected server ID for the opt-in role handshake (section 13.7). The configured sync channel must belong to this server. |
+| `CIABOT_SYNC_ROLE_PEERS` | no | Optional comma-separated bot user IDs trusted for role announcements. Defaults to `CIABOT_SYNC_PEERS`. |
 | `CIABOT_SYNC_ROLES` | no | Comma-separated role names to announce in the sync channel, or `none` to observe. Set with `CIABOT_SYNC_ROLE_GUILD` and the existing sync channel and peer settings. |
 | `CIABOT_RAADS_URL` | no | **planned (#181)**. A web page where people can take the RAADS-R, which `/cia raads take` links to (section 12). Surrounding whitespace is trimmed. Empty or unset: no link. Otherwise it MUST start with `https://` (any case) followed by at least one rune, have no whitespace, `<` or `>`, and be at most 500 runes. One link for every server the bot is in. |
 
@@ -1530,8 +1531,11 @@ implementation and this spec disagree, the spec wins unless the PR changes the s
 
 ### 13.7 Role handshake (startup proof of concept)
 
-A bot MAY opt into the role handshake. Operators configure the same private text channel and
-trusted peers used by section 13.1, plus `CIABOT_SYNC_ROLE_GUILD` and `CIABOT_SYNC_ROLES`.
+A bot MAY opt into the role handshake. Operators configure a private text channel as in section
+13.1, plus `CIABOT_SYNC_ROLE_GUILD` and `CIABOT_SYNC_ROLES`. Go and Python can set
+`CIABOT_SYNC_ROLE_PEERS` to give the handshake a separate trusted bot list. If omitted, use
+`CIABOT_SYNC_PEERS`. A role-only participant such as Swift uses `CIABOT_SYNC_PEERS` for the
+handshake and does not join state sync or the message election.
 The roles are `video` (video handling) and `dossiers` (dossier collection and aggregation).
 Setting the role list to `none` announces an empty list and observes other claims. With both
 role settings absent the handshake is off. If the sync channel checks fail, or the channel belongs
@@ -1549,7 +1553,7 @@ ping anyone. See the [version 1 example](roles-v1.json). This attachment has fou
 | `roles` | array | The complete list of claimed role names. The list can be empty. Unknown names and duplicates invalidate the announcement. |
 
 The real Discord message author identifies the claimant. Accept a message only from this bot or
-a bot in `CIABOT_SYNC_PEERS`, in the configured channel, with exactly one attachment named
+a bot in the trusted role peer list, in the configured channel, with exactly one attachment named
 `roles.json` and with matching server and channel IDs in the JSON. Ignore webhook posts, malformed
 claims, and unrecognized protocol versions. An announcement contains no user activity or sync
 records. The `sync.json` protocol and its database cursor are independent of role announcements.

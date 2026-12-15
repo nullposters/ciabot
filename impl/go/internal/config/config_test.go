@@ -235,6 +235,19 @@ func TestLoadSyncRoles(t *testing.T) {
 	if err != nil || cfg.SyncRoleGuild != 12345 || !reflect.DeepEqual(cfg.SyncRoles, []string{"video"}) {
 		t.Fatalf("handshake config: %+v, %v", cfg, err)
 	}
+	if !reflect.DeepEqual(cfg.SyncRolePeers, []snowflake.ID{10}) {
+		t.Fatalf("role peers = %v", cfg.SyncRolePeers)
+	}
+	vars[EnvSyncRolePeers] = "89,90"
+	cfg, err = Load(env(vars))
+	if err != nil || !reflect.DeepEqual(cfg.SyncPeers, []snowflake.ID{10}) || !reflect.DeepEqual(cfg.SyncRolePeers, []snowflake.ID{89, 90}) {
+		t.Fatalf("role-only peers changed the state sync peer list: %+v (%v)", cfg, err)
+	}
+	vars[EnvSyncRolePeers] = "nope"
+	if _, err := Load(env(vars)); err == nil {
+		t.Fatal("accepted invalid role peers")
+	}
+	delete(vars, EnvSyncRolePeers)
 	vars[EnvSyncRoles] = "none"
 	cfg, err = Load(env(vars))
 	if err != nil || cfg.SyncRoles == nil || len(cfg.SyncRoles) != 0 {

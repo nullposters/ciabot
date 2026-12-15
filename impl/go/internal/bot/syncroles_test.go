@@ -64,6 +64,8 @@ func TestRoleHandshakeStartup(t *testing.T) {
 func TestRoleHandshakeReadsOnlyTrustedBotMessages(t *testing.T) {
 	f := &fakeSyncAPI{}
 	r, _, _ := newTestRunner(t, f, nil)
+	r.rolePeers = []snowflake.ID{syncTestPeer}
+	r.peers = []snowflake.ID{9999}
 	wire, err := syncroles.Encode(syncTestGuild, syncTestChannel, []string{"dossiers"})
 	if err != nil {
 		t.Fatal(err)
@@ -126,6 +128,7 @@ func TestRoleHandshakeStartupReadsPastBusySyncPage(t *testing.T) {
 	f := &roleAPI{}
 	r, _, _ := newTestRunner(t, &f.fakeSyncAPI, nil)
 	r.api = f
+	r.rolePeers = []snowflake.ID{syncTestPeer}
 	body, err := syncroles.Encode(syncTestGuild, syncTestChannel, []string{"dossiers"})
 	if err != nil {
 		t.Fatal(err)

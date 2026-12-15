@@ -68,6 +68,7 @@ def test_config_requires_sync_scope(monkeypatch):
     monkeypatch.delenv("CIABOT_SYNC_CHANNEL", raising=False)
     monkeypatch.delenv("CIABOT_SYNC_PEERS", raising=False)
     monkeypatch.delenv("CIABOT_SYNC_ROLES", raising=False)
+    monkeypatch.delenv("CIABOT_SYNC_ROLE_PEERS", raising=False)
     monkeypatch.delenv("CIABOT_SYNC_ROLE_GUILD", raising=False)
     assert Config.from_env().sync_roles is None
     monkeypatch.setenv("CIABOT_SYNC_ROLES", "dossiers")
@@ -79,6 +80,14 @@ def test_config_requires_sync_scope(monkeypatch):
     config = Config.from_env()
     assert config.sync_roles == ("dossiers",)
     assert config.sync_role_guild_id == GUILD
+    assert config.sync_role_peers == (99,)
+    monkeypatch.setenv("CIABOT_SYNC_ROLE_PEERS", "98,100")
+    config = Config.from_env()
+    assert config.sync_role_peers == (98, 100)
+    assert config.sync_peers == (99,)
+    monkeypatch.setenv("CIABOT_SYNC_ROLE_PEERS", "invalid")
+    with pytest.raises(ConfigError, match="CIABOT_SYNC_ROLE_PEERS"):
+        Config.from_env()
 
 
 def test_does_not_read_untrusted_messages():

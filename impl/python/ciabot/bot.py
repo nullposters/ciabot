@@ -537,7 +537,7 @@ class CiaBot(discord.Client):
                     channel,
                     self.config.sync_role_guild_id,
                     self.user.id,
-                    self.config.sync_peers,
+                    self.config.sync_role_peers or self.config.sync_peers,
                     self.config.sync_roles,
                 )
             )

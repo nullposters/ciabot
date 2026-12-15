@@ -191,7 +191,8 @@ spec:
 In the private sync channel, set `CIABOT_SYNC_ROLE_GUILD` to its server ID and
 `CIABOT_SYNC_ROLES=video` to announce video intent. `dossiers` claims dossier collection and
 aggregation, and `none` observes with an empty claim. Bots refresh the claim every five minutes and
-log the resolved owners. The handshake is opt-in and does not change message handling. See
+log the resolved owners. Use `CIABOT_SYNC_ROLE_PEERS` to include role-only peers without adding
+those bots to the existing message election. It defaults to `CIABOT_SYNC_PEERS`. The handshake is opt-in and does not change message handling. See
 [the wire contract](../../spec/SPEC.md#137-role-handshake-startup-proof-of-concept).
 
 ## Dossiers

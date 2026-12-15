@@ -76,6 +76,7 @@ type syncGuildInfo interface {
 type syncRunner struct {
 	channel   snowflake.ID
 	roleGuild snowflake.ID
+	rolePeers []snowflake.ID
 	roles     []string
 	peers     []snowflake.ID
 	// act is CIABOT_SYNC_ACT: whether this bot takes turns acting on messages.
@@ -411,6 +412,7 @@ func newSyncRunner(cfg config.Config, client *disgobot.Client, st *store.Store, 
 	return &syncRunner{
 		channel:   cfg.SyncChannelID,
 		roleGuild: cfg.SyncRoleGuild,
+		rolePeers: cfg.SyncRolePeers,
 		roles:     cfg.SyncRoles,
 		peers:     cfg.SyncPeers,
 		act:       cfg.SyncAct,
