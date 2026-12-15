@@ -426,6 +426,30 @@ ty check ciabot           # types
 
 You can also run `docker compose up --build`, which builds the image from your checkout. Use a separate test bot and a test server for development.
 
+#### Mutation testing
+
+Passing tests only show the code does what they check. [mutmut](https://github.com/boxed/mutmut)
+checks the tests in turn: it makes one small change to the code at a time (`>=` to `>`, `+ 1` to
+`+ 2`, a string emptied) and runs the tests that cover it. A change the tests still pass with is a
+*survivor*: a test is missing, or the change makes no difference.
+
+```sh
+python tools/mutation.py                      # the functions your branch changed since origin/main
+python tools/mutation.py matching redaction   # whole modules
+python tools/mutation.py --all                # everything: about 12,900 changes, hours
+```
+
+It shows each survivor's change and exits 1 if there are any. For each one, add a test that fails
+with the change. If the change can't make a difference, first see whether the code can be written
+so it isn't there (a condition that can never be true, a default that's normalized away); if not,
+say why in a comment and end the line with `# pragma: no mutate`. A mutant that times out or
+crashes counts as caught, and `tests/conftest.py` caps each worker's memory, so one that loops
+while allocating fails instead of exhausting the machine.
+
+CI runs it on every pull request that changes the bot's code, for the functions the pull request
+changes, and fails on any survivor. mutmut works on a copy of this folder in `mutants/`
+(gitignored); `python -m mutmut browse` explores the last run's results.
+
 ### Several bots in one server
 
 Each copy needs its own Discord application and token, its own `CIABOT_COMMAND_NAME` (say `/cia` and `/nsa`), and its own database: on the same machine, a different `COMPOSE_PROJECT_NAME` and `CIABOT_BRIDGE` in its `.env`. The bots ignore each other's messages, but each one acts on everyone else's, so split the work between them so nothing happens twice:

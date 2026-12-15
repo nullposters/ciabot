@@ -69,9 +69,9 @@ class Term:
     mode: Mode = "word"
 
     @classmethod
-    def parse(cls, text: str, mode: str = "word") -> Term | None:
+    def parse(cls, text: str, mode: str = "") -> Term | None:
         """Trims user input and collapses its whitespace, keeping its case. None when nothing is left.
-        The mode is read case-insensitively."""
+        The mode is read case-insensitively, and an empty one means word."""
         mode = mode.strip().lower() or "word"
         if mode not in MODES:
             raise ValueError(f"match mode must be one of {', '.join(MODES)}")
@@ -90,7 +90,7 @@ class Term:
     def from_json(cls, raw: dict | str) -> Term:
         if isinstance(raw, str):
             raw = {"text": raw}
-        term = cls.parse(str(raw["text"]), str(raw.get("mode", "word")))
+        term = cls.parse(str(raw["text"]), str(raw.get("mode", "")))
         if term is None:
             raise ValueError("empty term")
         return term
@@ -117,9 +117,9 @@ def code_spans(text: str) -> list[tuple[int, int]]:
         run = 1
         while i + run < len(text) and text[i + run] == "`":
             run += 1
-        delim = "```" if run >= 3 else "`" * run
+        delim = "`" * min(run, 3)
         close = text.find(delim, i + run)
-        if close >= 0:
+        if close != -1:
             spans.append((i, close + len(delim)))
             i = close + len(delim)
         else:
@@ -157,10 +157,8 @@ class _Compiled:
                 yield i, i + len(self.text)
                 i = hay.find(self.text, i + 1)
         else:
-            m = self.pattern.search(hay)
-            while m:
-                yield m.span()
-                m = self.pattern.search(hay, m.start() + 1)
+            for m in self.pattern.finditer(hay):
+                yield m.span(1)
 
 
 @functools.lru_cache(maxsize=512)
@@ -174,7 +172,9 @@ def _compile(terms: tuple[Term, ...]) -> tuple[_Compiled, ...]:
         if " " in text:
             # Each space matches a whole run of whitespace. The run is always consumed in full,
             # as the next character of the term isn't whitespace.
-            pattern = re.compile(f"[{SPACE}]+".join(re.escape(part) for part in text.split(" ")))
+            # In a lookahead, so finditer finds every start, overlapping ones included.
+            spaced = f"[{SPACE}]+".join(re.escape(part) for part in text.split(" "))
+            pattern = re.compile(f"(?=({spaced}))")
         word = term.mode == "word"
         compiled.append(
             _Compiled(index, len(text), pattern, text, word and is_word_char(text[0]), word and is_word_char(text[-1]))
@@ -189,7 +189,7 @@ def find(text: str, terms: Iterable[Term]) -> list[tuple[int, int, Term]]:
     tie), and the scan resumes after it.
     """
     terms = tuple(terms)
-    compiled = _compile(terms) if text else ()
+    compiled = _compile(terms)
     if not compiled:
         return []
     hay = lower(mask(text))
@@ -200,8 +200,9 @@ def find(text: str, terms: Iterable[Term]) -> list[tuple[int, int, Term]]:
                 continue
             if c.word_end and end < len(hay) and is_word_char(hay[end]):
                 continue
+            # Terms come in list order, so on a tie the first listed is already here.
             current = best.get(start)
-            if current is None or end > current[0] or (end == current[0] and c.index < current[1]):
+            if current is None or end > current[0]:
                 best[start] = (end, c.index)
     found, pos = [], 0
     for start in sorted(best):

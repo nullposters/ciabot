@@ -1,6 +1,6 @@
 import pytest
 
-from ciabot.matching import Term, find, has_link, matches_any, word_spans
+from ciabot.matching import Term, code_spans, find, has_link, matches_any, word_spans
 
 
 def texts(text, terms):
@@ -12,6 +12,7 @@ def texts(text, terms):
     [
         ("BOMB!", Term("bomb"), ["BOMB"]),
         ("bombastic", Term("bomb"), []),
+        ("abomb", Term("bomb"), []),
         ("I love .NET", Term(".net"), [".NET"]),
         ("asp.net core", Term(".net"), [".net"]),
         ("a dirty   bomb here", Term("dirty bomb"), ["dirty   bomb"]),
@@ -25,6 +26,32 @@ def test_modes(text, term, expected):
 
 def test_longest_match_wins():
     assert texts("a dirty bomb", [Term("dirty"), Term("dirty bomb")]) == ["dirty bomb"]
+    assert texts("a dirty bomb", [Term("dirty bomb"), Term("dirty")]) == ["dirty bomb"]
+
+
+def test_first_listed_term_wins_a_tie():
+    word, substring = Term("bomb"), Term("bomb", "substring")
+    assert find("bomb", [word, substring]) == [(0, 4, word)]
+    assert find("bomb", [substring, word]) == [(0, 4, substring)]
+
+
+def test_every_phrase_occurrence_is_found():
+    assert texts("dirty bomb, dirty\tbomb", [Term("dirty bomb")]) == ["dirty bomb", "dirty\tbomb"]
+
+
+@pytest.mark.parametrize(
+    ("text", "spans"),
+    [
+        ("`a` b `c`", [(0, 3), (6, 9)]),
+        ("``a`b`` c", [(0, 7)]),  # a double-backtick span can hold a single backtick
+        ("````\nx\n``` y", [(0, 10)]),  # a fence of four or more is closed by three
+        ("a ` b", []),  # unclosed
+        ("a ``", []),  # unclosed, at the very end
+        ("`", []),
+    ],
+)
+def test_code_spans(text, spans):
+    assert code_spans(text) == spans
 
 
 @pytest.mark.parametrize(
@@ -64,5 +91,16 @@ def test_parse_normalizes():
     assert Term.parse("  Dirty \t  `Bomb` ") == Term("Dirty `Bomb`")
     assert Term.parse("  Dirty   Bomb ").key == "dirty bomb"
     assert Term.parse("   ") is None
-    with pytest.raises(ValueError):
+    assert Term.parse("Xray \x1c") == Term("Xray \x1c")  # only the spec's whitespace is trimmed
+    assert Term.parse("\x1cBomb").key == "\x1cbomb"
+    assert Term("Xray X").key == "xray x"
+    assert Term.parse("x", "  ") == Term("x", "word")
+    with pytest.raises(ValueError, match="^match mode must be one of word, substring$"):
         Term.parse("x", "regex")
+
+
+def test_terms_from_json():
+    assert Term.from_json("bomb") == Term("bomb")
+    assert Term.from_json({"text": "js", "mode": "substring"}) == Term("js", "substring")
+    with pytest.raises(ValueError, match="^empty term$"):
+        Term.from_json({"text": "  "})

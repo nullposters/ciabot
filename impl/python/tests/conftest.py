@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +21,20 @@ _ids = itertools.count(10_000)
 
 def run(coro):
     return asyncio.run(coro)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _mutant_memory_cap():
+    """Under mutmut (tools/mutation.py), a mutant that loops while allocating fails its tests with
+    MemoryError instead of taking the machine's memory: 2 GiB above what the worker starts with."""
+    status = Path("/proc/self/status")
+    if "__mutmut_" in os.environ.get("MUTANT_UNDER_TEST", "") and status.exists():
+        import resource
+
+        size = int(re.search(r"VmSize:\s+(\d+) kB", status.read_text())[1]) * 1024
+        cap = size + (2 << 30)
+        resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+    yield
 
 
 def make_config(tmp_path: Path, **overrides) -> Config:

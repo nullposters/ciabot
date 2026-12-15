@@ -32,7 +32,9 @@ from ciabot.topics import STOPWORDS, candidates, plain_text, scorable
 
 from .conftest import make_config
 
-CASES = Path(__file__).resolve().parents[3] / "spec" / "cases"
+# The repository's spec/cases, found upward from here, so the tests also run from mutmut's copy of
+# this folder (mutants/, see README: Mutation testing).
+CASES = next(p / "spec" / "cases" for p in Path(__file__).resolve().parents if (p / "spec" / "cases").is_dir())
 
 
 def load(name, sections=("cases",)):

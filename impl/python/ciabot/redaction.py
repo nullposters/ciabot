@@ -103,7 +103,7 @@ def redact_triggers(text: str, triggers: list[Term], chances: Chances, styles: S
             continue
         out.replace(start, end, styles[rng.randrange(len(styles))])
         redacted += 1
-    return Result(out.result() if redacted else text, len(matches), redacted)
+    return Result(out.result(), len(matches), redacted)
 
 
 # Ranks a message's key words, most important first; each entry is every place one word appears

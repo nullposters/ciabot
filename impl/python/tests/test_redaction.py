@@ -5,7 +5,7 @@ import random
 from collections import Counter
 
 from ciabot.matching import Term
-from ciabot.redaction import Chances, redact
+from ciabot.redaction import DEFAULT_STYLES, ZERO_WIDTH_SPACE, Chances, redact
 
 STYLES = ["[X]"]
 NO_RANDOM = Chances(random=0)
@@ -15,13 +15,15 @@ ALWAYS = 10000  # 100%, in the hundredths of a percent random chances use
 
 
 class Script(random.Random):
-    """randrange() returns the given values in order, checking each is in range."""
+    """randrange() returns the given values in order, checking each is in range, and keeps
+    the ranges asked for in stops."""
 
     def __init__(self, ints=()):
         super().__init__(0)
-        self.ints = list(ints)
+        self.ints, self.stops = list(ints), []
 
     def randrange(self, stop):
+        self.stops.append(stop)
         value = self.ints.pop(0)
         assert 0 <= value < stop
         return value
@@ -71,6 +73,37 @@ def test_random_pick_without_triggers():
 def test_random_pick_redacts_the_words_that_win():
     rng = Script(ints=[49, 799, 800, 0, 9999, 0, 0])  # words 0 and 2 win; then their styles
     assert redact("just a normal message", [], Chances(), ["[X]", "[Y]"], rng) == "`[X]` a `[X]` message"
+
+
+def test_draws_are_percent_for_triggers_and_hundredths_for_random():
+    # Spec 4.3 and 4.6: a trigger rolls 0-99, then its style; the random pick, each word and
+    # the fallback word roll 0-9999, 0-9999 and the word count.
+    rng = Script(ints=[0, 0])
+    redact("bomb", [Term("bomb")], NO_RANDOM, STYLES, rng)
+    assert rng.stops == [100, 1]
+    rng = Script(ints=[0, 9999, 9999, 0, 0])
+    redact("a b", [], Chances(), STYLES, rng)
+    assert rng.stops == [10000, 10000, 10000, 2, 1]
+    rng = Script(ints=[0, 9999, 0])
+    redact("a b", [], Chances(), STYLES, rng, keywords=ranked([(0, 1)], [(2, 3)]))
+    assert rng.stops == [10000, 10000, 1]
+
+
+def test_lowest_random_chance_can_pick():
+    assert redact("a", [], Chances(random=1), STYLES, Script(ints=[0, 0, 0])) == "`[X]`"
+
+
+def test_empty_styles_mean_the_defaults():
+    assert redact("bomb", [Term("bomb")], NO_RANDOM, [], Script(ints=[0, 0])) == f"`{DEFAULT_STYLES[0]}`"
+    assert redact("a", [], Chances(random=ALWAYS), [], Script(ints=[0, 0, 0])) == f"`{DEFAULT_STYLES[0]}`"
+
+
+def test_touching_redactions_are_kept_apart_from_backticks():
+    # An unclosed backtick isn't code, so all three are redacted; each backtick touching a
+    # replacement is split from it.
+    out = redact("bomb`bombbomb", [Term("bomb", "substring")], Chances(base=100), STYLES, Script(ints=[0] * 6))
+    z = ZERO_WIDTH_SPACE
+    assert out == f"`[X]`{z}`{z}`[X]`{z}`[X]`"
 
 
 def test_not_picked():
