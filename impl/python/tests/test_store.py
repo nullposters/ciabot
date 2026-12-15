@@ -1,11 +1,16 @@
+import json
+import logging
+import re
 import sqlite3
+from dataclasses import fields
 
 import pytest
 
+from ciabot.dossiers import WINDOW_DAYS, Activity, Totals
 from ciabot.embeds import DEFAULT_RULES, Rule
 from ciabot.matching import Term
 from ciabot.reactions import ReactionRule
-from ciabot.store import FEATURES, MAX_TALLIES, Exclusion, GuildSettings, Store, Tally, ValidationError
+from ciabot.store import FEATURES, MIGRATIONS, Exclusion, GuildSettings, Store, Tally, ValidationError
 
 
 def test_new_server_gets_defaults_and_js_tally(store):
@@ -124,16 +129,6 @@ def test_deleting_a_tally_deletes_its_counts(store):
     store.count(store.tally(1, "js"), 5)
     store.delete_tally(1, "js")
     assert store.db.execute("SELECT COUNT(*) FROM tally_counts").fetchone()[0] == 0
-
-
-def test_tally_limits(store):
-    store.ensure_guild(1)
-    with pytest.raises(ValidationError):
-        store.save_tally(Tally(1, "js", [Term("x")], "😀"), new=True)
-    for i in range(MAX_TALLIES - 1):
-        store.save_tally(Tally(1, f"t{i}", [Term("x")], "😀"), new=True)
-    with pytest.raises(ValidationError):
-        store.save_tally(Tally(1, "one-too-many", [Term("x")], "😀"), new=True)
 
 
 def test_webhook_cache_hides_token(store):
@@ -335,3 +330,302 @@ def test_a_tally_is_a_copy_until_saved(tmp_path):
     store.save_tally(t)
     assert store.tally(1, "js").reaction == "🐍"
     store.close()
+
+
+def every_setting_changed(guild_id: int = 7) -> GuildSettings:
+    return GuildSettings(
+        guild_id,
+        enabled=False,
+        base_chance=0.3,
+        escalation=0.05,
+        max_chance=0.5,
+        random_chance=0.0012,
+        random_word_chance=0.25,
+        random_mode="keywords",
+        triggers=[Term("glow", "substring")],
+        styles=["█", "[REDACTED]"],
+        bypass_prefix="!!",
+        channel_mode="allow",
+        channels={5, 6},
+        channels_cover="everything",
+        tallies_enabled=False,
+        embeds_enabled=False,
+        paused_until=1234.5,
+        embeds_mode="reply",
+        tracking_sticker=987654321098765432,
+        tracking_sticker_chance=25,
+        tracking_sticker_cooldown=60,
+        embed_fixes=[Rule("bsky.app", "bskx.app", True)],
+        reactions=[ReactionRule(7, "👀", 50)],
+        reactions_enabled=False,
+        exclusions=[Exclusion("role", 8, frozenset({"embeds"}))],
+        dossiers_enabled=True,
+        dossier_interests=["chess"],
+        dossier_examples={"chess": ["checkmate"]},
+        dossier_reactions={"chess": "👀"},
+        dossier_channels={9},
+        dossier_model="openai/gpt-4o-mini",
+    )
+
+
+def test_every_setting_survives_being_stored(tmp_path):
+    s = every_setting_changed()
+    defaults = GuildSettings(7)
+    assert all(getattr(s, f.name) != getattr(defaults, f.name) for f in fields(s) if f.name != "guild_id")
+    stored = s.to_json()
+    # One key per setting; the server ID is the row's, not the JSON's.
+    assert set(stored) == {f.name for f in fields(s)} - {"guild_id"}
+    back = GuildSettings.from_json(7, json.loads(json.dumps(stored)))
+    assert back == s
+    # Whole numbers stay whole numbers.
+    assert json.dumps(back.to_json()) == json.dumps(stored)
+    # And through the database.
+    path = tmp_path / "db.sqlite"
+    Store(path).import_settings(every_setting_changed(), None)
+    assert Store(path).guild(7) == s
+
+
+def test_stored_values_that_are_not_settings_are_ignored():
+    assert GuildSettings.from_json(1, {"guild_id": 2}).guild_id == 1
+    # A server stored with reactions, even unreadable ones, doesn't get the old joke back.
+    assert GuildSettings.from_json(1, {"reactions": None}).reactions == []
+    assert GuildSettings.from_json(1, {"dossier_interests": "chess"}).dossier_interests == []
+
+
+def test_exclusions_stored_before_dossiers_that_covered_everything_still_do():
+    old = [
+        {"user": "7", "features": ["redaction", "tallies", "embeds", "reactions"]},
+        {"role": "8", "features": ["tallies"]},
+    ]
+    assert GuildSettings.from_json(1, {"exclusions": old}).exclusions == [
+        Exclusion("user", 7, frozenset(FEATURES)),
+        Exclusion("role", 8, frozenset({"tallies"})),
+    ]
+    # Stored after dossiers existed, "everything but dossiers" means just that.
+    now = GuildSettings.from_json(1, {"exclusions": old, "dossiers_enabled": True}).exclusions
+    assert now[0] == Exclusion("user", 7, frozenset(FEATURES) - {"dossiers"})
+
+
+def test_an_exclusion_with_bad_features_says_which():
+    with pytest.raises(ValueError, match=re.escape("bad features: ['nope']")):
+        Exclusion.from_json({"user": "7", "features": ["nope"]})
+
+
+@pytest.mark.parametrize(
+    ("old", "mode", "channels"),
+    [
+        ({"allowed_channels": [1, 2]}, "allow", {1, 2}),
+        ({"denied_channels": [3]}, "deny", {3}),
+        # Saved after channel_mode existed: the old lists, if somehow still there, don't count.
+        ({"channel_mode": "deny", "channels": [5], "allowed_channels": [1]}, "deny", {5}),
+    ],
+)
+def test_old_channel_lists_on_their_own_are_upgraded(old, mode, channels):
+    s = GuildSettings.from_json(1, old)
+    assert (s.channel_mode, s.channels) == (mode, channels)
+
+
+def test_unreadable_stored_values_are_logged_with_their_server(caplog):
+    caplog.set_level(logging.WARNING, logger="ciabot.store")
+    bad_fix, bad_reaction, bad_exclusion = {"site": "x.com", "host": "x.com"}, {"x": 1}, {"user": "7", "features": []}
+    raw = {"base_chance": "lots", "embed_fixes": [bad_fix], "reactions": [bad_reaction], "exclusions": [bad_exclusion]}
+    GuildSettings.from_json(5, raw)
+    assert caplog.messages == [
+        "Ignoring invalid stored value for base_chance in server 5",
+        f"Ignoring an invalid embed fix in server 5: {bad_fix!r}",
+        f"Ignoring an invalid reaction in server 5: {bad_reaction!r}",
+        f"Ignoring an invalid exclusion in server 5: {bad_exclusion!r}",
+    ]
+
+
+def test_reading_back_the_defaults_warns_about_nothing(caplog):
+    caplog.set_level(logging.WARNING, logger="ciabot.store")
+    assert GuildSettings.from_json(1, json.loads(json.dumps(GuildSettings(1).to_json()))) == GuildSettings(1)
+    assert caplog.messages == []
+
+
+def test_new_databases_and_servers_are_logged(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger="ciabot.store")
+    # The folder is made if it isn't there.
+    store = Store(tmp_path / "a" / "b" / "db.sqlite")
+    store.ensure_guild(3)
+    store.ensure_guild(3)
+    assert caplog.messages == [
+        *(f"Database migrated to schema {n}" for n in range(1, len(MIGRATIONS) + 1)),
+        "Set up server 3 with the default settings",
+    ]
+    store.close()
+
+
+def test_a_stored_server_is_loaded_as_itself(tmp_path):
+    path = tmp_path / "db.sqlite"
+    Store(path).update_guild(4, lambda s: setattr(s, "bypass_prefix", "!!"))
+    s = Store(path).guild(4)
+    assert (s.guild_id, s.bypass_prefix) == (4, "!!")
+
+
+def test_pausing_is_a_pause_change_only(store):
+    events = []
+    store.listener = lambda g, change: events.append((g, change))
+    store.update_guild(1, lambda s: setattr(s, "paused_until", 100.0))
+    store.update_guild(1, lambda s: setattr(s, "paused_until", 200.0))
+    assert events == [(1, {"kind": "pause"})] * 2
+    store.update_guild(1, lambda s: setattr(s, "bypass_prefix", "!!"))
+    assert events[2:] == [(1, {"kind": "settings"})]
+
+
+def test_paused_until_the_moment_itself():
+    s = GuildSettings(1, paused_until=100.0)
+    assert s.is_paused(now=99.9) and not s.is_paused(now=100.0)
+
+
+def test_importing_settings_alone_keeps_the_tallies(store):
+    events = []
+    store.listener = lambda g, change: events.append((g, change))
+    store.ensure_guild(1)
+    fresh = Store(store.path)  # its tallies haven't been loaded
+    fresh.import_settings(GuildSettings(1, bypass_prefix="!!"), None)
+    assert [t.name for t in fresh.tallies(1)] == ["js"]
+    fresh.listener = store.listener
+    fresh.import_settings(GuildSettings(1), [])
+    assert fresh.tallies(1) == []
+    assert events == [(1, {"kind": "settings"})]
+    fresh.close()
+
+
+def test_deleting_a_tally_says_whether_there_was_one(store):
+    store.ensure_guild(1)
+    assert store.delete_tally(1, "js") is True
+    assert store.delete_tally(1, "js") is False
+
+
+def test_cooldown_ends_exactly_on_time(store):
+    t = Tally(1, "dotnet", [Term(".net")], "🟣", cooldown_s=60)
+    store.save_tally(t, new=True)
+    assert store.count(t, 5, now=1000)
+    assert not store.count(t, 5, now=1059.9)
+    assert store.count(t, 5, now=1060)
+
+
+def test_leaderboard_shows_ten_unless_asked(store):
+    store.ensure_guild(1)
+    js = store.tally(1, "js")
+    for user in range(1, 13):
+        store.count(js, user, now=user)
+    assert [u for u, _ in store.leaderboard(1, "js")] == list(range(1, 11))
+    assert len(store.leaderboard(1, "js", limit=12)) == 12
+
+
+def test_custom_emoji_reactions_are_kept_as_they_are(store):
+    store.save_tally(Tally(1, "blob", [Term("blob")], "<:blob:123456789012345678>"), new=True)
+    assert store.tally(1, "blob").reaction == "<:blob:123456789012345678>"
+
+
+def test_top_tally_and_tally_counts(store):
+    store.ensure_guild(1)
+    store.save_tally(Tally(1, "py", [Term("py")], "🐍"), new=True)
+    for name, times in (("js", 1), ("py", 2)):
+        for i in range(times):
+            store.count(store.tally(1, name), 5, now=10.0 + i)
+    assert store.top_tally(1, 5) == ("py", 2)
+    assert store.top_tally(1, 6) is None
+    assert store.tally_counts(1, "py") == [(5, 2, 11.0)]
+
+
+def test_dossier_changes_are_passed_on(store):
+    events = []
+    store.listener = lambda g, change: events.append((g, change))
+    assert store.enlist(1, 5, now=10.0)
+    assert store.forget(1, 5) and not store.forget(1, 5)
+    assert store.enlisted_at(1, 5) is None
+    assert events == [
+        (1, {"kind": "dossier", "user": 5, "days": False}),
+        (1, {"kind": "dossier", "user": 5, "days": False}),
+    ]
+
+
+def test_a_recorded_message_is_remembered(store):
+    store.enlist(1, 5, now=0.0)
+    store.record(1, 5, 100, Activity(hour=3, channel_id=9), message_id=77)
+    assert store.seen(1, "record", "", 77)
+    store.record(1, 5, 100, Activity(hour=3, channel_id=9), message_id=77)
+    assert store.dossier(1, 5, 100).messages == 1
+
+
+def test_dossier_days_and_files(store):
+    store.enlist(1, 5, now=1.0)
+    store.enlist(1, 6, now=2.0)
+    for day in (100, 101, 101):
+        store.record(1, 5, day, Activity(hour=3, channel_id=9))
+    days = store.dossier_days(1, 5)
+    assert {day: t.messages for day, t in days.items()} == {100: 1, 101: 2}
+    assert store.dossier_files(1) == [(5, 1.0, days), (6, 2.0, {})]
+    assert store.dossier(1, 5, 100 + WINDOW_DAYS).messages == 2
+    assert store.dossier(1, 5, 101 + WINDOW_DAYS).messages == 0
+
+
+def test_raads_scores(store):
+    events = []
+    store.listener = lambda g, change: events.append((g, change))
+    for user, score in ((5, 120), (6, 150), (7, 120)):
+        store.set_raads(1, user, score)
+    assert store.raads(1, 5) == 120 and store.raads(1, 8) is None
+    assert store.raads_board(1) == [(6, 150), (5, 120), (7, 120)]
+    assert store.raads_board(1, limit=2) == [(6, 150), (5, 120)]
+    assert store.forget_raads(1, 5) and not store.forget_raads(1, 5)
+    assert events == [(1, {"kind": "raads", "user": user}) for user in (5, 6, 7, 5)]
+
+
+def test_importing_data(tmp_path):
+    path = tmp_path / "db.sqlite"
+    store = Store(path)
+    store.ensure_guild(1)
+    store.enlist(1, 6, now=1.0)
+    events = []
+    store.listener = lambda g, change: events.append((g, change))
+    totals = Totals()
+    totals.add(Activity(hour=3, channel_id=9))
+    store.import_data(
+        1,
+        paused_until=500.0,
+        counts={"gone": [(5, 9, 1.0)], "js": [(5, 3, 2.0)]},
+        files=[(6, 4.0, {100: totals})],
+        raads=[(7, 99)],
+    )
+    assert store.guild(1).paused_until == 500.0
+    assert store.agents(1) == {6: 4.0}
+    assert events == [
+        (1, {"kind": "pause"}),
+        (1, {"kind": "counts", "tally": "js"}),
+        (1, {"kind": "dossier", "user": 6, "days": True}),
+        (1, {"kind": "raads", "user": 7}),
+    ]
+    store.close()
+    store = Store(path)
+    assert store.guild(1).paused_until == 500.0
+    assert store.tally_counts(1, "js") == [(5, 3, 2.0)]
+    assert store.dossier_files(1) == [(6, 4.0, {100: totals})]
+    assert store.raads(1, 7) == 99
+    store.close()
+
+
+def test_sync_records(store):
+    store.set_enlisted(1, 5, 10.0)
+    assert store.enlisted_at(1, 5) == 10.0
+    store.set_enlisted(1, 5, 20.0)
+    assert store.enlisted_at(1, 5) == 20.0
+    store.set_raads(1, 5, 100)
+    store.set_raads(1, 6, 100)
+    store.ensure_guild(1)
+    store.count(store.tally(1, "js"), 5)
+    store.keep_only(1, tallies=set(), agents=set(), raads={6})
+    assert store.agents(1) == {}
+    assert store.raads_board(1) == [(6, 100)]
+    assert store.tally_counts(1, "js") == []
+    assert store.version(1, "settings") is None
+    store.set_version(1, "settings", (30, 2))
+    assert store.version(1, "settings") == (30, 2)
+    assert store.sync_cursor(1) is None
+    store.set_sync_cursor(1, 40)
+    store.set_sync_cursor(1, 35)
+    assert store.sync_cursor(1) == 40

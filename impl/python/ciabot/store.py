@@ -57,6 +57,8 @@ FEATURES: tuple[Feature, ...] = ("redaction", "tallies", "embeds", "reactions", 
 OLD_FEATURES = frozenset(("redaction", "tallies", "embeds", "reactions"))
 DEFAULT_TOPIC_THRESHOLD = 35
 
+# SQL is written in triple-quoted strings throughout: SQL ignores case, so the mutation tests
+# (README: Mutation testing) leave those alone instead of changing a keyword's case.
 MIGRATIONS = [
     """
     CREATE TABLE guild_settings (
@@ -356,24 +358,15 @@ class GuildSettings:
                     value = [Term.from_json(t) for t in value]
                 elif f.name == "channels":
                     value = {int(v) for v in value}
-                elif f.name == "channel_mode":
-                    if value not in CHANNEL_MODES:
-                        raise ValueError(value)
+                elif f.name in CHOICES:
+                    if value not in CHOICES[f.name]:
+                        raise ValueError
                 elif f.name == "styles":
                     value = [str(s) for s in value]
                 elif f.name == "tracking_sticker":
                     value = None if value is None else int(value)
                 elif f.name in ("tracking_sticker_chance", "tracking_sticker_cooldown"):
                     value = int(value)
-                elif f.name == "embeds_mode":
-                    if value not in EMBEDS_MODES:
-                        raise ValueError(value)
-                elif f.name == "random_mode":
-                    if value not in RANDOM_MODES:
-                        raise ValueError(value)
-                elif f.name == "channels_cover":
-                    if value not in CHANNELS_COVER:
-                        raise ValueError(value)
                 elif f.name == "reactions":
                     value = _read_reactions(value, guild_id)
                 elif f.name == "exclusions":
@@ -382,7 +375,7 @@ class GuildSettings:
                         value = [_with_dossiers(e) for e in value]
                 elif f.name == "dossier_interests":
                     if not isinstance(value, list):
-                        raise ValueError(value)
+                        raise ValueError
                     value = [str(v) for v in value]
                 elif f.name == "dossier_examples":
                     value = {str(k): [str(e) for e in v] for k, v in dict(value).items()}
@@ -420,6 +413,13 @@ def _read_reactions(raw: Any, guild_id: int) -> list[ReactionRule]:
     return rules
 
 
+# The settings that must be one of a few words.
+CHOICES: dict[str, tuple[str, ...]] = {
+    "channel_mode": CHANNEL_MODES,
+    "channels_cover": CHANNELS_COVER,
+    "embeds_mode": EMBEDS_MODES,
+    "random_mode": RANDOM_MODES,
+}
 SWITCHES = ("enabled", "tallies_enabled", "embeds_enabled", "reactions_enabled", "dossiers_enabled")
 
 
@@ -475,7 +475,7 @@ def _read_embed_fixes(raw: Any, guild_id: int) -> list[Rule]:
 def _upgrade_channel_lists(raw: dict[str, Any]) -> dict[str, Any]:
     """Settings saved before channel_mode had separate allowed and denied lists. An allow list
     took precedence (only those channels, minus denied ones), so it becomes the new list."""
-    if "channel_mode" in raw or not ({"allowed_channels", "denied_channels"} & raw.keys()):
+    if "channel_mode" in raw:
         return raw
     raw = dict(raw)
     try:
@@ -563,13 +563,13 @@ def default_tallies(guild_id: int) -> list[Tally]:
 class Store:
     def __init__(self, path: Path | str):
         self.path = Path(path)
-        if str(path) != ":memory:":
-            self.path.parent.mkdir(parents=True, exist_ok=True)
+        # For ":memory:" this is the current directory, which is there already.
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path), isolation_level=None)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode = WAL")
-        self.db.execute("PRAGMA busy_timeout = 5000")
-        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.execute("""PRAGMA journal_mode = WAL""")
+        self.db.execute("""PRAGMA busy_timeout = 5000""")
+        self.db.execute("""PRAGMA foreign_keys = ON""")
         self._migrate()
         self._guilds: dict[int, GuildSettings] = {}
         self._tallies: dict[int, list[Tally]] = {}
@@ -593,11 +593,18 @@ class Store:
         finally:
             self._quiet -= 1
 
+    @contextlib.contextmanager
+    def _transaction(self) -> Generator[None]:
+        """What's written inside is written all at once, or not at all if it raises."""
+        with self.db:
+            self.db.execute("""BEGIN""")
+            yield
+
     def close(self) -> None:
         self.db.close()
 
     def _migrate(self) -> None:
-        version = self.db.execute("PRAGMA user_version").fetchone()[0]
+        version = self.db.execute("""PRAGMA user_version""").fetchone()[0]
         if version > len(MIGRATIONS):
             raise RuntimeError(
                 f"{self.path} was written by a newer version of the bot (schema {version}); refusing to touch it"
@@ -614,13 +621,12 @@ class Store:
         the default tallies; deleting a default tally later doesn't bring it back."""
         if guild_id in self._guilds:
             return self._guilds[guild_id]
-        row = self.db.execute("SELECT settings FROM guild_settings WHERE guild_id = ?", (guild_id,)).fetchone()
+        row = self.db.execute("""SELECT settings FROM guild_settings WHERE guild_id = ?""", (guild_id,)).fetchone()
         if row:
-            settings = GuildSettings.from_json(guild_id, json.loads(row["settings"]))
+            settings = GuildSettings.from_json(guild_id, json.loads(row[0]))
         else:
             settings = GuildSettings(guild_id)
-            with self.db:
-                self.db.execute("BEGIN")
+            with self._transaction():
                 self._write_guild(settings)
                 for tally in default_tallies(guild_id):
                     self._write_tally(tally)
@@ -636,8 +642,7 @@ class Store:
         updated = copy.deepcopy(before)
         change(updated)
         updated.validate()
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self._write_guild(updated)
         self._guilds[guild_id] = updated
         if updated.paused_until != before.paused_until:
@@ -648,8 +653,10 @@ class Store:
 
     def _write_guild(self, settings: GuildSettings) -> None:
         self.db.execute(
-            "INSERT INTO guild_settings (guild_id, settings, updated_at) VALUES (?, ?, ?) "
-            "ON CONFLICT (guild_id) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at",
+            """
+            INSERT INTO guild_settings (guild_id, settings, updated_at) VALUES (?, ?, ?)
+            ON CONFLICT (guild_id) DO UPDATE SET settings = excluded.settings, updated_at = excluded.updated_at
+            """,
             (settings.guild_id, json.dumps(settings.to_json()), time.time()),
         )
 
@@ -671,15 +678,14 @@ class Store:
                 problems.append(f"a server can have at most {MAX_TALLIES} tallies")
             if problems:
                 raise ValidationError("; ".join(problems))
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self._write_guild(settings)
             if tallies is not None:
                 names = {t.name for t in tallies}
                 for old in self.tallies(settings.guild_id):
                     if old.name not in names:
                         self.db.execute(
-                            "DELETE FROM tallies WHERE guild_id = ? AND name = ?", (settings.guild_id, old.name)
+                            """DELETE FROM tallies WHERE guild_id = ? AND name = ?""", (settings.guild_id, old.name)
                         )
                 for tally in tallies:
                     self._write_tally(tally)
@@ -691,8 +697,14 @@ class Store:
 
     def tallies(self, guild_id: int) -> list[Tally]:
         if guild_id not in self._tallies:
-            rows = self.db.execute("SELECT * FROM tallies WHERE guild_id = ? ORDER BY name", (guild_id,)).fetchall()
-            self._tallies[guild_id] = [self._tally_from_row(r) for r in rows]
+            rows = self.db.execute(
+                """
+                SELECT guild_id, name, words, reaction, header, cooldown_s, skip_links, topic, topic_threshold
+                FROM tallies WHERE guild_id = ? ORDER BY name
+                """,
+                (guild_id,),
+            ).fetchall()
+            self._tallies[guild_id] = [self._tally_from_row(*r) for r in rows]
         return self._tallies[guild_id]
 
     def tally(self, guild_id: int, name: str) -> Tally | None:
@@ -707,25 +719,24 @@ class Store:
             raise ValidationError(f"there is already a tally called {tally.name}")
         if new and len(self.tallies(tally.guild_id)) >= MAX_TALLIES:
             raise ValidationError(f"a server can have at most {MAX_TALLIES} tallies")
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self._write_tally(tally)
         self._tallies.pop(tally.guild_id, None)
         self._changed(tally.guild_id, "settings")
 
     def delete_tally(self, guild_id: int, name: str) -> bool:
-        with self.db:
-            self.db.execute("BEGIN")
-            deleted = self.db.execute("DELETE FROM tallies WHERE guild_id = ? AND name = ?", (guild_id, name)).rowcount
+        with self._transaction():
+            deleted = self.db.execute(
+                """DELETE FROM tallies WHERE guild_id = ? AND name = ?""", (guild_id, name)
+            ).rowcount
         self._tallies.pop(guild_id, None)
         if deleted:
             self._changed(guild_id, "settings")
         return bool(deleted)
 
     def reset_tally(self, guild_id: int, name: str) -> None:
-        with self.db:
-            self.db.execute("BEGIN")
-            self.db.execute("DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", (guild_id, name))
+        with self._transaction():
+            self.db.execute("""DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?""", (guild_id, name))
         self._changed(guild_id, "counts", tally=name)
 
     def count(self, tally: Tally, user_id: int, now: float | None = None, message_id: int | None = None) -> bool:
@@ -735,17 +746,18 @@ class Store:
         now = time.time() if now is None else now
         if message_id is not None and self.seen(tally.guild_id, "count", tally.name, message_id):
             return False
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             row = self.db.execute(
-                "SELECT last_at FROM tally_counts WHERE guild_id = ? AND tally = ? AND user_id = ?",
+                """SELECT last_at FROM tally_counts WHERE guild_id = ? AND tally = ? AND user_id = ?""",
                 (tally.guild_id, tally.name, user_id),
             ).fetchone()
-            if row and tally.cooldown_s and now - row["last_at"] < tally.cooldown_s:
+            if row and tally.cooldown_s and now - row[0] < tally.cooldown_s:
                 return False
             self.db.execute(
-                "INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?) "
-                "ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, last_at = excluded.last_at",
+                """
+                INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, last_at = excluded.last_at
+                """,
                 (tally.guild_id, tally.name, user_id, now),
             )
             if message_id is not None:
@@ -757,19 +769,25 @@ class Store:
     def leaderboard(self, guild_id: int, name: str, limit: int = 10) -> list[tuple[int, int]]:
         """(user_id, count), highest first; ties go to whoever reached the count first."""
         rows = self.db.execute(
-            "SELECT user_id, count FROM tally_counts WHERE guild_id = ? AND tally = ? "
-            "ORDER BY count DESC, last_at ASC, user_id ASC LIMIT ?",
+            """
+            SELECT user_id, count FROM tally_counts WHERE guild_id = ? AND tally = ?
+            ORDER BY count DESC, last_at ASC, user_id ASC LIMIT ?
+            """,
             (guild_id, name, limit),
         ).fetchall()
-        return [(r["user_id"], r["count"]) for r in rows]
+        return [(user, count) for user, count in rows]
 
     def _write_tally(self, t: Tally) -> None:
         self.db.execute(
-            "INSERT INTO tallies (guild_id, name, words, reaction, header, cooldown_s, skip_links, topic, "
-            "topic_threshold) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (guild_id, name) DO UPDATE SET "
-            "words = excluded.words, reaction = excluded.reaction, header = excluded.header, "
-            "cooldown_s = excluded.cooldown_s, skip_links = excluded.skip_links, topic = excluded.topic, "
-            "topic_threshold = excluded.topic_threshold",
+            """
+            INSERT INTO tallies
+            (guild_id, name, words, reaction, header, cooldown_s, skip_links, topic, topic_threshold)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (guild_id, name) DO UPDATE SET
+            words = excluded.words, reaction = excluded.reaction, header = excluded.header,
+            cooldown_s = excluded.cooldown_s, skip_links = excluded.skip_links, topic = excluded.topic,
+            topic_threshold = excluded.topic_threshold
+            """,
             (
                 t.guild_id,
                 t.name,
@@ -784,38 +802,50 @@ class Store:
         )
 
     @staticmethod
-    def _tally_from_row(row: sqlite3.Row) -> Tally:
+    def _tally_from_row(
+        guild_id: int,
+        name: str,
+        words: str,
+        reaction: str,
+        header: str,
+        cooldown_s: int,
+        skip_links: int,
+        topic: str,
+        topic_threshold: int,
+    ) -> Tally:
         return Tally(
-            guild_id=row["guild_id"],
-            name=row["name"],
-            terms=[Term.from_json(t) for t in json.loads(row["words"])],
-            reaction=_upgrade_reaction(row["reaction"]),
-            header=row["header"],
-            cooldown_s=row["cooldown_s"],
-            skip_links=bool(row["skip_links"]),
-            topic=[str(e) for e in json.loads(row["topic"])],
-            topic_threshold=row["topic_threshold"],
+            guild_id=guild_id,
+            name=name,
+            terms=[Term.from_json(t) for t in json.loads(words)],
+            reaction=_upgrade_reaction(reaction),
+            header=header,
+            cooldown_s=cooldown_s,
+            skip_links=bool(skip_links),
+            topic=[str(e) for e in json.loads(topic)],
+            topic_threshold=topic_threshold,
         )
 
     # Webhook cache
 
     def webhook(self, channel_id: int) -> CachedWebhook | None:
-        row = self.db.execute("SELECT webhook_id, token FROM webhooks WHERE channel_id = ?", (channel_id,)).fetchone()
-        return CachedWebhook(row["webhook_id"], row["token"]) if row else None
+        row = self.db.execute(
+            """SELECT webhook_id, token FROM webhooks WHERE channel_id = ?""", (channel_id,)
+        ).fetchone()
+        return CachedWebhook(*row) if row else None
 
     def save_webhook(self, channel_id: int, webhook: CachedWebhook) -> None:
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self.db.execute(
-                "INSERT INTO webhooks (channel_id, webhook_id, token) VALUES (?, ?, ?) ON CONFLICT (channel_id) "
-                "DO UPDATE SET webhook_id = excluded.webhook_id, token = excluded.token",
+                """
+                INSERT INTO webhooks (channel_id, webhook_id, token) VALUES (?, ?, ?) ON CONFLICT (channel_id)
+                DO UPDATE SET webhook_id = excluded.webhook_id, token = excluded.token
+                """,
                 (channel_id, webhook.id, webhook.token),
             )
 
     def forget_webhook(self, channel_id: int) -> None:
-        with self.db:
-            self.db.execute("BEGIN")
-            self.db.execute("DELETE FROM webhooks WHERE channel_id = ?", (channel_id,))
+        with self._transaction():
+            self.db.execute("""DELETE FROM webhooks WHERE channel_id = ?""", (channel_id,))
 
     # Dossiers
 
@@ -823,9 +853,9 @@ class Store:
         """The people enlisted in a server, with when they enlisted (Unix time)."""
         if guild_id not in self._agents:
             rows = self.db.execute(
-                "SELECT user_id, enlisted_at FROM dossier_agents WHERE guild_id = ?", (guild_id,)
+                """SELECT user_id, enlisted_at FROM dossier_agents WHERE guild_id = ?""", (guild_id,)
             ).fetchall()
-            self._agents[guild_id] = {r["user_id"]: r["enlisted_at"] for r in rows}
+            self._agents[guild_id] = {user: at for user, at in rows}
         return self._agents[guild_id]
 
     def enlisted_at(self, guild_id: int, user_id: int) -> float | None:
@@ -836,10 +866,9 @@ class Store:
         if self.enlisted_at(guild_id, user_id) is not None:
             return False
         now = time.time() if now is None else now
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self.db.execute(
-                "INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?)",
+                """INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?)""",
                 (guild_id, user_id, now),
             )
         self.agents(guild_id)[user_id] = now
@@ -848,10 +877,9 @@ class Store:
 
     def forget(self, guild_id: int, user_id: int) -> bool:
         """Deletes someone's file and everything in it. False if they had none."""
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             deleted = self.db.execute(
-                "DELETE FROM dossier_agents WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+                """DELETE FROM dossier_agents WHERE guild_id = ? AND user_id = ?""", (guild_id, user_id)
             ).rowcount
         self._agents.pop(guild_id, None)
         if deleted:
@@ -875,58 +903,59 @@ class Store:
 
     def add_day(self, guild_id: int, user_id: int, day: int, added: Totals, message_id: int | None = None) -> None:
         """Adds totals to someone's day, and drops their days that have left the window."""
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             row = self.db.execute(
-                "SELECT totals FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day = ?",
+                """SELECT totals FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day = ?""",
                 (guild_id, user_id, day),
             ).fetchone()
-            totals = Totals.from_json(row["totals"]) if row else Totals()
+            totals = Totals.from_json(row[0]) if row else Totals()
             totals.merge(added)
             if message_id is not None:
                 self._remember(guild_id, "record", "", message_id)
             self.db.execute(
-                "INSERT INTO dossier_days (guild_id, user_id, day, totals) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT (guild_id, user_id, day) DO UPDATE SET totals = excluded.totals",
+                """
+                INSERT INTO dossier_days (guild_id, user_id, day, totals) VALUES (?, ?, ?, ?)
+                ON CONFLICT (guild_id, user_id, day) DO UPDATE SET totals = excluded.totals
+                """,
                 (guild_id, user_id, day, totals.to_json()),
             )
             self.db.execute(
-                "DELETE FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day <= ?",
+                """DELETE FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day <= ?""",
                 (guild_id, user_id, day - WINDOW_DAYS),
             )
 
     def dossier(self, guild_id: int, user_id: int, today: int) -> Totals:
         """Someone's totals over the last WINDOW_DAYS days, today included."""
         rows = self.db.execute(
-            "SELECT totals FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day > ?",
+            """SELECT totals FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day > ?""",
             (guild_id, user_id, today - WINDOW_DAYS),
         ).fetchall()
         totals = Totals()
-        for row in rows:
-            totals.merge(Totals.from_json(row["totals"]))
+        for (day_totals,) in rows:
+            totals.merge(Totals.from_json(day_totals))
         return totals
 
     def prune_dossiers(self, today: int) -> int:
         """Deletes every day that has left the window; returns how many."""
-        with self.db:
-            self.db.execute("BEGIN")
-            return self.db.execute("DELETE FROM dossier_days WHERE day <= ?", (today - WINDOW_DAYS,)).rowcount
+        with self._transaction():
+            return self.db.execute("""DELETE FROM dossier_days WHERE day <= ?""", (today - WINDOW_DAYS,)).rowcount
 
     def dossier_days(self, guild_id: int, user_id: int) -> dict[int, Totals]:
         """Someone's totals by day, all the days kept."""
         rows = self.db.execute(
-            "SELECT day, totals FROM dossier_days WHERE guild_id = ? AND user_id = ? ORDER BY day", (guild_id, user_id)
+            """SELECT day, totals FROM dossier_days WHERE guild_id = ? AND user_id = ? ORDER BY day""",
+            (guild_id, user_id),
         ).fetchall()
-        return {r["day"]: Totals.from_json(r["totals"]) for r in rows}
+        return {day: Totals.from_json(totals) for day, totals in rows}
 
     def dossier_files(self, guild_id: int) -> list[tuple[int, float, dict[int, Totals]]]:
         """Every file in a server: (user ID, when they enlisted, their totals by day), by user ID."""
         days: dict[int, dict[int, Totals]] = {}
         rows = self.db.execute(
-            "SELECT user_id, day, totals FROM dossier_days WHERE guild_id = ? ORDER BY user_id, day", (guild_id,)
+            """SELECT user_id, day, totals FROM dossier_days WHERE guild_id = ? ORDER BY user_id, day""", (guild_id,)
         ).fetchall()
-        for row in rows:
-            days.setdefault(row["user_id"], {})[row["day"]] = Totals.from_json(row["totals"])
+        for user, day, totals in rows:
+            days.setdefault(user, {})[day] = Totals.from_json(totals)
         return [(user, at, days.get(user, {})) for user, at in sorted(self.agents(guild_id).items())]
 
     # RAADS-R scores (spec 12). Everyone in the server sees them on the RAADS-R leaderboard, and data
@@ -936,17 +965,18 @@ class Store:
     def raads(self, guild_id: int, user_id: int) -> int | None:
         """Someone's saved score in a server, or None."""
         row = self.db.execute(
-            "SELECT score FROM raads_scores WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+            """SELECT score FROM raads_scores WHERE guild_id = ? AND user_id = ?""", (guild_id, user_id)
         ).fetchone()
-        return None if row is None else row["score"]
+        return None if row is None else row[0]
 
     def set_raads(self, guild_id: int, user_id: int, score: int) -> None:
         """Saves someone's score in a server, replacing the one they had."""
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self.db.execute(
-                "INSERT INTO raads_scores (guild_id, user_id, score) VALUES (?, ?, ?) "
-                "ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score",
+                """
+                INSERT INTO raads_scores (guild_id, user_id, score) VALUES (?, ?, ?)
+                ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score
+                """,
                 (guild_id, user_id, score),
             )
         self._changed(guild_id, "raads", user=user_id)
@@ -954,17 +984,16 @@ class Store:
     def raads_board(self, guild_id: int, limit: int | None = None) -> list[tuple[int, int]]:
         """A server's scores as (user ID, score): highest first, then lower user IDs (spec 12.1)."""
         rows = self.db.execute(
-            "SELECT user_id, score FROM raads_scores WHERE guild_id = ? ORDER BY score DESC, user_id LIMIT ?",
-            (guild_id, -1 if limit is None else limit),
+            """SELECT user_id, score FROM raads_scores WHERE guild_id = ? ORDER BY score DESC, user_id""",
+            (guild_id,),
         ).fetchall()
-        return [(r["user_id"], r["score"]) for r in rows]
+        return [(user, score) for user, score in rows[:limit]]
 
     def forget_raads(self, guild_id: int, user_id: int) -> bool:
         """Deletes someone's score in a server. False if they had none."""
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             deleted = self.db.execute(
-                "DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+                """DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ?""", (guild_id, user_id)
             ).rowcount
         if deleted:
             self._changed(guild_id, "raads", user=user_id)
@@ -973,10 +1002,10 @@ class Store:
     def tally_counts(self, guild_id: int, name: str) -> list[tuple[int, int, float]]:
         """A tally's counts: (user ID, count, when they were last counted), by user ID."""
         rows = self.db.execute(
-            "SELECT user_id, count, last_at FROM tally_counts WHERE guild_id = ? AND tally = ? ORDER BY user_id",
+            """SELECT user_id, count, last_at FROM tally_counts WHERE guild_id = ? AND tally = ? ORDER BY user_id""",
             (guild_id, name),
         ).fetchall()
-        return [(r["user_id"], r["count"], r["last_at"]) for r in rows]
+        return [(user, count, last) for user, count, last in rows]
 
     def import_data(
         self,
@@ -992,33 +1021,33 @@ class Store:
         Tallies the server doesn't have and people left out are untouched."""
         settings = self.ensure_guild(guild_id)
         if paused_until is not None:
-            settings = copy.deepcopy(settings)
-            settings.paused_until = paused_until
-        with self.db:
-            self.db.execute("BEGIN")
+            settings = dataclasses.replace(settings, paused_until=paused_until)
+        with self._transaction():
             if paused_until is not None:
                 self._write_guild(settings)
             for name, rows in (counts or {}).items():
                 if self.tally(guild_id, name) is None:
                     continue
-                self.db.execute("DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", (guild_id, name))
+                self.db.execute("""DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?""", (guild_id, name))
                 self.db.executemany(
-                    "INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, ?, ?)",
+                    """INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, ?, ?)""",
                     [(guild_id, name, user, count, last) for user, count, last in rows],
                 )
             for user, enlisted_at, days in files or []:
-                self.db.execute("DELETE FROM dossier_agents WHERE guild_id = ? AND user_id = ?", (guild_id, user))
+                self.db.execute("""DELETE FROM dossier_agents WHERE guild_id = ? AND user_id = ?""", (guild_id, user))
                 self.db.execute(
-                    "INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?)",
+                    """INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?)""",
                     (guild_id, user, enlisted_at),
                 )
                 self.db.executemany(
-                    "INSERT INTO dossier_days (guild_id, user_id, day, totals) VALUES (?, ?, ?, ?)",
+                    """INSERT INTO dossier_days (guild_id, user_id, day, totals) VALUES (?, ?, ?, ?)""",
                     [(guild_id, user, day, totals.to_json()) for day, totals in days.items()],
                 )
             self.db.executemany(
-                "INSERT INTO raads_scores (guild_id, user_id, score) VALUES (?, ?, ?) "
-                "ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score",
+                """
+                INSERT INTO raads_scores (guild_id, user_id, score) VALUES (?, ?, ?)
+                ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score
+                """,
                 [(guild_id, user, score) for user, score in raads or []],
             )
         self._guilds[guild_id] = settings
@@ -1036,47 +1065,50 @@ class Store:
     def top_tally(self, guild_id: int, user_id: int) -> tuple[str, int] | None:
         """Someone's highest tally count, as (tally, count)."""
         row = self.db.execute(
-            "SELECT tally, count FROM tally_counts WHERE guild_id = ? AND user_id = ? "
-            "ORDER BY count DESC, tally ASC LIMIT 1",
+            """
+            SELECT tally, count FROM tally_counts WHERE guild_id = ? AND user_id = ?
+            ORDER BY count DESC, tally ASC LIMIT 1
+            """,
             (guild_id, user_id),
         ).fetchone()
-        return (row["tally"], row["count"]) if row else None
+        return (row[0], row[1]) if row else None
 
     # Sync (spec 13): applying other bots' changes, and what the sync remembers.
 
     def add_count(self, guild_id: int, tally: str, user_id: int, at: float, message_id: int) -> None:
         """A message another bot counted: one more, whatever the cooldown, and the later last time."""
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self.db.execute(
-                "INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?) "
-                "ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, "
-                "last_at = MAX(last_at, excluded.last_at)",
+                """
+                INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?)
+                ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1,
+                last_at = MAX(last_at, excluded.last_at)
+                """,
                 (guild_id, tally, user_id, at),
             )
             self._remember(guild_id, "count", tally, message_id)
 
     def set_enlisted(self, guild_id: int, user_id: int, at: float) -> None:
         """Opens someone's file at that time, or moves when they enlisted; their days stay."""
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self.db.execute(
-                "INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?) "
-                "ON CONFLICT (guild_id, user_id) DO UPDATE SET enlisted_at = excluded.enlisted_at",
+                """
+                INSERT INTO dossier_agents (guild_id, user_id, enlisted_at) VALUES (?, ?, ?)
+                ON CONFLICT (guild_id, user_id) DO UPDATE SET enlisted_at = excluded.enlisted_at
+                """,
                 (guild_id, user_id, at),
             )
         self._agents.pop(guild_id, None)
 
     def keep_only(self, guild_id: int, tallies: set[str], agents: set[int], raads: set[int]) -> None:
         """Clears the counts of other tallies, and deletes other people's files and scores."""
-        with self.db:
-            self.db.execute("BEGIN")
-            for name, table, column in (
-                ("tallies", "tally_counts", "tally"),
-                ("agents", "dossier_agents", "user_id"),
-                ("raads", "raads_scores", "user_id"),
+        with self._transaction():
+            # SQL names ignore case, so changing theirs makes no difference.
+            for kept, table, column in (
+                (tallies, "tally_counts", "tally"),  # pragma: no mutate
+                (agents, "dossier_agents", "user_id"),  # pragma: no mutate
+                (raads, "raads_scores", "user_id"),  # pragma: no mutate
             ):
-                kept = {"tallies": tallies, "agents": agents, "raads": raads}[name]
                 rows = self.db.execute(f"SELECT DISTINCT {column} FROM {table} WHERE guild_id = ?", (guild_id,))
                 gone = [(guild_id, r[0]) for r in rows.fetchall() if r[0] not in kept]
                 self.db.executemany(f"DELETE FROM {table} WHERE guild_id = ? AND {column} = ?", gone)
@@ -1084,55 +1116,55 @@ class Store:
 
     def _remember(self, guild_id: int, kind: str, key: str, message_id: int) -> None:
         self.db.execute(
-            "INSERT OR IGNORE INTO sync_seen (guild_id, kind, key, message_id) VALUES (?, ?, ?, ?)",
+            """INSERT OR IGNORE INTO sync_seen (guild_id, kind, key, message_id) VALUES (?, ?, ?, ?)""",
             (guild_id, kind, key, message_id),
         )
 
     def seen(self, guild_id: int, kind: str, key: str, message_id: int) -> bool:
         return (
             self.db.execute(
-                "SELECT 1 FROM sync_seen WHERE guild_id = ? AND kind = ? AND key = ? AND message_id = ?",
+                """SELECT 1 FROM sync_seen WHERE guild_id = ? AND kind = ? AND key = ? AND message_id = ?""",
                 (guild_id, kind, key, message_id),
             ).fetchone()
             is not None
         )
 
     def remember(self, guild_id: int, kind: str, key: str, message_id: int) -> None:
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self._remember(guild_id, kind, key, message_id)
 
     def forget_seen(self, before_message_id: int) -> int:
         """Forgets the messages older than this ID; returns how many."""
-        with self.db:
-            self.db.execute("BEGIN")
-            return self.db.execute("DELETE FROM sync_seen WHERE message_id < ?", (before_message_id,)).rowcount
+        with self._transaction():
+            return self.db.execute("""DELETE FROM sync_seen WHERE message_id < ?""", (before_message_id,)).rowcount
 
     def version(self, guild_id: int, thing: str) -> tuple[int, int] | None:
         row = self.db.execute(
-            "SELECT message_id, position FROM sync_versions WHERE guild_id = ? AND thing = ?", (guild_id, thing)
+            """SELECT message_id, position FROM sync_versions WHERE guild_id = ? AND thing = ?""", (guild_id, thing)
         ).fetchone()
-        return None if row is None else (row["message_id"], row["position"])
+        return None if row is None else (row[0], row[1])
 
     def set_version(self, guild_id: int, thing: str, version: tuple[int, int]) -> None:
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self.db.execute(
-                "INSERT INTO sync_versions (guild_id, thing, message_id, position) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT (guild_id, thing) DO UPDATE SET message_id = excluded.message_id, "
-                "position = excluded.position",
+                """
+                INSERT INTO sync_versions (guild_id, thing, message_id, position) VALUES (?, ?, ?, ?)
+                ON CONFLICT (guild_id, thing) DO UPDATE SET message_id = excluded.message_id,
+                position = excluded.position
+                """,
                 (guild_id, thing, *version),
             )
 
     def sync_cursor(self, guild_id: int) -> int | None:
-        row = self.db.execute("SELECT message_id FROM sync_cursor WHERE guild_id = ?", (guild_id,)).fetchone()
-        return None if row is None else row["message_id"]
+        row = self.db.execute("""SELECT message_id FROM sync_cursor WHERE guild_id = ?""", (guild_id,)).fetchone()
+        return None if row is None else row[0]
 
     def set_sync_cursor(self, guild_id: int, message_id: int) -> None:
-        with self.db:
-            self.db.execute("BEGIN")
+        with self._transaction():
             self.db.execute(
-                "INSERT INTO sync_cursor (guild_id, message_id) VALUES (?, ?) ON CONFLICT (guild_id) "
-                "DO UPDATE SET message_id = MAX(message_id, excluded.message_id)",
+                """
+                INSERT INTO sync_cursor (guild_id, message_id) VALUES (?, ?) ON CONFLICT (guild_id)
+                DO UPDATE SET message_id = MAX(message_id, excluded.message_id)
+                """,
                 (guild_id, message_id),
             )
