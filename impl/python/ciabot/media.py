@@ -29,17 +29,17 @@ import os
 import re
 import shutil
 import signal
-import struct
 import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
+from aiohttp import hdrs
 
 from . import media_sites
 from .media_sites import LinkError, Site
@@ -57,6 +57,8 @@ STOP_GRACE = 5.0
 # Bounds one download, on top of the caller's own deadline.
 DOWNLOAD_TIMEOUT = 120.0
 MAX_REDIRECTS = 10
+# How much is read at a time from a tool's output or a download: what memory a read takes, nothing else.
+READ_SIZE = 1 << 16  # pragma: no mutate
 # How many different files are tried for one video.
 MAX_CANDIDATES = 3
 
@@ -193,7 +195,7 @@ def last_line(text: str) -> str:
     m = _COOKIE.search(text)
     if m:
         text = text[: m.start()]
-    line = text.strip().rsplit("\n", 1)[-1]
+    line = text.strip().rpartition("\n")[2]
     return _URL.sub("<address>", line)[:300]
 
 
@@ -225,13 +227,13 @@ async def run_command(name: str, *args: str) -> bytes:
         # A CIABOT_YTDLP that names nothing, or a file that won't run.
         raise MediaError(f"{tool}: {e.strerror or type(e).__name__}") from None
     try:
-        stdout, stderr, over = await _communicate(proc)
+        stdout, stderr = await _communicate(proc)
     except BaseException:
         await _stop(proc)
         raise
     if proc.returncode != 0:
         raise MediaError(f"{tool}: exit status {proc.returncode}: {last_line(stderr)}")
-    if over:
+    if stdout is None:
         raise MediaError(f"{tool}: more than {MAX_INFO} bytes of output")
     return stdout
 
@@ -243,21 +245,20 @@ class StderrTail:
         self.buf = bytearray()
         self.limit = limit
         # mid: the start of the output is gone, and what's left starts inside a line. cookie:
-        # what's gone mentioned cookies.
-        self.mid = False
-        self.cookie = False
+        # what's gone mentioned cookies. (None would read as False as well.)
+        self.mid = False  # pragma: no mutate
+        self.cookie = False  # pragma: no mutate
 
     def write(self, data: bytes) -> None:
         self.buf += data
-        if len(self.buf) > 2 * self.limit:
-            self._drop(len(self.buf) - self.limit)
+        self._drop(len(self.buf) - self.limit)
 
     def _drop(self, n: int) -> None:
         """Takes the first n bytes off, and notes whether they mentioned cookies: a mention that
         starts in them may end past them."""
         if n <= 0:
             return
-        self.cookie = self.cookie or bool(_COOKIE.search(bytes(self.buf[: n + len("cookie") - 1]).decode("latin-1")))
+        self.cookie = self.cookie or b"cookie" in self.buf[: n + len("cookie") - 1].lower()
         self.mid = self.buf[n - 1] != ord("\n")
         del self.buf[:n]
 
@@ -265,8 +266,6 @@ class StderrTail:
         """The end of the output for last_line, from the start of a line: an address cut in half
         wouldn't be recognized as one. Empty when what's gone mentioned cookies: last_line ends the
         output at the first mention, and after ffmpeg's come the cookies themselves."""
-        if len(self.buf) > self.limit:
-            self._drop(len(self.buf) - self.limit)
         if self.mid:
             i = self.buf.find(b"\n")
             self._drop(i + 1 if i >= 0 else len(self.buf))
@@ -275,33 +274,30 @@ class StderrTail:
         return self.buf.decode(errors="replace")
 
 
-async def _communicate(proc: asyncio.subprocess.Process) -> tuple[bytes, str, bool]:
-    """Reads stdout (keeping the first MAX_INFO bytes) and stderr (its end) to the end."""
-    assert proc.stdout and proc.stderr
+async def _communicate(proc: asyncio.subprocess.Process) -> tuple[bytes | None, str]:
+    """Reads stdout and stderr to the end: stdout, None once it's over MAX_INFO bytes, and the end
+    of stderr."""
 
-    async def read_out() -> tuple[bytes, bool]:
+    async def read_out() -> bytes | None:
         assert proc.stdout
-        buf = bytearray()
-        over = False
-        while chunk := await proc.stdout.read(1 << 16):
-            room = MAX_INFO - len(buf)
-            if len(chunk) > room:
-                over = True
-                buf += chunk[: max(room, 0)]
-            else:
+        buf: bytearray | None = bytearray()
+        while chunk := await proc.stdout.read(READ_SIZE):
+            if buf is not None:
                 buf += chunk
-        return bytes(buf), over
+                if len(buf) > MAX_INFO:
+                    buf = None  # what's left is read all the same, so the tool isn't blocked
+        return None if buf is None else bytes(buf)
 
     async def read_err() -> str:
         assert proc.stderr
         tail = StderrTail()
-        while chunk := await proc.stderr.read(1 << 16):
+        while chunk := await proc.stderr.read(READ_SIZE):
             tail.write(chunk)
         return tail.text()
 
-    (out, over), err = await asyncio.gather(read_out(), read_err())
+    out, err = await asyncio.gather(read_out(), read_err())
     await proc.wait()
-    return out, err, over
+    return out, err
 
 
 async def _stop(proc: asyncio.subprocess.Process) -> None:
@@ -369,22 +365,22 @@ def parse_cookies(raw: str) -> list[Cookie]:
     separates. A cookie that could end a header or a line of ffmpeg's cookies is dropped, with the
     attributes that follow it."""
     out: list[Cookie] = []
-    last = -1  # the cookie in out the next attributes belong to; -1: none, or it was dropped
+    last: int | None = None  # the cookie in out the next attributes belong to; None: none, or it was dropped
     for part in raw.split(";"):
         name, eq, value = part.strip().partition("=")
         if not eq:
             continue  # a flag, like Secure
         key = name.lower()
         if key == "domain":
-            if last >= 0:
-                out[last] = Cookie(out[last].name, out[last].value, _cookie_attr(value), out[last].path)
+            if last is not None:
+                out[last] = replace(out[last], domain=_cookie_attr(value))
         elif key == "path":
-            if last >= 0:
-                out[last] = Cookie(out[last].name, out[last].value, out[last].domain, _cookie_attr(value))
+            if last is not None:
+                out[last] = replace(out[last], path=_cookie_attr(value))
         elif key in ("expires", "max-age", "version", "samesite"):
             pass
         else:
-            last = -1
+            last = None
             value = unquote_cookie(value)
             if not name or " " in name or _breaks_cookie(name) or _breaks_cookie(value):
                 continue
@@ -415,26 +411,27 @@ def ffmpeg_cookies(cookies: list[Cookie], host: str) -> str:
 # The MP4 header
 
 
-def _next_box(data: memoryview) -> tuple[str, memoryview, memoryview] | None:
+def _big_endian(data: memoryview) -> int:
+    return int.from_bytes(data, "big")  # pragma: no mutate (big is also the default)
+
+
+def _next_box(data: memoryview) -> tuple[bytes, memoryview, memoryview] | None:
     """The box data starts with: its type, what's inside it, and what follows it. A box begins with
     its size in 32 bits (1: the size follows the type in 64 bits; 0: it runs to the end) and its
     type. None at the end, and for a size smaller than the box's own start or bigger than what's
-    left: nothing after it can be trusted."""
-    if len(data) < 8:
-        return None
-    size, start = struct.unpack_from(">I", data)[0], 8
+    left: nothing after it can be trusted. Data too short for a box's start reads as a size that
+    doesn't fit it."""
+    size, start = _big_endian(data[:4]), 8
     if size == 0:
         size = len(data)
     elif size == 1:
-        if len(data) < 16:
-            return None
-        size, start = struct.unpack_from(">Q", data, 8)[0], 16
-    if size < start or size > len(data):
+        size, start = _big_endian(data[8:16]), 16
+    if not start <= size <= len(data):
         return None
-    return bytes(data[4:8]).decode("latin-1"), data[start:size], data[size:]
+    return bytes(data[4:8]), data[start:size], data[size:]
 
 
-def _find_box(data: memoryview, want: str) -> memoryview | None:
+def _find_box(data: memoryview, want: bytes) -> memoryview | None:
     """What's inside the first box of the given type among the boxes in data."""
     while box := _next_box(data):
         typ, inside, data = box
@@ -445,20 +442,21 @@ def _find_box(data: memoryview, want: str) -> memoryview | None:
 
 def _track_codec(trak: memoryview) -> str | None:
     """The type of a track's first sample entry, if it's a video track."""
-    mdia = _find_box(trak, "mdia")
+    mdia = _find_box(trak, b"mdia")
     if mdia is None:
         return None
     # hdlr: version and flags, four bytes of nothing, then the handler.
-    hdlr = _find_box(mdia, "hdlr")
-    if hdlr is None or len(hdlr) < 12 or bytes(hdlr[8:12]) != b"vide":
+    hdlr = _find_box(mdia, b"hdlr")
+    if hdlr is None or bytes(hdlr[8:12]) != b"vide":
         return None
     stsd: memoryview | None = mdia
-    for typ in ("minf", "stbl", "stsd"):
+    for typ in (b"minf", b"stbl", b"stsd"):
         stsd = _find_box(stsd, typ) if stsd is not None else None
     # stsd: version and flags, the number of entries, then the first one's size and type.
-    if stsd is None or len(stsd) < 16:
+    fourcc = bytes(stsd[12:16]) if stsd is not None else b""
+    if len(fourcc) < 4:
         return None
-    return bytes(stsd[12:16]).decode("latin-1")
+    return fourcc.decode("latin-1")  # pragma: no mutate (encoding names ignore case)
 
 
 def video_codec(data: bytes) -> str | None:
@@ -466,12 +464,12 @@ def video_codec(data: bytes) -> str | None:
     entry, like "avc1", "hvc1", "vp09" or "av01". Sites whose whole files come without a codec in
     yt-dlp's answer (Instagram, Facebook) serve more than H.264 under one name. None when data isn't
     an MP4 that says: a file cut short, another container, a header without a video track."""
-    moov = _find_box(memoryview(data), "moov")
+    moov = _find_box(memoryview(data), b"moov")
     if moov is None:
         return None
     while box := _next_box(moov):
         typ, trak, moov = box
-        if typ == "trak" and (codec := _track_codec(trak)):
+        if typ == b"trak" and (codec := _track_codec(trak)):
             return codec
     return None
 
@@ -635,8 +633,10 @@ def playable(f: Format) -> bool:
 
 def _better(a: Format, b: Format) -> bool:
     """a goes before b in progressive's order. yt-dlp's ranking only counts when it ranks both."""
-    if (a.height, a.tbr) != (b.height, b.tbr):
-        return (a.height, a.tbr) > (b.height, b.tbr)
+    if (a.height, a.tbr) > (b.height, b.tbr):
+        return True
+    if (a.height, a.tbr) < (b.height, b.tbr):
+        return False
     return a.quality is not None and b.quality is not None and a.quality > b.quality
 
 
@@ -645,7 +645,7 @@ def _sorted(formats: list[Format], first: Callable[[Format], bool] = lambda f: F
     out = list(formats)
     # An insertion sort: _better isn't a total order (a ranking counts only between two ranked
     # formats), and equal ones keep yt-dlp's order.
-    for i in range(1, len(out)):
+    for i in range(len(out)):
         j = i
         while j > 0 and _before(out[j], out[j - 1], first):
             out[j], out[j - 1] = out[j - 1], out[j]
@@ -688,10 +688,9 @@ def candidates(formats: list[Format], limit: int) -> tuple[list[Candidate], int,
     for f in progressive(formats):
         size = f.size
         if size > limit:
-            if too_big == 0 or size < too_big:
-                too_big = size
+            too_big = min(too_big, size) if too_big else size
             continue
-        if size > 0:
+        if size:
             key = (size, f.width, f.height, f.tbr)
             if key in seen:
                 i = seen[key]
@@ -707,20 +706,12 @@ def candidates(formats: list[Format], limit: int) -> tuple[list[Candidate], int,
 def dash(formats: list[Format]) -> tuple[list[Format], Format | None, bool]:
     """The H.264 video-only formats by bitrate, best first, the best audio-only track (or None), and
     whether a video rendition was left out for its codec."""
-    video = []
-    audio = None
-    refused = False
-    for f in formats:
-        if not f.direct or not f.known:
-            continue
-        if f.has_video and not f.has_audio:
-            if not is_h264(f.vcodec or ""):
-                refused = True
-                continue
-            video.append(f)
-        elif f.has_audio and not f.has_video and (audio is None or f.tbr > audio.tbr):
-            audio = f
-    video.sort(key=lambda f: f.tbr, reverse=True)
+    named = [f for f in formats if f.direct and f.known]
+    renditions = [f for f in named if f.video_only]
+    video = sorted((f for f in renditions if is_h264(f.codec)), key=lambda f: f.tbr, reverse=True)
+    refused = len(video) < len(renditions)
+    # max keeps the first of equals, yt-dlp's order.
+    audio = max((f for f in named if f.has_audio and not f.has_video), key=lambda f: f.tbr, default=None)
     return video, audio, refused
 
 
@@ -870,9 +861,7 @@ def encode_source(
     def usable(f: Format) -> bool:
         if f.watermarked or f.width > MAX_ENCODE_SIDE or f.height > MAX_ENCODE_SIDE:
             return False
-        size = float(f.size or sizes.get(f.id, 0))
-        if size == 0 and f.tbr > 0 and secs > 0:
-            size = f.tbr * 125 * secs
+        size = f.size or sizes.get(f.id) or f.tbr * 125 * max(secs, 0)
         return size <= MAX_ENCODE_SOURCE
 
     def easy(f: Format) -> bool:
@@ -1107,10 +1096,15 @@ class Fetcher:
                 for _ in range(MAX_REDIRECTS + 1):
                     sent = dict(headers)
                     if cookies and _keeps_cookies(first_host, _host(url)):
-                        sent["Cookie"] = cookies
-                    async with session.get(url, headers=sent, allow_redirects=False) as resp:
-                        if resp.status in (301, 302, 303, 307, 308) and "Location" in resp.headers:
-                            nxt = urljoin(url, resp.headers["Location"])
+                        sent[hdrs.COOKIE] = cookies
+                    async with session.get(
+                        url,
+                        headers=sent,
+                        # None would read as False too.
+                        allow_redirects=False,  # pragma: no mutate
+                    ) as resp:
+                        if resp.status in (301, 302, 303, 307, 308) and hdrs.LOCATION in resp.headers:
+                            nxt = urljoin(url, resp.headers[hdrs.LOCATION])
                             if not redirect_allowed(fmt.url, nxt):
                                 raise MediaError("download: redirected off https")
                             url = nxt
@@ -1120,7 +1114,7 @@ class Fetcher:
                         if resp.content_length is not None and resp.content_length > limit:
                             raise TooBig(size=resp.content_length)
                         buf = bytearray()
-                        async for chunk in resp.content.iter_chunked(1 << 16):
+                        async for chunk in resp.content.iter_chunked(READ_SIZE):
                             buf += chunk
                             if len(buf) > limit:
                                 raise TooBig(f"the video doesn't fit the upload limit: over {limit} bytes")

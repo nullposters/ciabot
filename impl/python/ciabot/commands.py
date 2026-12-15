@@ -1182,7 +1182,7 @@ def register_commands(
         """The file applied over the server's latest settings, and notes on what was left out."""
         server_id = guild_id(interaction)
         try:
-            loaded = load(raw, store.guild(server_id), store.tallies(server_id))
+            loaded = load(raw, store.guild(server_id))
         except FileError as e:
             raise UserError(f"Not imported: {e}.") from e
         notes = []
@@ -1195,7 +1195,7 @@ def register_commands(
             if missing:
                 s.channels -= missing
                 note = f"Left out {plural(len(missing), 'channel')} this server doesn't have"
-                if not s.channels and s.channel_mode != "all":
+                if not s.channels:  # the mode wasn't all: the file had to leave the list empty then
                     s.channel_mode = "all"
                     note += ", which empties the channel list: the bot works everywhere"
                 notes.append(note + ".")

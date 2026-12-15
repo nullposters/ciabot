@@ -338,7 +338,7 @@ def test_settings_file(case):
     tallies = default_tallies(1)
 
     def apply():
-        return load_settings(read_settings(case["file"].encode()), GuildSettings(1), tallies)
+        return load_settings(read_settings(case["file"].encode()), GuildSettings(1))
 
     if "invalid" in case:
         assert case["invalid"] is True
@@ -500,13 +500,13 @@ DOSSIER_KEYS = ("dossier_interests", "dossier_examples", "dossier_reactions", "d
 def test_dossier_settings_files(case):
     settings = GuildSettings(1)
     if "before" in case:
-        settings = load_settings(read_settings(case["before"].encode()), settings, []).settings
+        settings = load_settings(read_settings(case["before"].encode()), settings).settings
         settings.validate()
     if case.get("invalid"):
         with pytest.raises(FileError):
-            load_settings(read_settings(case["file"].encode()), settings, [])
+            load_settings(read_settings(case["file"].encode()), settings)
         return
-    loaded = load_settings(read_settings(case["file"].encode()), settings, [])
+    loaded = load_settings(read_settings(case["file"].encode()), settings)
     loaded.settings.validate()
     exported = read_settings(dump(loaded.settings, []).encode())
     assert {k: exported.get(k, []) for k in DOSSIER_KEYS} == case["want"]
