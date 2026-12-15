@@ -66,28 +66,35 @@ MAX_SKIPPED = 20
 MAX_DOWNLOAD = 10 * 1024 * 1024
 USER_AGENT = f"ciabot-updater (+https://github.com/{REPO})"
 
+# The database's backups, next to it: from before the install being tried, and from before the
+# current install, which a rollback puts back. An install that fails never replaces the second.
+ATTEMPT_BACKUP = "before-attempt.db"
+INSTALL_BACKUP = "before-update.db"
 # Run in the bot's container: prints the database's schema version (-1 when there's no database
-# yet) and, with "backup", first copies it to before-update.db next to it. SQLite's backup is safe
-# while the bot writes.
-DB_SCRIPT = r"""
+# yet). With "backup", first copies it to ATTEMPT_BACKUP (SQLite's backup is safe while the bot
+# writes); with "keep", first makes that copy INSTALL_BACKUP.
+DB_SCRIPT = rf"""
 import os, sqlite3, sys
 db = os.environ.get("CIABOT_DB") or "/data/ciabot.db"
+attempt = os.path.join(os.path.dirname(db), "{ATTEMPT_BACKUP}")
+if sys.argv[1:] == ["keep"]:
+    os.replace(attempt, os.path.join(os.path.dirname(db), "{INSTALL_BACKUP}"))
 if not os.path.exists(db):
     print(-1)
     raise SystemExit
 src = sqlite3.connect(db)
 version = src.execute("PRAGMA user_version").fetchone()[0]
 if sys.argv[1:] == ["backup"]:
-    dst = sqlite3.connect(os.path.join(os.path.dirname(db), "before-update.db"))
+    dst = sqlite3.connect(attempt)
     src.backup(dst)
     dst.close()
 print(version)
 """
-# Run with the bot stopped: puts before-update.db back.
+# Run with the bot stopped: puts the backup named on its command line back.
 RESTORE_SCRIPT = r"""
-import os, sqlite3
+import os, sqlite3, sys
 db = os.environ.get("CIABOT_DB") or "/data/ciabot.db"
-backup = os.path.join(os.path.dirname(db), "before-update.db")
+backup = os.path.join(os.path.dirname(db), sys.argv[1])
 if not os.path.exists(backup):
     raise SystemExit("no backup to restore")
 for suffix in ("-wal", "-shm"):
@@ -112,6 +119,10 @@ services:
       - ./.deploy:/deploy:ro
       - ./.deploy/requests:/deploy/requests
 """
+
+
+# Added to a rollback's message when its database couldn't be backed up before the install.
+NO_BACKUP = ". The database couldn't be backed up before that install, so it's as that install left it"
 
 
 class UpdateError(Exception):
@@ -526,14 +537,17 @@ class Updater:
         old = state["current"]
         if old and not self.overlay.exists():
             self.write_overlay(old["image"])
-        schema_before = self.database(project, backup=True) if old else None
+        # None when there's nothing to go back to, or the backup failed.
+        schema_before = self.database(project, step="backup") if old else None
         if old and old.get("schema") is None and schema_before is not None:
             old["schema"] = schema_before
         self.write_overlay(tag)
         self.compose("up", "--detach", "--remove-orphans")
         healthy, why = self.wait_healthy(project)
         if healthy:
-            entry["schema"] = self.database(project)
+            entry["schema"] = self.database(project, step="keep" if schema_before is not None else None)
+            # Whether a rollback from it has the database from before it to put back.
+            entry["backup"] = schema_before is not None and entry["schema"] is not None
             state["previous"] = old
             state["current"] = entry
             self.event(state, "installed", f"Installed {describe(entry)}", label=entry["label"], previous=describe(old))
@@ -547,7 +561,11 @@ class Updater:
             self.event(state, "failed", f"{describe(entry)} didn't come up: {why}. There's nothing to go back to.")
             return False
         schema_after = self.database(project)
-        restored = self.switch_back(project, old, restore=schema_after is None or schema_after != schema_before)
+        if schema_before is None:
+            restored = self.switch_back(project, old, backup=None) + NO_BACKUP
+        else:
+            changed = schema_after is None or schema_after != schema_before
+            restored = self.switch_back(project, old, backup=ATTEMPT_BACKUP if changed else None)
         self.event(
             state,
             "rolled_back",
@@ -567,9 +585,15 @@ class Updater:
         if not self.overlay.exists():
             self.write_overlay(current["image"])
         schema = self.database(project)
-        # The backup is from just before the current install: it's what the previous image ran with.
-        restore = previous.get("schema") is not None and schema is not None and schema != previous["schema"]
-        restored = self.switch_back(project, previous, restore=restore)
+        known = previous.get("schema") is not None and schema is not None
+        # Installs from before backups were recorded have one.
+        if not current.get("backup", True):
+            same = known and schema == previous["schema"]
+            restored = self.switch_back(project, previous, backup=None) + ("" if same else NO_BACKUP)
+        else:
+            # The backup is from just before the current install: it's what the previous image ran with.
+            restore = known and schema != previous["schema"]
+            restored = self.switch_back(project, previous, backup=INSTALL_BACKUP if restore else None)
         self.skip(state, current["label"])
         state["current"], state["previous"] = previous, None
         self.event(
@@ -582,15 +606,25 @@ class Updater:
             reason="asked for",
         )
 
-    def switch_back(self, project: str, entry: Entry, *, restore: bool) -> str:
-        """Runs entry's image again, with the database from before the last install when restore.
-        Returns what to add to the message about it."""
+    def switch_back(self, project: str, entry: Entry, *, backup: str | None) -> str:
+        """Runs entry's image again, with the database put back from backup when given. Returns what
+        to add to the message about it."""
         self.write_overlay(entry["image"])
         note = ""
-        if restore:
+        if backup:
             self.compose("stop", SERVICE, check=False)
             done = self.compose(
-                "run", "--rm", "--no-deps", "-T", "--entrypoint", "python", SERVICE, "-c", RESTORE_SCRIPT, check=False
+                "run",
+                "--rm",
+                "--no-deps",
+                "-T",
+                "--entrypoint",
+                "python",
+                SERVICE,
+                "-c",
+                RESTORE_SCRIPT,
+                backup,
+                check=False,
             )
             if done.returncode == 0:
                 note = ". The database is back to how it was before that install"
@@ -610,10 +644,10 @@ class Updater:
         self.dir.mkdir(exist_ok=True)
         self.overlay.write_bytes(OVERLAY.format(image=image).encode())
 
-    def database(self, project: str, *, backup: bool = False) -> int | None:
-        """The database's schema version, from the bot's container (backing it up first with backup),
-        or None when it can't be read."""
-        args = ["python", "-c", DB_SCRIPT] + (["backup"] if backup else [])
+    def database(self, project: str, *, step: str | None = None) -> int | None:
+        """The database's schema version, from the bot's container, or None when it can't be read.
+        step is DB_SCRIPT's "backup" or "keep", done first."""
+        args = ["python", "-c", DB_SCRIPT] + ([step] if step else [])
         done = None
         if self.container_running(project):
             done = self.compose("exec", "-T", SERVICE, *args, check=False)

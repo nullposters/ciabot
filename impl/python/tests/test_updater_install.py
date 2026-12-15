@@ -61,7 +61,13 @@ def db_run(*extra):
     )
 
 
-RESTORE = compose("run", "--rm", "--no-deps", "-T", "--entrypoint", "python", "ciabot", "-c", updater.RESTORE_SCRIPT)
+def restore(backup):
+    return compose(
+        "run", "--rm", "--no-deps", "-T", "--entrypoint", "python", "ciabot", "-c", updater.RESTORE_SCRIPT, backup
+    )
+
+
+RESTORE = restore(updater.INSTALL_BACKUP)
 UP = compose("up", "--detach", "--remove-orphans")
 STOP = compose("stop", "ciabot")
 LOGS = compose("logs", "--no-color", "--tail", "15", "ciabot")
@@ -291,9 +297,13 @@ def test_the_schema_is_read_in_the_running_container(env):
     assert env.u.database("blue") == 5
     assert env.server.runs == [*RUNNING_CHECK, (db_exec(), False, 600)]
     env.server.runs.clear()
-    assert env.u.database("blue", backup=True) == 5
+    assert env.u.database("blue", step="backup") == 5
     assert env.server.runs == [*RUNNING_CHECK, (db_exec("backup"), False, 600)]
     assert env.server.backups == 1
+    env.server.runs.clear()
+    assert env.u.database("blue", step="keep") == 5
+    assert env.server.runs == [*RUNNING_CHECK, (db_exec("keep"), False, 600)]
+    assert env.server.backup_of == {updater.INSTALL_BACKUP: 5}
 
 
 @pytest.mark.parametrize("backup", [False, True])
@@ -314,7 +324,7 @@ def test_the_schema_is_read_in_a_container_of_its_own_when_exec_cant(env, how, b
     else:
         env.server.answer(inspect(RUNNING), "", 1)
         before = RUNNING_CHECK
-    assert env.u.database("blue", backup=backup) == 5
+    assert env.u.database("blue", step="backup" if backup else None) == 5
     assert env.server.runs == [*before, (db_run(*extra), False, 600)]
     assert env.server.backups == (1 if backup else 0)
 
@@ -448,7 +458,7 @@ def test_a_release_is_verified_pulled_backed_up_started_and_kept(env):
         (UP, True, 600),
         *HEALTH_POLL,
         *RUNNING_CHECK,
-        (db_exec(), False, 600),
+        (db_exec("keep"), False, 600),
         PRUNE_LIST,
         (["docker", "image", "rm", R1], False, 1800),
         PRUNE,
@@ -456,7 +466,8 @@ def test_a_release_is_verified_pulled_backed_up_started_and_kept(env):
     # The backup ran with the image that was running, written down for compose first.
     assert server.overlays == ["ciabot-python:blue-before", R2, R2]
     assert server.backups == 1
-    assert state["current"] == {**RELEASE, "image": R2, "installed_at": T0, "schema": 5}
+    assert state["current"] == {**RELEASE, "image": R2, "installed_at": T0, "schema": 5, "backup": True}
+    assert server.backup_of == {updater.INSTALL_BACKUP: 5}
     assert state["previous"] == {
         "label": "before",
         "image": "ciabot-python:blue-before",
@@ -486,6 +497,7 @@ def test_a_first_install_keeps_only_itself(env):
     state = env.u.load()
     assert env.u.install(state, "blue", dict(RELEASE)) is True
     assert state["previous"] is None and env.server.backups == 0
+    assert state["current"]["backup"] is False
     assert last(state)["previous"] == "nothing"
     assert R1 not in env.server.tags and R2 in env.server.tags
 
@@ -561,7 +573,7 @@ def test_a_release_that_doesnt_come_up_is_rolled_back_with_its_database(env):
         *RUNNING_CHECK,
         (db_exec(), False, 600),
         (STOP, False, 600),
-        (RESTORE, False, 600),
+        (restore(updater.ATTEMPT_BACKUP), False, 600),
         (UP, True, 600),
         *HEALTH_POLL,
     ]
@@ -616,7 +628,8 @@ def installed_state(env, current_schema=6, previous_schema=5):
     state = env.u.load()
     state["current"] = entry("py-r2", NEW_COMMIT, NEW_DIGEST, schema=current_schema)
     state["previous"] = entry("py-r1", OLD_COMMIT, OLD_DIGEST, schema=previous_schema)
-    env.server.running, env.server.schema, env.server.schema_backup = R2, 6, 5
+    env.server.running, env.server.schema = R2, 6
+    env.server.backup_of[updater.INSTALL_BACKUP] = 5
     return state
 
 
@@ -669,6 +682,39 @@ def test_a_rollback_restores_the_database_only_when_its_schema_changed(env, prev
     assert env.server.restored == int(restored)
     assert ((RESTORE, False, 600) in env.server.runs) is restored
     assert ("The database is back" in state["last"]["message"]) is restored
+
+
+NO_BACKUP = ". The database couldn't be backed up before that install, so it's as that install left it"
+
+
+def test_a_failed_install_without_a_backup_goes_back_without_touching_the_database(env):
+    u, server = env.u, env.server
+    server.running, server.health[R2] = R1, "unhealthy"
+    server.answer(db_exec("backup"), "", 1)
+    server.answer(db_run("backup"), "", 1)
+    state = u.load()
+    state["current"] = entry("py-r1", OLD_COMMIT, OLD_DIGEST, schema=5)
+    assert u.install(state, "blue", dict(RELEASE)) is False
+    assert not [run for run in server.runs if "-c" in run[0] and updater.RESTORE_SCRIPT in run[0]]
+    assert server.runs[-3:] == [(UP, True, 600), *HEALTH_POLL]
+    assert last(state)["message"] == f"Rolled back from py-r2 (2222222) to py-r1 (1111111): {HEALTH_FAILED}{NO_BACKUP}"
+
+
+@pytest.mark.parametrize(
+    ("previous_schema", "database", "note"),
+    [(5, 5, ""), (5, 6, NO_BACKUP), (None, 5, NO_BACKUP), (5, None, NO_BACKUP)],
+)
+def test_a_rollback_from_an_install_without_a_backup_puts_nothing_back(env, previous_schema, database, note):
+    state = installed_state(env, previous_schema=previous_schema)
+    state["current"]["backup"] = False
+    env.server.schema = 6 if database is None else database
+    if database is None:
+        env.server.answer(db_exec(), "", 1)
+        env.server.answer(db_run(), "", 1)
+    env.u.rollback(state, "blue")
+    assert env.server.restored == 0 and (STOP, False, 600) not in env.server.runs
+    assert env.server.runs[-3:] == [(UP, True, 600), *HEALTH_POLL]
+    assert last(state)["message"] == f"Rolled back from py-r2 (2222222) to py-r1 (1111111), as asked{note}"
 
 
 def test_a_rollback_says_when_the_database_couldnt_be_put_back_or_it_isnt_healthy(env):
