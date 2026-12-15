@@ -116,7 +116,7 @@ def skip_reason(message: discord.Message) -> str | None:
     if reason := not_looked_at(message):
         return reason
     # Deleting would lose the attachment, sticker or poll.
-    if message.attachments or message.stickers or getattr(message, "poll", None):
+    if message.attachments or message.stickers or message.poll:
         return "has attachments, stickers or a poll"
     channel = message.channel
     # A forum or media post's opening message has the thread's ID.
@@ -333,7 +333,7 @@ class CiaBot(discord.Client):
         except Exception:
             logger.exception("Could not forget old synced messages")
         try:
-            deleted = self.store.prune_dossiers(int((time.time() if now is None else now) // 86400))
+            deleted = self.store.prune_dossiers(int(now // 86400))
         except Exception:
             logger.exception("Could not delete old dossier days")
             return
@@ -384,9 +384,7 @@ class CiaBot(discord.Client):
         if self.config.guild_id or guild.id in self._commands_checked:
             return
         self._commands_checked.add(guild.id)
-        task = asyncio.create_task(self._clear_stale_commands(guild))
-        self._background.add(task)
-        task.add_done_callback(self._background.discard)
+        self.in_background(self._clear_stale_commands(guild))
 
     async def _clear_stale_commands(self, guild: discord.abc.Snowflake) -> None:
         try:
@@ -961,8 +959,9 @@ class CiaBot(discord.Client):
             return None
         if skip_reason(message):
             return None
+        # on_message has already left bypassed messages alone.
         content = message.content
-        if not content or settings.bypassed(content):
+        if not content:
             return None
         keywords = self.topics.keywords if self.topics and settings.random_mode == "keywords" else None
         return redact(content, settings.triggers, settings.chances, settings.styles, self.rng, keywords)
@@ -1003,7 +1002,7 @@ class CiaBot(discord.Client):
             return None
         return first
 
-    async def replay(self, message: discord.Message, censored: str, *, as_bot: bool = True) -> discord.Message | None:
+    async def replay(self, message: discord.Message, censored: str, *, as_bot: bool) -> discord.Message | None:
         """Posts the text under the author's name and avatar through a channel webhook. Without
         one, posts a normal message naming the author if as_bot, else nothing. Returns None,
         posting nothing, when the replay would be too long for one message."""
