@@ -1,4 +1,5 @@
 import asyncio
+import random
 import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -86,12 +87,14 @@ def test_failed_replay_keeps_original(bot, store):
     msg.delete.assert_not_awaited()
 
 
-def test_too_long_replay_leaves_the_message_alone(bot, store):
+def test_too_long_replay_leaves_the_message_alone(bot, store, caplog):
+    caplog.set_level("INFO")
     always_redact(store)
     msg = make_message(" ".join(["word"] * 900))
     run(bot.on_message(msg))
     assert msg.channel.webhook.sent == []
     msg.delete.assert_not_awaited()
+    assert f"The replacement for message {msg.id} would be too long; leaving it alone" in caplog.messages
 
 
 def test_failed_delete_takes_the_replay_down(bot, store):
@@ -156,6 +159,7 @@ def test_forum_post_opener_is_left_alone(bot, store):
     assert parent.webhook.sent == []
     # The post's other messages are like any other.
     assert skip_reason(opener) == "opens a forum or media post"
+    assert skip_reason(make_message(poll=object())) == "has attachments, stickers or a poll"
     assert skip_reason(make_message("secret", channel=thread, id=801)) is None
 
 
@@ -981,6 +985,20 @@ def test_keyword_redaction_redacts_the_key_word(topical, store):
     run(topical.on_message(msg))
     content, _ = msg.channel.webhook.sent[0]
     assert content == "so my `[X]` knocked the coffee over"
+
+
+def test_censor_hides_the_key_word_only_in_keyword_mode(topical, store):
+    def change(s):
+        s.random_chance, s.random_word_chance, s.styles = 1.0, 0, ["[X]"]
+
+    store.update_guild(GUILD_ID, change)
+    msg = make_message("so my cat knocked the coffee over")
+    # The same choices pick some other word in random mode.
+    topical.rng = random.Random(0)
+    assert topical.censor(msg, store.guild(GUILD_ID)) != "so my `[X]` knocked the coffee over"
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "random_mode", "keywords"))
+    topical.rng = random.Random(0)
+    assert topical.censor(msg, store.guild(GUILD_ID)) == "so my `[X]` knocked the coffee over"
 
 
 def test_keyword_mode_without_the_model_picks_random_words(topical, store):

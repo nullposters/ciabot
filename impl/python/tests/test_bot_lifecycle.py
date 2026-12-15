@@ -116,6 +116,27 @@ def test_prune_forgets_old_synced_messages_and_dossier_days(tmp_path, store, mon
     ]
 
 
+def test_prune_logs_what_it_deleted_and_what_failed(tmp_path, store, caplog):
+    caplog.set_level("INFO")
+    bot = CiaBot(make_config(tmp_path), store)
+    caplog.clear()
+    bot.store = SimpleNamespace(forget_seen=lambda before: None, prune_dossiers=lambda today: 3)
+    bot.prune_dossiers(now=NOW)
+    bot.store.prune_dossiers = lambda today: 0
+    bot.prune_dossiers(now=NOW)
+    assert caplog.messages == ["Deleted 3 dossier days past the window"]
+
+    caplog.clear()
+
+    def fail(_):
+        raise RuntimeError("disk")
+
+    bot.store = SimpleNamespace(forget_seen=fail, prune_dossiers=fail)
+    bot.prune_dossiers(now=NOW)
+    assert caplog.messages == ["Could not forget old synced messages", "Could not delete old dossier days"]
+    assert all(r.levelname == "ERROR" and r.exc_info for r in caplog.records)
+
+
 def test_ready_sets_up_each_server_and_starts_sync_and_the_announcement_once(tmp_path, store, monkeypatch):
     config = make_config(tmp_path, sync_channel_id=SYNC_CHANNEL, sync_peers=(PEER,), announce_channel_id=77)
     bot = CiaBot(config, store)

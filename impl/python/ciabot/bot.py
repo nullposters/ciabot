@@ -333,7 +333,7 @@ class CiaBot(discord.Client):
         except Exception:
             logger.exception("Could not forget old synced messages")
         try:
-            deleted = self.store.prune_dossiers(int(now // 86400))
+            deleted = self.store.prune_dossiers(int(now) // 86400)
         except Exception:
             logger.exception("Could not delete old dossier days")
             return
