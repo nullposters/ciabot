@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-spec = importlib.util.spec_from_file_location("updater", Path(__file__).parent.parent / "deploy" / "updater.py")
+# Named as mutmut names it (README: Mutation testing), so its mutants of the updater are run.
+spec = importlib.util.spec_from_file_location("deploy.updater", Path(__file__).parent.parent / "deploy" / "updater.py")
 assert spec and spec.loader
 updater = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(updater)

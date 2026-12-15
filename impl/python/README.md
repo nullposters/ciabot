@@ -436,7 +436,8 @@ checks the tests in turn: it makes one small change to the code at a time (`>=` 
 ```sh
 python tools/mutation.py                      # the functions your branch changed since origin/main
 python tools/mutation.py matching redaction   # whole modules
-python tools/mutation.py --all                # everything: about 12,900 changes, hours
+python tools/mutation.py deploy.updater       # the server's updater, named in full
+python tools/mutation.py --all                # everything: about 14,800 changes, hours
 ```
 
 It shows each survivor's change and exits 1 if there are any. For each one, add a test that fails
@@ -446,10 +447,11 @@ say why in a comment and end the line with `# pragma: no mutate`. A mutant that 
 crashes counts as caught, and `tests/conftest.py` caps each worker's memory, so one that loops
 while allocating fails instead of exhausting the machine.
 
-CI runs it on every pull request that changes the bot's code, for the functions the pull request
-changes, and fails on any survivor. Only survivors in the innermost function around a change count:
+CI runs it on every pull request that changes the bot's code or `deploy/updater.py`, for the
+functions the pull request changes, and fails on any survivor. Only survivors in the innermost function around a change count:
 a slash command defined inside `register_commands` is judged on its own, not with every other command
-in it. mutmut works on a copy of this folder in `mutants/`
+in it. `tests/test_updater.py` loads the updater as `deploy.updater`, the name mutmut gives it, so
+mutmut runs its tests against the updater's changes. mutmut works on a copy of this folder in `mutants/`
 (gitignored); `python -m mutmut browse` explores the last run's results.
 
 ### Several bots in one server
