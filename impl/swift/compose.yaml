@@ -1,0 +1,40 @@
+name: ciabot-swift
+
+services:
+  ciabot:
+    image: ciabot-swift:current
+    pull_policy: never
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      # A path from a host installation must never put SQLite outside the volume.
+      CIABOT_DB: /data/ciabot.db
+    volumes:
+      - ciabot-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${CIABOT_MEM_LIMIT:-768m}
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "sqlite3", "-readonly", "/data/ciabot.db", "SELECT 1 FROM guilds LIMIT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  default:
+    driver_opts:
+      com.docker.network.bridge.name: br-ciabot-swift
+
+volumes:
+  ciabot-data:

@@ -1,0 +1,14 @@
+[Unit]
+Description=Restrict outbound traffic from the CIABot Swift bridge
+After=nftables.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/ciabot-swift-egress.nft
+ExecReload=/usr/sbin/nft -f /etc/ciabot-swift-egress.nft
+ExecStop=/usr/sbin/nft delete table inet ciabot_swift
+
+[Install]
+WantedBy=multi-user.target

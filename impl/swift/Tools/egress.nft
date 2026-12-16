@@ -1,0 +1,21 @@
+# Refresh just this table in a single transaction.
+table inet ciabot_swift
+flush table inet ciabot_swift
+table inet ciabot_swift {
+    chain from_bot {
+        ct state established,related return
+        fib daddr type local reject
+        ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } reject
+        ip6 daddr { ::1, fc00::/7, fe80::/10, ff00::/8 } reject
+    }
+
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname "br-ciabot-swift" jump from_bot
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        iifname "br-ciabot-swift" jump from_bot
+    }
+}
