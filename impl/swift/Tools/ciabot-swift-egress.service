@@ -9,7 +9,8 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/lib/ciabot-swift/setup-server.sh --apply-egress
 ExecReload=/usr/local/lib/ciabot-swift/setup-server.sh --apply-egress
-ExecStop=/usr/sbin/nft delete table inet ciabot_swift
+# Leave the policy installed even if stopping the containers fails. The next
+# start or reload replaces this table atomically.
 
 [Install]
 WantedBy=multi-user.target

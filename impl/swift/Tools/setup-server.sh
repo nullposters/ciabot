@@ -33,6 +33,37 @@ EOF
 fi
 
 cd "$(dirname "$0")/.."
+
+# Docker must not restore either container independently of the firewall or
+# its namespace partner. Serialize recovery with image changes in update.sh.
+if [ "${1-}" = --supervise ]; then
+    exec 9<.
+    startup=yes
+    while :; do
+        flock 9
+        systemctl is-active --quiet ciabot-swift-egress.service
+        # No current tag before the first deploy or after a failed first start.
+        if docker image inspect ciabot-swift:current >/dev/null 2>&1; then
+            services=$(docker compose config --services)
+            running=$(docker compose ps --status running --services)
+            if echo "$services" | grep -qx tailscale && ! echo "$running" | grep -qx tailscale; then
+                # The old bot may still be running in the dead sidecar's namespace.
+                docker compose stop ciabot
+                docker compose up --no-build --detach --force-recreate
+            elif [ "$startup" = yes ] || ! echo "$running" | grep -qx ciabot; then
+                # On upgrade the previous stack may still have its old configuration.
+                docker compose up --no-build --detach
+            fi
+        fi
+        startup=no
+        flock -u 9
+        sleep 10
+    done
+fi
+
+case "$PWD" in
+    *[!a-zA-Z0-9_./-]*) echo "Use a deployment path with only letters, digits, _, ., / and -." >&2; exit 1 ;;
+esac
 if [ ! -f .env ]; then
     install -m 600 .env-example .env
     echo "Created $PWD/.env. Fill in DISCORD_TOKEN and run setup again."
@@ -74,14 +105,6 @@ if docker compose config --services | grep -qx tailscale; then
     chmod 600 tailscale.key
 fi
 
-# The rules only apply to packets arriving from the bot's Docker bridge.
-as_root install -D -m 755 Tools/setup-server.sh /usr/local/lib/ciabot-swift/setup-server.sh
-as_root install -m 644 Tools/egress.nft /etc/ciabot-swift-egress.nft
-as_root install -m 644 Tools/ciabot-swift-egress.service /etc/systemd/system/
-as_root systemctl daemon-reload
-as_root systemctl enable ciabot-swift-egress.service
-as_root systemctl reload-or-restart ciabot-swift-egress.service
-
 user=$(id -un)
 if ! docker info >/dev/null 2>&1 && [ "$(id -u)" != 0 ] && ! id -nG | grep -qw docker; then
     as_root usermod -aG docker "$user"
@@ -89,6 +112,44 @@ if ! docker info >/dev/null 2>&1 && [ "$(id -u)" != 0 ] && ! id -nG | grep -qw d
 else
     docker info >/dev/null
 fi
+
+# Disable the old restart policies on upgrade, including stopped containers.
+containers=$(as_root docker compose ps --all --quiet --orphans=false)
+for container in $containers; do
+    as_root docker update --restart=no "$container" >/dev/null
+done
+
+# The rules only apply to packets arriving from the bot's Docker bridge.
+as_root install -D -m 755 Tools/setup-server.sh /usr/local/lib/ciabot-swift/setup-server.sh
+as_root install -m 644 Tools/egress.nft /etc/ciabot-swift-egress.nft
+as_root install -m 644 Tools/ciabot-swift-egress.service /etc/systemd/system/
+as_root tee /etc/systemd/system/ciabot-swift-compose.service >/dev/null <<EOF
+[Unit]
+Description=Supervise the CIABot Swift Compose project
+BindsTo=ciabot-swift-egress.service docker.service
+After=ciabot-swift-egress.service docker.service
+PartOf=docker.service
+
+[Service]
+User=$(id -u)
+WorkingDirectory=$PWD
+ExecStart=/bin/sh Tools/setup-server.sh --supervise
+ExecStopPost=/usr/bin/flock . /usr/bin/docker compose stop
+TimeoutStopSec=240
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=docker.service
+EOF
+as_root systemctl daemon-reload
+as_root systemctl enable ciabot-swift-egress.service ciabot-swift-compose.service
+if ! as_root systemctl reload-or-restart ciabot-swift-egress.service; then
+    as_root systemctl stop ciabot-swift-compose.service
+    as_root docker compose stop
+    exit 1
+fi
+as_root systemctl restart ciabot-swift-compose.service
 
 # Retire the source-build job installed by earlier versions of this setup script.
 job=/etc/cron.d/ciabot-swift

@@ -9,6 +9,14 @@ fail() {
     exit 1
 }
 
+require_supervisor() {
+    if ! systemctl is-active --quiet ciabot-swift-egress.service ||
+        ! systemctl is-active --quiet ciabot-swift-compose.service; then
+        fail "The Swift firewall and supervisor must be active. Check Tools/setup-server.sh."
+    fi
+}
+
+require_supervisor
 # Preflight before the workstation spends time building.
 if [[ ${1-} == platform ]]; then
     docker compose config --quiet
@@ -17,7 +25,8 @@ if [[ ${1-} == platform ]]; then
 fi
 
 exec 9<.
-flock -n 9 || fail "A Swift deployment is already running."
+# Allow an in-progress supervisor check to release the directory lock.
+flock -w 5 9 || fail "A Swift deployment or recovery is already running."
 current=ciabot-swift:current
 previous=ciabot-swift:previous
 archive=
@@ -106,6 +115,8 @@ restore() {
     fi
 }
 
+# The operator might have stopped the stack during a long transfer.
+require_supervisor
 trap 'restore; exit 1' HUP INT TERM
 docker image tag "$new_id" "$current"
 if ! start; then
