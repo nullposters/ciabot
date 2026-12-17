@@ -136,7 +136,8 @@ actor GatewayEvents {
 
     /// Keep message delivery and guild/channel changes ordered. An interaction has a short
     /// response deadline and can be acknowledged while a webhook or reaction is rate-limited.
-    func run<Events: AsyncSequence & Sendable>(_ events: Events) async throws where Events.Element == Gateway.Event {
+    func run<Events: AsyncSequence & Sendable>(_ events: Events, readiness: GatewayReadiness? = nil) async throws
+        where Events.Element == Gateway.Event {
         let (ordered, queue) = AsyncStream<Queued>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
@@ -148,19 +149,21 @@ actor GatewayEvents {
                     }
                 }
             }
-            group.addTask { try await self.consume(events, into: queue) }
+            group.addTask { try await self.consume(events, into: queue, readiness: readiness) }
             while try await group.next() != nil {}
         }
     }
 
     private nonisolated func consume<Events: AsyncSequence & Sendable>(
-        _ events: Events, into queue: AsyncStream<Queued>.Continuation
+        _ events: Events, into queue: AsyncStream<Queued>.Continuation, readiness: GatewayReadiness?
     ) async throws where Events.Element == Gateway.Event {
         try await withThrowingDiscardingTaskGroup { interactions in
+            var readiness = readiness
             // Intake can end while the delivery worker or an interaction is suspended.
             defer { queue.finish() }
             do {
                 for try await event in events {
+                    try readiness?.observe(event)
                     if event.opcode == .reconnect || event.opcode == .invalidSession || event.opcode == .hello {
                         await invalidateSession()
                         continue
@@ -173,10 +176,12 @@ actor GatewayEvents {
                     }
                 }
             } catch {
+                try? readiness?.clear()
                 await invalidateSession()
                 throw error
             }
             await invalidateSession()
+            try readiness?.clear()
         }
     }
 

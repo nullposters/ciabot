@@ -6,6 +6,13 @@ import Foundation
 struct CIABot {
     static func main() async {
         let diagnostic: @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
+        let readiness: GatewayReadiness?
+        do {
+            readiness = CommandLine.arguments.contains("--gateway-healthcheck") ? try GatewayReadiness() : nil
+        } catch {
+            diagnostic("Could not reset the gateway health check file.")
+            exit(EXIT_FAILURE)
+        }
         let environment = ProcessInfo.processInfo.environment
         let settings: StartupSettings
         do {
@@ -79,7 +86,7 @@ struct CIABot {
         }
         await bot.connect()
         do {
-            try await gateway.run(events)
+            try await gateway.run(events, readiness: readiness)
             expiry.cancel()
             await expiry.value
             await bot.disconnect()
@@ -87,7 +94,7 @@ struct CIABot {
         } catch {
             expiry.cancel()
             await expiry.value
-            diagnostic("Could not process guild state or close the guild store.")
+            diagnostic("Could not process gateway state or close the guild store.")
             await bot.disconnect()
             try? await store.close()
             exit(EXIT_FAILURE)
