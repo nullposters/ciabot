@@ -176,7 +176,7 @@ docker image tag ciabot-swift:REPLACE_WITH_BUILD_TAG ciabot-swift:current
 docker image save ciabot-swift:current | ssh "$CIABOT_HOST" docker image load
 ```
 
-On the droplet, stop the old bot and create a private snapshot with `umask 077 && sqlite3 -readonly /path/to/ciabot.db '.backup ciabot-backup.db'`. To restore a snapshot into a new or existing volume, run the following from the runtime directory. This replaces the volume's database only after checking the snapshot's integrity and all six current Swift tables. If validation fails, the original database is untouched. If the supervisor was stopped, start it again with `sudo systemctl start ciabot-swift-compose.service` when ready.
+On the droplet, stop the old bot and create a private snapshot with `umask 077 && sqlite3 -readonly /path/to/ciabot.db '.backup ciabot-backup.db'`. To restore a snapshot into a new or existing volume, run the following from the runtime directory. This replaces the volume's database only after checking the snapshot's integrity and the six core Swift tables. A full SQLite backup also preserves sync progress and duplicate detection. When restoring a backup from before sync support, Swift creates the extra tables at startup and starts at the current channel head. If validation fails, the original database is untouched. If the supervisor was stopped, start it again with `sudo systemctl start ciabot-swift-compose.service` when ready.
 
 ```sh
 (
