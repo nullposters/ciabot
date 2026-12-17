@@ -27,6 +27,7 @@ package struct SyncBatch: Sendable {
 /// while later edits accumulate separately, even for a key in the in-flight batch.
 struct SyncSession {
     let guild, channel: UInt64
+    let now: @Sendable () -> Date
     var inFlight: SyncBatch?
     var deltas = ArraySlice<SyncChange>()
     var replacements: [String: SyncChange] = [:]
@@ -90,10 +91,12 @@ extension GuildStore {
 
             // A newly created tally or enlistment must reach the peer before the first
             // delta that depends on it. Put those declarations in a separate earlier post.
+            let deltaKeys = Set(session.deltas.map(\.key))
+            let declaresTally = deltaKeys.contains { $0.hasPrefix("counts:") }
             let declarations = session.replacements.values.filter { change in
                 switch change {
-                case .settings: return session.deltas.contains { if case .delta(.count) = $0 { true } else { false } }
-                case .dossier(_, false): return session.deltas.contains { $0.key == change.key }
+                case .settings: return declaresTally
+                case .dossier(_, false): return deltaKeys.contains(change.key)
                 default: return false
                 }
             }

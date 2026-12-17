@@ -25,7 +25,7 @@ struct SyncHistory: Sendable {
             let page = try await client.listMessages(channelId: channel, limit: 1).decode()
             head = try page.first.map { try identifier($0) } ?? 0
         }
-        _ = try await store.startSync(guild: guild, channel: settings.channel, startingAfter: head ?? 0)
+        _ = try await store.startSync(guild: guild, channel: settings.channel, startingAfter: head ?? 0, now: now)
     }
 
     private func identifier(_ message: DiscordChannel.Message) throws -> UInt64 {

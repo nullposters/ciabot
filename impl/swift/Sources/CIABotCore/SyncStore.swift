@@ -84,18 +84,21 @@ extension GuildStore {
         ])
     }
 
-    private func remember(guild: UInt64, kind: String, message: UInt64, pending: String? = nil) async throws -> Bool {
+    private func remember(guild: UInt64, kind: String, message: UInt64, now: Date, pending: String? = nil) async throws -> Bool {
         let rows = try await database.query("""
             INSERT INTO sync_seen (guild,kind,message,seen_at,pending_item) VALUES (?,?,?,?,?)
             ON CONFLICT DO NOTHING RETURNING message
-            """, [.text(String(guild)), .text(kind), .text(String(message)), .float(Date().timeIntervalSince1970),
+            """, [.text(String(guild)), .text(kind), .text(String(message)), .float(now.timeIntervalSince1970),
                   pending.map(SQLiteData.text) ?? .null])
         return !rows.isEmpty
     }
 
     @discardableResult
     func rememberSyncSource(guild: UInt64, tally: String?, message: UInt64, pending: String? = nil) async throws -> Bool {
-        try await remember(guild: guild, kind: tally.map { "count:" + $0 } ?? "record", message: message, pending: pending)
+        let now = syncSession?.now() ?? Date()
+        if pending != nil && !fresh(message, now: now) { return false }
+        return try await remember(guild: guild, kind: tally.map { "count:" + $0 } ?? "record",
+                                  message: message, now: now, pending: pending)
     }
 
     // A local credit is visible immediately, before its place in the channel order is known.
@@ -106,7 +109,7 @@ extension GuildStore {
                                      [.text(String(guild)), .text(item)])
     }
 
-    private func needsCredit(guild: UInt64, tally: String?, message: UInt64) async throws -> Bool {
+    private func needsCredit(guild: UInt64, tally: String?, message: UInt64, now: Date) async throws -> Bool {
         let key: [SQLiteData] = [.text(String(guild)), .text(tally.map { "count:" + $0 } ?? "record"), .text(String(message))]
         let rows = try await database.query("""
             SELECT pending_item, displaced FROM sync_seen WHERE guild = ? AND kind = ? AND message = ?
@@ -114,16 +117,16 @@ extension GuildStore {
         guard let row = rows.first else { return true }
         guard case .text = row.column("pending_item") else { return false }
         if case .integer(1) = row.column("displaced") { return true }
-        try await finishCredit(guild: guild, tally: tally, message: message)
+        try await finishCredit(guild: guild, tally: tally, message: message, now: now)
         return false
     }
 
-    private func finishCredit(guild: UInt64, tally: String?, message: UInt64) async throws {
+    private func finishCredit(guild: UInt64, tally: String?, message: UInt64, now: Date) async throws {
         _ = try await database.query("""
             INSERT INTO sync_seen (guild,kind,message,seen_at) VALUES (?,?,?,?)
             ON CONFLICT (guild,kind,message) DO UPDATE SET pending_item = NULL, displaced = 0
             """, [.text(String(guild)), .text(tally.map { "count:" + $0 } ?? "record"), .text(String(message)),
-                  .float(Date().timeIntervalSince1970)])
+                  .float(now.timeIntervalSince1970)])
     }
 
     package func syncCursor(guild: UInt64, channel: UInt64) async throws -> UInt64? {
@@ -139,17 +142,19 @@ extension GuildStore {
     }
 
     @discardableResult
-    package func startSync(guild: UInt64, channel: UInt64, startingAfter: UInt64) async throws -> UInt64 {
-        let cursor = try await transaction {
+    package func startSync(guild: UInt64, channel: UInt64, startingAfter: UInt64,
+                           now: @escaping @Sendable () -> Date = Date.init) async throws -> UInt64 {
+        // Publish the session before releasing the connection to the next local writer.
+        try await transaction(afterCommit: {
+            if syncSession?.guild != guild || syncSession?.channel != channel {
+                syncSession = SyncSession(guild: guild, channel: channel, now: now)
+            }
+        }) {
             _ = try await requireSettings(for: guild)
             if let current = try await storedCursor(guild, channel) { return current }
             try await advanceCursor(guild, channel, startingAfter)
             return startingAfter
         }
-        if syncSession?.guild != guild || syncSession?.channel != channel {
-            syncSession = SyncSession(guild: guild, channel: channel)
-        }
-        return cursor
     }
 
     package func stopSync() async {
@@ -198,7 +203,7 @@ extension GuildStore {
                            now: Date, inventory: GuildInventory? = nil, isSelf: Bool = false) async throws -> [Int] {
         try await transaction {
             guard syncSession?.guild == guild, syncSession?.channel == channel else { throw StoreError.unknownGuild(guild) }
-            guard try await remember(guild: guild, kind: "post", message: message) else { return [] }
+            guard try await remember(guild: guild, kind: "post", message: message, now: now) else { return [] }
             var invalid = [Int]()
             let pending = isSelf ? syncSession?.pendingKeys ?? [] : []
             for (index, event) in envelope.events.enumerated() {
@@ -229,11 +234,11 @@ extension GuildStore {
             let today = try Self.day(at: now)
             guard day >= today - 89, day <= today, fresh(message, now: now),
                   try await storedPerson(guild: guild, user: user) != nil,
-                  try await needsCredit(guild: guild, tally: nil, message: message) else { return }
+                  try await needsCredit(guild: guild, tally: nil, message: message, now: now) else { return }
             var sum = try await days(guild: guild, user: user, from: day, through: day)[day] ?? .init()
             do { try sum.add(totals) } catch { throw InvalidSyncEvent.invalid }
             try await saveDay(guild: guild, user: user, day: day, totals: sum)
-            try await finishCredit(guild: guild, tally: nil, message: message)
+            try await finishCredit(guild: guild, tally: nil, message: message, now: now)
             return
         case .settings: key = "settings"
         case .pause: key = "pause"
@@ -297,7 +302,7 @@ extension GuildStore {
     private func addPeerCount(guild: UInt64, name: String, user: UInt64, message: UInt64, at: Date, now: Date) async throws {
         try await checkTally(name, guild: guild)
         guard fresh(message, now: now),
-              try await needsCredit(guild: guild, tally: name, message: message) else { return }
+              try await needsCredit(guild: guild, tally: name, message: message, now: now) else { return }
         let key: [SQLiteData] = [.text(String(guild)), .text(name), .text(String(user))]
         let rows = try await database.query("""
             SELECT total,last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ? AND author_id = ?
@@ -306,7 +311,7 @@ extension GuildStore {
         let total = previous?.total ?? 0
         guard total < .max else { throw InvalidSyncEvent.invalid }
         try await saveCount(.init(total: total + 1, lastCountedAt: max(at, previous?.lastCountedAt ?? at)), key: key)
-        try await finishCredit(guild: guild, tally: name, message: message)
+        try await finishCredit(guild: guild, tally: name, message: message, now: now)
     }
 
     private func applySettings(_ text: String, guild: UInt64, inventory: GuildInventory?, write: Bool = true) async throws {

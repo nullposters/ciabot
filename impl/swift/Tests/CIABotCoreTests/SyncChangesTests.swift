@@ -13,7 +13,7 @@ struct SyncChangesTests {
         try await db.withStore { store in
             try await store.observe(1)
             try await store.updateSettings(for: 1) { $0.dossiersEnabled = true }
-            try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
             try await body(store)
         }
     }
@@ -124,7 +124,7 @@ struct SyncChangesTests {
         defer { try? FileManager.default.removeItem(at: db.directory) }
         try await db.withStore { store in
             try await store.observe(1)
-            try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
             try await db.withSQL { sql in
                 _ = try await sql.query("""
                     CREATE TRIGGER fail_insert BEFORE INSERT ON tally_counts
@@ -223,6 +223,47 @@ struct SyncChangesTests {
                 #expect((1 << 22 ... ActivityDataFile.maxBytes).contains(batch.data.count))
                 await store.acknowledgeSync(batch)
             }
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+        }
+    }
+
+    @Test("Deleting and recreating a tally in one flush cannot retain the peer's old counts")
+    func recreate() async throws {
+        try await withSync { store in
+            try await store.deleteTally("js", for: 1)
+            try await store.createTally(.init(name: "js", words: [.init(text: "js")], reaction: "👀"), for: 1)
+            let events = try await take(store)
+            try #require(events.count == 2)
+            guard case .settings = events[0], case .counts("js", let counts) = events[1] else {
+                Issue.record("Expected the recreated definition and its fresh counts"); return
+            }
+            #expect(counts.isEmpty)
+        }
+    }
+
+    @Test("An expired original cannot receive local credit that all peers would drop")
+    func localExpiry() async throws {
+        try await withSync { store in
+            let expired = SyncRoleProtocol.firstID(at: now - 14 * 86_400) - 1
+            let count = try await store.recordMatch("js", for: 1, originalAuthorID: 8, at: now, messageID: expired)
+            #expect(count.count == nil)
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+        }
+    }
+
+    @Test("A database larger than the portable data limit cannot be pushed in pieces")
+    func oversizedPush() async throws {
+        try await withSync { store in
+            let day = try GuildStore.day(at: now)
+            let totals = DossierTotals(messages: 1, interests: [String(repeating: "a", count: 1 << 22): 1])
+            for user: UInt64 in [8, 9] {
+                try await store.applySync(.init(events: [.dossier(user: user, enlisted: now, days: [day: totals])]),
+                                          guild: 1, channel: 2, message: user, now: now)
+            }
+            let refusal = await #expect(throws: ActivityDataFile.Invalid.self) {
+                try await store.syncPushData(guild: 1, now: now)
+            }
+            #expect(refusal?.description.hasPrefix("Data export exceeds 8 MiB") == true)
             #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
         }
     }

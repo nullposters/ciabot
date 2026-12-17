@@ -218,6 +218,10 @@ package actor GuildStore {
             guard apply else { return result }
             if try await saveConfiguration(settings, tallies, previous: previous, oldTallies: oldTallies, guildID: guildID) {
                 stage(.settings, guild: guildID)
+                let kept = Set(tallies.all.map(\.name))
+                for removed in oldTallies.all where !kept.contains(removed.name) {
+                    stage(.counts(removed.name), guild: guildID)
+                }
             }
             return result
         }
@@ -284,10 +288,10 @@ package actor GuildStore {
     }
 
     func transaction<Result: Sendable>(
-        writing: Bool = true, _ operation: () async throws -> Result
+        writing: Bool = true, afterCommit: () -> Void = {}, _ operation: () async throws -> Result
     ) async throws -> Result {
         await acquireConnection()
-        return try await runTransaction(writing: writing, operation)
+        return try await runTransaction(writing: writing, afterCommit: afterCommit, operation)
     }
 
     /// Reserve a place in the same FIFO as writes before returning to the gateway.
@@ -304,7 +308,7 @@ package actor GuildStore {
     }
 
     private func runTransaction<Result: Sendable>(
-        writing: Bool, _ operation: () async throws -> Result
+        writing: Bool, afterCommit: () -> Void = {}, _ operation: () async throws -> Result
     ) async throws -> Result {
         defer {
             stagedChanges.removeAll(keepingCapacity: true)
@@ -316,6 +320,7 @@ package actor GuildStore {
         do {
             let result = try await operation()
             _ = try await database.query("COMMIT")
+            afterCommit()
             for change in stagedChanges { syncSession?.append(change) }
             return result
         } catch let transactionError {
@@ -408,6 +413,8 @@ extension GuildStore {
             ])
             guard !deleted.isEmpty else { throw StoreError.unknownTally(name) }
             stage(.settings, guild: guildID)
+            // If recreated before the next send, the peer must also lose the old counts.
+            stage(.counts(name), guild: guildID)
         }
     }
 
