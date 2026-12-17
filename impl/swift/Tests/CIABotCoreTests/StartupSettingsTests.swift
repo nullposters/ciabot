@@ -143,3 +143,13 @@ func rejectsReservedCommandNames(value: String) {
         } catch { #expect(error.description.contains(key)) }
     }
 }
+
+@Test func startupSyncUsesUnsignedSnowflakesInBothProtocols() throws {
+    let max = String(UInt64.max)
+    let settings = try StartupSettings(environment: [
+        "DISCORD_TOKEN": dummyToken, "CIABOT_SYNC_MODE": "both", "CIABOT_SYNC_CHANNEL": max,
+        "CIABOT_SYNC_ROLE_GUILD": max, "CIABOT_SYNC_PEERS": max, "CIABOT_SYNC_ROLES": "none",
+    ])
+    #expect(settings.syncRoles?.peers == [UInt64.max])
+    #expect(settings.syncState?.expectedGuild == UInt64.max && settings.syncState?.channel == UInt64.max)
+}

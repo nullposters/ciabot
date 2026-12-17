@@ -26,7 +26,7 @@ package enum SettingsFile {
     }
 
     static func encode(_ settings: GuildSettings, _ tallies: TallyDefinitions) throws -> Data {
-        let ids = settings.channels + settings.exclusions.map(\.target.id) + settings.reactions.map(\.userID)
+        let ids = settings.channels + settings.dossierChannels + settings.exclusions.map(\.target.id) + settings.reactions.map(\.userID)
             + [settings.trackingSticker ?? 0]
         guard ids.allSatisfy({ $0 <= Int64.max }) else {
             throw TransferError("An ID exceeds the signed 64-bit TOML integer limit.")
@@ -78,6 +78,12 @@ package enum SettingsFile {
             let features = ExclusionFeature.allCases.filter(item.features.contains)
             return "{ \(key) = \(item.target.id), features = \(strings(features.map(\.rawValue))) }"
         }
+        let examples = settings.dossierExamples.map {
+            "{ interest = \(quote($0.interest)), examples = \(strings($0.examples)) }"
+        }
+        let interestReactions = settings.dossierReactions.map {
+            "{ interest = \(quote($0.interest)), reaction = \(quote($0.reaction)) }"
+        }
         let definitions = tallies.all.map { tally in
             let omitTopic = tally.topic.isEmpty && tally.topicThreshold == TallyDefinition.defaultTopicThreshold
             let topic = omitTopic ? "" : ", topic = \(strings(tally.topic)), topic_threshold = \(tally.topicThreshold)"
@@ -99,7 +105,9 @@ package enum SettingsFile {
             ("tracking_sticker_cooldown", String(settings.trackingStickerCooldown)), ("embed_fixes", array(rules)),
             ("reactions", array(reactions)), ("reactions_enabled", String(settings.reactionsEnabled)),
             ("exclusions", array(exclusions)), ("dossiers_enabled", String(settings.dossiersEnabled)),
-            ("dossier_interests", strings(settings.dossierInterests)), ("tallies", array(definitions)),
+            ("dossier_interests", strings(settings.dossierInterests)), ("dossier_examples", array(examples)),
+            ("dossier_reactions", array(interestReactions)), ("dossier_channels", array(settings.dossierChannels.sorted().map(String.init))),
+            ("tallies", array(definitions)),
         ]
     }
 

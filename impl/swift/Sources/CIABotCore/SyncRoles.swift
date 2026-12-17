@@ -18,18 +18,9 @@ package struct SyncRoleSettings: Sendable {
         let guild = value("CIABOT_SYNC_ROLE_GUILD")
         let roleNames = value("CIABOT_SYNC_ROLES")
         guard !guild.isEmpty || !roleNames.isEmpty else { return nil }
-        func id(_ value: String) -> UInt64? {
-            let digits = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard digits.wholeMatch(of: #/[0-9]+/#) != nil,
-                  let number = Int64(digits), number > 0 else { return nil }
-            return UInt64(number)
-        }
-        let peerFields = value("CIABOT_SYNC_PEERS").components(separatedBy: ",")
-        let peers = peerFields.compactMap(id)
-        guard let guildID = id(guild), let channel = id(value("CIABOT_SYNC_CHANNEL")),
-              peers.count == peerFields.count, peers.count <= 25, !roleNames.isEmpty else {
-            throw .invalidSyncRoleScope
-        }
+        guard let guildID = SyncSettings.id(guild) else { throw .invalidSyncVariable("CIABOT_SYNC_ROLE_GUILD") }
+        guard !roleNames.isEmpty else { throw .invalidSyncVariable("CIABOT_SYNC_ROLES") }
+        let (channel, peers) = try SyncSettings.channelAndPeers(environment)
 
         let roles: [SyncRole]
         if roleNames == "none" {
@@ -39,7 +30,7 @@ package struct SyncRoleSettings: Sendable {
             roles = names.compactMap { SyncRole(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             guard roles.count == names.count, Set(roles).count == names.count else { throw .invalidSyncRoles }
         }
-        return Self(guild: guildID, channel: channel, peers: Set(peers), roles: roles.sorted { $0.rawValue < $1.rawValue })
+        return Self(guild: guildID, channel: channel, peers: peers, roles: roles.sorted { $0.rawValue < $1.rawValue })
     }
 }
 

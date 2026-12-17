@@ -93,6 +93,7 @@ package struct DossierIntake: Sendable {
     let enlistment: DossierEnlistment
     let channelMode: ChannelMode
     let channels: [UInt64]
+    let dossierChannels: [UInt64]
 }
 
 extension GuildStore {
@@ -185,7 +186,7 @@ extension GuildStore {
             }
             return DossierIntake(enlistment: consent,
                                  channelMode: settings.channelsCover == .everything ? settings.channelMode : .all,
-                                 channels: settings.channels)
+                                 channels: settings.channels, dossierChannels: settings.dossierChannels)
         }
     }
 
