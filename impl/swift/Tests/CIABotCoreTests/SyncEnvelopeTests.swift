@@ -43,6 +43,19 @@ import Testing
         #expect(tally == "a" && user == UInt64.max && message == UInt64.max - 1 && at.timeIntervalSince1970 == 27.125)
     }
 
+    @Test func pushCanExceedLimitAfterEscapingSettings() throws {
+        let time = Date(timeIntervalSince1970: 42)
+        let label = String(repeating: "x", count: ActivityDataFile.maxBytes - 24_000)
+        let totals = DossierTotals(messages: 1, interests: [label: 1])
+        let data = ActivityDataFile(dossiers: [1: .init(enlistedAt: time, days: [0: totals])])
+        #expect(try data.encode().count < ActivityDataFile.maxBytes)
+        let settings = "format = 1\n# " + String(repeating: "\\", count: 14_000)
+        let refusal = try #require(throws: TransferError.self) {
+            try SyncEnvelope.encode(guild: 1, events: [.state(settings: settings, data: data)])
+        }
+        #expect(refusal.description.contains("Sync attachment exceeds 8 MiB"))
+    }
+
     @Test func roundTrip() throws {
         let date = Date(timeIntervalSince1970: 1765000000.5)
         var totals = DossierTotals(messages: 2)
