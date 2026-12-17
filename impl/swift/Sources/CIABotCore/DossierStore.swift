@@ -263,7 +263,8 @@ extension GuildStore {
             }
             if scored, let interest { delta.interests[interest] = 1 }
             if let messageID, syncSession?.guild == token.guild {
-                guard try await rememberSyncSource(guild: token.guild, tally: nil, message: messageID) else { return false }
+                guard try await rememberSyncSource(guild: token.guild, tally: nil, message: messageID,
+                                                   pending: "dossier:\(token.user)") else { return false }
                 stage(.delta(.record(user: token.user, message: messageID, day: day, totals: delta)), guild: token.guild)
             }
             var totals = try await days(guild: token.guild, user: token.user, from: day, through: day)[day] ?? .init()

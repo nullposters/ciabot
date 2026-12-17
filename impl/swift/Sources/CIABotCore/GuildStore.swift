@@ -444,16 +444,18 @@ extension GuildStore {
                 SELECT total, last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ? AND author_id = ?
                 """, key)
             let previous = try rows.first.map(Self.count(from:))
-            let next = try update.countToSave(after: previous)
-            if let next {
-                if let messageID, syncSession?.guild == guildID {
-                    guard try await rememberSyncSource(guild: guildID, tally: name, message: messageID) else {
-                        return (nil, update.reaction)
-                    }
-                    stage(.delta(.count(tally: name, user: originalAuthorID, message: messageID, at: timestamp)), guild: guildID)
+            guard var next = try update.countToSave(after: previous) else { return (nil, update.reaction) }
+            if let messageID, syncSession?.guild == guildID {
+                guard try await rememberSyncSource(guild: guildID, tally: name, message: messageID,
+                                                   pending: "counts:" + name) else {
+                    return (nil, update.reaction)
                 }
-                try await saveCount(next, key: key)
+                if let previous, previous.lastCountedAt > timestamp {
+                    next = TallyCount(total: next.total, lastCountedAt: previous.lastCountedAt)
+                }
+                stage(.delta(.count(tally: name, user: originalAuthorID, message: messageID, at: timestamp)), guild: guildID)
             }
+            try await saveCount(next, key: key)
             return (next, update.reaction)
         }
     }

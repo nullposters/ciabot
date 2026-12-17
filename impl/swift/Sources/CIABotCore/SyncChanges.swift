@@ -100,8 +100,8 @@ extension GuildStore {
             let changes: [SyncChange]
             if declarations.isEmpty {
                 changes = Array(session.deltas.prefix(1_000)) + session.replacements.values.sorted {
-                    if case .settings = $0 { return true }
                     if case .settings = $1 { return false }
+                    if case .settings = $0 { return true }
                     return $0.key < $1.key
                 }
             } else {
@@ -126,7 +126,8 @@ extension GuildStore {
                 else { consumed.append(change.key) }
             }
             let batch = events.isEmpty ? nil : try SyncBatch(data: SyncEnvelope.encode(guild: guild, events: events))
-            syncSession?.deltas.removeFirst(deltaCount)
+            if deltaCount == session.deltas.count { syncSession?.deltas = [] }
+            else { syncSession?.deltas.removeFirst(deltaCount) }
             for key in consumed { syncSession?.replacements[key] = nil }
             syncSession?.inFlight = batch
             return batch

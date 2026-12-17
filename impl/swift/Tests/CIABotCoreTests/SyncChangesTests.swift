@@ -1,0 +1,229 @@
+import Foundation
+import SQLiteNIO
+import Testing
+@testable import CIABotCore
+
+struct SyncChangesTests {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+    private var source: UInt64 { SyncRoleProtocol.firstID(at: now) }
+
+    private func withSync(_ body: (GuildStore) async throws -> Void) async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.updateSettings(for: 1) { $0.dossiersEnabled = true }
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
+            try await body(store)
+        }
+    }
+
+    private func take(_ store: GuildStore) async throws -> [SyncEvent] {
+        let pending = try await store.nextSyncBatch(guild: 1, now: now)
+        let batch = try #require(pending)
+        let envelope = try #require(SyncEnvelope.decode(batch.data, guild: 1))
+        await store.acknowledgeSync(batch)
+        return envelope.events
+    }
+
+    @Test("Only confirmed imports and committed edits in the active guild produce replacements")
+    func confirmedWrites() async throws {
+        try await withSync { store in
+            try await store.observe(99)
+            try await store.setRaadsScore(3, for: 99, user: 4)
+            let settings = try SettingsImport(Data("format=1\nenabled=false".utf8))
+            let inventory = GuildInventory(channels: [], roles: [], stickers: [])
+            _ = try await settings.process(store: store, guild: 1, inventory: inventory, apply: false)
+            var data = ActivityDataFile()
+            data.tallies = ["js": [8: .init(total: 4, lastCountedAt: now)]]
+            data.dossiers = [8: .init(enlistedAt: now, days: [try GuildStore.day(at: now): .init(messages: 9)])]
+            data.raads = [8: 0]
+            data.pause = .forever
+            _ = try await store.importActivity(data, for: 1, now: now, apply: false)
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+            _ = try await settings.process(store: store, guild: 1, inventory: inventory, apply: true)
+            _ = try await store.importActivity(data, for: 1, now: now, apply: true)
+            let events = try await take(store)
+            try #require(events.count == 5)
+            guard case .settings(let text) = events[0], case .counts("js", let counts) = events[1],
+                  case .dossier(8, now, let days) = events[2], case .pause(.forever) = events[3],
+                  case .raads(8, 0) = events[4] else { Issue.record("Unexpected import batch"); return }
+            #expect(text.contains("enabled = false"))
+            #expect(counts == data.tallies?["js"])
+            #expect(days == data.dossiers?[8]?.days)
+            try await store.resetTally("js", for: 1)
+            try await store.forget(for: 1, user: 8)
+            _ = try await store.forgetRaadsScore(for: 1, user: 8)
+            try await store.updateSettings(for: 1) { $0.pausedForever = false }
+            let deletions = try await take(store)
+            try #require(deletions.count == 4)
+            guard case .counts("js", let empty) = deletions[0], case .dossier(8, nil, nil) = deletions[1],
+                  case .pause(.cleared) = deletions[2], case .raads(8, nil) = deletions[3] else {
+                Issue.record("Missing deletion or reset"); return
+            }
+            #expect(empty.isEmpty)
+            try await store.deleteTally("js", for: 1)
+            let deleted = try await take(store)
+            guard case .settings(let document) = deleted.first else { Issue.record("No deletion"); return }
+            #expect(document.contains("tallies = []"))
+            await store.stopSync()
+            try await store.setRaadsScore(42, for: 1, user: 8)
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+        }
+    }
+
+    @Test("One message can credit two tallies and a dossier, and cooldown and duplicate checks are independent")
+    func localAndRemote() async throws {
+        try await withSync { store in
+            try await store.createTally(.init(name: "slow", words: [.init(text: "js")], reaction: "👀", cooldownSeconds: 60), for: 1)
+            try await store.enlist(for: 1, user: 8, at: now) { _ in true }
+            let token = try #require(try await store.enlistment(for: 1, user: 8))
+            for name in ["js", "slow"] {
+                _ = try await store.recordMatch(name, for: 1, originalAuthorID: 8, at: now, messageID: source)
+            }
+            let suppressed = try await store.recordMatch("slow", for: 1, originalAuthorID: 8, at: now, messageID: source + 1)
+            #expect(suppressed.count == nil)
+            for id in [source, source + 1, source] {
+                try await store.recordDossier(token, at: now, channel: 11, replyAuthor: 99, redacted: false, scored: true,
+                                              interest: "art", messageID: id) { _ in true }
+            }
+            try await store.setRaadsScore(11, for: 1, user: 8)
+            let declarations = try await take(store)
+            try #require(declarations.count == 2)
+            guard case .dossier(8, now, nil) = declarations[0], case .settings = declarations[1] else {
+                Issue.record("New definitions must precede dependent deltas"); return
+            }
+            let deltas = try await take(store)
+            try #require(deltas.count == 5)
+            guard case .count("js", 8, source, now) = deltas[0], case .count("slow", 8, source, now) = deltas[1],
+                  case .record(8, source, _, let first) = deltas[2], case .record(8, _, _, let second) = deltas[3],
+                  case .raads(8, 11) = deltas[4] else { Issue.record("Unexpected delta ordering"); return }
+            #expect(first == second)
+            #expect(first.messages == 1 && first.channels == ["11": 1] && first.replies == ["99": 1])
+            try await store.applySync(.init(events: deltas), guild: 1, channel: 2, message: 10, now: now, isSelf: true)
+            try await store.applySync(.init(events: [
+                .count(tally: "js", user: 8, message: source + 3, at: now),
+                .record(user: 8, message: source + 3, day: try GuildStore.day(at: now), totals: first)
+            ]), guild: 1, channel: 2, message: 11, now: now)
+            let duplicate = try await store.recordMatch("js", for: 1, originalAuthorID: 8, at: now, messageID: source + 3)
+            #expect(duplicate.count == nil)
+            let recorded = try await store.recordDossier(token, at: now, channel: 11, replyAuthor: nil, redacted: false,
+                                                         scored: false, interest: nil, messageID: source + 3) { _ in true }
+            #expect(!recorded)
+            let saved = try await store.activityData(for: 1, includeDossiers: true, now: now)
+            #expect(saved.tallies?["js"]?[8]?.total == 2)
+            #expect(saved.tallies?["slow"]?[8]?.total == 1)
+            #expect(saved.dossiers?[8]?.days.values.first?.messages == 3)
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+        }
+    }
+
+    @Test("Rollback releases both the outbound change and the original credit marker")
+    func localRollback() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
+            try await db.withSQL { sql in
+                _ = try await sql.query("""
+                    CREATE TRIGGER fail_insert BEFORE INSERT ON tally_counts
+                    BEGIN SELECT RAISE(ABORT, 'write failed'); END
+                    """)
+            }
+            await #expect(throws: (any Error).self) {
+                try await store.recordMatch("js", for: 1, originalAuthorID: 8, at: now, messageID: source)
+            }
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+            try await db.withSQL { sql in _ = try await sql.query("DROP TRIGGER fail_insert") }
+            let retry = try await store.recordMatch("js", for: 1, originalAuthorID: 8, at: now, messageID: source)
+            #expect(retry.count?.total == 1)
+            #expect(try await take(store).count == 1)
+        }
+    }
+
+    @Test("A retry keeps identical bytes, and a stale acknowledgment or self snapshot cannot clear a later edit")
+    func pushBoundary() async throws {
+        try await withSync { store in
+            _ = try await store.recordMatch("js", for: 1, originalAuthorID: 8, at: now, messageID: source)
+            #expect(try await store.syncPushData(guild: 1, now: now) == nil)
+            let first = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+            try await store.setRaadsScore(10, for: 1, user: 8)
+            #expect(try await store.nextSyncBatch(guild: 1, now: now)?.data == first.data)
+            #expect(try await store.syncPushData(guild: 1, now: now) == nil)
+            await store.acknowledgeSync(first)
+            let second = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+            await store.acknowledgeSync(first)
+            #expect(try await store.nextSyncBatch(guild: 1, now: now)?.data == second.data)
+            await store.acknowledgeSync(second)
+            let push = try #require(try await store.syncPushData(guild: 1, now: now))
+            let snapshot = try #require(SyncEnvelope.decode(push, guild: 1))
+            guard case .state(_, let file) = snapshot.events.first else { Issue.record("Expected a snapshot"); return }
+            #expect(file.tallies?["js"]?[8]?.total == 1)
+            try await store.setRaadsScore(20, for: 1, user: 8)
+            try await store.applySync(snapshot, guild: 1, channel: 2, message: 42, now: now, isSelf: true)
+            #expect(try await store.raadsScore(for: 1, user: 8) == 20)
+            let last = try await take(store)
+            guard case .raads(8, 20) = last.first else { Issue.record("Lost the later edit"); return }
+            #expect(last.count == 1)
+        }
+    }
+
+    @Test("An earlier peer replacement cannot swallow a local credit awaiting its channel receipt", arguments: [true, false])
+    func crossedReplacement(fullState: Bool) async throws {
+        try await withSync { store in
+            let day = try GuildStore.day(at: now)
+            try await store.applySync(.init(events: [
+                .dossier(user: 8, enlisted: now, days: nil),
+                .counts(tally: "js", counts: [8: .init(total: 10, lastCountedAt: now)])
+            ]), guild: 1, channel: 2, message: 1, now: now)
+            let token = try #require(try await store.enlistment(for: 1, user: 8))
+            let delayed = try await store.recordMatch("js", for: 1, originalAuthorID: 8, at: now - 10, messageID: source)
+            #expect(delayed.count == .init(total: 11, lastCountedAt: now))
+            try await store.recordDossier(token, at: now, channel: 11, replyAuthor: nil, redacted: false,
+                                          scored: false, interest: nil, messageID: source) { _ in true }
+            let sent = try await take(store)
+            var data = ActivityDataFile()
+            let counts: [UInt64: TallyCount] = [8: .init(total: 20, lastCountedAt: now)]
+            let days = [day: DossierTotals(messages: 20)]
+            data.tallies = ["js": counts]
+            data.dossiers = [8: .init(enlistedAt: now, days: days)]
+            let settings = try await SettingsFile.export(store: store, guild: 1)
+            let peer: [SyncEvent] = fullState ? [.state(settings: String(decoding: settings, as: UTF8.self), data: data)] :
+                [.counts(tally: "js", counts: counts), .dossier(user: 8, enlisted: now, days: days)]
+            try await store.applySync(.init(events: peer), guild: 1, channel: 2, message: 2, now: now)
+            for id in 3...4 {
+                try await store.applySync(.init(events: sent), guild: 1, channel: 2, message: UInt64(id), now: now, isSelf: true)
+            }
+            let result = try await store.activityData(for: 1, includeDossiers: true, now: now)
+            #expect(result.tallies?["js"]?[8]?.total == 21)
+            #expect(result.dossiers?[8]?.days[day]?.messages == 21)
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+        }
+    }
+
+    @Test("Gathered deltas split at the event and encoded attachment limits")
+    func splitBatches() async throws {
+        try await withSync { store in
+            try await store.transaction {
+                for i in 0...1_000 {
+                    await store.stage(.delta(.count(tally: "js", user: 8, message: source + UInt64(i), at: now)), guild: 1)
+                }
+            }
+            #expect(try await take(store).count == 1_000)
+            #expect(try await take(store).count == 1)
+            let totals = DossierTotals(messages: 1, interests: [String(repeating: "x", count: 1 << 22): 1])
+            try await store.transaction {
+                for id in [source, source + 1] {
+                    await store.stage(.delta(.record(user: 8, message: id, day: 1, totals: totals)), guild: 1)
+                }
+            }
+            for _ in 0..<2 {
+                let batch = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+                #expect((1 << 22 ... ActivityDataFile.maxBytes).contains(batch.data.count))
+                await store.acknowledgeSync(batch)
+            }
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+        }
+    }
+}
