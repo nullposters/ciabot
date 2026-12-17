@@ -1,7 +1,8 @@
 **
 !Package.swift
 !Package.resolved
-!Sources/
 !Sources/**/*.swift
-!Tests/
 !Tests/**/*.swift
+# A directory matching a filename pattern must not include its contents.
+**/*.swift/**
+Package.resolved/**

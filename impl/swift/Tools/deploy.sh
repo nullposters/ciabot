@@ -17,12 +17,14 @@ mode=${1-}
 [[ $# == 1 || ( $# == 2 && $2 == --build-only ) ]] || usage
 host=${CIABOT_HOST:-}
 directory=${CIABOT_DEPLOY_DIR:-ciabot-swift}
+docker_cli=(docker)
 
 case $mode in
     local)
         builder=$(docker context show)
         endpoint=$(docker context inspect "$builder" --format '{{.Endpoints.docker.Host}}')
         [[ $endpoint == unix://* ]] || fail "Select a local Docker context for a local build."
+        docker_cli+=(--context "$builder")
         ;;
     cloud)
         builder=${CIABOT_CLOUD_BUILDER:?Set CIABOT_CLOUD_BUILDER to your registered Docker Build Cloud builder}
@@ -51,7 +53,7 @@ changes=$(git status --porcelain -- .)
 if [[ -n $changes ]]; then
     revision="$revision-dirty"
 fi
-build=(docker buildx build --builder "$builder" --platform "$platform"
+build=("${docker_cli[@]}" buildx build --builder "$builder" --platform "$platform"
        --build-arg "SWIFT_JOBS=${SWIFT_JOBS:-2}")
 echo "Building $revision for $platform with $builder"
 
@@ -64,9 +66,10 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 case $mode in
     local)
-        # A Docker archive works across Docker engines with different image stores.
         tag="ciabot-swift:$revision"
-        "${build[@]}" --tag "$tag" --output "type=docker,dest=$work/image.tar" .
+        # The default local builder supports --load with the classic image store.
+        "${build[@]}" --tag "$tag" --load .
+        "${docker_cli[@]}" image save --output "$work/image.tar" "$tag"
         checksum=$(shasum -a 256 "$work/image.tar" | awk '{print $1}')
         ssh -T "$host" "cd '$directory' && ./Tools/update.sh load '$tag' '$checksum'" < "$work/image.tar"
         ;;
