@@ -9,15 +9,18 @@ struct DiscordSyncRoles: Sendable {
     let diagnostic: @Sendable (String) -> Void
 
     private var channel: ChannelSnowflake { .init(String(settings.channel)) }
-    private var guild: GuildSnowflake { .init(String(settings.guild)) }
 
-    func run() async {
+    func run(validatedGuild: UInt64? = nil) async {
         let body: Data
         do {
-            try await checkChannel()
+            if let validatedGuild {
+                guard validatedGuild == settings.guild else { throw SyncChannel.Failure.wrongGuild }
+            } else {
+                _ = try await SyncChannel.validate(client: client, channel: settings.channel, bot: bot, expectedGuild: settings.guild)
+            }
             body = try SyncRoleProtocol.encode(guild: settings.guild, channel: settings.channel, roles: settings.roles)
         } catch {
-            diagnostic("Sync roles: could not validate the configured private channel in server \(settings.guild).")
+            diagnostic("Sync roles: \(error as? SyncChannel.Failure ?? .unavailable)")
             return
         }
 
@@ -53,36 +56,7 @@ struct DiscordSyncRoles: Sendable {
         }
     }
 
-    private enum ScopeError: Error { case invalidChannel, publicChannel, missingPermissions, invalidReceipt }
-
-    private func checkChannel() async throws {
-        let target = try await client.getChannel(id: channel).decode()
-        guard target.id == channel, target.guild_id == guild, target.type == .guildText else {
-            throw ScopeError.invalidChannel
-        }
-        let details = try await client.getGuild(id: guild).decode()
-        let permissionRoles = Dictionary(uniqueKeysWithValues: details.roles.map { ($0.id, $0.permissions) })
-        let everyoneID = RoleSnowflake(guild)
-        let overwrites = target.permission_overwrites ?? []
-        guard var everyone = permissionRoles[everyoneID] else { throw ScopeError.missingPermissions }
-        if everyone.contains(.administrator) { throw ScopeError.publicChannel }
-        if let overwrite = overwrites.first(where: { $0.type == .role && $0.id == everyoneID }) {
-            everyone.subtract(overwrite.deny)
-            everyone.formUnion(overwrite.allow)
-        }
-        guard !everyone.contains(.viewChannel) else { throw ScopeError.publicChannel }
-
-        let selfID = UserSnowflake(String(bot))
-        let member = try await client.getGuildMember(guildId: guild, userId: selfID).decode()
-        let (bits, administrator) = GatewayEvents.permissionBits(
-            guild: guild, owner: details.owner_id, bot: selfID, botRoles: Set(member.roles),
-            roles: permissionRoles, overwrites: overwrites
-        )
-        let required: [Permission] = [.viewChannel, .sendMessages, .attachFiles, .readMessageHistory]
-        guard administrator || required.allSatisfy({ bits.contains($0) }) else {
-            throw ScopeError.missingPermissions
-        }
-    }
+    private enum ScopeError: Error { case invalidReceipt }
 
     private func announce(_ body: Data) async throws -> UInt64 {
         let file = RawFile(data: .init(bytes: body), filename: SyncRoleProtocol.filename)
