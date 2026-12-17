@@ -4,7 +4,7 @@ services:
   ciabot:
     image: ciabot-swift:current
     pull_policy: never
-    restart: unless-stopped
+    restart: "no"
     init: true
     env_file: .env
     environment:
@@ -20,11 +20,6 @@ services:
       - no-new-privileges:true
     mem_limit: ${CIABOT_MEM_LIMIT:-768m}
     pids_limit: 256
-    healthcheck:
-      test: ["CMD", "sqlite3", "-readonly", "/data/ciabot.db", "SELECT 1 FROM guilds LIMIT 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
     logging:
       driver: local
       options:

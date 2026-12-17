@@ -20,4 +20,8 @@ COPY --from=build /release/ /opt/ciabot/
 WORKDIR /data
 USER ciabot
 ENV CIABOT_DB=/data/ciabot.db
-ENTRYPOINT ["/opt/ciabot/ciabot"]
+HEALTHCHECK --start-period=100s --interval=10s --timeout=5s --retries=3 \
+    CMD test -f /tmp/ciabot-gateway-ready && \
+        test "$(cat /tmp/ciabot-gateway-ready)" -gt "$(date +%s)" && \
+        sqlite3 -readonly /data/ciabot.db 'SELECT 1 FROM guilds LIMIT 1'
+ENTRYPOINT ["/opt/ciabot/ciabot", "--gateway-healthcheck"]
