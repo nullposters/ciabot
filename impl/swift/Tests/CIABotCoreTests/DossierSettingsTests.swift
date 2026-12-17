@@ -63,7 +63,8 @@ private struct DossierSettingsCase: Decodable, Sendable, CustomTestStringConvert
             saved = bytes
         }
         try await database.withStore { store in
-            #expect(try await SettingsFile.export(store: store, guild: 99) == saved)
+            let reopened = try await SettingsFile.export(store: store, guild: 99)
+            #expect(reopened == saved)
         }
     }
 
