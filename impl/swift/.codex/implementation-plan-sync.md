@@ -1,10 +1,10 @@
 # Stage 19 · Shared server sync and message election
 
-**Keep [Swift #211](https://github.com/nullposters/ciabot/issues/211) open for [#193](https://github.com/nullposters/ciabot/issues/193).** [PR #202](https://github.com/nullposters/ciabot/pull/202) merged the role handshake in §13.7. Swift now reports who claims each role. It still needs to replicate records and choose which bot acts on each message under §§13.1–13.6.
+**Stage 19 is implemented locally.** See [verification and remaining checks](sync-verification.md) for [Swift #211](https://github.com/nullposters/ciabot/issues/211). [PR #202](https://github.com/nullposters/ciabot/pull/202) supplied the §13.7 observer. This plan records the starting point for [#193](https://github.com/nullposters/ciabot/issues/193) and how Swift adds §§13.1–13.6.
 
-Work from `impl/swift/` on `features/CIA-193-swift-sync`. The rebased planning revision is [`733ae00055cd1986b7b74ba772a4220a7bbaf88e`](https://github.com/nullposters/ciabot/commit/733ae00055cd1986b7b74ba772a4220a7bbaf88e). Start with [19a and 19b](prompts/stage-19/README.md). Use the current [spec](../../../spec/SPEC.md) and [fixture contracts](../../../spec/cases/README.md) for transfers and sync. [Stages 9–18](implementation-plan-extensions.md) describe an older transfer format.
+Work from `impl/swift/` on `features/CIA-193-swift-sync`. The rebased planning revision is [`733ae00055cd1986b7b74ba772a4220a7bbaf88e`](https://github.com/nullposters/ciabot/commit/733ae00055cd1986b7b74ba772a4220a7bbaf88e). The assignments started with [19a and 19b](prompts/stage-19/README.md). Use the current [spec](../../../spec/SPEC.md) and [fixture contracts](../../../spec/cases/README.md) for transfers and sync. [Stages 9–18](implementation-plan-extensions.md) describe an older transfer format.
 
-## What remains in #211
+## Scope of #211 at the planning revision
 
 | Issue requirement | Status after #202 | Assignment |
 | --- | --- | --- |
@@ -15,9 +15,9 @@ Work from `impl/swift/` on `features/CIA-193-swift-sync`. The rebased planning r
 | Serve moderator `/<name>-admin sync push` | Send one complete snapshot and remove omitted records when applying it, including on the sender. | 19c, 19e–19f, 19h |
 | Verify and document the result | Exercise deferred cases, restart and protocol isolation. Document the first push and the existing observer configuration. | 19a–19d, 19i |
 
-**Offline baseline.** On macOS arm64 with Swift 6.4.2, `swift test --force-resolved-versions` passed all 242 core and 96 adapter tests. These include [three core handshake tests](../Tests/CIABotCoreTests/SyncRoleTests.swift) and [one wrong-guild check](../Tests/CIABotAdapterTests/DiscordSyncRolesTests.swift). The [fixture catalog](../Tests/CIABotCoreTests/SharedFixtures.swift) now explicitly defers three sections totaling 60 rows. Those rows still need Swift runners.
+**Offline baseline.** On macOS arm64 with Swift 6.4.2, `swift test --force-resolved-versions` passed all 242 core and 96 adapter tests. These include [three core handshake tests](../Tests/CIABotCoreTests/SyncRoleTests.swift) and [one wrong-guild check](../Tests/CIABotAdapterTests/DiscordSyncRolesTests.swift). The [fixture catalog](../Tests/CIABotCoreTests/SharedFixtures.swift) deferred three sections totaling 60 rows at this baseline. The integrated runners now cover all three.
 
-## Existing Swift paths
+## Swift paths at the planning revision
 
 | Found on this base | Consequence for Swift |
 | --- | --- |

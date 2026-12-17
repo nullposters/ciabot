@@ -26,7 +26,7 @@ Each stage folder contains a README and one file per assignment. Numeric filenam
 | [16. Portable settings (TOML)](stage-16/README.md) | Codec and component design can start early. Full import and export need the settings and definitions from stages 9–15. |
 | [17. Portable activity data (JSON)](stage-17/README.md) | Codec work needs the dossier schema. Apply and delivery build on stages 15 and 16. |
 | [18. Integrated conformance](stage-18/README.md) | Register fixture coverage as features land. Close after stages 9–17 integrate. |
-| [19. Shared server sync and message election](stage-19/README.md) | [Swift #211](https://github.com/nullposters/ciabot/issues/211). Follow the [sync plan](../implementation-plan-sync.md) and start with 19a and 19b. |
+| [19. Shared server sync and message election](stage-19/README.md) | [Swift #211](https://github.com/nullposters/ciabot/issues/211). See the [sync plan](../implementation-plan-sync.md) and [local verification report](../sync-verification.md). |
 
 For stages 9–18, use the [extension plan](../implementation-plan-extensions.md) and the prerequisites in each stage README. Record the exact revision containing the prerequisites before dispatch.
 
