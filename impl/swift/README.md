@@ -78,6 +78,8 @@ exit
 
 Setup installs Docker and Compose, configures outbound rules for `br-ciabot-swift`, and retires the earlier source-build cron job. It adds the deployment account to the Docker group if needed, which grants root-level host access. The next SSH login picks up the group. The bot runs as UID 10001 with a read-only root filesystem. The first deploy starts it.
 
+The firewall allows DNS on UDP and TCP port 53 to configured private resolvers during direct operation and exit-node fallback. It uses the Docker daemon's `dns` list in `/etc/docker/daemon.json` when set. Otherwise it reads `/etc/resolv.conf` and the upstream list from systemd-resolved. After a resolver change, run `sudo systemctl reload ciabot-swift-egress.service`. To upgrade an existing installation, copy the updated runtime files and rerun `./Tools/setup-server.sh` first.
+
 Keep the production `.env` and `tailscale.key` on the droplet. The [build context](.dockerignore) excludes them, local databases and build caches. Compose gives the bot its environment at runtime. Anyone with Docker administration access can read that environment. The sidecar alone mounts `tailscale.key`. Keep registry credentials in the Docker credential store.
 
 For an existing Compose installation, reuse the same project name and volume. For a host database, see [SQLite data and backups](#sqlite-data-and-backups) before your first deploy.

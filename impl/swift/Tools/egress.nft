@@ -2,8 +2,12 @@
 table inet ciabot_swift
 flush table inet ciabot_swift
 table inet ciabot_swift {
+    # setup-server.sh adds the current upstream addresses in this transaction.
+    chain dns {}
+
     chain from_bot {
         ct state established,related return
+        meta l4proto { udp, tcp } th dport 53 jump dns
         fib daddr type local reject
         ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4 } reject
         ip6 daddr { ::1, fc00::/7, fe80::/10, ff00::/8 } reject
