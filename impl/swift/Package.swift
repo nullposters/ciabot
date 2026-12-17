@@ -8,16 +8,20 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/DiscordBM/DiscordBM", exact: "1.16.2"),
         .package(url: "https://github.com/vapor/sqlite-nio.git", exact: "1.13.2"),
+        .package(url: "https://github.com/apple/swift-crypto.git", exact: "5.2.0"),
+        .package(url: "https://github.com/apple/swift-log.git", exact: "1.18.0"),
         .package(url: "https://github.com/dduan/TOMLDecoder.git", exact: "0.4.5"),
     ],
     targets: [
         .target(name: "CIABotCore", dependencies: [
+            .product(name: "Crypto", package: "swift-crypto"),
             .product(name: "SQLiteNIO", package: "sqlite-nio"),
             .product(name: "TOMLDecoder", package: "TOMLDecoder"),
         ]),
         .executableTarget(
             name: "CIABot",
-            dependencies: ["CIABotCore", .product(name: "DiscordBM", package: "DiscordBM")]
+            dependencies: ["CIABotCore", .product(name: "DiscordBM", package: "DiscordBM"),
+                           .product(name: "Logging", package: "swift-log")]
         ),
         .testTarget(
             name: "CIABotCoreTests",
