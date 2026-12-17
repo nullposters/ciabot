@@ -29,6 +29,12 @@ package struct ActivityDataFile: Sendable {
     }
 
     package func encode() throws -> Data {
+        let bytes = try ActivityKeys.write(jsonObject)
+        guard bytes.count <= Self.maxBytes else { throw Invalid(problems: ["Data export exceeds 8 MiB (\(bytes.count) bytes)."]) }
+        return bytes
+    }
+
+    var jsonObject: [String: Any] {
         var object: [String: Any] = ["ciabot_data": 1]
         switch pause {
         case .cleared: object["pause"] = NSNull()
@@ -38,10 +44,7 @@ package struct ActivityDataFile: Sendable {
         }
         if let tallies {
             object["tallies"] = tallies.keys.sorted().map { name -> [String: Any] in
-                let counts = tallies[name, default: [:]].sorted { $0.key < $1.key }.map { user, count -> [String: Any] in
-                    ["user": String(user), "count": count.total, "last": count.lastCountedAt.timeIntervalSince1970]
-                }
-                return ["name": name, "counts": counts]
+                ["name": name, "counts": Self.countsObject(tallies[name, default: [:]])]
             }
         }
         if let raads {
@@ -51,27 +54,35 @@ package struct ActivityDataFile: Sendable {
         }
         if let dossiers {
             object["dossiers"] = dossiers.sorted { $0.key < $1.key }.map { user, file -> [String: Any] in
-                let days = file.days.sorted { $0.key < $1.key }.map { day, t -> [String: Any] in
-                    let interests = Dictionary(uniqueKeysWithValues: t.interests.counts.map {
-                        (ActivityKeys.protect(String(decoding: $0.key, as: UTF8.self)), $0.value)
-                    })
-                    let totals: [String: Any] = ["messages": t.messages, "scored": t.scored, "redactions": t.redactions,
-                                                 "hours": t.hours, "interests": interests, "channels": t.channels, "replies": t.replies]
-                    return ["day": day, "totals": totals]
-                }
-                return ["user": String(user), "enlisted": file.enlistedAt.timeIntervalSince1970, "days": days]
+                ["user": String(user), "enlisted": file.enlistedAt.timeIntervalSince1970, "days": Self.daysObject(file.days)]
             }
         }
-        let bytes = try ActivityKeys.write(object)
-        guard bytes.count <= Self.maxBytes else { throw Invalid(problems: ["Data export exceeds 8 MiB (\(bytes.count) bytes)."]) }
-        return bytes
+        return object
+    }
+
+    static func countsObject(_ counts: [UInt64: TallyCount]) -> [[String: Any]] {
+        counts.sorted { $0.key < $1.key }.map { user, count in
+            ["user": String(user), "count": count.total, "last": count.lastCountedAt.timeIntervalSince1970]
+        }
+    }
+
+    static func daysObject(_ days: [Int: DossierTotals]) -> [[String: Any]] {
+        days.sorted { $0.key < $1.key }.map { ["day": $0.key, "totals": totalsObject($0.value)] }
+    }
+
+    static func totalsObject(_ totals: DossierTotals) -> [String: Any] {
+        let interests = Dictionary(uniqueKeysWithValues: totals.interests.counts.map {
+            (ActivityKeys.protect(String(decoding: $0.key, as: UTF8.self)), $0.value)
+        })
+        return ["messages": totals.messages, "scored": totals.scored, "redactions": totals.redactions, "hours": totals.hours,
+                "interests": interests, "channels": totals.channels, "replies": totals.replies]
     }
 }
 
 /// Foundation merges canonically equivalent object keys. Give non-ASCII keys a reversible
 /// ASCII spelling only while JSONSerialization owns the object. Escape the marker itself
 /// as well, so an ordinary interest can never impersonate an encoded one.
-private enum ActivityKeys {
+enum ActivityKeys {
     static func protect(_ name: String) -> String {
         guard name.utf8.first == 0x7e || name.utf8.contains(where: { $0 >= 128 }) else { return name }
         return "~" + Data(name.utf8).base64EncodedString()
@@ -133,7 +144,7 @@ private enum ActivityKeys {
     }
 }
 
-private final class ActivityReader {
+final class ActivityReader {
     typealias Object = [String: Any]
     var problems = [String]()
     var ignored = [String]()
@@ -230,7 +241,7 @@ private final class ActivityReader {
         }
     }
 
-    private func id(_ value: Any?, at path: String) -> UInt64? {
+    func id(_ value: Any?, at path: String) -> UInt64? {
         guard let text = value as? String, text.utf8.allSatisfy({ (48...57).contains($0) }),
               let id = UInt64(text), id != 0 else {
             problems.append("\(path) must be a nonzero decimal ID string.")
@@ -239,12 +250,12 @@ private final class ActivityReader {
         return id
     }
 
-    private func unsigned(_ raw: Any?) -> UInt64? {
+    func unsigned(_ raw: Any?) -> UInt64? {
         guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         return UInt64(number.stringValue)
     }
 
-    private func whole(_ raw: Any?, at path: String, positive: Bool = false) -> Int? {
+    func whole(_ raw: Any?, at path: String, positive: Bool = false) -> Int? {
         guard let n = unsigned(raw), let count = Int(exactly: n), !positive || count > 0 else {
             problems.append("\(path) must be \(positive ? "a positive" : "a nonnegative") integer.")
             return nil
@@ -252,7 +263,7 @@ private final class ActivityReader {
         return count
     }
 
-    private func time(_ raw: Any?, at path: String) -> Date? {
+    func time(_ raw: Any?, at path: String) -> Date? {
         guard let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite, n.doubleValue >= 0 else {
             problems.append("\(path) must be a nonnegative time in Unix seconds.")
             return nil
@@ -260,7 +271,7 @@ private final class ActivityReader {
         return Date(timeIntervalSince1970: n.doubleValue)
     }
 
-    private func totals(_ raw: Any?, at path: String) -> DossierTotals? {
+    func totals(_ raw: Any?, at path: String) -> DossierTotals? {
         guard let object = raw as? Object else { problems.append("\(path) must be an object."); return nil }
         unknown(object, path: path, keys: ["messages", "scored", "redactions", "hours", "channels", "interests", "replies"])
         var t = DossierTotals()
