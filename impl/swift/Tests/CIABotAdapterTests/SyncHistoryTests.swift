@@ -11,7 +11,7 @@ func historyMessage(_ id: Int, author: Int = 9, bot: Bool = true, filename: Stri
     let hook = webhook ? #","webhook_id":"42""# : ""
     return #"""
     {"id":"\#(id)","channel_id":"1","type":0,"author":{"id":"\#(author)","username":"actor","bot":\#(bot),"discriminator":"0"},
-     "content":"","timestamp":"2026-10-01T00:00:00Z","tts":false,"mention_everyone":false,"mentions":[],
+     "content":"","timestamp":"2026-10-01T00:00:00.000000+00:00","tts":false,"mention_everyone":false,"mentions":[],
      "mention_roles":[],"pinned":false,"embeds":[],"attachments":[{"id":"99","filename":"\#(filename)","size":\#(size),
      "url":"https://cdn.discordapp.com/attachments/1/\#(id)","proxy_url":"dummy"}]\#(hook)}
     """#

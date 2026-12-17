@@ -169,3 +169,49 @@ extension DiscordSyncTests {
         }
     }
 }
+
+extension DiscordSyncTests {
+    @Test func anEditDuringSnapshotUploadSurvivesTheSendersCopy() async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_SYNC_ACT": "false"])
+        let store = try await GuildStore.open(settings: config)
+        try await store.observe(2)
+        try await store.setRaadsScore(33, for: 2, user: 50)
+        let channel = TestSyncChannel()
+        let (captured, signal) = AsyncStream<Void>.makeStream()
+        let (resumed, resume) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient { call in
+            if let file = call.files.first {
+                let json = try #require(try JSONSerialization.jsonObject(with: Data(file.data.readableBytesView)) as? [String: Any])
+                if (json["events"] as? [[String: Any]])?.first?["type"] as? String == "state" {
+                    signal.finish()
+                    for await _ in resumed {}
+                }
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3, download: channel.download,
+                               diagnostic: { _ in })
+        #expect(await sync.ready() == 2)
+        let pushed = Task { try await sync.push(guild: 2) }
+        let watchdog = Task {
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            Issue.record("The snapshot upload did not reach Discord")
+            signal.finish()
+            resume.finish()
+        }
+        for await _ in captured {}
+        try await store.setRaadsScore(44, for: 2, user: 50)
+        resume.finish()
+        #expect(try await pushed.value)
+        watchdog.cancel()
+        #expect(try await store.raadsScore(for: 2, user: 50) == 44)
+        await sync.notify()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await channel.reads < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(await channel.uploads.count == 2)
+        #expect(try await store.raadsScore(for: 2, user: 50) == 44)
+        await sync.shutdown()
+        try await store.close()
+    }
+}
