@@ -91,6 +91,7 @@ extension GuildStore {
     package func setRaadsScore(_ score: Int, for guild: UInt64, user: UInt64) async throws {
         try await transaction {
             try await saveRaadsScore(score, for: guild, user: user)
+            stage(.raads(user), guild: guild)
         }
     }
 
@@ -143,9 +144,16 @@ extension GuildStore {
     @discardableResult
     package func forgetRaadsScore(for guild: UInt64, user: UInt64) async throws -> Bool {
         try await transaction {
-            let rows = try await database.query("DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ? RETURNING user_id",
-                                                [.text(String(guild)), .text(String(user))])
-            return !rows.isEmpty
+            let deleted = try await deleteRaadsScore(for: guild, user: user)
+            if deleted { stage(.raads(user), guild: guild) }
+            return deleted
         }
+    }
+
+    @discardableResult
+    func deleteRaadsScore(for guild: UInt64, user: UInt64) async throws -> Bool {
+        let rows = try await database.query("DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ? RETURNING user_id",
+                                                [.text(String(guild)), .text(String(user))])
+        return !rows.isEmpty
     }
 }

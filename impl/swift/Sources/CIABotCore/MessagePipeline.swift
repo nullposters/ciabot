@@ -132,7 +132,7 @@ package struct MessagePipeline: Sendable {
         do {
             try await store.recordDossier(token, at: message.timestamp, channel: message.parentID ?? message.channelID,
                                           replyAuthor: replyAuthor, redacted: redacted, scored: result.scored,
-                                          interest: result.interest) { latest in
+                                          interest: result.interest, messageID: message.messageID) { latest in
                 MessageEligibility.evaluate(message, settings: latest, now: message.timestamp)?.canRecord == true
             }
         } catch {
@@ -151,7 +151,7 @@ package struct MessagePipeline: Sendable {
                 do {
                     let match = try await store.recordMatch(
                         tally.name, for: message.guildID, originalAuthorID: message.authorID, at: message.timestamp,
-                        matchedIn: snapshot
+                        matchedIn: snapshot, messageID: message.messageID
                     )
                     reactions.append(match.reaction)
                 } catch GuildStore.StoreError.unknownTally {

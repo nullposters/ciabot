@@ -38,48 +38,54 @@ package struct SettingsImport: Sendable {
     /// Only offline conformance cases omit inventory filtering.
     func process(store: GuildStore, guild: UInt64, checking inventory: GuildInventory?, apply: Bool) async throws -> Result {
         try await store.editConfiguration(for: guild, apply: apply) { settings, tallies in
-            let before = SettingsFile.fields(settings, tallies)
-            let old = tallies.all.map(\.name)
-            let report = Diagnostics()
-            let fields = Fields(table: document, prefix: "", report: report)
-            fields.read(&settings, &tallies)
-            do { try settings.validate(guildID: guild) }
-            catch let error as GuildSettings.ValidationError { report.problems += error.problems }
-            guard report.problems.isEmpty else { throw TransferError(report.problems) }
-
-            var skipped: [String] = []
-            if let inventory {
-                if document.contains(key: "channels") {
-                    settings.channels.removeAll { id in
-                        guard !inventory.channels.contains(id) else { return false }
-                        skipped.append("Unknown channel \(id)")
-                        return true
-                    }
-                    if settings.channels.isEmpty { settings.channelMode = .all }
-                }
-                if document.contains(key: "exclusions") {
-                    settings.exclusions.removeAll { entry in
-                        guard case .role(let id) = entry.target, !inventory.roles.contains(id) else { return false }
-                        skipped.append("Unknown role \(id)")
-                        return true
-                    }
-                }
-                if document.contains(key: "tracking_sticker"), let id = settings.trackingSticker, !inventory.stickers.contains(id) {
-                    settings.trackingSticker = nil
-                    skipped.append("Unknown tracking sticker \(id), cleared")
-                }
-            }
-            let after = SettingsFile.fields(settings, tallies)
-            var changes: [String] = []
-            for (lhs, rhs) in zip(before, after) where !lhs.value.utf8.elementsEqual(rhs.value.utf8) {
-                changes.append("\(rhs.key) → \(rhs.value)")
-            }
-            let names = Set(tallies.all.map(\.name))
-            for name in old where !names.contains(name) {
-                changes.append("Delete tally \(name) and all its counts.")
-            }
-            return Result(changes: changes, ignored: report.ignored.sorted(), skipped: skipped)
+            try project(guild: guild, inventory: inventory, settings: &settings, tallies: &tallies)
         }
+    }
+
+    /// Shared by moderator previews and the store's already-open sync transaction.
+    func project(guild: UInt64, inventory: GuildInventory?, settings: inout GuildSettings,
+                 tallies: inout TallyDefinitions) throws -> Result {
+        let before = SettingsFile.fields(settings, tallies)
+        let old = tallies.all.map(\.name)
+        let report = Diagnostics()
+        let fields = Fields(table: document, prefix: "", report: report)
+        fields.read(&settings, &tallies)
+        do { try settings.validate(guildID: guild) }
+        catch let error as GuildSettings.ValidationError { report.problems += error.problems }
+        guard report.problems.isEmpty else { throw TransferError(report.problems) }
+
+        var skipped: [String] = []
+        if let inventory {
+            if document.contains(key: "channels") {
+                settings.channels.removeAll { id in
+                    guard !inventory.channels.contains(id) else { return false }
+                    skipped.append("Unknown channel \(id)")
+                    return true
+                }
+                if settings.channels.isEmpty { settings.channelMode = .all }
+            }
+            if document.contains(key: "exclusions") {
+                settings.exclusions.removeAll { entry in
+                    guard case .role(let id) = entry.target, !inventory.roles.contains(id) else { return false }
+                    skipped.append("Unknown role \(id)")
+                    return true
+                }
+            }
+            if document.contains(key: "tracking_sticker"), let id = settings.trackingSticker, !inventory.stickers.contains(id) {
+                settings.trackingSticker = nil
+                skipped.append("Unknown tracking sticker \(id), cleared")
+            }
+        }
+        let after = SettingsFile.fields(settings, tallies)
+        var changes: [String] = []
+        for (lhs, rhs) in zip(before, after) where !lhs.value.utf8.elementsEqual(rhs.value.utf8) {
+            changes.append("\(rhs.key) → \(rhs.value)")
+        }
+        let names = Set(tallies.all.map(\.name))
+        for name in old where !names.contains(name) {
+            changes.append("Delete tally \(name) and all its counts.")
+        }
+        return Result(changes: changes, ignored: report.ignored.sorted(), skipped: skipped)
     }
 }
 
