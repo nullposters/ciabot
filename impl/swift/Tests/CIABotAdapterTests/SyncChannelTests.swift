@@ -3,7 +3,7 @@ import Testing
 @testable import CIABot
 
 @Suite struct SyncChannelTests {
-    private static let guild = #"""
+    static let guild = #"""
         {"id":"2","name":"test","owner_id":"12","afk_timeout":60,"verification_level":0,
          "default_message_notifications":0,"explicit_content_filter":0,"emojis":[],"features":[],
          "mfa_level":0,"system_channel_flags":0,"premium_tier":0,"preferred_locale":"en-US",
@@ -11,8 +11,8 @@ import Testing
          "permissions":"1024","color":0,"colors":{"primary_color":0},"hoist":false,"position":0,
          "managed":false,"mentionable":false,"flags":0}]}
         """#
-    private static let member = #"{"roles":[],"flags":0,"user":{"id":"3","username":"bot","discriminator":"0","avatar":null}}"#
-    private static func channel(denyEveryone: Bool, grant: UInt64 = 0) -> String {
+    static let member = #"{"roles":[],"flags":0,"user":{"id":"3","username":"bot","discriminator":"0","avatar":null}}"#
+    static func channel(denyEveryone: Bool, grant: UInt64 = 0) -> String {
         #"""
         {"id":"1","guild_id":"2","type":0,"permission_overwrites":[
           {"id":"2","type":0,"deny":"\#(denyEveryone ? 1024 : 0)","allow":"0"},

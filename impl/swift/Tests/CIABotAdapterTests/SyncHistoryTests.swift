@@ -1,0 +1,126 @@
+import CIABotCore
+import DiscordBM
+import Foundation
+import Testing
+
+@testable import CIABot
+
+/// A Discord message returned by REST. The attachment URL encodes the test's message ID.
+func historyMessage(_ id: Int, author: Int = 9, bot: Bool = true, filename: String = "sync.json",
+                    size: Int = 100, webhook: Bool = false) -> String {
+    let hook = webhook ? #","webhook_id":"42""# : ""
+    return #"""
+    {"id":"\#(id)","channel_id":"1","type":0,"author":{"id":"\#(author)","username":"actor","bot":\#(bot),"discriminator":"0"},
+     "content":"","timestamp":"2026-10-01T00:00:00Z","tts":false,"mention_everyone":false,"mentions":[],
+     "mention_roles":[],"pinned":false,"embeds":[],"attachments":[{"id":"99","filename":"\#(filename)","size":\#(size),
+     "url":"https://cdn.discordapp.com/attachments/1/\#(id)","proxy_url":"dummy"}]\#(hook)}
+    """#
+}
+
+@Suite struct SyncHistoryTests {
+    private actor Downloads {
+        var attempted: [Int] = []
+
+        func fetch(_ url: String, maxBytes: Int) throws -> Data {
+            #expect(maxBytes == 8 << 20)
+            let id = try #require(url.split(separator: "/").last.flatMap { Int($0) })
+            attempted.append(id)
+            if id == 105 && attempted.filter({ $0 == 105 }).count == 1 { throw URLError(.timedOut) }
+            if id == 6 { return Data("malformed".utf8) }
+            if id == 7 { throw AttachmentDownload.Invalid.size }
+            return Data(#"{"ciabot_sync":1,"server":"2","events":[{"type":"raads","user":"11","score":\#(id)}]}"#.utf8)
+        }
+    }
+
+    @Test func durableHistoryRetriesAtGapAndReadsNextPageInOrder() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy",
+            "CIABOT_DB": dir.appendingPathComponent("state.db").path, "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let state = try #require(settings.syncState)
+        let downloads = Downloads()
+        let client = RecordingDiscordClient { call in
+            let cursor = call.request.queries.first { $0.0 == "after" }?.1
+            let page: [String]
+            switch cursor {
+            case nil:
+                // Initial history includes this older trusted post. Its attachment must never be fetched.
+                page = [historyMessage(5)]
+            case "5":
+                page = (6...105).reversed().map { id in
+                    switch id {
+                    case 6, 7, 104, 105: historyMessage(id)
+                    case 8: historyMessage(id, author: 99)
+                    case 9: historyMessage(id, bot: false)
+                    case 10: historyMessage(id, webhook: true)
+                    case 11: historyMessage(id, size: (8 << 20) + 1)
+                    default: historyMessage(id, filename: "roles.json")
+                    }
+                }
+            case "104":
+                // A live post arrived after the first page and while the worker was offline.
+                page = [historyMessage(106, author: 3), historyMessage(105)]
+            case "106": page = []
+            default:
+                Issue.record("Unexpected history cursor \(String(describing: cursor))")
+                page = []
+            }
+            return .init(200, json: "[" + page.joined(separator: ",") + "]")
+        }
+        func history(_ store: GuildStore) -> SyncHistory {
+            SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3, download: downloads.fetch,
+                        now: Date.init, diagnostic: { Issue.record("\($0)") })
+        }
+        let first = try await GuildStore.open(settings: settings)
+        try await history(first).start()
+        #expect(try await first.syncCursor(guild: 2, channel: 1) == 5)
+        await #expect(throws: URLError.self) { try await history(first).read() }
+        #expect(try await first.syncCursor(guild: 2, channel: 1) == 104)
+        #expect(try await first.raadsScore(for: 2, user: 11) == 104)
+        try await first.close()
+
+        let second = try await GuildStore.open(settings: settings)
+        let resumed = history(second)
+        try await resumed.start()
+        #expect(try await resumed.read() == 106)
+        #expect(try await resumed.read() == 106)
+        #expect(try await second.raadsScore(for: 2, user: 11) == 106)
+        #expect(try await second.nextSyncBatch(guild: 2, now: Date()) == nil)
+        #expect(await downloads.attempted == [6, 7, 104, 105, 105, 106])
+        try await second.close()
+    }
+}
+
+extension SyncHistoryTests {
+    @Test func paginatesAfterAnEmptyBaseline() async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+                                                       "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let state = try #require(config.syncState)
+        let client = RecordingDiscordClient { call in
+            let cursor = call.request.queries.first { $0.0 == "after" }?.1
+            let ids: [Int]
+            switch cursor {
+            case nil: ids = []
+            case "0": ids = Array((1...100).reversed())
+            case "100": ids = Array((101...200).reversed())
+            case "200": ids = [201]
+            default: Issue.record("Unexpected cursor"); ids = []
+            }
+            let page = ids.map { historyMessage($0, filename: $0.isMultiple(of: 100) || $0 == 201 ? "sync.json" : "roles.json") }
+            return .init(200, json: "[" + page.joined(separator: ",") + "]")
+        }
+        let downloads = Downloads()
+        let history = SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3,
+                                  download: downloads.fetch, now: Date.init, diagnostic: { Issue.record("\($0)") })
+        try await history.start()
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 0)
+        try await history.start()
+        #expect(try await history.read() == 201)
+        #expect(await downloads.attempted == [100, 200, 201])
+        #expect(await client.calls.count == 4)
+        #expect(try await store.raadsScore(for: 2, user: 11) == 201)
+        try await store.close()
+    }
+}
