@@ -98,8 +98,10 @@ struct DiscordSyncRoles: Sendable {
               let identity = message.author?.id, let author = UInt64(identity.rawValue),
               author == bot || settings.peers.contains(author), message.attachments.count == 1,
               let attachment = message.attachments.first, attachment.filename == SyncRoleProtocol.filename,
-              attachment.size <= SyncRoleProtocol.maxBytes else { return }
-        let data = try await AttachmentDownload.read(attachment.url)
+              (0...SyncRoleProtocol.maxBytes).contains(attachment.size) else { return }
+        let data: Data
+        do { data = try await AttachmentDownload.read(attachment.url, maxBytes: SyncRoleProtocol.maxBytes) }
+        catch is AttachmentDownload.Invalid { return }
         if let roles = SyncRoleProtocol.decode(data, guild: settings.guild, channel: settings.channel) {
             registry.observe(author: author, message: id, roles: roles)
         }
