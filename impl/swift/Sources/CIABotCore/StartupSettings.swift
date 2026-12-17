@@ -1,7 +1,7 @@
 import Foundation
 
 package struct StartupSettings: CustomStringConvertible {
-    package enum ValidationError: Error, CustomStringConvertible {
+    package enum ValidationError: Error, Equatable, CustomStringConvertible {
         case missingToken
         case invalidDevGuildID
         case invalidCommandName

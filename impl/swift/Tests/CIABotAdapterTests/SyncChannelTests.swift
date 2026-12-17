@@ -7,7 +7,7 @@ import Testing
         {"id":"2","name":"test","owner_id":"12","afk_timeout":60,"verification_level":0,
          "default_message_notifications":0,"explicit_content_filter":0,"emojis":[],"features":[],
          "mfa_level":0,"system_channel_flags":0,"premium_tier":0,"preferred_locale":"en-US",
-         "nsfw_level":0,"premium_progress_bar_enabled":false,"roles":[{"id":"2","name":"@everyone",
+         "nsfw_level":0,"nsfw":false,"premium_progress_bar_enabled":false,"roles":[{"id":"2","name":"@everyone",
          "permissions":"1024","color":0,"colors":{"primary_color":0},"hoist":false,"position":0,
          "managed":false,"mentionable":false,"flags":0}]}
         """#
