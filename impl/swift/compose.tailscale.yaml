@@ -8,7 +8,7 @@ services:
 
   tailscale:
     image: tailscale/tailscale:v1.106.5
-    restart: unless-stopped
+    restart: "no"
     hostname: ciabot-swift
     devices:
       - /dev/net/tun:/dev/net/tun
@@ -20,6 +20,10 @@ services:
       TS_AUTH_ONCE: "true"
       TS_ACCEPT_DNS: "false"
       CIABOT_EXIT_NODE: ${TS_EXIT_NODE:?Set TS_EXIT_NODE to the exit node's Tailscale IP}
+      CIABOT_DNS_PRIMARY: &dns_primary 1.1.1.1
+      CIABOT_DNS_SECONDARY: &dns_secondary 8.8.8.8
+    # The bot shares this service's embedded resolver and upstream routes.
+    dns: [*dns_primary, *dns_secondary]
     secrets:
       - tailscale_key
     volumes:
@@ -36,7 +40,7 @@ services:
       # Docker runs this check for the lifetime of the network namespace.
       test: ["CMD", "/bin/sh", "/etc/ciabot/exit-node.sh"]
       interval: 10s
-      timeout: 15s
+      timeout: 25s
       retries: 4
 
 secrets:
