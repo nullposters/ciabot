@@ -8,28 +8,69 @@ import FoundationNetworking
 /// Only Discord-resolved attachments reach this downloader. Never forward signed CDN URLs,
 /// cookies or authorization headers to another origin. Delegate callbacks use one serial queue.
 final class AttachmentDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    enum Invalid: Error { case address, size, redirect }
+    private let maxBytes: Int
     private var buffer = Data()
     private var rejected = false
     private var completion: CheckedContinuation<Data, Error>?
+    // Task cancellation may run before the continuation is installed. Do not let a
+    // delegate callback race its installation or leave the caller suspended on shutdown.
+    private let lock = NSLock()
+    private var running: URLSessionDataTask?
+    private var cancelled = false
+
+    init(maxBytes: Int) { self.maxBytes = maxBytes }
 
     static func read(_ address: String) async throws -> Data {
-        guard let url = URL(string: address), url.scheme == "https", url.host == "cdn.discordapp.com",
-              url.path.hasPrefix("/attachments/"), url.port == nil, url.user == nil, url.password == nil else {
+        do {
+            return try await read(address, maxBytes: ActivityDataFile.maxBytes)
+        } catch Invalid.size {
+            throw TransferError("The attachment exceeds 8 MiB.")
+        } catch is Invalid {
             throw TransferError("Expected a Discord attachment.")
         }
-        let delegate = AttachmentDownload()
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForResource = 30
-        config.urlCache = nil
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
+    static func read(_ address: String, maxBytes: Int) async throws -> Data {
+        try await read(address, maxBytes: maxBytes, configuration: .ephemeral)
+    }
+
+    static func read(_ address: String, maxBytes: Int, configuration: URLSessionConfiguration) async throws -> Data {
+        guard let url = URL(string: address), url.scheme == "https", url.host == "cdn.discordapp.com",
+              url.path.hasPrefix("/attachments/"), url.port == nil, url.user == nil, url.password == nil else {
+            throw Invalid.address
+        }
+        let delegate = AttachmentDownload(maxBytes: maxBytes)
+        configuration.timeoutIntervalForResource = 30
+        configuration.urlCache = nil
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         let task = session.dataTask(with: url)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                delegate.completion = continuation
-                task.resume()
+                delegate.start(task, continuation: continuation)
             }
-        } onCancel: { task.cancel() }
+        } onCancel: { delegate.cancel() }
+    }
+
+    private func start(_ task: URLSessionDataTask, continuation: CheckedContinuation<Data, Error>) {
+        lock.withLock {
+            guard !cancelled else {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            completion = continuation
+            running = task
+            task.resume()
+        }
+    }
+
+    private func cancel() {
+        let task = lock.withLock {
+            cancelled = true
+            return running
+        }
+        task?.cancel()
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -38,16 +79,21 @@ final class AttachmentDownload: NSObject, URLSessionDataDelegate, @unchecked Sen
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        if data.count > ActivityDataFile.maxBytes - buffer.count {
+        if data.count > maxBytes - buffer.count {
             rejected = true
             dataTask.cancel()
         } else { buffer.append(data) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
-        defer { completion = nil }
-        if rejected { completion?.resume(throwing: TransferError("The attachment exceeds 8 MiB.")) }
-        else if error != nil || (task.response as? HTTPURLResponse)?.statusCode != 200 {
+        let completion = lock.withLock {
+            defer { self.completion = nil; running = nil }
+            return self.completion
+        }
+        if rejected { completion?.resume(throwing: Invalid.size) }
+        else if let status = (task.response as? HTTPURLResponse)?.statusCode, (300..<400).contains(status) {
+            completion?.resume(throwing: Invalid.redirect)
+        } else if error != nil || (task.response as? HTTPURLResponse)?.statusCode != 200 {
             completion?.resume(throwing: TransferError("Could not download the attachment."))
         } else { completion?.resume(returning: buffer) }
     }
@@ -205,7 +251,7 @@ actor SettingsTransfer {
         return reply
     }
 
-    private func inventory(_ guild: UInt64, requestedChannels: Set<UInt64>) async throws -> GuildInventory {
+    static func inventory(client: any DiscordClient, guild: UInt64, requestedChannels: Set<UInt64>) async throws -> GuildInventory {
         let id = GuildSnowflake(String(guild))
         let channels = try await client.listGuildChannels(guildId: id).decode()
         let roles = try await client.listGuildRoles(id: id).decode()
@@ -252,7 +298,7 @@ actor SettingsTransfer {
         } else {
             guard bytes.count <= SettingsFile.limit else { throw TransferError("Settings files must fit in 256 KiB.") }
             let file = try SettingsImport(Data(body))
-            let current = try await inventory(guild, requestedChannels: file.requestedChannels)
+            let current = try await Self.inventory(client: client, guild: guild, requestedChannels: file.requestedChannels)
             try await authorize?()
             let result = try await file.process(store: store, guild: guild, inventory: current, apply: apply)
             changes = result.changes

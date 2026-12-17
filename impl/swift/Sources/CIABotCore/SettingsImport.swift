@@ -21,11 +21,12 @@ package struct SettingsImport: Sendable {
 
     /// Only look up IDs supplied by the file. Invalid arrays still get the full validation report in process.
     package var requestedChannels: Set<UInt64> {
-        guard let values = try? document.array(forKey: "channels"), values.count <= 500 else { return [] }
         var ids = Set<UInt64>()
-        for index in 0..<values.count {
-            guard let value = try? values.integer(atIndex: index), value > 0 else { return [] }
-            ids.insert(UInt64(value))
+        for (key, limit) in [("channels", 500), ("dossier_channels", 50)] {
+            guard let values = try? document.array(forKey: key), values.count <= limit else { continue }
+            for index in 0..<values.count {
+                if let value = try? values.integer(atIndex: index), value > 0 { ids.insert(UInt64(value)) }
+            }
         }
         return ids
     }
@@ -38,48 +39,62 @@ package struct SettingsImport: Sendable {
     /// Only offline conformance cases omit inventory filtering.
     func process(store: GuildStore, guild: UInt64, checking inventory: GuildInventory?, apply: Bool) async throws -> Result {
         try await store.editConfiguration(for: guild, apply: apply) { settings, tallies in
-            let before = SettingsFile.fields(settings, tallies)
-            let old = tallies.all.map(\.name)
-            let report = Diagnostics()
-            let fields = Fields(table: document, prefix: "", report: report)
-            fields.read(&settings, &tallies)
-            do { try settings.validate(guildID: guild) }
-            catch let error as GuildSettings.ValidationError { report.problems += error.problems }
-            guard report.problems.isEmpty else { throw TransferError(report.problems) }
-
-            var skipped: [String] = []
-            if let inventory {
-                if document.contains(key: "channels") {
-                    settings.channels.removeAll { id in
-                        guard !inventory.channels.contains(id) else { return false }
-                        skipped.append("Unknown channel \(id)")
-                        return true
-                    }
-                    if settings.channels.isEmpty { settings.channelMode = .all }
-                }
-                if document.contains(key: "exclusions") {
-                    settings.exclusions.removeAll { entry in
-                        guard case .role(let id) = entry.target, !inventory.roles.contains(id) else { return false }
-                        skipped.append("Unknown role \(id)")
-                        return true
-                    }
-                }
-                if document.contains(key: "tracking_sticker"), let id = settings.trackingSticker, !inventory.stickers.contains(id) {
-                    settings.trackingSticker = nil
-                    skipped.append("Unknown tracking sticker \(id), cleared")
-                }
-            }
-            let after = SettingsFile.fields(settings, tallies)
-            var changes: [String] = []
-            for (lhs, rhs) in zip(before, after) where !lhs.value.utf8.elementsEqual(rhs.value.utf8) {
-                changes.append("\(rhs.key) → \(rhs.value)")
-            }
-            let names = Set(tallies.all.map(\.name))
-            for name in old where !names.contains(name) {
-                changes.append("Delete tally \(name) and all its counts.")
-            }
-            return Result(changes: changes, ignored: report.ignored.sorted(), skipped: skipped)
+            try project(guild: guild, inventory: inventory, settings: &settings, tallies: &tallies)
         }
+    }
+
+    /// Shared by moderator previews and the store's already-open sync transaction.
+    func project(guild: UInt64, inventory: GuildInventory?, settings: inout GuildSettings,
+                 tallies: inout TallyDefinitions) throws -> Result {
+        let before = SettingsFile.fields(settings, tallies)
+        let old = tallies.all.map(\.name)
+        let report = Diagnostics()
+        let fields = Fields(table: document, prefix: "", report: report)
+        fields.read(&settings, &tallies)
+        var skipped: [String] = []
+        settings.resolveDossierEntries(problems: &report.problems, skipped: &skipped)
+        do { try settings.validate(guildID: guild) }
+        catch { report.problems += error.problems }
+        guard report.problems.isEmpty else { throw TransferError(report.problems) }
+
+        if let inventory {
+            if document.contains(key: "channels") {
+                settings.channels.removeAll { id in
+                    guard !inventory.channels.contains(id) else { return false }
+                    skipped.append("Unknown channel \(id)")
+                    return true
+                }
+                if settings.channels.isEmpty { settings.channelMode = .all }
+            }
+            if document.contains(key: "dossier_channels") {
+                settings.dossierChannels.removeAll { id in
+                    guard !inventory.channels.contains(id) else { return false }
+                    skipped.append("dossier_channels: unknown channel \(id)")
+                    return true
+                }
+            }
+            if document.contains(key: "exclusions") {
+                settings.exclusions.removeAll { entry in
+                    guard case .role(let id) = entry.target, !inventory.roles.contains(id) else { return false }
+                    skipped.append("Unknown role \(id)")
+                    return true
+                }
+            }
+            if document.contains(key: "tracking_sticker"), let id = settings.trackingSticker, !inventory.stickers.contains(id) {
+                settings.trackingSticker = nil
+                skipped.append("Unknown tracking sticker \(id), cleared")
+            }
+        }
+        let after = SettingsFile.fields(settings, tallies)
+        var changes: [String] = []
+        for (lhs, rhs) in zip(before, after) where !lhs.value.utf8.elementsEqual(rhs.value.utf8) {
+            changes.append("\(rhs.key) → \(rhs.value)")
+        }
+        let names = Set(tallies.all.map(\.name))
+        for name in old where !names.contains(name) {
+            changes.append("Delete tally \(name) and all its counts.")
+        }
+        return Result(changes: changes, ignored: report.ignored.sorted(), skipped: skipped)
     }
 }
 
@@ -276,6 +291,19 @@ private final class Fields {
         settings.exclusions = rows("exclusions") { $0.exclusion() } ?? settings.exclusions
         settings.dossiersEnabled = boolean("dossiers_enabled") ?? settings.dossiersEnabled
         settings.dossierInterests = strings("dossier_interests") ?? settings.dossierInterests
+        settings.dossierExamples = rows("dossier_examples") { row in
+            let interest = row.string("interest", required: true) ?? ""
+            let examples = row.strings("examples") ?? []
+            return DossierExamples(interest: interest, examples: examples)
+        } ?? settings.dossierExamples
+        settings.dossierReactions = rows("dossier_reactions") { row in
+            let interest = row.string("interest", required: true) ?? ""
+            let reaction = row.string("reaction", required: true)?.trimmingUnicodeWhitespace() ?? ""
+            return DossierReaction(interest: interest, reaction: reaction)
+        } ?? settings.dossierReactions
+        if let ids = array("dossier_channels", "an integer ID", { try $0.integer(atIndex: $1) }) {
+            settings.dossierChannels = ids.map { UInt64(exactly: $0) ?? 0 }
+        }
         if let definitions = rows("tallies", transform: { try $0.tally() }) {
             do { tallies = try TallyDefinitions(definitions) }
             catch {

@@ -51,7 +51,7 @@ enum SharedFixtures {
     }
 }
 
-@Test("Every shared fixture section has a Swift runner or an explicit coverage gap")
+@Test("Every shared fixture section has a Swift runner")
 private func sharedFixtureCatalog() throws {
     let covered: [String: Set<String>] = [
         "bulk_words.json": ["max_words", "cases"],
@@ -59,7 +59,7 @@ private func sharedFixtureCatalog() throws {
         "random_redact.json": ["default_chances", "cases"],
         "settings_file.json": ["cases"],
         "data_file.json": ["imports", "invalid"],
-        "dossiers.json": ["built_in_interests", "files", "closest", "invalid_interests", "valid_interests"],
+        "dossiers.json": ["built_in_interests", "files", "closest", "invalid_interests", "valid_interests", "settings_files"],
         "topics.json": ["stopwords", "default_threshold", "plain_text", "candidates", "keyword_redact",
                         "counting", "invalid_tallies", "valid_tallies", "settings_files"],
         "embed.json": ["default_rules", "cases", "sites", "hosts"],
@@ -72,26 +72,18 @@ private func sharedFixtureCatalog() throws {
         "tally.json": ["default_tallies", "counting", "reactions"],
         "url.json": ["cases"],
         "raads.json": ["cases", "links", "data_files"],
-    ]
-    let deferred: [String: Set<String>] = [
-        // Swift's dossier settings files still need the shared examples, reactions and channel cases.
-        "dossiers.json": ["settings_files"],
-        // Startup role announcements use roles-v1.json. The state sync and message election cases are separate.
         "sync.json": ["cases", "acting"],
     ]
-    let cataloguedFiles = Set(covered.keys).union(deferred.keys)
     let files = try FileManager.default.contentsOfDirectory(at: SharedFixtures.directory, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "json" }
-    #expect(Set(files.map(\.lastPathComponent)) == cataloguedFiles)
+    #expect(Set(files.map(\.lastPathComponent)) == Set(covered.keys))
     for file in files {
         let name = file.lastPathComponent
         let coveredSections = covered[name, default: []]
-        let deferredSections = deferred[name, default: []]
-        #expect(coveredSections.isDisjoint(with: deferredSections), "Covered section still marked deferred in \(name)")
         let document = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
         let fields = try #require(document as? [String: Any])
         #expect(fields["version"] as? Int == 1, "Unsupported fixture version in \(name)")
-        #expect(Set(fields.keys).subtracting(["version"]) == coveredSections.union(deferredSections),
+        #expect(Set(fields.keys).subtracting(["version"]) == coveredSections,
                 "Uncatalogued or missing section in \(name)")
     }
 }
