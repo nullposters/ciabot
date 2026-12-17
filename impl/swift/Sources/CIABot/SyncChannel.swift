@@ -17,7 +17,7 @@ enum SyncChannel {
         }
     }
 
-    static func validate(client: any DiscordClient, channel: UInt64, bot: UInt64, expectedGuild: UInt64?) async throws -> UInt64 {
+    static func validate(client: any DiscordClient, channel: UInt64, bot: UInt64, expectedGuild: UInt64?) async throws(Failure) -> UInt64 {
         let channelID = ChannelSnowflake(String(channel))
         guard let target = try? await client.getChannel(id: channelID).decode() else { throw Failure.unavailable }
         guard target.id == channelID, target.type == .guildText, let guild = target.guild_id,
@@ -40,7 +40,7 @@ enum SyncChannel {
 
         let selfID = UserSnowflake(String(bot))
         guard let member = try? await client.getGuildMember(guildId: guild, userId: selfID).decode(),
-              member.user?.id == selfID else { throw Failure.notMember }
+              (member.user?.id ?? selfID) == selfID else { throw Failure.notMember }
         let (bits, administrator) = GatewayEvents.permissionBits(
             guild: guild, owner: details.owner_id, bot: selfID, botRoles: Set(member.roles),
             roles: roles, overwrites: overwrites
