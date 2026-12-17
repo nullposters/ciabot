@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from aiohttp import web
 
@@ -133,6 +135,7 @@ def test_other_sites_keep_their_links(link):
         ("https://tiktok.com../a", ("tiktok.com..", "tiktok.com", "/a", "")),
         ("https://www.tiktok.com/@u/live%zz", ("www.tiktok.com", "www.tiktok.com", "/@u/live%zz", "")),
         ("https:///a", ("", "", "/a", "")),
+        ("https://XTikTok.comX./aXb?X#X", ("XTikTok.comX.", "xtiktok.comx", "/aXb", "?X#X")),
     ],
 )
 def test_split_link(link, parts):
@@ -283,6 +286,9 @@ def test_facebook_share_links(link, asks, location, want):
         "https://www.facebook.com/reel/%zz",
         "https://[::1]/reel/1",
         "https://www.facebook.com:x/reel/1",
+        "https://www.facebook.com/reel/ 1",
+        "https://www.facebook.com/reel/1\t2",
+        "https://www.facebook.com/reel/1\x7f",
     ],
 )
 def test_redirect_target_refused(location):
@@ -290,8 +296,9 @@ def test_redirect_target_refused(location):
     tools = FakeTools('{"id": "x"}')
     r = FakeRedirects(location)
     f = Fetcher(Tools("yt-dlp", "ffmpeg", "ffprobe"), run=tools.run, location=r)
-    with pytest.raises(MediaError, match="^share link: ") as e:
+    with pytest.raises(MediaError) as e:
         run(f.fetch(SHARE, 20 << 20))
+    assert str(e.value) == "share link: it leads somewhere that isn't a page on Facebook"
     assert not isinstance(e.value, TooBig)
     assert r.asked == [SHARE] and tools.commands == []
 
@@ -319,6 +326,8 @@ def test_redirect_target_edges():
         ("https://www.facebook.com/watch/?v=1000000000000003%26u%3Dx&ref=sharing", "https://www.facebook.com/watch/"),
         ("https://www.facebook.com/watch/?v=" + "1" * 33, "https://www.facebook.com/watch/"),
         ("https://www.facebook.com/watch/?ref=sharing", "https://www.facebook.com/watch/"),
+        # Only the first v counts, even when it's empty.
+        ("https://www.facebook.com/watch/?v=&v=1000000000000003", "https://www.facebook.com/watch/"),
         ("https://www.facebook.com/reel/1000000000000001/?v=1000000000000003", REEL),
         ("https://www.facebook.com/watch/live/?v=1000000000000003", "https://www.facebook.com/watch/live/"),
         ("/reel/1000000000000001/?rdid=made-up", REEL),
@@ -346,18 +355,26 @@ def test_redirect_target_drops_tracking(location, want):
 
 
 class RedirectServer(Server):
-    """Answers /a with a redirect, /half and /big with one under a big header, /page with a page."""
+    """Answers /a with a redirect, /half and /big with one under a big header and status line, /slow
+    once release is set, /page with a page."""
+
+    def __init__(self):
+        super().__init__()
+        self.hosts: list[str] = []
+        self.release = asyncio.Event()
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         self.headers.append(dict(request.headers))
-        self.files.setdefault("paths", b"")
+        self.hosts.append(request.host)
         if request.path == "/a":
             return web.Response(status=302, headers={"Location": "/b?rdid=made-up"}, text="a page")
         if request.path in ("/half", "/big"):
-            filler = (
+            filler = "x" * (
                 media_sites.MAX_REDIRECT_HEADER // 2 if request.path == "/half" else 2 * media_sites.MAX_REDIRECT_HEADER
             )
-            return web.Response(status=302, headers={"Location": "/b", "X-Filler": "x" * filler})
+            return web.Response(status=302, reason=filler, headers={"Location": "/b", "X-Filler": filler})
+        if request.path == "/slow":
+            await self.release.wait()
         if request.path.startswith("/status/"):
             status = int(request.path.rsplit("/", 1)[1])
             loc = request.query.get("to")
@@ -391,6 +408,37 @@ def test_location_asks_once_and_never_follows():
     assert len(srv.headers) == 3 + 10 + 1
     assert {s: v for s, v in got.items() if v == "/x"}.keys() == {301, 302, 303, 307, 308}
     assert all(got[s] == "share link: it leads nowhere" for s in (200, 201, 300, 304, 404))
+
+
+def test_location_gives_up_after_its_timeout(monkeypatch):
+    monkeypatch.setattr(media_sites, "REDIRECT_TIMEOUT", 0.05)
+
+    async def go():
+        srv = RedirectServer()
+        async with serving(srv):
+            try:
+                with pytest.raises(LinkError) as e:
+                    await asyncio.wait_for(media_sites.location(srv.url + "/slow"), 2)
+            finally:
+                srv.release.set()
+        return str(e.value)
+
+    assert run(go()) == "share link: timed out"
+
+
+def test_location_goes_through_the_proxy_the_environment_names(monkeypatch):
+    for name in ("NO_PROXY", "no_proxy", "http_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+    async def go():
+        srv = RedirectServer()
+        async with serving(srv):
+            monkeypatch.setenv("HTTP_PROXY", srv.url)
+            loc = await media_sites.location("http://share.example/a")
+        return srv, loc
+
+    srv, loc = run(go())
+    assert loc == "/b?rdid=made-up" and srv.hosts == ["share.example"]
 
 
 def test_location_errors_hold_no_address():

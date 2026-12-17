@@ -103,7 +103,8 @@ def parse_build_info(text: str) -> Build:
                 raise ValueError(f"line {n}: not a key fingerprint")
             signed, maintainer = True, word == "maintainer"
             continue
-        commit, subject, body = ([*line.split("\t", 2), "", ""])[:3]
+        commit, _, rest = line.partition("\t")
+        subject, _, body = rest.partition("\t")
         if not _COMMIT.fullmatch(commit):
             raise ValueError(f"line {n} doesn't start with a commit hash")
         history.append(change_of(commit, subject, body))
@@ -115,7 +116,8 @@ def parse_build_info(text: str) -> Build:
 def read_build_info(path: Path = BUILD_INFO) -> Build | None:
     """The build from deploy/build-info.sh's file; None when there's none or it can't be read."""
     try:
-        return parse_build_info(path.read_text(encoding="utf-8", errors="replace"))
+        # bytes.decode reads UTF-8 whatever the locale.
+        return parse_build_info(path.read_bytes().decode(errors="replace"))
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:
@@ -126,7 +128,7 @@ def read_build_info(path: Path = BUILD_INFO) -> Build | None:
 def read_announced(path: Path) -> str:
     """The last build announced, or "" for none."""
     try:
-        return path.read_text(encoding="utf-8").strip()
+        return path.read_bytes().decode().strip()
     except FileNotFoundError:
         return ""
     except (OSError, UnicodeDecodeError) as e:
@@ -138,11 +140,12 @@ def write_announced(path: Path, version: str) -> None:
     """Replaces the file in one step, so a crash never leaves half a version."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.tmp-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(version + "\n")
+        with os.fdopen(fd, "wb") as f:
+            f.write(f"{version}\n".encode())
         os.replace(tmp, path)
     except BaseException:
-        Path(tmp).unlink(missing_ok=True)
+        # tmp is already gone if an interrupt lands just after os.replace.
+        Path(tmp).unlink(missing_ok=True)  # pragma: no mutate
         raise
 
 

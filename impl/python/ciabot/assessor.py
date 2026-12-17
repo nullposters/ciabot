@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from collections import OrderedDict
@@ -88,8 +89,9 @@ class Assessor:
         self.allowed = tuple(allowed)
         self._session = session or (lambda: aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=TIMEOUT)))
         self._clock = clock
-        self._models: list[str] | None = None
-        self._fetched_at = 0.0
+        # Read only after the first fetch, which _fetched_at makes due at once.
+        self._models: list[str] = []  # pragma: no mutate
+        self._fetched_at = -math.inf  # never
         self._lock = asyncio.Lock()
         self._cache: OrderedDict[tuple[str, str], str] = OrderedDict()
 
@@ -101,7 +103,7 @@ class Assessor:
         """The models mods can pick: OpenRouter's, limited to the allowed ones when the operator
         listed some. Kept for MODELS_TTL. Raises AssessorError when the list can't be fetched."""
         async with self._lock:
-            if self._models is None or self._clock() - self._fetched_at > MODELS_TTL:
+            if self._clock() - self._fetched_at > MODELS_TTL:
                 listed = await self._fetch_models()
                 self._models = [m for m in listed if m in self.allowed] if self.allowed else listed
                 self._fetched_at = self._clock()
@@ -137,7 +139,7 @@ class Assessor:
         try:
             listed = await self.models()
         except AssessorError as e:
-            logger.warning("%s", e)
+            logger.warning(str(e))
             if self.allowed:
                 listed = list(self.allowed)
             else:
@@ -184,7 +186,7 @@ class Assessor:
             return None
         self._cache[key] = text
         while len(self._cache) > CACHE_SIZE:
-            self._cache.popitem(last=False)
+            del self._cache[next(iter(self._cache))]  # the least recently used
         return text
 
     def _headers(self) -> dict[str, str]:

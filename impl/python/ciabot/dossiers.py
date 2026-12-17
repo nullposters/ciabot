@@ -143,7 +143,7 @@ class Totals:
         self.messages += other.messages
         self.scored += other.scored
         self.redactions += other.redactions
-        self.hours = [a + b for a, b in zip(self.hours, other.hours, strict=True)]
+        self.hours = [self.hours[h] + other.hours[h] for h in range(24)]
         self.interests.update(other.interests)
         self.channels.update(other.channels)
         self.replies.update(other.replies)
@@ -232,10 +232,11 @@ def pattern(t: Totals) -> tuple[str, str] | None:
     if 2 * sums[peak] <= 3 * sums[quiet]:  # the peak is at most 1.5 times the quiet
         return "spread across the day, no quiet period", "no observable rest period"
     line = f"most active {show_window(peak)} · quietest {show_window(quiet)}"
-    middle = (peak + WINDOW_HOURS // 2) % 24
+    # The phrase goes by the middle of the 4-hour window; 24 and 25 (past midnight) are night too.
+    middle = peak + 2
     if middle >= 22 or middle < 4:
         return line, "nocturnal activity"
-    if 4 <= middle < 9:
+    if middle < 9:
         return line, "early-morning activity"
     return line, "regular daytime activity"
 
@@ -306,7 +307,7 @@ def assessment(f: File, shown: Counter[str], found: tuple[str, str] | None, writ
         text = written if written[-1] in ".!?…" else written + "."
         if t.replies:
             # The model never sees IDs, so the bot names the associate itself.
-            associate, _ = top(t.replies, 1)[0]
+            [(associate, _)] = top(t.replies, 1)
             text += f" Frequent contact with <@{associate}> noted."
         return text
     traits = []
@@ -319,7 +320,7 @@ def assessment(f: File, shown: Counter[str], found: tuple[str, str] | None, writ
     if found:
         traits.append(found[1])
     if shown:
-        label, count = top(shown, 1)[0]
+        [(label, count)] = top(shown, 1)
         if 10 * count >= 3 * t.scored:
             traits.append(f"a persistent interest in {label}")
         else:
@@ -330,7 +331,7 @@ def assessment(f: File, shown: Counter[str], found: tuple[str, str] | None, writ
     else:
         text = "Subject's profile is unremarkable, which is itself remarkable."
     if t.replies:
-        associate, _ = top(t.replies, 1)[0]
+        [(associate, _)] = top(t.replies, 1)
         text += f" Frequent contact with <@{associate}> noted."
     return text
 

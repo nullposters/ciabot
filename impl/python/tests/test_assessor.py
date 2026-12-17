@@ -1,7 +1,9 @@
 """Dossier assessments written by a model through OpenRouter (assessor.py, #160), with a fake HTTP
 session in place of OpenRouter."""
 
+import asyncio
 import json
+import logging
 import time
 from collections import Counter
 from types import SimpleNamespace
@@ -10,8 +12,10 @@ from unittest.mock import AsyncMock
 import aiohttp
 import discord
 import pytest
+from aiohttp import web
 
-from ciabot.assessor import MAX_LENGTH, SYSTEM_PROMPT, Assessor, clean, model_problems
+from ciabot import assessor as assessor_module
+from ciabot.assessor import MAX_LENGTH, SYSTEM_PROMPT, Assessor, AssessorError, clean, model_problems
 from ciabot.bot import CiaBot
 from ciabot.commands import UserError
 from ciabot.config import Config, ConfigError
@@ -30,9 +34,12 @@ def answer(text):
     return {"choices": [{"message": {"role": "assistant", "content": text}}]}
 
 
+HEADERS = {"Authorization": "Bearer sk-secret", "X-Title": "ciabot"}
+
+
 class FakeResponse:
-    def __init__(self, status, body):
-        self.status, self._body = status, body
+    def __init__(self, status, body, stall=False):
+        self.status, self._body, self._stall = status, body, stall
 
     async def json(self):
         if isinstance(self._body, Exception):
@@ -40,6 +47,8 @@ class FakeResponse:
         return self._body
 
     async def __aenter__(self):
+        if self._stall:
+            await asyncio.Event().wait()  # never answers
         return self
 
     async def __aexit__(self, *exc):
@@ -49,8 +58,9 @@ class FakeResponse:
 class FakeOpenRouter:
     """Answers the two endpoints the assessor uses, and records what it was asked."""
 
-    def __init__(self, models=MODELS, chat=None, status=200, fail=None):
+    def __init__(self, models=MODELS, chat=None, status=200, fail=None, stall=False):
         self.models, self.chat, self.status, self.fail = models, chat or answer("Subject is watched."), status, fail
+        self.stall = stall
         self.requests = []
 
     def session(self):
@@ -66,7 +76,7 @@ class FakeOpenRouter:
         self.requests.append((method, url, headers, payload))
         if self.fail:
             raise self.fail
-        return FakeResponse(self.status, self.models if url.endswith("/models") else self.chat)
+        return FakeResponse(self.status, self.models if url.endswith("/models") else self.chat, self.stall)
 
     def get(self, url, headers):
         return self._respond("GET", url, headers)
@@ -102,6 +112,22 @@ def test_clean_keeps_one_plain_line():
     assert len(long) <= MAX_LENGTH + 1 and long.endswith("…")
 
 
+@pytest.mark.parametrize(
+    "text, want",
+    [
+        ("Subject __likes__ cats", "Subject likes cats"),
+        ('"Xavier noted X"', "Xavier noted X"),
+        ("a" * MAX_LENGTH, "a" * MAX_LENGTH),
+        ("a" * (MAX_LENGTH + 1), "a" * MAX_LENGTH + "…"),
+        # Cut after the last whole word, without the punctuation that ended it.
+        ("boX; " * 150, "boX; " * 119 + "boX…"),
+        ("bo boX; " + "x" * MAX_LENGTH, "bo boX…"),
+    ],
+)
+def test_clean_cuts_at_a_word(text, want):
+    assert clean(text) == want
+
+
 def test_the_key_stays_out_of_repr():
     a = Assessor("sk-secret", ("m/x",))
     assert "sk-secret" not in repr(a)
@@ -117,12 +143,73 @@ def test_models_are_listed_filtered_and_kept():
     assert len(fake.requests) == 1
     method, url, headers, _ = fake.requests[0]
     assert (method, url) == ("GET", "https://openrouter.ai/api/v1/models")
-    assert headers["Authorization"] == "Bearer sk-secret"
+    assert headers == HEADERS
     now[0] = 3601
     run(a.models())
     assert len(fake.requests) == 2
     limited = assessor(FakeOpenRouter(), allowed=("anthropic/claude-haiku", "gone/model"))
     assert run(limited.models()) == ["anthropic/claude-haiku"]
+
+
+def test_models_are_kept_for_an_hour_from_when_they_were_fetched():
+    fake, now = FakeOpenRouter(), [10000.0]
+    a = assessor(fake, clock=lambda: now[0])
+    for now[0] in (10000.0, 13600.0, 13601.0, 17201.0):
+        run(a.models())
+    assert len(fake.requests) == 2
+
+
+@pytest.mark.parametrize(
+    "fake, error",
+    [
+        (FakeOpenRouter(status=500), "OpenRouter answered 500 for the list of models"),
+        (FakeOpenRouter(fail=aiohttp.ClientConnectionError("down")), "couldn't get OpenRouter's list of models: down"),
+        (FakeOpenRouter(models={"nope": 1}), "OpenRouter's list of models isn't in the expected shape"),
+    ],
+)
+def test_models_errors(fake, error):
+    with pytest.raises(AssessorError) as e:
+        run(assessor(fake).models())
+    assert str(e.value) == error
+
+
+class StallingOpenRouter:
+    """An OpenRouter that takes the requests and never answers."""
+
+    def __init__(self):
+        self.release = asyncio.Event()
+        self.headers = []
+
+    async def handle(self, request):
+        self.headers.append(dict(request.headers))
+        await self.release.wait()
+        return web.json_response(MODELS)
+
+
+def test_requests_time_out(monkeypatch):
+    monkeypatch.setattr(assessor_module, "TIMEOUT", 0.05)
+
+    async def go():
+        server = StallingOpenRouter()
+        app = web.Application()
+        app.router.add_get("/models", server.handle)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(assessor_module, "API", f"http://127.0.0.1:{port}")
+        try:
+            with pytest.raises(AssessorError) as e:
+                await asyncio.wait_for(Assessor("sk-secret").models(), 2)
+        finally:
+            server.release.set()
+            await runner.cleanup()
+        return server, str(e.value)
+
+    server, error = run(go())
+    assert error.startswith("couldn't get OpenRouter's list of models:")
+    assert server.headers[0]["Authorization"] == "Bearer sk-secret"
 
 
 def test_choices_for_autocomplete():
@@ -132,6 +219,21 @@ def test_choices_for_autocomplete():
     down = FakeOpenRouter(fail=aiohttp.ClientConnectionError("down"))
     assert run(assessor(down, allowed=("a/b",)).choices("")) == ["a/b"]
     assert run(assessor(down).choices("")) == []
+
+
+def test_choices_offer_25_models():
+    many = {"data": [{"id": f"m/{i:02}"} for i in range(30)]}
+    assert run(assessor(FakeOpenRouter(models=many)).choices("m/")) == [f"m/{i:02}" for i in range(25)]
+
+
+def test_choices_dont_wait_long_for_the_list(monkeypatch):
+    monkeypatch.setattr(assessor_module, "AUTOCOMPLETE_TIMEOUT", 0.01)
+    a = assessor(FakeOpenRouter(stall=True), allowed=("a/b",))
+
+    async def go():
+        return await asyncio.wait_for(a.choices(""), 2)
+
+    assert run(go()) == ["a/b"]
 
 
 def test_check():
@@ -148,40 +250,89 @@ def test_check():
     assert "couldn't be reached" in run(assessor(FakeOpenRouter(models={"nope": 1})).check("a/b"))
 
 
+def test_check_messages(caplog):
+    down = FakeOpenRouter(fail=aiohttp.ClientConnectionError("down"))
+    with caplog.at_level(logging.WARNING):
+        reply = run(assessor(down).check("anthropic/claude-haiku"))
+    assert reply == "OpenRouter couldn't be reached to check the model. Try again in a bit."
+    assert caplog.messages == ["couldn't get OpenRouter's list of models: down"]
+    limited = assessor(FakeOpenRouter(), allowed=("anthropic/claude-haiku", "meta-llama/x:free"))
+    assert run(limited.check("anthropic/nope")) == (
+        "`anthropic/nope` isn't one of the models the bot's operator allows: anthropic/claude-haiku, meta-llama/x:free."
+    )
+
+
 def test_assess_sends_the_facts_and_keeps_the_answer():
     fake = FakeOpenRouter(chat=answer("Subject posts at night.\n"))
     a = assessor(fake)
     assert run(a.assess("anthropic/claude-haiku", {"messages": 3})) == "Subject posts at night."
     assert run(a.assess("anthropic/claude-haiku", {"messages": 3})) == "Subject posts at night."
     assert len(fake.chats) == 1
-    _, url, _, payload = fake.chats[0]
+    _, url, headers, payload = fake.chats[0]
     assert url == "https://openrouter.ai/api/v1/chat/completions"
-    assert payload["model"] == "anthropic/claude-haiku"
-    assert payload["messages"] == [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": json.dumps({"messages": 3})},
-    ]
+    assert headers == HEADERS
+    assert payload == {
+        "model": "anthropic/claude-haiku",
+        "max_tokens": 300,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps({"messages": 3})},
+        ],
+    }
     # New totals, or another model, ask again.
     run(a.assess("anthropic/claude-haiku", {"messages": 4}))
     run(a.assess("meta-llama/llama-3.1-8b-instruct:free", {"messages": 4}))
     assert len(fake.chats) == 3
 
 
+def test_the_same_facts_in_another_order_are_not_asked_again():
+    fake = FakeOpenRouter()
+    a = assessor(fake)
+    run(a.assess("anthropic/claude-haiku", {"messages": 3, "channels": 1}))
+    run(a.assess("anthropic/claude-haiku", {"channels": 1, "messages": 3}))
+    assert len(fake.chats) == 1
+
+
+def test_assessments_kept_are_the_most_recently_used(monkeypatch):
+    monkeypatch.setattr(assessor_module, "CACHE_SIZE", 2)
+    fake = FakeOpenRouter()
+    a = assessor(fake)
+    for n in (1, 2, 1, 3):  # 2 is the least recently used when 3 comes
+        run(a.assess("m/x", {"messages": n}))
+    assert len(fake.chats) == 3
+    run(a.assess("m/x", {"messages": 1}))
+    run(a.assess("m/x", {"messages": 3}))
+    assert len(fake.chats) == 3
+    run(a.assess("m/x", {"messages": 2}))
+    assert len(fake.chats) == 4
+
+
+MODEL = "anthropic/claude-haiku"
+
+
 @pytest.mark.parametrize(
-    "fake",
+    "fake, logged",
     [
-        FakeOpenRouter(status=402),
-        FakeOpenRouter(fail=aiohttp.ClientConnectionError("down")),
-        FakeOpenRouter(fail=TimeoutError()),
-        FakeOpenRouter(chat=ValueError("not JSON")),
-        FakeOpenRouter(chat={"error": "nope"}),
-        FakeOpenRouter(chat=answer("  ")),
-        FakeOpenRouter(chat=answer(None)),
+        (FakeOpenRouter(status=402), f"OpenRouter answered 402 for a dossier with {MODEL}"),
+        (
+            FakeOpenRouter(fail=aiohttp.ClientConnectionError("down")),
+            f"OpenRouter couldn't write a dossier with {MODEL}: down",
+        ),
+        (FakeOpenRouter(fail=TimeoutError()), f"OpenRouter couldn't write a dossier with {MODEL}: "),
+        (FakeOpenRouter(chat=ValueError("not JSON")), f"OpenRouter couldn't write a dossier with {MODEL}: not JSON"),
+        (
+            FakeOpenRouter(chat={"error": "nope"}),
+            f"OpenRouter's answer for a dossier with {MODEL} isn't in the expected shape",
+        ),
+        (FakeOpenRouter(chat=answer("  ")), None),
+        (FakeOpenRouter(chat=answer(None)), None),
     ],
     ids=["refused", "unreachable", "slow", "not json", "wrong shape", "blank", "no content"],
 )
-def test_assess_gives_none_when_anything_fails(fake):
-    assert run(assessor(fake).assess("anthropic/claude-haiku", {})) is None
+def test_assess_gives_none_when_anything_fails(fake, logged, caplog):
+    with caplog.at_level(logging.WARNING):
+        assert run(assessor(fake).assess(MODEL, {})) is None
+    assert caplog.messages == ([logged] if logged else [])
 
 
 # The file
@@ -249,11 +400,11 @@ def test_settings_file_has_the_model_only_when_picked():
     assert "dossier_model" not in dump(GuildSettings(GUILD_ID), tallies)
     text = dump(GuildSettings(GUILD_ID, dossier_model="anthropic/claude-haiku"), tallies)
     assert 'dossier_model = "anthropic/claude-haiku"' in text
-    loaded = load(read(text.encode()), GuildSettings(GUILD_ID), tallies)
+    loaded = load(read(text.encode()), GuildSettings(GUILD_ID))
     assert loaded.settings.dossier_model == "anthropic/claude-haiku"
-    assert load(read(b'format = 1\ndossier_model = ""\n'), loaded.settings, tallies).settings.dossier_model == ""
+    assert load(read(b'format = 1\ndossier_model = ""\n'), loaded.settings).settings.dossier_model == ""
     with pytest.raises(ValueError):
-        load(read(b'format = 1\ndossier_model = "not valid"\n'), GuildSettings(GUILD_ID), tallies)
+        load(read(b'format = 1\ndossier_model = "not valid"\n'), GuildSettings(GUILD_ID))
 
 
 def test_config(monkeypatch):

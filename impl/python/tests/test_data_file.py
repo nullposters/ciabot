@@ -291,3 +291,198 @@ def test_import_data_command(tree, store):
     assert same.startswith("**cia-data.json** matches this server's data. Nothing to import.")
     bad = run_command(tree, "cia-admin import", guild_interaction(), attachment('{"ciabot_data": 1, "pause": 1'))[0]
     assert bad.startswith("ERROR: Not imported: it isn't valid JSON")
+
+
+def test_dump_text(target):
+    target.enlist(GUILD_ID, A, now=NOW)
+    target.record(GUILD_ID, A, TODAY, Activity(3, 500, interest="café"))
+    totals = (
+        '{"messages": 1, "scored": 0, "redactions": 0, "hours": [0, 0, 0, 1' + ", 0" * 20 + "], "
+        '"interests": {"café": 1}, "channels": {"500": 1}, "replies": {}}'
+    )
+    assert export(target) == (
+        "{\n"
+        '  "ciabot_data": 1,\n'
+        '  "pause": null,\n'
+        '  "tallies": [\n'
+        '    {"name": "js", "counts": []}\n'
+        "  ],\n"
+        '  "raads": [],\n'
+        '  "dossiers": [\n'
+        f'    {{"user": "{A}", "enlisted": {NOW}, "days": [{{"day": {TODAY}, "totals": {totals}}}]}}\n'
+        "  ]\n"
+        "}\n"
+    )
+
+
+def test_dump_leaves_out_days_past_the_window(target):
+    # Days the store hasn't pruned yet: recording a day only drops the ones before its own window.
+    target.enlist(GUILD_ID, A, now=NOW)
+    target.record(GUILD_ID, A, TODAY - WINDOW_DAYS, Activity(3, 500))
+    target.record(GUILD_ID, A, TODAY - WINDOW_DAYS + 1, Activity(3, 500))
+    [dossier] = json.loads(export(target))["dossiers"]
+    assert [d["day"] for d in dossier["days"]] == [TODAY - WINDOW_DAYS + 1]
+
+
+def problems(text: str | bytes) -> list[str]:
+    with pytest.raises(data_file.DataError) as e:
+        data_file.load(text if isinstance(text, bytes) else text.encode(), today=TODAY)
+    return str(e.value).split("; ")
+
+
+def file_with(key: str, value) -> str:
+    return json.dumps({"ciabot_data": 1, key: value})
+
+
+def tally(*counts, name="js"):
+    return {"name": name, "counts": list(counts)}
+
+
+def count(user="5", n=1, last=0):
+    return {"user": user, "count": n, "last": last}
+
+
+def dossier(*days, user="5", enlisted=0):
+    return {"user": user, "enlisted": enlisted, "days": list(days)}
+
+
+def day(totals, n=TODAY):
+    return {"day": n, "totals": totals}
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (b"\xff", ["the file isn't UTF-8 text"]),
+        ('{"ciabot_data": 1, "pause": "soon"}', ['`pause` must be null, "forever", or a time in Unix seconds']),
+        (
+            file_with("tallies", [1, tally(name="JS!")]),
+            ["`tallies[0]` must be an object", "`tallies[1].name` must be a tally name"],
+        ),
+        (
+            file_with("tallies", [{}, 1]),
+            ["`tallies[0]` needs `name`, `counts`", "`tallies[1]` must be an object"],
+        ),
+        (
+            file_with("tallies", [tally(name="JS!"), tally(count(user="x"))]),
+            ["`tallies[0].name` must be a tally name", "`tallies[1].counts[0].user` must be a user ID, as text"],
+        ),
+        (
+            file_with("tallies", [tally(), tally(), tally(count(user="0"), name="pets")]),
+            ["tally `js` is listed twice", "`tallies[2].counts[0].user` must be a user ID, as text"],
+        ),
+        (
+            file_with("tallies", [tally(count(last=-1))]),
+            ["`tallies[0].counts[0].last` must be a time, in Unix seconds"],
+        ),
+        # A user whose first count is wrong isn't counted twice by their second.
+        (
+            file_with("tallies", [tally(count(last=-1), count())]),
+            ["`tallies[0].counts[0].last` must be a time, in Unix seconds"],
+        ),
+        (
+            file_with("tallies", [tally(count(user="x"), count(user="y"))]),
+            [
+                "`tallies[0].counts[0].user` must be a user ID, as text",
+                "`tallies[0].counts[1].user` must be a user ID, as text",
+            ],
+        ),
+        (
+            file_with("dossiers", [dossier(user="x"), dossier(user="y")]),
+            ["`dossiers[0].user` must be a user ID, as text", "`dossiers[1].user` must be a user ID, as text"],
+        ),
+        (file_with("dossiers", [dossier(enlisted="x")]), ["`dossiers[0].enlisted` must be a time, in Unix seconds"]),
+        (
+            file_with("dossiers", [dossier(day({}, n=-1))]),
+            ["`dossiers[0].days[0].day` must be a whole number, at least 0"],
+        ),
+        (file_with("dossiers", [dossier(day([]))]), ["`dossiers[0].days[0].totals` must be an object"]),
+        (
+            file_with("dossiers", [dossier(day({"scored": -1, "redactions": 1.5}))]),
+            [
+                "`dossiers[0].days[0].totals.scored` must be a whole number, at least 0",
+                "`dossiers[0].days[0].totals.redactions` must be a whole number, at least 0",
+            ],
+        ),
+        (
+            file_with("dossiers", [dossier(day({"hours": [1.5] + [0] * 23}))]),
+            ["`dossiers[0].days[0].totals.hours` must be 24 whole numbers"],
+        ),
+        (
+            file_with("dossiers", [dossier(day({"interests": {"pets": 0}, "channels": {"0": 1}}))]),
+            [
+                "`dossiers[0].days[0].totals.interests` must be an object of whole numbers, at least 1",
+                "`dossiers[0].days[0].totals.channels` must be keyed by IDs",
+            ],
+        ),
+        (file_with("raads", [{"user": "x", "score": 1}]), ["`raads[0].user` must be a user ID, as text"]),
+        (file_with("raads", [{"user": "5", "score": 241}]), ["`raads[0].score` must be a whole number from 0 to 240"]),
+    ],
+)
+def test_problems_are_listed_exactly(text, expected):
+    assert problems(text) == expected
+
+
+def test_size_limit():
+    def padded(size):
+        start = b'{"ciabot_data": 1, "x": "'
+        return start + b"a" * (size - len(start) - 2) + b'"}'
+
+    limit = 8 * 1024 * 1024
+    assert data_file.load(padded(limit), today=TODAY).ignored == ["x"]
+    assert problems(padded(limit + 1)) == ["the file is over 8 MB"]
+
+
+def test_smallest_ids_and_null_pause():
+    raw = {
+        "ciabot_data": 1,
+        "pause": None,
+        "tallies": [tally(count(user="1"))],
+        "dossiers": [dossier(day({"channels": {"1": 1}, "replies": {"1": 2}}), user="1")],
+    }
+    data = data_file.load(json.dumps(raw).encode(), today=TODAY)
+    assert data.paused_until == 0
+    assert data.counts == {"js": [(1, 1, 0.0)]}
+    assert data.files is not None
+    [(user, _, days)] = data.files
+    assert user == 1 and days[TODAY].channels == Counter({1: 1}) and days[TODAY].replies == Counter({1: 2})
+
+
+def test_is_data_only_skips_whitespace_and_a_byte_order_mark():
+    assert not data_file.is_data(b"X{")
+
+
+def test_describe_replacing(source, target):
+    for store in (source, target):
+        store.save_tally(Tally(GUILD_ID, "pets", [], "🐾", topic=["pets"]), new=True)
+    source.count(source.tally(GUILD_ID, "pets"), A, now=NOW)
+    source.save_tally(Tally(GUILD_ID, "food", [], "🍕", topic=["food"]), new=True)
+    for user, at in source.agents(GUILD_ID).items():
+        target.enlist(GUILD_ID, user, now=at)  # A's file differs: no days here
+    source.enlist(GUILD_ID, C, now=NOW)
+    target.set_raads(GUILD_ID, B, 10)
+    source.set_raads(GUILD_ID, C, 20)
+    raw = json.loads(export(source))
+    # "food" is skipped and "js" is unchanged; "pets", listed after them, is still described.
+    raw["tallies"] = sorted(raw["tallies"], key=lambda t: ["food", "js", "pets"].index(t["name"]))
+    target.import_data(
+        GUILD_ID, paused_until=None, counts={"js": source.tally_counts(GUILD_ID, "js")}, files=None, raads=None
+    )
+    raw["x"] = raw["y"] = 1
+    changes, notes = data_file.describe(target, GUILD_ID, data_file.load(json.dumps(raw).encode(), today=TODAY), NOW)
+    assert changes == [
+        f"Pause: none → until <t:{int(NOW + 3600)}:f>",
+        "Tally `pets`: counts for 1 person replace the counts for 0 people",
+        "Dossiers: 2 files, replacing 1 file this bot has",
+        "RAADS-R scores: 2 people, replacing the scores of 1 person",
+    ]
+    assert notes[:2] == [
+        "Ignored, as this bot doesn't know them: `x`, `y`.",
+        "Skipped tally `food`: this server has none by that name. Import the settings file first.",
+    ]
+
+
+def test_show_pause():
+    assert data_file.show_pause(NOW, NOW) == "none"
+    assert data_file.show_pause(NOW + 1, NOW) == f"until <t:{int(NOW + 1)}:f>"
+    assert data_file.show_pause(FOREVER, NOW) == "until resumed"

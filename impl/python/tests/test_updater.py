@@ -10,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-spec = importlib.util.spec_from_file_location("updater", Path(__file__).parent.parent / "deploy" / "updater.py")
+# Named as mutmut names it (README: Mutation testing), so its mutants of the updater are run.
+spec = importlib.util.spec_from_file_location("deploy.updater", Path(__file__).parent.parent / "deploy" / "updater.py")
 assert spec and spec.loader
 updater = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(updater)
@@ -37,6 +38,9 @@ class FakeServer:
         self.tags: dict[str, str] = {OLD_IMAGE_ID: OLD_IMAGE_ID}
         self.restored = 0
         self.backups = 0
+        # The schema version each backup file holds.
+        self.backup_of: dict[str, int] = {}
+        self.backup_fails = False
         self.head = NEW_COMMIT
         self.changed = True
         self.fail: set[str] = set()
@@ -91,11 +95,15 @@ class FakeServer:
                 script = rest[rest.index("-c") + 1]
                 if script == updater.RESTORE_SCRIPT:
                     self.restored += 1
-                    self.schema = self.schema_backup
+                    self.schema = self.backup_of[rest[-1]]
                     return "restored\n", 0
+                if rest[-1] == "keep":
+                    self.backup_of[updater.INSTALL_BACKUP] = self.backup_of.pop(updater.ATTEMPT_BACKUP)
                 if rest[-1] == "backup":
+                    if self.backup_fails:
+                        return "", 1
                     self.backups += 1
-                    self.schema_backup = self.schema
+                    self.backup_of[updater.ATTEMPT_BACKUP] = self.schema
                 return f"{self.schema}\n", 0
             if rest[0] == "logs":
                 return "Traceback: it broke\n", 0
@@ -234,6 +242,54 @@ def test_a_rollback_after_a_migration_restores_the_database(setup):
     assert server.restored == 1 and server.schema == 5
     assert "not healthy after 3 minutes" in s["last"]["message"]
     assert "database is back to how it was" in s["last"]["message"]
+
+
+R2_IMAGE, R3_IMAGE = "ciabot-python:ciabot-py-r2", "ciabot-python:ciabot-py-r3"
+THIRD_DIGEST = "sha256:" + "c" * 64
+
+
+def test_a_rollback_after_a_failed_install_puts_back_the_database_from_before_the_current_one(setup):
+    u, server, http, _, _ = setup
+    http.release(2, NEW_DIGEST)
+    server.migrates[R2_IMAGE] = 6
+    u.run({"check"})  # schema 5 -> 6
+    http.release(3, THIRD_DIGEST)
+    server.health[R3_IMAGE] = "unhealthy"
+    u.run({"check"})  # py-r3 doesn't come up; py-r2 keeps the database as it is
+    assert state(u)["current"]["label"] == "py-r2" and server.restored == 0
+    # Going back to what ran before py-r2 needs the database from before py-r2, not before py-r3.
+    u.run({"rollback"})
+    assert server.restored == 1 and server.schema == 5
+
+
+def test_without_a_backup_a_failed_install_leaves_the_database_alone(setup):
+    u, server, http, _, _ = setup
+    http.release(2, NEW_DIGEST)
+    u.run({"check"})  # keeps a backup from before py-r2
+    http.release(3, THIRD_DIGEST)
+    server.health[R3_IMAGE], server.migrates[R3_IMAGE] = "unhealthy", 7
+    server.backup_fails = True
+    u.run({"check"})
+    # The only backup is from before py-r2: putting it back would lose what happened since.
+    assert server.restored == 0 and server.schema == 7
+    assert state(u)["last"]["message"].endswith(
+        ". The database couldn't be backed up before that install, so it's as that install left it"
+    )
+
+
+def test_a_rollback_from_an_install_without_a_backup_leaves_the_database_alone(setup):
+    u, server, http, _, _ = setup
+    http.release(2, NEW_DIGEST)
+    server.migrates[R2_IMAGE] = 6
+    server.backup_fails = True
+    u.run({"check"})
+    assert state(u)["current"]["backup"] is False
+    u.run({"rollback"})
+    assert server.restored == 0 and server.schema == 6
+    assert state(u)["last"]["message"] == (
+        "Rolled back from py-r2 (2222222) to the build from before release updates, as asked"
+        ". The database couldn't be backed up before that install, so it's as that install left it"
+    )
 
 
 def test_a_failed_check_installs_nothing_and_is_retried_in_full(setup):

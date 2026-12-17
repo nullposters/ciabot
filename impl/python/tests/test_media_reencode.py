@@ -7,6 +7,7 @@ import asyncio
 import io
 import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +34,7 @@ from ciabot.media import (
 )
 from ciabot.media_sites import DEFAULT_SITE, Site, site_for
 from tests.conftest import run
-from tests.test_media import FakeTools, Server, cause_of, fetcher, info_json, serving
+from tests.test_media import FakeTools, Server, cause_of, dash_only, fetcher, info_json, serving
 from tests.test_media_formats import (
     FACEBOOK_REEL,
     FIXTURE_CDN,
@@ -117,6 +118,10 @@ def temp_files(tmp_path) -> list[str]:
         (60, 60_000, None),  # less than the MP4's own tables
         (0, 20 * MIB, None),
         (-5, 20 * MIB, None),
+        (10, 768_756, Target(500, 96, 854, 480)),  # 480p at exactly 500 kbit/s
+        (10, 768_755, Target(531, 64, 640, 360)),
+        (100, 20_978_368, Target(1542, 96, 854, 480)),  # 1100 bytes a second for the tables, not 1101
+        (100, 20_978_367, Target(1541, 96, 854, 480)),
     ],
 )
 def test_encode_plan(secs, limit, want):
@@ -212,6 +217,13 @@ NO_PAIRING = Site("default,-generic", no_pairing=True)
         ([changed(whole("wide", "h264"), width=2560, height=1440)], None, None, 0, ""),
         ([changed(whole("tall", "h264"), width=1440, height=2560)], None, None, 0, ""),
         ([changed(whole("full", "h264"), width=1080, height=1920)], None, None, 0, "full"),
+        ([changed(whole("wide", "h264"), width=1920, height=1080)], None, None, 0, "wide"),
+        # By its bitrate: 12,570 kbit/s over 100 s is 157,125,000 bytes, just under the cap; 12,590 is
+        # over it. A length under a second counts as it is.
+        ([whole("v", "h264", 720, 12_570)], None, None, 100, "v"),
+        ([whole("v", "h264", 720, 12_590)], None, None, 100, ""),
+        ([whole("v", "h264", 720, 2_000_000)], None, None, 0.5, "v"),
+        ([whole("v", "h264", 720, 2_600_000)], None, None, 0.5, ""),
         (
             [
                 rung("vp9", "vp09.00.31.08", 720, 800),
@@ -317,6 +329,17 @@ def test_reencode_args(tmp_path):
     assert temp_files(tmp_path) == []
 
 
+def test_reencode_args_for_a_rendition_without_sound():
+    video = rung("v", "vp09", 720, 800)
+    args = media.encode_args(video, None, Target(500, 96, 854, 480), MIB, "out.mp4")
+    i = args.index("-vf")
+    assert args[:i] == [
+        *("-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", "1"),
+        *media.source_args(video),
+        *("-map", "0:v:0"),
+    ]
+
+
 @pytest.mark.parametrize(
     "size, ok",
     [(TIKTOK_LIMIT + 1, False), (TIKTOK_LIMIT + 98_235, False), (TIKTOK_LIMIT, True)],
@@ -355,7 +378,7 @@ def test_reencode_refuses_cut_short(tmp_path, made, ok):
     else:
         assert isinstance(v, MediaError) and not isinstance(v, TooBig)
     if made == "64.2\n":
-        assert "the re-encode came out cut short" in str(v)
+        assert str(v) == "the re-encode came out cut short: 64.2 s of 111.0"
     assert temp_files(tmp_path) == []
 
 
@@ -387,6 +410,16 @@ def test_reencode_removes_temp_file_when_ffmpeg_fails(tmp_path):
     v = run_offer(tiktok_offer(tools, tmp_path))
     assert isinstance(v, MediaError) and "boom" in str(v)
     assert temp_files(tmp_path) == []
+
+
+def test_reencode_failing_after_removing_its_file(tmp_path):
+    # Removing a file that's gone already doesn't hide why ffmpeg failed.
+    def ffmpeg(args):
+        os.remove(args[-1])
+        raise MediaError("ffmpeg: exit status 1: boom")
+
+    v = run_offer(tiktok_offer(FakeTools(secs="111.0\n", ffmpeg_fn=ffmpeg), tmp_path))
+    assert type(v) is MediaError and str(v) == "ffmpeg: exit status 1: boom"
 
 
 def test_reencode_removes_temp_file_when_cancelled(tmp_path):
@@ -531,6 +564,39 @@ def test_offer_after_the_remux_came_out_too_big(tmp_path):
     assert temp_files(tmp_path) == []
 
 
+def test_offer_after_the_remux_plans_for_yt_dlp_s_length(tmp_path):
+    # As above, with the 10 s from yt-dlp: they may be whole seconds, so 11 are planned for.
+    limit = 2_000_000
+
+    def ffmpeg(args):
+        with open(args[-1], "wb") as f:
+            f.write(bytes(limit + 1) if "copy" in args else b"re-encoded")
+
+    tools = FakeTools(dash_only("https://cdn.test", duration=10), secs="10.0\n", ffmpeg_fn=ffmpeg)
+    offer = offer_of(fetch_error(tools, tmp_path, "https://www.instagram.com/reel/AbC_1-x/", limit))
+    assert offer.secs == 10 and tools.ran("ffprobe") == []
+    v = run_offer(offer)
+    assert isinstance(v, Video) and v.how == "re-encoded 480p 1322 kbps"
+
+
+@pytest.mark.parametrize("duration, probe", [(None, "0.5\n"), (0.5, "unused")])
+def test_offer_for_a_video_under_a_second(tmp_path, duration, probe):
+    # The length the smaller version needed, measured or yt-dlp's, is the offer's: it isn't asked
+    # for again.
+    limit = 2_000_000
+
+    def ffmpeg(args):
+        with open(args[-1], "wb") as f:
+            f.write(bytes(limit + 1) if "copy" in args else b"re-encoded")
+
+    extra = {} if duration is None else {"duration": duration}
+    tools = FakeTools(dash_only("https://cdn.test", **extra), ffmpeg_fn=ffmpeg, probe=probing(probe, "0.5\n"))
+    offer = offer_of(fetch_error(tools, tmp_path, "https://www.instagram.com/reel/AbC_1-x/", limit))
+    assert offer.secs == 0.5 and len(tools.ran("ffprobe")) == (duration is None)
+    v = run_offer(offer)
+    assert isinstance(v, Video) and v.how == "re-encoded 480p 2500 kbps" and v.name == "AbC_1-x.mp4"
+
+
 def test_offer_for_tiktok(tmp_path):
     tools = FakeTools(secs="111.4\n", remuxed=b"re-encoded")
     offer = tiktok_offer(tools, tmp_path)
@@ -649,6 +715,21 @@ def test_offer_for_renditions_in_another_codec(tmp_path):
     err = fetch_error(FakeTools(STREAMS_INFO), tmp_path, TIKTOK_VIDEO, 20 * MIB)
     no_offer(err)
     assert isinstance(err, NoH264)
+
+
+def test_offer_for_renditions_when_nobody_said_how_long(tmp_path):
+    # ffprobe measures the rendition when run starts; the audio track still goes with it.
+    info = json.loads(STREAMS_INFO)
+    del info["duration"]
+    tools = FakeTools(json.dumps(info), secs="30.0\n", remuxed=b"re-encoded")
+    offer = offer_of(fetch_error(tools, tmp_path, "https://video.example/v/1", 20 * MIB))
+    assert offer.secs == 0 and tools.ran("ffprobe") == []
+    v = run_offer(offer)
+    assert v == Video("x.mp4", b"re-encoded", "re-encoded 480p 2500 kbps", "hi+snd") and offer.secs == 30
+    [ff] = tools.ran("ffmpeg")
+    assert "https://cdn.test/snd.mp4" in ff and ff[ff.index("-vf") - 4 : ff.index("-vf")] == [
+        *("-map", "0:v:0", "-map", "1:a:0")
+    ]
 
 
 def test_offer_for_a_file_whose_header_says_another_codec(tmp_path):
@@ -814,3 +895,104 @@ def test_video_command(monkeypatch):
     assert video_command(["--limit", "8", "https://x.test/v"], out) == 0
     assert seen["link"] == "https://x.test/v" and seen["limit"] == 8 * MIB and seen["fetcher"].max_bytes == 8 * MIB
     assert out.getvalue() == "yt-dlp yt-dlp, ffmpeg ffmpeg, ffprobe ffprobe\n"
+
+
+class Hanging:
+    """A fetcher whose fetch never ends."""
+
+    async def fetch(self, link, limit):
+        await asyncio.Event().wait()
+
+
+def clock(monkeypatch, *times: float) -> None:
+    """Makes check_video's clock read times, one after the other."""
+    monkeypatch.setattr(media, "time", SimpleNamespace(monotonic=iter(times).__next__))
+
+
+def test_check_video_says_how_long_it_took(monkeypatch):
+    out = io.StringIO()
+    clock(monkeypatch, 100.0, 102.5)
+    run(check_video(FakeFetcher(Video("x.mp4", bytes(MIB), "progressive", "hd")), "l", MIB, out))  # type: ignore[arg-type]
+    assert out.getvalue() == "ok: x.mp4, 1.00 MiB, progressive, format hd, 2.5 s\n"
+    out = io.StringIO()
+    clock(monkeypatch, 100.0, 100.25)
+    run(check_video(FakeFetcher(NoVideo()), "l", MIB, out))  # type: ignore[arg-type]
+    assert out.getvalue() == "no video after 0.2 s: the post has no video\n"
+
+
+def test_check_video_gives_up_after_its_timeouts(monkeypatch):
+    monkeypatch.setattr(media, "VIDEO_FETCH_TIMEOUT", 0.01)
+    out = io.StringIO()
+    clock(monkeypatch, 100.0, 220.0)
+    assert run(asyncio.wait_for(check_video(Hanging(), "l", MIB, out), 2)) == 1  # type: ignore[arg-type]
+    assert out.getvalue() == "no video after 120.0 s: timed out\n"
+    # The re-encode gets a budget of its own.
+    monkeypatch.setattr(media, "ENCODE_BUDGET", 0.01)
+
+    async def hang(_offer):
+        await asyncio.Event().wait()
+
+    out = io.StringIO()
+    clock(monkeypatch, 100.0, 280.0)
+    offer = Reencode(TooBig(size=5), hang)
+    assert run(asyncio.wait_for(check_video(FakeFetcher(offer), "l", MIB, out), 2)) == 1  # type: ignore[arg-type]
+    assert out.getvalue() == (
+        "re-encoding: the video doesn't fit the upload limit: 5 bytes\nno video after 180.0 s: timed out\n"
+    )
+
+
+USAGE = "usage: python -m ciabot video [-h] [--limit LIMIT] link\n"
+
+
+def test_video_command_help(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "200")
+    for limit in ("0", "101"):
+        with pytest.raises(SystemExit) as e:
+            video_command(["--limit", limit, "https://x.test/v"], io.StringIO())
+        assert e.value.code == 2
+        assert capsys.readouterr().err == USAGE + "python -m ciabot video: error: --limit must be 1 to 100\n"
+    with pytest.raises(SystemExit):
+        video_command(["--help"], io.StringIO())
+    shown = capsys.readouterr().out
+    assert shown.startswith(USAGE)
+    words = " ".join(shown.split())
+    assert " ".join((video_command.__doc__ or "").split()) in words
+    assert "--limit LIMIT upload limit in MiB, 1 to 100 (default: 20)" in words
+
+
+def test_video_command_limits_and_tools(monkeypatch):
+    seen: list = []
+
+    async def fake_check(fetcher, link, limit, out):
+        seen.append(limit)
+        return 0
+
+    def find_tools(ytdlp=None):
+        seen.append(ytdlp)
+        return Tools("/opt/yt-dlp")
+
+    monkeypatch.setattr(media, "check_video", fake_check)
+    monkeypatch.setattr(media, "find_tools", find_tools)
+    monkeypatch.delenv("CIABOT_YTDLP", raising=False)
+    out = io.StringIO()
+    for argv in (["l"], ["--limit", "1", "l"], ["--limit", "100", "l"]):
+        assert video_command(argv, out) == 0
+    # Without CIABOT_YTDLP, yt-dlp is looked for; the limit is 20 MiB unless given.
+    assert seen == [None, 20 * MIB, None, 1 * MIB, None, 100 * MIB]
+    assert out.getvalue() == "yt-dlp /opt/yt-dlp, ffmpeg none, ffprobe none\n" * 3
+
+
+def test_video_command_without_yt_dlp(monkeypatch):
+    out = io.StringIO()
+    monkeypatch.setenv("CIABOT_YTDLP", " Off ")
+    assert video_command(["l"], out) == 2
+    assert out.getvalue() == "video uploads are off (CIABOT_YTDLP=off)\n"
+
+    def find_tools(ytdlp=None):
+        raise MediaError("yt-dlp not found next to Python or on PATH")
+
+    monkeypatch.setattr(media, "find_tools", find_tools)
+    monkeypatch.delenv("CIABOT_YTDLP")
+    out = io.StringIO()
+    assert video_command(["l"], out) == 2
+    assert out.getvalue() == "yt-dlp not found next to Python or on PATH\n"

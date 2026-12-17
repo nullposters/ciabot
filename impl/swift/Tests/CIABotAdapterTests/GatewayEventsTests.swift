@@ -768,6 +768,59 @@ private enum GatewayBoundary: CaseIterable {
     }
 }
 
+@Test("Container readiness requires a successful gateway handshake and expires without heartbeat ACKs",
+      arguments: [GatewayBoundary.hello, .reconnect, .invalidSession])
+private func gatewayReadiness(_ boundary: GatewayBoundary) throws {
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let now = Date(timeIntervalSince1970: 1_000)
+    let hello = try #require(try GatewayBoundary.hello.event())
+    let ack = Gateway.Event(opcode: .heartbeatAccepted)
+    func deadline() throws -> Int {
+        try #require(Int(try String(contentsOf: file, encoding: .utf8)))
+    }
+
+    try Data("9999".utf8).write(to: file)
+    var readiness = try GatewayReadiness(file: file)
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+    try readiness.observe(hello, now: now)
+    try readiness.observe(ack, now: now)
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+
+    try readiness.observe(#require(try GatewayBoundary.ready.event()), now: now)
+    #expect(try deadline() == 1090)
+    try readiness.observe(ack, now: now.addingTimeInterval(45))
+    #expect(try deadline() == 1135)
+
+    try readiness.observe(#require(try boundary.event()), now: now)
+    try readiness.observe(ack, now: now)
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+    try readiness.observe(hello, now: now)
+    try readiness.observe(#require(try GatewayBoundary.resumed.event()), now: now)
+    #expect(try deadline() == 1090)
+}
+
+@Test("Gateway intake clears readiness when the event stream closes", arguments: [false, true])
+private func gatewayReadinessStreamClosure(throwsOnClose: Bool) async throws {
+    struct Closed: Error {}
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: file) }
+    var readiness = try GatewayReadiness(file: file)
+    try readiness.observe(#require(try GatewayBoundary.hello.event()))
+    try readiness.observe(#require(try GatewayBoundary.ready.event()))
+    try #require(FileManager.default.fileExists(atPath: file.path))
+    let events = AsyncThrowingStream<Gateway.Event, any Error> { stream in
+        if throwsOnClose { stream.finish(throwing: Closed()) } else { stream.finish() }
+    }
+    try await withGateway { gateway, _, _, _ in
+        do {
+            try await gateway.run(events, readiness: readiness)
+            #expect(!throwsOnClose)
+        } catch is Closed { #expect(throwsOnClose) }
+    }
+    #expect(!FileManager.default.fileExists(atPath: file.path))
+}
+
 @Test("Gateway connection boundaries invalidate the source and its replay while delivery is still suspended",
       arguments: GatewayBoundary.allCases)
 private func connectionBoundary(_ boundary: GatewayBoundary) async throws {

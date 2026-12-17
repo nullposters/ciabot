@@ -21,7 +21,12 @@ from ciabot.dossiers import (
     Totals,
     clearance,
     closest,
+    describe_interests,
+    dossier_setting_problems,
+    example_problems,
+    facts,
     file_number,
+    interest_order,
     interest_problems,
     interests,
     pattern,
@@ -29,6 +34,7 @@ from ciabot.dossiers import (
     share,
     threat_level,
     upper,
+    window_sums,
 )
 from ciabot.settings_file import as_data, load, read
 from ciabot.store import FEATURES, MIGRATIONS, Exclusion, GuildSettings, Store
@@ -76,6 +82,14 @@ def test_totals_merge_and_bad_json():
     # Missing keys start at zero; a short hours list is padded.
     t = Totals.from_json('{"messages": 2, "hours": [1, 1]}')
     assert (t.messages, len(t.hours), t.interests) == (2, 24, Counter())
+    assert Totals.from_json("{}") == Totals()
+    assert Totals.from_json(f'{{"hours": {list(range(30))}}}').hours == list(range(24))
+
+
+def test_merge_adds_everything():
+    a = Totals(messages=2, scored=1, redactions=1, hours=[1] * 24)
+    a.merge(Totals(messages=3, scored=2, redactions=2, hours=list(range(24))))
+    assert (a.messages, a.scored, a.redactions, a.hours) == (5, 3, 3, [h + 1 for h in range(24)])
 
 
 def test_closest_interest():
@@ -84,6 +98,12 @@ def test_closest_interest():
     assert closest(labels, [0.2, 0.34]) is None  # under 35%
     assert closest(labels, [0.4, 0.4]) == "pets"  # ties go to the first
     assert closest([], []) is None
+    assert closest(labels, [0.35, 0]) == "pets" and closest(labels, [0.347, 0]) is None
+
+
+def test_interest_order():
+    # Built in first, then the server's own as it lists them; anything else last.
+    assert interest_order(["zelda", "rust"], ["gone", "rust", "zelda", "pets"]) == ["pets", "zelda", "rust", "gone"]
 
 
 def test_interests_and_problems():
@@ -94,6 +114,32 @@ def test_interests_and_problems():
     assert interest_problems(["Pets"]) and interest_problems(["a", "A"])
     assert interest_problems([" a"]) and interest_problems([""]) and interest_problems(["x" * 41])
     assert interest_problems([f"i{n}" for n in range(21)])
+
+
+def test_problem_messages():
+    assert interest_problems([" a", "a", "A"]) == [
+        "interests must be 1 to 40 characters, without spaces around them",
+        "an interest can't be listed twice (ignoring case), or repeat a built-in one",
+    ]
+    assert example_problems([]) == ["an interest has 1 to 8 examples"]
+    assert example_problems(["a", "a", " b"]) == [
+        "examples must be 1 to 100 characters, without spaces around them",
+        "an interest can't have the same example twice",
+    ]
+    assert dossier_setting_problems(["zelda"], {"pets": ["cats"], "zelda": []}, {"rust": "🦀"}, [0]) == [
+        "only this server's own interests can have examples",
+        "`zelda`: an interest has 1 to 8 examples",
+        "a reaction must be for one of this server's interests",
+        "0 isn't a channel ID",
+    ]
+
+
+def test_describe_interests():
+    built_in, own = describe_interests(
+        ["zelda", "rust"], {"zelda": ["hyrule", "link"]}, {"pets": "🐾", "zelda": "🗡️"}
+    ).split("\n")
+    assert built_in.startswith("Built in: gaming, music, movies and TV, anime,") and ", pets 🐾, " in built_in
+    assert own == "This server's own: zelda 🗡️ (examples: hyrule, link); rust."
 
 
 # Rendering
@@ -115,6 +161,7 @@ def test_file_number_clearance_and_threat():
         t.redactions = redactions
         assert threat_level(t) == level
     assert threat_level(Totals()) == "GREEN"
+    assert threat_level(Totals(messages=101, redactions=15)) == "ORANGE"  # under 15%
 
 
 def test_pattern():
@@ -126,6 +173,38 @@ def test_pattern():
     assert pattern(totals(h14=30))[1] == "regular daytime activity"
     even = totals(**{f"h{h}": 2 for h in range(24)})
     assert pattern(even) == ("spread across the day, no quiet period", "no observable rest period")
+
+
+def test_window_sums_wrap_past_midnight():
+    assert window_sums([1] + [0] * 22 + [2]) == [1] + [0] * 19 + [2, 3, 3, 3]
+
+
+def test_a_spread_pattern_has_a_peak_at_most_one_and_a_half_times_the_quiet():
+    def one_an_hour_and(at_noon):
+        return totals(**{f"h{h}": 1 for h in range(24)} | {"h12": at_noon})
+
+    # Every window has 4 messages, but the ones with 12:00 have 3 + those at noon.
+    spread = ("spread across the day, no quiet period", "no observable rest period")
+    assert pattern(one_an_hour_and(3)) == spread  # 6 to 4
+    line, _ = pattern(one_an_hour_and(4))  # 7 to 4
+    assert line == "most active 09:00–13:00 UTC · quietest 00:00–04:00 UTC"
+
+
+@pytest.mark.parametrize(
+    "peak, phrase",
+    [
+        (1, "nocturnal activity"),
+        (2, "early-morning activity"),
+        (6, "early-morning activity"),
+        (7, "regular daytime activity"),
+        (19, "regular daytime activity"),
+        (20, "nocturnal activity"),
+        (23, "nocturnal activity"),
+    ],
+)
+def test_pattern_phrase_goes_by_the_middle_of_the_busiest_window(peak, phrase):
+    line, said = pattern(totals(**{f"h{(peak + i) % 24}": 10 for i in range(4)}))
+    assert line.startswith(f"most active {peak:02d}:00–") and said == phrase
 
 
 def test_render_empty_file():
@@ -183,9 +262,36 @@ def test_render_interest_cases():
     assert "broad interests" in text
 
 
+def test_written_assessments_end_a_sentence_and_name_the_top_associate():
+    t = totals(h1=3)
+    t.add(Activity(1, 500, replied_to=FRIEND))
+    t.add(Activity(1, 500, replied_to=FRIEND))
+    t.add(Activity(1, 500, replied_to=AGENT))
+    f = File("A", 1, 1, t)
+    assert f"Assessment: Subject is agent X. Frequent contact with <@{FRIEND}> noted. Threat" in render(
+        f, "Subject is agent X"
+    )
+    assert "Assessment: Watched! Frequent" in render(f, "Watched!")
+    template = "Subject's profile is unremarkable, which is itself remarkable."
+    assert f"Assessment: {template} Frequent contact with <@{FRIEND}> noted." in render(f)
+
+
+def test_facts_count_messages_a_day_and_say_when():
+    sent = facts(File("A", 1, 3, totals(h23=20)))
+    assert sent["messages_per_day"] == 6.7
+    assert sent["activity"] == {
+        "pattern": "nocturnal activity",
+        "when": "most active 20:00–00:00 UTC · quietest 00:00–04:00 UTC",
+    }
+    # A day at least, even on the day of enlisting.
+    assert facts(File("A", 1, 0, totals(h1=3)))["messages_per_day"] == 3.0
+    assert facts(File("A", 1, 1, totals(h1=3)))["messages_per_day"] == 3.0
+
+
 def test_assessment_volume_and_fallback():
     busy = totals(h14=30)
     assert "high-volume output" in render(File("A", 1, 1, busy))
+    assert "Subject exhibits high-volume output and" in render(File("A", 1, 1, totals(h14=25)))  # 25 a day
     quiet = totals(h14=1)
     assert "Subject exhibits low-volume output." in render(File("A", 1, 30, quiet))
     plain = totals(h14=5)
@@ -277,7 +383,7 @@ def test_settings_file_round_trip():
     s = GuildSettings(GUILD_ID, dossiers_enabled=True, dossier_interests=["zelda", "rust"])
     data = as_data(s, [])
     assert (data["dossiers_enabled"], data["dossier_interests"]) == (True, ["zelda", "rust"])
-    loaded = load(read(b'format = 1\ndossiers_enabled = true\ndossier_interests = [" zelda "]\n'), GuildSettings(1), [])
+    loaded = load(read(b'format = 1\ndossiers_enabled = true\ndossier_interests = [" zelda "]\n'), GuildSettings(1))
     assert (loaded.settings.dossiers_enabled, loaded.settings.dossier_interests) == (True, ["zelda"])
 
 
@@ -545,10 +651,10 @@ def test_export_stays_portable():
     s = GuildSettings(GUILD_ID, dossiers_enabled=True, dossier_interests=["zelda"], exclusions=[some])
     text = dump(s, [])
     assert "dossiers_enabled = true" in text and 'dossier_interests = [\n    "zelda",\n]' in text
-    loaded = load(read(text.encode()), GuildSettings(1), [])
+    loaded = load(read(text.encode()), GuildSettings(1))
     assert loaded.settings.exclusions == [some] and loaded.settings.dossier_interests == ["zelda"]
     # Read back, an exclusion without features covers everything.
-    again = load(read(plain.encode()), GuildSettings(1), [])
+    again = load(read(plain.encode()), GuildSettings(1))
     assert again.settings.exclusions[0].features == frozenset(FEATURES)
 
 

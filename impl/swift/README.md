@@ -45,6 +45,184 @@ CIABot reads startup settings from the process environment. Omitting `CIABOT_COM
 
 Set `CIABOT_DB` to choose the SQLite path. Otherwise the bot uses the first `STATE_DIRECTORY` entry or the current directory. It requests Guilds, Guild Messages and Message Content. The administrator command defaults to Manage Messages and can be delegated in Discord's server integration settings.
 
+## Deploy with Docker Compose
+
+Run [Tools/deploy.sh](Tools/deploy.sh) from `impl/swift/` on your workstation. Both routes query the droplet for its Linux architecture, build the release with Swift 6.4.2 and the locked dependencies, and deploy over SSH. The image includes `yt-dlp` and SQLite. [Local topics](#optional-local-topics) require the encoder and model inside the container.
+
+| Command | Build machine | How the image reaches the droplet |
+| --- | --- | --- |
+| `./Tools/deploy.sh local` | Local Docker engine | The workstation streams a Docker archive over SSH. The receiver verifies its SHA-256 before loading it. |
+| `./Tools/deploy.sh cloud` | Docker Build Cloud | Buildx pushes to GHCR. The workstation sends the resulting manifest digest over SSH and the receiver pulls that exact image. |
+
+### Prepare the droplet once
+
+Enable Message Content Intent and invite the bot as described above. Use an Ubuntu 24.04 account with sudo and SSH access. From your workstation, replace `user@droplet` with your SSH destination. The following copies just the runtime files. Repeat the copy when these files change.
+
+```sh
+export CIABOT_HOST=user@droplet
+ssh "$CIABOT_HOST" 'mkdir -p ciabot-swift/Tools'
+scp compose.yaml compose.tailscale.yaml .env-example "$CIABOT_HOST:ciabot-swift/"
+scp Tools/setup-server.sh Tools/update.sh Tools/exit-node.sh Tools/egress.nft Tools/ciabot-swift-egress.service "$CIABOT_HOST:ciabot-swift/Tools/"
+ssh "$CIABOT_HOST"
+```
+
+On the droplet, run the first setup command to create a private `.env`. Enter `DISCORD_TOKEN` in that file. For bot-only exit routing, [configure the sidecar](#optional-tailscale-exit-node) before the second run.
+
+```sh
+cd ~/ciabot-swift
+./Tools/setup-server.sh
+nano .env
+./Tools/setup-server.sh
+exit
+```
+
+Setup installs Docker and Compose, configures outbound rules for `br-ciabot-swift`, and retires the earlier source-build cron job. It adds the deployment account to the Docker group if needed, which grants root-level host access. The next SSH login picks up the group. The bot runs as UID 10001 with a read-only root filesystem. The first deploy starts it. To upgrade an existing installation, copy the updated runtime files and rerun `./Tools/setup-server.sh` first.
+
+The `ciabot-swift-compose.service` supervisor starts the stack only after Docker and `ciabot-swift-egress.service` start successfully. Docker's own restart policies are off for both containers. A firewall startup failure leaves the bot stopped and lets unrelated Docker workloads start. After correcting the policy, run `sudo systemctl start ciabot-swift-compose.service`. For maintenance, stop the supervisor before stopping containers. Docker startup also starts the supervisor, so disable it temporarily if maintenance includes a Docker restart.
+
+The bridge firewall allows UDP and TCP port 53 to configured private resolvers. It uses the Docker daemon's `dns` list in `/etc/docker/daemon.json` when set. Otherwise it reads `/etc/resolv.conf` and the upstream list from systemd-resolved. The optional sidecar specifies its own public resolvers.
+
+After a resolver change, run these commands from the droplet's runtime directory. Restart Docker if you changed its daemon DNS settings, scheduling downtime for other containers first. Recreate the owner of the network namespace and its dependents together. With the override active this includes both Tailscale and the bot. Without it, only the bot is recreated. Keep the named volumes.
+
+```sh
+sudo systemctl disable --now ciabot-swift-compose.service
+docker compose down
+sudo systemctl restart docker  # Only after a daemon DNS change.
+sudo systemctl reload ciabot-swift-egress.service &&
+  sudo systemctl enable --now ciabot-swift-compose.service
+# Once docker compose ps shows a healthy bot, verify resolution inside it.
+docker compose exec -T ciabot getent ahosts discord.com
+```
+
+Keep the production `.env` and `tailscale.key` on the droplet. The [build context](.dockerignore) excludes them, local databases and build caches. Compose gives the bot its environment at runtime. Anyone with Docker administration access can read that environment. The sidecar alone mounts `tailscale.key`. Keep registry credentials in the Docker credential store.
+
+For an existing Compose installation, reuse the same project name and volume. For a host database, see [SQLite data and backups](#sqlite-data-and-backups) before your first deploy.
+
+### Local build
+
+Use a local Docker context backed by a Unix socket, with Buildx and `shasum` available. Run the following in the workstation shell where you set `CIABOT_HOST`.
+
+```sh
+./Tools/deploy.sh local
+```
+
+This path needs no registry account. Buildx loads the image into the selected local engine before `docker image save` creates the archive. Allow space for the local image and temporary space for one archive on each machine.
+
+### Cloud build
+
+Create a builder in Docker Build Cloud. On your workstation, install `jq` and replace the example Docker namespace, builder and lowercase GHCR owner below. Use the name printed by `docker buildx create` as `CIABOT_CLOUD_BUILDER`. [Docker Build Cloud setup](https://docs.docker.com/build-cloud/setup/)
+
+```sh
+docker login
+docker buildx create --driver cloud my-docker-account/ciabot
+export CIABOT_CLOUD_BUILDER=cloud-my-docker-account-ciabot
+export CIABOT_IMAGE_REPO=ghcr.io/my-github-account/ciabot-swift
+docker login ghcr.io -u my-github-account
+```
+
+At the GHCR prompt, use a classic GitHub token with `write:packages`. For a private package, also run `docker login ghcr.io -u my-github-account` on the droplet as the deployment account with a separate `read:packages` token and access to the package. [GHCR authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+
+Start the cloud deployment from the same workstation shell.
+
+```sh
+./Tools/deploy.sh cloud
+```
+
+### Check or roll back a release
+
+Both commands build the current working tree and tag the image with the Git revision, adding `-dirty` for local changes under `impl/swift/`. Append `--build-only` to load the image on your workstation and skip publication and deployment. This defaults to `linux/amd64`. For an ARM preview, run `CIABOT_PLATFORM=linux/arm64 ./Tools/deploy.sh local --build-only`. Set `SWIFT_JOBS` on the workstation to adjust compilation concurrency. Set `CIABOT_DEPLOY_DIR` if the runtime directory differs from `ciabot-swift` relative to the SSH user's home.
+
+Each deploy activates the selected image as `ciabot-swift:current`. The image health check requires a readable SQLite guilds table and a successful Discord gateway handshake from this process. Heartbeat acknowledgments renew readiness. A failed check during deployment restores the prior image when available. For older images that lack a health check, Compose can only verify that the container started. On the droplet, check the containers and confirm the bot answers `/fbi status` in Discord.
+
+```sh
+cd ~/ciabot-swift
+docker compose ps
+docker compose logs --tail 50 ciabot
+```
+
+Run `./Tools/update.sh rollback` on the droplet to swap back to the previous image. The database stays on its current volume. After editing `.env`, run `sudo systemctl restart ciabot-swift-compose.service` to apply settings.
+
+### SQLite data and backups
+
+Compose always sets `CIABOT_DB=/data/ciabot.db`. The `ciabot-swift` project mounts the named volume `ciabot-swift_ciabot-data` at `/data`, keeping the database and its journal together across container replacements. Keep the same project name to reuse it. `docker compose down` preserves the volume. Adding `-v` deletes it.
+
+To take a consistent backup while the bot runs, use a fresh filename and keep the file private.
+
+```sh
+(
+  set -eu
+  umask 077
+  export_file=$(mktemp ./ciabot-backup.XXXXXXXX)
+  trap 'rm -f "$export_file"' EXIT
+  trap 'exit 1' HUP INT TERM
+  docker compose exec -T ciabot sh -eu -c '
+    snapshot=$(mktemp /tmp/ciabot.XXXXXXXX)
+    trap "rm -f $snapshot" EXIT
+    trap "exit 1" HUP INT TERM
+    sqlite3 -bail -readonly "$CIABOT_DB" ".backup $snapshot"
+    cat "$snapshot"
+  ' > "$export_file"
+  test -s "$export_file"
+  ln "$export_file" ciabot-backup.db
+)
+```
+
+For a first migration from a host database, run `sudo systemctl stop ciabot-swift-compose.service` on the droplet before staging the image. On the workstation, use the droplet's architecture and run the following once. The example uses the default runtime directory and an AMD64 droplet.
+
+```sh
+CIABOT_PLATFORM=linux/amd64 ./Tools/deploy.sh local --build-only
+# Copy the exact tag printed by the build, including any -dirty suffix.
+docker image tag ciabot-swift:REPLACE_WITH_BUILD_TAG ciabot-swift:current
+docker image save ciabot-swift:current | ssh "$CIABOT_HOST" docker image load
+```
+
+On the droplet, stop the old bot and create a private snapshot with `umask 077 && sqlite3 -readonly /path/to/ciabot.db '.backup ciabot-backup.db'`. To restore a snapshot into a new or existing volume, run the following from the runtime directory. This replaces the volume's database only after checking the snapshot's integrity and all six current Swift tables. If validation fails, the original database is untouched. If the supervisor was stopped, start it again with `sudo systemctl start ciabot-swift-compose.service` when ready.
+
+```sh
+(
+  set -eu
+  test -s ciabot-backup.db
+  sudo systemctl stop ciabot-swift-compose.service
+  docker compose stop ciabot
+  docker compose -f compose.yaml run --rm -T --no-deps --entrypoint sh ciabot -eu -c '
+    snapshot=$(mktemp /tmp/ciabot.XXXXXXXX)
+    trap "rm -f $snapshot" EXIT
+    trap "exit 1" HUP INT TERM
+    cat > "$snapshot"
+    test -s "$snapshot"
+    checks=$(sqlite3 -bail -readonly "$snapshot" "
+      PRAGMA integrity_check;
+      PRAGMA foreign_key_check;
+      SELECT id, settings FROM guilds LIMIT 0;
+      SELECT position, guild_id, name, definition, generation FROM tallies LIMIT 0;
+      SELECT guild_id, tally_name, author_id, total, last_counted_at FROM tally_counts LIMIT 0;
+      SELECT guild_id, user_id, enlisted, generation FROM dossier_people LIMIT 0;
+      SELECT guild_id, user_id, day, totals FROM dossier_days LIMIT 0;
+      SELECT guild_id, user_id, score FROM raads_scores LIMIT 0;
+    ")
+    test "$checks" = ok
+    sqlite3 -bail "$CIABOT_DB" ".restore $snapshot"
+  ' < ciabot-backup.db
+  sudo systemctl start ciabot-swift-compose.service
+)
+```
+
+### Optional Tailscale exit node
+
+By default the bot connects directly. On Linux with `/dev/net/tun`, the [Compose override](compose.tailscale.yaml) gives the bot a shared network namespace with a dedicated Tailscale container. Only that container receives the TUN device, network administration capability and auth key. SSH, image builds, Git pulls and unrelated containers use the host's routing. If the host already uses an exit node, `sudo tailscale set --exit-node=` clears that selection. [Tailscale Docker guide](https://tailscale.com/blog/docker-tailscale-guide) · [Exit node settings](https://tailscale.com/docs/features/exit-nodes/use)
+
+1. Choose an approved exit node that the new tailnet device can use. Save a non-ephemeral Tailscale auth key as the only line in `tailscale.key` beside `.env`. Set its permissions to `600`. Both files are ignored by Git and excluded from the image build.
+2. Uncomment `COMPOSE_FILE=compose.yaml:compose.tailscale.yaml` and `TS_EXIT_NODE=100.101.102.103` in `.env`. Substitute the exit node's Tailscale IP. Leave both settings in place for future updates.
+3. Deploy from the workstation or apply the change to an existing deployment with `sudo systemctl restart ciabot-swift-compose.service`.
+
+Before Compose starts the bot, the [sidecar health check](Tools/exit-node.sh) installs IPv4 and IPv6 rules for bot UID 10001 in the shared namespace. They reject private, local and tailnet destinations before tunnel encryption, with an exception for Docker's DNS listener. Keep this UID in sync with the image. If the sidecar exits, the supervisor detects it within the next ten-second check cycle and recreates both containers so the bot joins the replacement namespace.
+
+The sidecar uses Cloudflare (`1.1.1.1`) and Google (`8.8.8.8`) as DNS upstreams on both routes. Allow DNS to those servers on the droplet and exit network. Every ten seconds after the previous check finishes, the probe must resolve `discord.com` through a configured upstream and complete an HTTPS request through the tunnel. After three consecutive failed checks the bot uses the droplet's direct connection and public IP. This works at startup too. Discord may reconnect when the route changes.
+
+During fallback, only the probe account keeps testing the tunnel. Two consecutive successes return the bot to the exit node. The sidecar keeps its Tailscale session and exit selection throughout. To check the active route, run `docker compose exec ciabot ip -4 route get 1.1.1.1`. Look for `dev tailscale0` for the exit node or `dev eth0` for direct access.
+
+To change nodes, update `TS_EXIT_NODE` and run `sudo systemctl restart ciabot-swift-compose.service`. To return permanently to direct networking, stop the supervisor, run `docker compose down` with the override active, comment out both settings and run `sudo systemctl start ciabot-swift-compose.service`.
+
 ## Message settings
 
 - Add comma-separated triggers with `/fbi-admin words add-bulk`. The limit is 1,000 triggers. By default, messages without a trigger also have a 0.5% chance of a random cover-up. Set `/fbi-admin set random_chance:0` to turn this off.

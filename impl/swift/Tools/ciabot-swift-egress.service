@@ -1,0 +1,16 @@
+[Unit]
+Description=Restrict outbound traffic from the CIABot Swift bridge
+Wants=network-online.target
+After=nftables.service network-online.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/ciabot-swift/setup-server.sh --apply-egress
+ExecReload=/usr/local/lib/ciabot-swift/setup-server.sh --apply-egress
+# Leave the policy installed even if stopping the containers fails. The next
+# start or reload replaces this table atomically.
+
+[Install]
+WantedBy=multi-user.target

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from urllib.parse import parse_qsl, quote, urljoin, urlsplit
 
 import aiohttp
+from aiohttp import hdrs
 
 # How long the one request for a share link's redirect may take.
 REDIRECT_TIMEOUT = 10.0
@@ -31,9 +32,9 @@ class Site:
     extractors: str
     # The host and path yt-dlp knows the link by; None: they stay as they are.
     rewrite: Callable[[str, str], tuple[str, str]] | None = None
-    # The address to ask where a link leads when the link is only a redirect to the video's page,
-    # "" when it's not; None: the site has no such links.
-    redirect: Callable[[str, str], str] | None = None
+    # The address to ask where a link leads when the link (by its path) is only a redirect to the
+    # video's page, "" when it's not; None: the site has no such links.
+    redirect: Callable[[str], str] | None = None
     # The site's separate video and audio tracks are never joined into one file.
     no_pairing: bool = False
 
@@ -61,7 +62,7 @@ _FACEBOOK_SHARE_PATH = re.compile(r"/share/(?:([rv])/)?([A-Za-z0-9_-]{1,64})/?")
 _FB_WATCH_PATH = re.compile(r"/([A-Za-z0-9_-]{1,64})/?")
 
 
-def facebook_share(_host: str, path: str) -> str:
+def facebook_share(path: str) -> str:
     """Where to ask what a share link leads to: /share/r/<code>/, /share/v/<code>/ and
     /share/<code>/ are what the app's share button makes, and yt-dlp doesn't read them. The address
     is made of the link's kind and code alone, on www whichever host the link named."""
@@ -72,7 +73,7 @@ def facebook_share(_host: str, path: str) -> str:
     return f"https://www.facebook.com/share/{kind}{m[2]}/"
 
 
-def fb_watch(_host: str, path: str) -> str:
+def fb_watch(path: str) -> str:
     """Where to ask what an fb.watch/<code>/ link leads to, made of its code alone."""
     m = _FB_WATCH_PATH.fullmatch(path)
     return f"https://fb.watch/{m[1]}/" if m else ""
@@ -131,8 +132,8 @@ def split_link(link: str) -> Link | None:
     cut = next((i for i, c in enumerate(rest) if c in "?#"), None)
     if cut is not None:
         path, tail = rest[:cut], rest[cut:]
-    host = authority.lower().rsplit("@", 1)[-1].split(":", 1)[0]
-    return Link(authority, host.rstrip("."), path, tail)
+    host = authority.rpartition("@")[2].partition(":")[0]
+    return Link(authority, host.rstrip(".").lower(), path, tail)
 
 
 async def prepare(link: str, location: Callable[[str], Awaitable[str]]) -> tuple[str, Site]:
@@ -148,7 +149,7 @@ async def prepare(link: str, location: Callable[[str], Awaitable[str]]) -> tuple
     if parts.authority.lower() != parts.host:
         return link, site
     if site.redirect:
-        asked = site.redirect(parts.host, parts.path)
+        asked = site.redirect(parts.path)
         if asked:
             target = redirect_target(asked, await location(asked))
             if target is None:
@@ -168,23 +169,26 @@ REDIRECT_USER_AGENT = "Go-http-client/1.1"
 
 async def location(asked: str) -> str:
     """Asks asked, once, where it redirects to, and returns the answer's Location as it came.
-    Nothing follows the redirect, no cookie goes with it, and the answer's body is never read. asked
-    is an address this module built, never a member's text. LinkError, with fixed text, when there's
-    no redirect or the request fails."""
+    Nothing follows the redirect, no cookie goes with it (the session is its own), and the answer's
+    body is never read. asked is an address this module built, never a member's text. LinkError,
+    with fixed text, when there's no redirect or the request fails."""
     timeout = aiohttp.ClientTimeout(total=REDIRECT_TIMEOUT)
     try:
         async with (
             aiohttp.ClientSession(
                 timeout=timeout,
                 trust_env=True,
-                cookie_jar=aiohttp.DummyCookieJar(),
                 max_line_size=MAX_REDIRECT_HEADER,
                 max_field_size=MAX_REDIRECT_HEADER,
-                skip_auto_headers=("User-Agent",),
             ) as session,
-            session.get(asked, allow_redirects=False, headers={"User-Agent": REDIRECT_USER_AGENT}) as resp,
+            session.get(
+                asked,
+                # None would read as False too.
+                allow_redirects=False,  # pragma: no mutate
+                headers={hdrs.USER_AGENT: REDIRECT_USER_AGENT},
+            ) as resp,
         ):
-            loc = resp.headers.get("Location", "")
+            loc = resp.headers.get(hdrs.LOCATION)
             if resp.status in (301, 302, 303, 307, 308) and loc:
                 return loc
     except TimeoutError:
@@ -217,19 +221,18 @@ def redirect_target(asked: str, location: str) -> str | None:
         # A location with a scheme stands alone, as in Go: urljoin would read https:reel/1 or
         # https:///reel/1 as relative to the share link.
         u = urlsplit(location if _ANY_SCHEME.match(location) else urljoin(asked, location))
-        port = u.port
     except ValueError:
         return None
-    netloc = u.netloc
-    host = (u.hostname or "").lower()
-    if u.scheme != "https" or "@" in netloc or port is not None or not _FACEBOOK_HOST.fullmatch(host):
+    host = u.hostname  # in lower case
+    if u.scheme != "https" or host is None or not _FACEBOOK_HOST.fullmatch(host):
         return None
-    if netloc.lower() not in (host, host + ":"):
-        return None  # anything else around the host: brackets, say
+    if u.netloc.lower() not in (host, host + ":"):
+        return None  # anything else around the host: userinfo, a port, brackets
     path = quote(u.path, safe=_PATH_SAFE)
     target = f"https://{host}{path}"
     if u.path in ("/watch", "/watch/"):
-        v = next((value for key, value in parse_qsl(u.query, keep_blank_values=True) if key == "v"), "")
-        if _WATCH_ID.fullmatch(v):
-            target += "?v=" + v
+        # The first v, even an empty one, as Go's Query().Get reads it.
+        v = [value for key, value in parse_qsl(u.query, keep_blank_values=True) if key == "v"]
+        if v and _WATCH_ID.fullmatch(v[0]):
+            target += "?v=" + v[0]
     return target

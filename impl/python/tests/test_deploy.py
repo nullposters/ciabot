@@ -19,6 +19,8 @@ from ciabot.deploy import (
     deploy_commands,
     mentions_release,
     owner_check,
+    read_announced,
+    rollback_announcement,
     rollback_to_announce,
     status_text,
 )
@@ -27,6 +29,7 @@ from .conftest import make_config, run
 
 FEED, FEEDER, OWNER = 700, 800, 900
 COMMIT = "2" * 40
+REPO = "https://github.com/nullposters/ciabot"
 
 
 @pytest.fixture
@@ -62,30 +65,49 @@ def test_releases_are_recognized_in_text_and_embeds():
     # Go's releases, pull requests and issues aren't Python releases.
     assert not mentions_release(feed_post("New release published: r49"))
     assert not mentions_release(feed_post("Pull request opened: #12 py-rename"))
+    # The text counts even when the post has embeds.
+    assert mentions_release(feed_post("New release published: py-r12", embeds=[discord.Embed(title="Notes")]))
 
 
-def test_the_heartbeat_touches_its_file(tmp_path):
+def test_the_heartbeat_touches_its_file(tmp_path, caplog):
     path = tmp_path / "alive"
     beat(path)
     assert path.exists()
-    beat(tmp_path / "missing" / "alive")  # logged, never raised
+    missing = tmp_path / "missing" / "alive"
+    beat(missing)  # logged, never raised
+    [logged] = caplog.messages
+    assert logged.startswith(f"Can't write the heartbeat file {missing}, so the health check will fail: [Errno 2]")
 
 
-def test_the_updater_folder(shared, tmp_path):
+def test_the_updater_folder(shared, tmp_path, caplog):
     assert shared.available and shared.state() is None
     shared.ask("check")
     assert requests(shared) == ["check"]
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="^rm -rf$"):
         shared.ask("rm -rf")
     write_state(shared, held=True)
     assert shared.state() == {"held": True}
+    assert not caplog.messages
     (shared.dir / "state.json").write_text("{nope")
+    assert shared.state() is None
+    [logged] = caplog.messages
+    assert logged.startswith("Can't read the updater's state: Expecting property name")
+    (shared.dir / "state.json").write_text("[1]")
     assert shared.state() is None
     assert not Updater(tmp_path / "elsewhere").available
 
 
+def test_the_last_rollback_announced(tmp_path):
+    path = tmp_path / ANNOUNCED_FILE
+    assert read_announced(path) == ""
+    path.write_bytes(b"e1\n")
+    assert read_announced(path) == "e1"
+    path.write_bytes(b"\xff")
+    assert read_announced(path) == ""
+
+
 def test_status_text():
-    assert "hasn't run yet" in status_text(None)
+    assert status_text(None) == "The updater hasn't run yet (no `state.json`)."
     text = status_text(
         {
             "mode": "release",
@@ -94,14 +116,44 @@ def test_status_text():
             "previous": {"label": "before"},
             "checked_at": 200,
             "last": {"message": "Rolled back from py-r13: its *health* check failed", "at": 150},
-            "skipped": ["py-r13"],
+            "skipped": ["py-r13", "py-r14"],
         }
     )
-    assert f"py-r12 ([`2222222`](<https://github.com/nullposters/ciabot/commit/{COMMIT}>)), installed <t:100:R>" in text
-    assert "**Previous:** the build from before release updates" in text
-    assert "release, **held**" in text and "last check <t:200:R>" in text
-    assert r"its \*health\* check failed" in text
-    assert "py-r13" in text
+    assert text.split("\n") == [
+        f"**Running:** py-r12 ([`2222222`](<{REPO}/commit/{COMMIT}>)), installed <t:100:R>",
+        "**Previous:** the build from before release updates",
+        "**Updates:** release, **held** · last check <t:200:R>",
+        r"**Last:** Rolled back from py-r13: its \*health\* check failed (<t:150:R>)",
+        "**Skipped** (rolled back; `update` installs them anyway): py-r13, py-r14",
+    ]
+
+
+def test_status_text_of_an_empty_state():
+    want = "**Running:** nothing, installed never\n**Previous:** nothing\n**Updates:** ? · last check never"
+    assert status_text({}) == want
+    assert status_text({"skipped": []}) == want
+    assert status_text({"skipped": "py-r13"}) == want
+
+
+def test_status_text_names_builds():
+    upper = {"label": "py-r9", "commit": "A" * 40}
+    text = status_text({"current": {"commit": "a" * 40}, "previous": upper, "mode": "release", "held": False})
+    assert text.split("\n")[:3] == [
+        f"**Running:** ? ([`aaaaaaa`](<{REPO}/commit/{'a' * 40}>)), installed never",
+        "**Previous:** py-r9",
+        "**Updates:** release · last check never",
+    ]
+
+
+def test_status_text_cuts_a_long_last_message():
+    text = status_text({"last": {"message": "x" * 600}})
+    assert text.split("\n")[-1] == "**Last:** " + "x" * 500 + " (never)"
+
+
+def test_rollback_announcement():
+    assert rollback_announcement({}) == "**CIABot (Python) rolled back.** Rolled back"
+    long = rollback_announcement({"message": "x" * 1600})
+    assert long == "**CIABot (Python) rolled back.** " + "x" * 1500
 
 
 def test_rollbacks_are_announced_once():
@@ -132,6 +184,7 @@ async def only_owner(user_id):
 def test_deploy_commands_are_for_the_owner(shared):
     group = deploy_commands("cia", shared, only_owner)
     assert group.name == "cia-deploy" and group.default_permissions.administrator
+    assert group.description == "This bot's updates (owner only)" and group.guild_only is True
     for name in ("status", "update", "hold", "resume", "rollback"):
         sent = call(group, name, user=1)
         assert sent.args[0] == "Only the bot's owner can do that." and sent.kwargs["ephemeral"]
@@ -141,7 +194,9 @@ def test_deploy_commands_are_for_the_owner(shared):
 def test_deploy_commands_ask_the_updater(shared):
     group = deploy_commands("nsa", shared, only_owner)
     assert group.name == "nsa-deploy"
-    assert "Updates are held" in call(group, "hold").args[0]
+    held = call(group, "hold")
+    assert held.args == ("Updates are held: nothing gets installed until `resume`.",)
+    assert held.kwargs == {"ephemeral": True}
     call(group, "resume")
     call(group, "update")
     assert requests(shared) == ["hold", "resume", "update"]
@@ -154,7 +209,8 @@ def test_deploy_commands_ask_the_updater(shared):
 
 def test_a_deploy_command_that_cant_reach_the_updater_says_so(tmp_path):
     group = deploy_commands("cia", Updater(tmp_path / "missing"), only_owner)
-    assert "Couldn't ask the updater" in call(group, "update").args[0]
+    sent = call(group, "update")
+    assert sent.args[0].startswith("Couldn't ask the updater: [Errno 2]") and sent.kwargs == {"ephemeral": True}
 
 
 def test_the_owner_is_the_app_owner_or_its_team():

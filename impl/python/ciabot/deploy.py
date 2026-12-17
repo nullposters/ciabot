@@ -69,7 +69,7 @@ class Updater:
     def state(self) -> dict[str, Any] | None:
         """The updater's state.json, or None when there's none or it can't be read."""
         try:
-            data = json.loads((self.dir / "state.json").read_text(encoding="utf-8"))
+            data = json.loads((self.dir / "state.json").read_bytes().decode())
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as e:
@@ -83,7 +83,7 @@ def mentions_release(message: discord.Message) -> bool:
     texts: list[str | None] = [message.content]
     for embed in message.embeds:
         texts += [embed.title, embed.description, embed.url]
-    return any(RELEASE.search(text or "") for text in texts)
+    return any(text and RELEASE.search(text) for text in texts)
 
 
 def describe(entry: Any) -> str:
@@ -92,7 +92,7 @@ def describe(entry: Any) -> str:
     label = str(entry.get("label") or "?")
     if label == "before":
         return "the build from before release updates"
-    commit = str(entry.get("commit") or "")
+    commit = str(entry.get("commit"))
     if re.fullmatch(r"[0-9a-f]{40}", commit):
         return f"{label} ([`{commit[:7]}`](<{REPO_URL}/commit/{commit}>))"
     return label
@@ -219,5 +219,5 @@ async def owner_check(client: discord.Client) -> Owner:
 
 def read_announced(path: Path) -> str:
     with contextlib.suppress(OSError, UnicodeDecodeError):
-        return path.read_text(encoding="utf-8").strip()
+        return path.read_bytes().decode().strip()
     return ""

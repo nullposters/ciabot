@@ -10,14 +10,23 @@ from ciabot.bot import CiaBot
 from ciabot.commands import (
     UserError,
     check_reaction,
+    choices,
+    fit,
+    parse_cooldown,
+    parse_interest_examples,
     parse_pause,
     parse_terms,
+    parse_threshold,
+    parse_topic,
     parse_words,
+    reply,
     show_duration,
     show_words,
+    tally_name,
 )
 from ciabot.embeds import Rule
 from ciabot.matching import Term
+from ciabot.reactions import ReactionRule
 from ciabot.store import FOREVER
 from ciabot.tallies import show_reaction
 from ciabot.topics import Topics
@@ -670,6 +679,55 @@ def test_import_leaves_out_what_this_server_lacks(tree, store):
     assert "which empties the channel list: the bot works everywhere" in text
 
 
+def test_import_notes_say_exactly_what_was_left_out(tree, store):
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "tracking_sticker", 5))  # not one of the server's
+    file = attachment(
+        "format = 1\nbase_chance = 30\ncolour = 1\nflavour = 2\nchannel_mode = 'deny'\nchannels = [1]\n"
+        "dossier_channels = [3]\n\n"
+        "[[dossier_examples]]\ninterest = 'Rust'\nexamples = ['cargo']\n\n"
+        "[[dossier_reactions]]\ninterest = 'Rust'\nreaction = '🦀'\n"
+    )
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(stickers=[]), file)
+    notes = [line for line in text.split("\n") if line.startswith(("Ignored", "Left out"))]
+    assert notes == [
+        "Ignored, as this bot doesn't know them: `colour`, `flavour`.",
+        "Left out 1 channel this server doesn't have, which empties the channel list: the bot works everywhere.",
+        "Left out 1 dossier channel this server doesn't have, which empties the list: dossiers record in every "
+        "channel.",
+        "Left out examples and reactions for interests this server won't have.",
+    ]  # and not the sticker already set: the file didn't name one
+    press(kwargs["view"], "Import")
+    s = store.guild(GUILD_ID)
+    assert s.base_chance == 0.3  # imported
+    assert (s.channel_mode, s.channels, s.dossier_channels, s.tracking_sticker) == ("all", set(), set(), 5)
+
+
+def test_import_keeps_a_sticker_the_server_has(tree, store):
+    file = attachment("format = 1\ntracking_sticker = 9\n")
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(stickers=[9]), file)
+    assert "Left out the tracking sticker" not in text
+    press(kwargs["view"], "Import")
+    assert store.guild(GUILD_ID).tracking_sticker == 9
+    text, _ = run_command(tree, "cia-admin import", guild_interaction(stickers=[]), file)
+    assert "\nLeft out the tracking sticker: it isn't one of this server's stickers.\n" in text
+
+
+def test_import_without_the_server_at_hand_leaves_nothing_out(tree, store):
+    # Discord can leave a server out of an interaction: nothing is checked against it then.
+    interaction = guild_interaction()
+    interaction.guild = None
+    file = attachment(
+        "format = 1\nchannel_mode = 'allow'\nchannels = [1]\ndossier_channels = [2]\n"
+        "exclusions = [{ role = 3 }]\ntracking_sticker = 4\n"
+    )
+    text, kwargs = run_command(tree, "cia-admin import", interaction, file)
+    assert "Left out" not in text
+    press(kwargs["view"], "Import")
+    s = store.guild(GUILD_ID)
+    assert (s.channels, s.dossier_channels, s.tracking_sticker) == ({1}, {2}, 4)
+    assert [(e.kind, e.id) for e in s.exclusions] == [("role", 3)]
+
+
 def test_import_errors_and_no_ops(tree, store):
     bad = run_command(tree, "cia-admin import", guild_interaction(), attachment("format = 1\nbase_chance = 'x'\n"))
     assert bad[0] == "ERROR: Not imported: `base_chance` must be a whole percent."
@@ -917,3 +975,359 @@ def test_import_leaves_out_dossier_entries_the_server_lacks(tree, store):
         tree, "cia-admin import", guild_interaction(), attachment("format = 1\ndossier_channels = [9]\n")
     )
     assert "which empties the list: dossiers record in every channel" in text
+
+
+# Limits, privacy and other details of the commands
+
+
+def error(parse, *args):
+    with pytest.raises(UserError) as caught:
+        parse(*args)
+    return str(caught.value)
+
+
+def test_parsers_take_their_limits_exactly():
+    assert parse_terms("js", "substring") == [Term("js", "substring")]
+    for parse in (parse_terms, parse_words):
+        assert parse("x" * 100) == [Term("x" * 100)]
+        assert error(parse, "x" * 101) == "Words can be at most 100 characters."
+    assert parse_pause("1s") == 1
+    assert error(parse_pause, "0m") == "A pause has to be longer than zero. To end a pause, use `/cia-admin resume`."
+    assert error(parse_pause, "soon") == (
+        "I couldn't read “soon” as a duration. Use something like `30m`, `2h`, `1d12h`, `2w`, or `forever`."
+    )
+    assert parse_cooldown("1w") == 7 * 86400
+    assert error(parse_cooldown, "1h soon").startswith("I couldn't read “1h soon” as a cooldown.")
+    assert parse_topic(", ".join(f"e{i}" for i in range(20)))[-1] == "e19"
+    assert parse_topic("x" * 100) == ["x" * 100]
+    assert error(parse_topic, "x" * 101) == "Topic examples can be at most 100 characters."
+    assert [parse_threshold(t) for t in ("1", "100 %")] == [1, 100]
+    assert "from 1 to 100" in error(parse_threshold, "101")
+    assert len(parse_interest_examples(", ".join(f"e{i}" for i in range(8)))) == 8
+    assert parse_interest_examples("x" * 100) == ["x" * 100]
+    assert error(parse_interest_examples, "x" * 101) == "Examples can be at most 100 characters."
+    assert error(tally_name, "Bad Name!") == "Tally names are 1 to 32 letters, digits, - or _."
+
+
+def test_fit_keeps_whole_lines_within_the_limit():
+    # A limit of 100 leaves 60 characters for lines and their newlines.
+    assert fit(["x" * 9] * 6 + ["y"], 100) == ["x" * 9] * 6 + ["…and 1 more."]
+    assert fit(["x" * 9] * 5 + ["y" * 10, "z"], 100) == ["x" * 9] * 5 + ["…and 2 more."]
+    assert fit(["x"] * 3, 100) == ["x"] * 3
+
+
+def pings_nobody(mentions):
+    return not (mentions.everyone or mentions.users or mentions.roles or mentions.replied_user)
+
+
+def sent_with(text, **options):
+    interaction = make_interaction()
+    run(reply(interaction, text, **options))
+    sent = interaction.response.send_message.call_args
+    return sent.args[0], sent.kwargs
+
+
+def test_replies_attach_what_does_not_fit_and_never_ping():
+    text, kwargs = sent_with("x" * 2000)
+    assert text == "x" * 2000 and "file" not in kwargs
+    assert kwargs["ephemeral"] is True and pings_nobody(kwargs["allowed_mentions"])
+    text, kwargs = sent_with("Top <@5>\n" + "y" * 2000 + "\nlast", public=True)
+    assert text == "Top <@5>\n(The full list is attached.)"
+    assert kwargs["ephemeral"] is False and pings_nobody(kwargs["allowed_mentions"])
+    assert kwargs["file"].filename == "list.txt"
+    text, kwargs = sent_with("z" * 3000)
+    assert text == "z" * 1960 + "\n(The full list is attached.)"
+    assert kwargs["ephemeral"] is True and pings_nobody(kwargs["allowed_mentions"])
+
+
+def test_status_says_how_often_the_tracking_sticker_goes_out(tree, store):
+    def status_with(chance, cooldown):
+        store.update_guild(
+            GUILD_ID,
+            lambda s: (
+                setattr(s, "tracking_sticker", 11),
+                setattr(s, "tracking_sticker_chance", chance),
+                setattr(s, "tracking_sticker_cooldown", cooldown),
+            ),
+        )
+        line = next(line for line in call(tree, "cia status").splitlines() if "tracking sticker" in line)
+        return line.split("tracking sticker ")[1].split(" · ")[0]
+
+    assert status_with(100, 0) == "on"
+    assert status_with(50, 0) == "on (50% of the time)"
+    assert status_with(100, 3600) == "on (every time, at most every 1h per person)"
+
+
+def test_status_counts_the_users_and_roles_left_out(tree, store):
+    assert "Left out" not in call(tree, "cia status")
+    call(tree, "cia-admin exclude add", channel(A))
+    call(tree, "cia-admin exclude add", channel(B))
+    call(tree, "cia-admin exclude add", role(C))
+    assert "Left out of some features: 2 users and 1 role." in call(tree, "cia status")
+
+
+def test_both_command_groups_are_server_only(tree):
+    assert tree.get_command("cia").guild_only and tree.get_command("cia-admin").guild_only
+
+
+def test_bulk_add_counts_every_skipped_word(tree, store):
+    call(tree, "cia-admin words add-bulk", "glow, nuke")
+    text = call(tree, "cia-admin words add-bulk", "glow, nuke, new, " + "x" * 101 + ", " + "y" * 101)
+    assert text.endswith("Skipped 2 already listed, 2 over 100 characters.")
+
+
+def test_save_errors_say_why(tree, store):
+    call(tree, "cia-admin tally create", "dotnet", "bad", "x")
+    assert call(tree, "cia-admin tally create", "dotnet", "bad", "x") == (
+        "ERROR: Not saved: there is already a tally called dotnet."
+    )
+    assert call(tree, "cia-admin embeds add", "instagram.com", "m.instagram.com") == (
+        "ERROR: M.instagram.com is part of instagram.com itself, not a fixer."
+    )
+
+
+def test_autocomplete_offers_the_matching_names(tree, store):
+    names = [f"Name{i}" for i in range(30)]
+    assert [(c.name, c.value) for c in choices(names, "nAME2")] == [(n, n) for n in names[2:3] + names[20:30]]
+    assert len(choices(names)) == 25
+    call(tree, "cia-admin tally create", "dotnet", "bad", "x")
+    call(tree, "cia-admin words add", "Glow")
+    call(tree, "cia-admin words add", "nuke")
+    store.update_guild(GUILD_ID, lambda s: s.dossier_interests.extend(["Zelda", "Rust"]))
+    interaction = make_interaction()
+    for path, param, current, expected in (
+        ("cia leaderboard", "tally", "DOT", "dotnet"),
+        ("cia-admin styles remove", "text", "blocked", "[BLOCKED BY CIA]"),
+        ("cia-admin words remove", "text", "gL", "Glow"),
+        ("cia-admin embeds remove", "site", "TWIT", "twitter.com"),
+        ("cia-admin dossiers remove-interest", "text", "zEL", "Zelda"),
+        ("cia-admin dossiers reaction", "interest", "zEL", "Zelda"),
+        ("cia-admin dossiers reaction", "interest", "GAM", "gaming"),
+    ):
+        found = run(command(tree, path)._params[param].autocomplete(interaction, current))
+        assert [c.value for c in found] == [expected], path
+    assert run(command(tree, "cia-admin dossiers model")._params["model"].autocomplete(interaction, "")) == []
+
+
+def fields(form):
+    return [(label.text, bool(label.description), label.component) for label in form.children]
+
+
+def text_input(field):
+    return field.style, field.required, field.max_length
+
+
+def test_edit_forms_take_what_discord_allows(tree, topic_bot, store, js):
+    form = open_form(tree)
+    assert fields(form) == [
+        ("Words", True, form.words),
+        ("Reaction", True, form.reaction),
+        ("Leaderboard header", True, form.header),
+        ("Cooldown", True, form.cooldown),
+        ("Messages with links", True, form.links),
+    ]
+    short, long = discord.TextStyle.short, discord.TextStyle.paragraph
+    # Words, header and cooldown can be emptied; the reaction can't.
+    assert [text_input(f) for f in (form.words, form.reaction, form.header, form.cooldown)] == [
+        (long, False, 4000),
+        (short, True, 100),
+        (short, False, 200),
+        (short, False, 30),
+    ]
+    form = open_topic_form(topic_bot.tree)
+    assert fields(form) == [
+        ("Examples", True, form.examples),
+        ("Threshold (%)", True, form.threshold),
+        ("Try a message", True, form.sample),
+    ]
+    assert [text_input(f) for f in (form.examples, form.threshold, form.sample)] == [
+        (long, False, 4000),
+        (short, True, 4),
+        (long, False, 2000),
+    ]
+    # Discord takes titles of at most 45 characters.
+    call(tree, "cia-admin tally create", "x" * 32, "bad", "x")
+    assert open_form(tree, "x" * 32).title == f"Edit the {'x' * 32} tally"[:45]
+
+
+def test_edit_form_shows_the_links_setting_and_cooldown(tree, store, js):
+    t = store.tally(GUILD_ID, "js")
+    t.skip_links, t.cooldown_s = False, 5400
+    store.save_tally(t)
+    form = open_form(tree)
+    assert [(o.value, o.default) for o in form.links.options] == [("count", True), ("skip", False)]
+    assert form.cooldown.value == "1h30m"
+    assert submit(form, cooldown="") == "Changed `js`:\n- Cooldown: 1h30m → off"
+    assert store.tally(GUILD_ID, "js").cooldown_s == 0
+
+
+def test_a_failing_form_apologizes_once(tree, store, js):
+    form = open_form(tree)
+    interaction = make_interaction()
+    run(form.on_error(interaction, RuntimeError("boom")))
+    interaction.response.send_message.assert_called_once_with(
+        "Something went wrong; nothing was changed. The details are in the bot's logs.", ephemeral=True
+    )
+    interaction = make_interaction()
+    interaction.response.is_done = lambda: True
+    run(form.on_error(interaction, RuntimeError("boom")))
+    interaction.response.send_message.assert_not_called()
+
+
+def test_edit_form_limits_and_changes(topic_bot, store, js):
+    tree = topic_bot.tree
+    words = ", ".join(f"w{i}" for i in range(50))
+    assert submit(open_form(tree), words=words).startswith("Changed `js`:\n- Words: added w0, w1,")
+    assert submit(open_form(tree), words=words[4:] + ", w0") == "Changed `js`:\n- Words: same ones, new order"
+    header = "h" * 200
+    assert submit(open_form(tree), header=header) == f"Changed `js`:\n- Header: `Biggest JS enjoyers` → `{header}`"
+    assert submit(open_form(tree), header="h" * 201) == "The header can be at most 200 characters."
+    assert submit(open_form(tree), reaction="🐍") == "Changed `js`:\n- Reaction: 🇧 🇦 🇩 → 🐍"
+    assert store.tally(GUILD_ID, "js").reaction == "🐍"
+    # A tally with a topic can lose all its words.
+    call(tree, "cia-admin tally topic", "js", "pets")
+    assert submit(open_form(tree), words="").startswith("Changed `js`:\n- Words: removed w")
+    assert store.tally(GUILD_ID, "js").terms == []
+
+
+def test_trying_a_message_on_a_topic(topic_bot, store, js):
+    tree = topic_bot.tree
+    call(tree, "cia-admin tally topic", "js", "pets", 75)
+    for score, expected in (
+        (0.749, "The message scores 75%: it doesn't count (from 75%)."),
+        (0.75, "The message scores 75%: it counts (from 75%)."),
+    ):
+        topic_bot.topics = SimpleNamespace(scores=lambda text, topics, score=score: [score])
+        assert submit(open_topic_form(tree), sample="my cat") == f"Nothing changed in `js`.\n{expected}"
+
+
+def test_import_preview_names_each_change(tree, store):
+    def setup(s):
+        s.styles = ["[A]", "[B]", "[C]"]
+        s.triggers = [Term("Nuke")]
+        s.reactions = [ReactionRule(5, "🐍", 50), ReactionRule(6, "🦀", 50)]
+        s.dossier_reactions = {"gaming": "🎮", "music": "🎵"}
+
+    store.ensure_guild(GUILD_ID)
+    store.update_guild(GUILD_ID, setup)
+    fixes = [
+        '{ site = "instagram.com", host = "instafix.com", keep_query = false, upload = true }',
+        '{ site = "twitter.com", host = "fxtwitter.com", keep_query = false, upload = false }',
+        '{ site = "youtube.com", host = "yt.example", keep_query = false, upload = false }',
+    ]
+    file = attachment(
+        "format = 1\nenabled = false\nstyles = ['[C]', '[A]']\nwords = { word = ['nuke'] }\n"
+        f"embed_fixes = [{', '.join(fixes)}]\n"
+        "reactions = [{ user = 6, reaction = '🦀', chance = 50 }, { user = 5, reaction = '🐍', chance = 50 }]\n"
+        "dossier_reactions = [{ interest = 'gaming', reaction = '🎮' }]\n"
+        "[[tallies]]\nname = 'js'\nreaction = '🐍'\nwords = { substring = ['js'] }\n"
+    )
+    text, kwargs = run_command(tree, "cia-admin import", guild_interaction(), file)
+    assert text.splitlines()[1:-1] == [
+        "- `enabled`: true → false",
+        "- Styles: 3 → 2 (1 removed)",
+        "- Interests' reactions: 2 → 1 (1 removed)",
+        "- Embed fix for instagram.com: kkinstagram.com → instafix.com",
+        "- New embed fix: youtube.com → yt.example (fakes the query)",
+        "- No more embed fix for x.com",
+        "- No more embed fix for tiktok.com",
+        "- No more embed fix for reddit.com",
+        "- No more embed fix for bsky.app",
+        "- Reactions to people: same ones, new order",
+        "- Trigger words: new spelling",
+        "- Changed tally **js** (its counts stay)",
+    ]
+    assert kwargs["ephemeral"] is True and pings_nobody(kwargs["allowed_mentions"])
+    assert kwargs["view"].timeout == 600
+    press(kwargs["view"], "Import")
+    reordered = attachment(f"format = 1\nembed_fixes = [{', '.join(reversed(fixes))}]\n")
+    text, _ = run_command(tree, "cia-admin import", guild_interaction(), reordered)
+    assert text.splitlines()[1:-1] == ["- Embed fixes: new order"]
+
+
+def test_import_preview_fits_in_a_message(tree, store):
+    tallies = "".join(
+        f"[[tallies]]\nname = '{'t' * 30}{i:02}'\nreaction = '🐍'\nwords = {{ word = ['w'] }}\n" for i in range(25)
+    )
+    fixes = ", ".join(f"{{ site = 'site{i:02}.example', host = 'fixer{i:02}.example' }}" for i in range(20))
+    file = attachment(f"format = 1\nembed_fixes = [{fixes}]\n{tallies}")
+    text, _ = run_command(tree, "cia-admin import", guild_interaction(), file)
+    assert 1900 < len(text) <= 2000
+    assert text.endswith(" more.\nPress **Import** to save all of it, or **Cancel**.")
+
+
+def test_import_times_out_quietly(tree, store):
+    interaction = guild_interaction()
+    _, kwargs = run_command(tree, "cia-admin import", interaction, attachment("format = 1\nenabled = false\n"))
+    run(kwargs["view"].on_timeout())
+    interaction.edit_original_response.assert_called_once_with(
+        content="Not imported: nobody pressed Import within 10 minutes.", view=None
+    )
+    # The preview may be gone by then.
+    gone = discord.NotFound(SimpleNamespace(status=404, reason="gone"), "Unknown Message")
+    interaction.edit_original_response.side_effect = gone
+    run(kwargs["view"].on_timeout())
+
+
+def top_ten(tree, store, guild):
+    """The leaderboard of 14 people, person n counted 20 - n times, with guild as the server."""
+    store.ensure_guild(GUILD_ID)
+    js = store.tally(GUILD_ID, "js")
+    for user in range(1, 15):
+        for n in range(20 - user):
+            store.count(js, user, now=1000 + n)
+    interaction = make_interaction()
+    interaction.guild = guild
+    deferred = []
+    interaction.response.defer = AsyncMock(side_effect=lambda **kwargs: deferred.append(kwargs))
+    interaction.response.is_done = lambda: bool(deferred)
+    interaction.followup = SimpleNamespace(send=AsyncMock())
+    run(command(tree, "cia leaderboard").callback(interaction, "js"))
+    sent = interaction.followup.send if deferred else interaction.response.send_message
+    shown = [int(line.split("<@")[1].split(">")[0]) for line in sent.call_args.args[0].splitlines()[1:]]
+    return shown, deferred
+
+
+def test_leaderboard_fills_ten_places_around_the_people_left_out(tree, store):
+    call(tree, "cia-admin exclude add", channel(1), "tallies")
+    call(tree, "cia-admin exclude add", channel(2), "redaction")  # still counted on tallies
+    assert top_ten(tree, store, None) == ([2, *range(3, 12)], [])
+    call(tree, "cia-admin exclude add", role(55), "tallies")
+
+    async def fetch_member(user_id):
+        if user_id == 4:
+            raise discord.HTTPException(SimpleNamespace(status=500, reason="oops"), "Discord is down")
+        raise discord.NotFound(SimpleNamespace(status=404, reason="gone"), "Unknown Member")
+
+    members = {3: SimpleNamespace(roles=[SimpleNamespace(id=55)])}
+    guild = SimpleNamespace(id=GUILD_ID, get_member=members.get, fetch_member=fetch_member)
+    # 3 has the role; 4 couldn't be looked up, so stays; the rest have left the server.
+    assert top_ten(tree, store, guild) == ([2, 4, *range(5, 13)], [{"thinking": True}])
+    # Without the server at hand, nobody's roles can be checked.
+    assert top_ten(tree, store, None)[0] == [2, *range(3, 12)]
+
+
+def test_people_left_out_of_dossiers_cannot_enlist(tree, store):
+    store.ensure_guild(GUILD_ID)
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "dossiers_enabled", True))
+    call(tree, "cia-admin exclude add", channel(200), "dossiers")  # make_interaction's user
+    assert call(tree, "cia dossier enlist") == "ERROR: The mods have left you out of dossiers in this server."
+    call(tree, "cia-admin exclude remove", channel(200))
+    # A user, not a member, has no roles to check.
+    assert call(tree, "cia dossier enlist").startswith("You're enlisted.")
+
+
+def test_tracking_sticker_without_the_server_at_hand(tree, store):
+    store.ensure_guild(GUILD_ID)
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "tracking_sticker", 22))
+    interaction = make_interaction()
+    interaction.guild = None
+    assert call_sticker(tree, interaction, None, 50) == "Links with tracking junk get the `22` sticker 50% of the time."
+    assert call_sticker(tree, interaction, "22") == "ERROR: This server has no sticker called 22."
+    sticker = command(tree, "cia-admin embeds sticker")._params["sticker"]
+    assert run(sticker.autocomplete(interaction, "")) == []
+    # A sticker the server no longer has shows by its ID.
+    got = call_sticker(tree, sticker_interaction((11, "other")), None, 100)
+    assert got == "Links with tracking junk get the `22` sticker every time."
+    found = run(sticker.autocomplete(sticker_interaction(*((i, "s" * 120) for i in range(30))), "S"))
+    assert len(found) == 25 and found[0].name == "s" * 100
