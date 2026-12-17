@@ -43,6 +43,7 @@ from .store import CachedWebhook, GuildSettings, Store
 from .sync import FILENAME as SYNC_FILENAME
 from .sync import MAX_SIZE as SYNC_MAX_SIZE
 from .sync import REMEMBER_S, Sync, acting_bot, first_id_at
+from .sync_roles import run_roles
 from .tallies import counted, is_spelled, parse_reaction
 from .topics import Topics
 from .topics import load as load_topics
@@ -528,6 +529,16 @@ class CiaBot(discord.Client):
         self.store.ensure_guild(guild_id)
         sync = Sync(self.store, guild_id, self.user.id, self.config.sync_peers, send)
         self.sync = sync
+        if self.config.sync_role_guild_id is not None and self.config.sync_roles is not None:
+            self.in_background(
+                run_roles(
+                    channel,
+                    self.config.sync_role_guild_id,
+                    self.user.id,
+                    self.config.sync_role_peers or self.config.sync_peers,
+                    self.config.sync_roles,
+                )
+            )
         await self.find_peers(guild_id)
         try:
             cursor = self.store.sync_cursor(guild_id)

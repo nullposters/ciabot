@@ -85,6 +85,11 @@ struct CIABot {
             await store.runDossierPruning { _ in diagnostic("Daily dossier pruning failed.") }
         }
         await bot.connect()
+        let handshake = settings.syncRoles.map { roleSettings in
+            let roles = DiscordSyncRoles(client: bot.client, settings: roleSettings, bot: botID, diagnostic: diagnostic)
+            return Task { await roles.run() }
+        }
+        defer { handshake?.cancel() }
         do {
             try await gateway.run(events, readiness: readiness)
             expiry.cancel()

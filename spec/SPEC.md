@@ -53,6 +53,9 @@ Process-wide configuration comes only from the environment.
 | `CIABOT_SYNC_CHANNEL` | no | **planned (#193)**. The ID of a private text channel in the server to sync with other bots (section 13). Set with `CIABOT_SYNC_PEERS`, or neither: one without the other, or a value that isn't a valid non-zero ID, refuses to start. |
 | `CIABOT_SYNC_PEERS` | no | **planned (#193)**. The user IDs of the other bots to sync with (section 13), comma-separated, with whitespace around each trimmed. At least one, each a valid non-zero ID, at most 25. |
 | `CIABOT_SYNC_ACT` | no | **planned (#193)**. Whether this bot takes turns acting on messages in the synced server (section 13.6): `true` (the default) or `false`, any case, with surrounding whitespace trimmed. Anything else refuses to start. Ignored without `CIABOT_SYNC_CHANNEL`. |
+| `CIABOT_SYNC_ROLE_GUILD` | no | Expected server ID for the opt-in role handshake (section 13.7). The configured sync channel must belong to this server. |
+| `CIABOT_SYNC_ROLE_PEERS` | no | Optional comma-separated bot user IDs trusted for role announcements. Defaults to `CIABOT_SYNC_PEERS`. |
+| `CIABOT_SYNC_ROLES` | no | Comma-separated role names to announce in the sync channel, or `none` to observe. Set with `CIABOT_SYNC_ROLE_GUILD` and the existing sync channel and peer settings. |
 | `CIABOT_RAADS_URL` | no | **planned (#181)**. A web page where people can take the RAADS-R, which `/cia raads take` links to (section 12). Surrounding whitespace is trimmed. Empty or unset: no link. Otherwise it MUST start with `https://` (any case) followed by at least one rune, have no whitespace, `<` or `>`, and be at most 500 runes. One link for every server the bot is in. |
 
 Invalid configuration MUST stop the bot at startup with a clear message naming the bad variable.
@@ -1525,3 +1528,44 @@ While sync isn't running (a check in section 13.1 failed), the bot acts on every
 A PR that changes behavior updates this file and adds or adjusts cases in `spec/cases/` in the same
 PR. A PR that builds a **planned** section removes its marker and adds cases for it. When an
 implementation and this spec disagree, the spec wins unless the PR changes the spec.
+
+### 13.7 Role handshake (startup proof of concept)
+
+A bot MAY opt into the role handshake. Operators configure a private text channel as in section
+13.1, plus `CIABOT_SYNC_ROLE_GUILD` and `CIABOT_SYNC_ROLES`. Go and Python can set
+`CIABOT_SYNC_ROLE_PEERS` to give the handshake a separate trusted bot list. If omitted, use
+`CIABOT_SYNC_PEERS`. A role-only participant such as Swift uses `CIABOT_SYNC_PEERS` for the
+handshake and does not join state sync or the message election.
+The roles are `video` (video handling) and `dossiers` (dossier collection and aggregation).
+Setting the role list to `none` announces an empty list and observes other claims. With both
+role settings absent the handshake is off. If the sync channel checks fail, or the channel belongs
+to a different server, the bot MUST neither post nor consume role claims there.
+
+On startup, after validating the channel, the bot posts a single UTF-8 JSON attachment named
+`roles.json`, at most 1024 bytes. The message's text may describe the attachment and MUST NOT
+ping anyone. See the [version 1 example](roles-v1.json). This attachment has four required fields:
+
+| Key | JSON type | Value |
+|---|---|---|
+| `ciabot_roles` | integer | `1` |
+| `server` | string | The server's Discord ID in decimal. |
+| `channel` | string | The sync channel's Discord ID in decimal. |
+| `roles` | array | The complete list of claimed role names. The list can be empty. Unknown names and duplicates invalidate the announcement. |
+
+The real Discord message author identifies the claimant. Accept a message only from this bot or
+a bot in the trusted role peer list, in the configured channel, with exactly one attachment named
+`roles.json` and with matching server and channel IDs in the JSON. Ignore webhook posts, malformed
+claims, and unrecognized protocol versions. An announcement contains no user activity or sync
+records. The `sync.json` protocol and its database cursor are independent of role announcements.
+
+Each bot reads recent announcements when it starts and continues to read new ones. For each
+claimant, its highest Discord message ID replaces its entire previous list, including any
+withdrawn roles. A claim expires 10 minutes after the timestamp encoded in its message ID.
+Bots refresh their announcement every 5 minutes, and retry a failed send on a later poll.
+Among unexpired claimants for a role, the lowest numeric bot user ID is its owner. Roles with
+no eligible claim are unclaimed. Bots can temporarily see different owners while messages are
+in flight. The handshake uses the channel history and message IDs without relying on presence.
+
+In this proof of concept bots log the resolved owners. The outcome does not authorize commands,
+change the section 13.6 message election, route tasks to peers, or enable or disable any feature.
+Servers outside the configured handshake server participate in none of it.

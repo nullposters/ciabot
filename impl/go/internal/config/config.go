@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/disgoorg/snowflake/v2"
+	"github.com/nullposters/ciabot/impl/go/internal/syncroles"
 )
 
 // Environment variable names.
@@ -32,7 +33,10 @@ const (
 	EnvSyncChannel = "CIABOT_SYNC_CHANNEL"
 	EnvSyncPeers   = "CIABOT_SYNC_PEERS"
 	// EnvSyncAct is whether this bot takes turns acting on messages in the synced server.
-	EnvSyncAct = "CIABOT_SYNC_ACT"
+	EnvSyncAct       = "CIABOT_SYNC_ACT"
+	EnvSyncRoleGuild = "CIABOT_SYNC_ROLE_GUILD"
+	EnvSyncRoles     = "CIABOT_SYNC_ROLES"
+	EnvSyncRolePeers = "CIABOT_SYNC_ROLE_PEERS"
 )
 
 // MaxSyncPeers is the most bots CIABOT_SYNC_PEERS can list.
@@ -69,7 +73,10 @@ type Config struct {
 	SyncPeers     []snowflake.ID
 	// SyncAct is whether the bot takes turns acting on messages in the synced server (spec
 	// section 13.6). True unless CIABOT_SYNC_ACT is false.
-	SyncAct bool
+	SyncAct       bool
+	SyncRoleGuild snowflake.ID
+	SyncRolePeers []snowflake.ID
+	SyncRoles     []string
 }
 
 // Load builds a Config from getenv (os.Getenv in production).
@@ -127,6 +134,7 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 	errs = append(errs, cfg.loadSync(getenv)...)
+	errs = append(errs, cfg.loadSyncRoles(getenv)...)
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
@@ -160,21 +168,54 @@ func (c *Config) loadSync(getenv func(string) string) []error {
 	if !ok {
 		errs = append(errs, fmt.Errorf("%s must be a Discord channel ID, got %q", EnvSyncChannel, rawChannel))
 	}
-	var peers []snowflake.ID
-	for _, field := range strings.Split(rawPeers, ",") {
-		id, ok := parseID(strings.TrimSpace(field))
-		if !ok {
-			return append(errs, fmt.Errorf("%s must be comma-separated bot user IDs, got %q", EnvSyncPeers, strings.TrimSpace(field)))
-		}
-		peers = append(peers, id)
-	}
-	if len(peers) > MaxSyncPeers {
-		return append(errs, fmt.Errorf("%s can list at most %d bots, got %d", EnvSyncPeers, MaxSyncPeers, len(peers)))
+	peers, err := readSyncPeers(rawPeers, EnvSyncPeers)
+	if err != nil {
+		return append(errs, err)
 	}
 	if len(errs) == 0 {
 		c.SyncChannelID, c.SyncPeers = channel, peers
 	}
 	return errs
+}
+
+func readSyncPeers(raw, name string) ([]snowflake.ID, error) {
+	var peers []snowflake.ID
+	for _, field := range strings.Split(raw, ",") {
+		id, ok := parseID(strings.TrimSpace(field))
+		if !ok {
+			return nil, fmt.Errorf("%s must be comma-separated bot user IDs, got %q", name, strings.TrimSpace(field))
+		}
+		peers = append(peers, id)
+	}
+	if len(peers) > MaxSyncPeers {
+		return nil, fmt.Errorf("%s can list at most %d bots, got %d", name, MaxSyncPeers, len(peers))
+	}
+	return peers, nil
+}
+
+func (c *Config) loadSyncRoles(getenv func(string) string) []error {
+	rawGuild := strings.TrimSpace(getenv(EnvSyncRoleGuild))
+	roles, err := syncroles.Parse(getenv(EnvSyncRoles))
+	if err != nil {
+		return []error{fmt.Errorf("%s: %w", EnvSyncRoles, err)}
+	}
+	rawPeers := strings.TrimSpace(getenv(EnvSyncRolePeers))
+	if rawGuild == "" && roles == nil && rawPeers == "" {
+		return nil
+	}
+	guild, ok := parseID(rawGuild)
+	if !ok || roles == nil || c.SyncChannelID == 0 {
+		return []error{fmt.Errorf("%s and %s must be set with %s and %s", EnvSyncRoles, EnvSyncRoleGuild, EnvSyncChannel, EnvSyncPeers)}
+	}
+	peers := c.SyncPeers
+	if rawPeers != "" {
+		peers, err = readSyncPeers(rawPeers, EnvSyncRolePeers)
+		if err != nil {
+			return []error{err}
+		}
+	}
+	c.SyncRoleGuild, c.SyncRoles, c.SyncRolePeers = guild, roles, peers
+	return nil
 }
 
 // parseID reads a Discord ID: decimal digits, not zero, and small enough to store.

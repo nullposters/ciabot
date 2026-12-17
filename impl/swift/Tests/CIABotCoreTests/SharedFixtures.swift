@@ -51,7 +51,7 @@ enum SharedFixtures {
     }
 }
 
-@Test("Every shared JSON file and section has a Swift fixture runner")
+@Test("Every shared fixture section has a Swift runner or an explicit coverage gap")
 private func sharedFixtureCatalog() throws {
     let covered: [String: Set<String>] = [
         "bulk_words.json": ["max_words", "cases"],
@@ -73,14 +73,26 @@ private func sharedFixtureCatalog() throws {
         "url.json": ["cases"],
         "raads.json": ["cases", "links", "data_files"],
     ]
+    let deferred: [String: Set<String>] = [
+        // Swift's dossier settings files still need the shared examples, reactions and channel cases.
+        "dossiers.json": ["settings_files"],
+        // Startup role announcements use roles-v1.json. The state sync and message election cases are separate.
+        "sync.json": ["cases", "acting"],
+    ]
+    let cataloguedFiles = Set(covered.keys).union(deferred.keys)
     let files = try FileManager.default.contentsOfDirectory(at: SharedFixtures.directory, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "json" }
-    #expect(Set(files.map(\.lastPathComponent)) == Set(covered.keys))
+    #expect(Set(files.map(\.lastPathComponent)) == cataloguedFiles)
     for file in files {
-        let sections = try #require(covered[file.lastPathComponent], "Missing fixture runner for \(file.lastPathComponent)")
+        let name = file.lastPathComponent
+        let coveredSections = covered[name, default: []]
+        let deferredSections = deferred[name, default: []]
+        #expect(coveredSections.isDisjoint(with: deferredSections), "Covered section still marked deferred in \(name)")
         let document = try JSONSerialization.jsonObject(with: Data(contentsOf: file))
         let fields = try #require(document as? [String: Any])
-        #expect(Set(fields.keys).subtracting(["version"]) == sections, "Uncovered or missing section in \(file.lastPathComponent)")
+        #expect(fields["version"] as? Int == 1, "Unsupported fixture version in \(name)")
+        #expect(Set(fields.keys).subtracting(["version"]) == coveredSections.union(deferredSections),
+                "Uncatalogued or missing section in \(name)")
     }
 }
 

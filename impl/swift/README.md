@@ -299,3 +299,12 @@ Save one self-reported total (0 to 240) per server with `/fbi raads set score:`.
 `/fbi raads leaderboard` ranks all saved scores in the server and shows the top 10. Higher scores appear first, with lower numeric user IDs first in a tie. Anyone can view the leaderboard, including members who have never saved a score. Every RAADS-R reply is visible only to the caller and never pings anyone.
 
 The bot asks no questionnaire questions and offers no interpretation. Set `CIABOT_RAADS_URL` to an `https://` page where people can take the RAADS-R, and `/fbi raads take` links to it privately. Without it, `take` says no link is set up.
+
+## Role handshake observer
+
+Swift participates in the startup [role handshake](../../spec/SPEC.md#137-role-handshake-startup-proof-of-concept).
+Set `CIABOT_SYNC_ROLE_GUILD` to the shared server ID, `CIABOT_SYNC_CHANNEL` to its private
+sync channel, and `CIABOT_SYNC_PEERS` to the other bot user IDs. Set `CIABOT_SYNC_ROLES=none`
+to announce an empty claim and log which peers own the video and dossier roles. The proof of
+concept leaves Swift's normal feature handling in place. Swift only processes `roles.json`
+in this channel and does not replicate `sync.json` data.

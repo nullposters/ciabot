@@ -1,0 +1,6 @@
+{
+  "ciabot_roles": 1,
+  "server": "12345",
+  "channel": "67890",
+  "roles": ["dossiers", "video"]
+}

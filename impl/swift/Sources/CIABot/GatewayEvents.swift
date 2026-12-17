@@ -480,6 +480,19 @@ actor GatewayEvents {
         guild: GuildSnowflake, owner: UserSnowflake, bot: UserSnowflake, botRoles: Set<RoleSnowflake>,
         roles: [RoleSnowflake: StringBitField<Permission>], overwrites: [DiscordChannel.Overwrite]
     ) -> MessagePermissions {
+        let (bits, administrator) = permissionBits(guild: guild, owner: owner, bot: bot, botRoles: botRoles,
+                                                  roles: roles, overwrites: overwrites)
+        guard administrator || bits.contains(.viewChannel) else { return .init() }
+        func has(_ permission: Permission) -> Bool { administrator || bits.contains(permission) }
+        return .init(viewChannel: true, manageMessages: has(.manageMessages), manageWebhooks: has(.manageWebhooks),
+                     sendMessages: has(.sendMessages), sendMessagesInThreads: has(.sendMessagesInThreads),
+                     embedLinks: has(.embedLinks), addReactions: has(.addReactions), attachFiles: has(.attachFiles))
+    }
+
+    static func permissionBits(
+        guild: GuildSnowflake, owner: UserSnowflake, bot: UserSnowflake, botRoles: Set<RoleSnowflake>,
+        roles: [RoleSnowflake: StringBitField<Permission>], overwrites: [DiscordChannel.Overwrite]
+    ) -> (StringBitField<Permission>, Bool) {
         let everyone = RoleSnowflake(guild)
         var bits = roles[everyone] ?? []
         for role in botRoles { bits.formUnion(roles[role] ?? []) }
@@ -509,11 +522,7 @@ actor GatewayEvents {
                 bits.formUnion(individual.allow)
             }
         }
-        guard administrator || bits.contains(.viewChannel) else { return .init() }
-        func has(_ permission: Permission) -> Bool { administrator || bits.contains(permission) }
-        return .init(viewChannel: true, manageMessages: has(.manageMessages), manageWebhooks: has(.manageWebhooks),
-                     sendMessages: has(.sendMessages), sendMessagesInThreads: has(.sendMessagesInThreads),
-                     embedLinks: has(.embedLinks), addReactions: has(.addReactions), attachFiles: has(.attachFiles))
+        return (bits, administrator)
     }
 }
 
