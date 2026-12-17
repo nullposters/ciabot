@@ -64,7 +64,7 @@ private func day(_ store: GuildStore) async throws -> DossierTotals? {
     try await store.dossier(for: 7, user: 33, now: messageTime)?.days[20_000]
 }
 
-@Suite private struct DossierRecording {
+@Suite private struct DossierPipelineTests {
     @Test func queuedBeforeEnlistment() async throws {
         try await withDossier { store, _ in
             _ = try await store.forget(for: 7, user: 33)
@@ -175,7 +175,7 @@ private func day(_ store: GuildStore) async throws -> DossierTotals? {
         }
     }
 
-    enum InFlightChange: CaseIterable { case forget, reenlist, exclude, disable }
+    enum InFlightChange: CaseIterable { case forget, reenlist, exclude, disable, restrictChannel }
 
     @Test func readinessChangesForSubsequentOriginalsAcrossFeatures() async throws {
         try await withDossier { store, _ in
@@ -258,12 +258,75 @@ private func day(_ store: GuildStore) async throws -> DossierTotals? {
                 }
             case .exclude:
                 try await store.updateSettings(for: 7) { $0.exclusions = [.init(target: .user(33), features: [.dossiers])] }
+            case .restrictChannel: try await store.updateSettings(for: 7) { $0.dossierChannels = [10] }
             case .disable: try await store.updateSettings(for: 7) { $0.dossiersEnabled = false }
             }
             release.signal()
             try await pending.value
             #expect(try await day(store) == nil)
             #expect(effects.events.isEmpty)
+        }
+    }
+
+    @Test func threadUsesParentAtIntake() async throws {
+        try await withDossier { store, _ in
+            let message = original("two words", parent: 10)
+            try await store.updateSettings(for: 7) { $0.dossierChannels = [22] }
+            let intake = try await store.queueDossierIntake(guild: 7, user: 33, roles: [], timestamp: messageTime,
+                                                           content: message.content).value
+            try await store.updateSettings(for: 7) { $0.dossierChannels = [10] }
+            let latest = try await store.settings(for: 7)
+            var gates = try #require(MessageEligibility.evaluate(message, settings: latest, now: messageTime))
+            #expect(gates.canRecord)
+            gates.constrainRecording(to: intake, for: message)
+            #expect(!gates.canRecord)
+            let engine = pipeline(store, DossierEffects())
+            await engine.handle(message, settings: latest, eligibility: gates)
+            #expect(try await day(store) == nil)
+            try await process(original("two words", id: 2, parent: 10), store: store, pipeline: engine)
+            #expect(try await day(store)?.channels == ["10": 1])
+        }
+    }
+
+    @Test func importedExamplesAndReactionOrder() async throws {
+        try await withDossier { store, _ in
+            let file = try SettingsImport(Data("""
+                format = 1
+                dossier_interests = ["Zelda"]
+                dossier_examples = [{interest = "zelda", examples = ["hyrule"]}]
+                dossier_reactions = [{interest = "zelda", reaction = "🗡️"}]
+                reactions = [{user = 33, reaction = "🌿"}]
+                tallies = [{name = "game", reaction = "🎮", words = {word = ["hyrule"]}}]
+                random_chance = 10000
+                random_word_chance = 0
+                """.utf8))
+            _ = try await file.process(store: store, guild: 7, inventory: .init(channels: [], roles: [], stickers: []), apply: true)
+            let model = TopicScoring(state: { .ready }, similarities: { _, examples in examples.map { $0 == "hyrule" ? 1 : 0 } })
+            let effects = DossierEffects(), engine = pipeline(store, effects, model: model)
+            try await process(original("hyrule kingdom"), store: store, pipeline: engine)
+            #expect(try await day(store)?.interests == ["Zelda": 1])
+            #expect(effects.events.suffix(3) == [.react(44, "🎮"), .react(44, "🌿"), .react(44, "🗡️")])
+
+            try await store.updateSettings(for: 7) {
+                $0.reactionsEnabled = false
+                $0.exclusions = [.init(target: .user(33), features: [.reactions])]
+            }
+            try await process(original("hyrule again", id: 2), store: store, pipeline: engine)
+            #expect(effects.events.last == .react(44, "🗡️"))
+        }
+    }
+
+    @Test func dossierSpellingYieldsToPersonalSpelling() async throws {
+        try await withDossier { store, _ in
+            try await store.updateSettings(for: 7) {
+                $0.dossierReactions = [.init(interest: "pets", reaction: "🇾🇺🇲")]
+                $0.reactions = [try UserReactionRule(userID: 33, reaction: "🇭🇮", chance: 100)]
+            }
+            let model = TopicScoring(state: { .ready }, similarities: { _, examples in examples.map { $0 == "cats" ? 1 : 0 } })
+            let effects = DossierEffects()
+            try await process(original("happy cats"), store: store, pipeline: pipeline(store, effects, model: model))
+            #expect(effects.events == [.react(1, "🇭"), .react(1, "🇮")])
+            #expect(try await day(store)?.interests == ["pets": 1])
         }
     }
 

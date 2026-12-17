@@ -135,7 +135,10 @@ package enum AdminCommands {
             guard let index = settings.dossierInterests.firstIndex(where: { $0.unicodeScalars.map(\.simpleLowercase) == normalized }) else {
                 throw CommandInputError("Choose one of this server's custom dossier interests.")
             }
-            return "Removed dossier interest \(settings.dossierInterests.remove(at: index))."
+            let removed = settings.dossierInterests.remove(at: index)
+            settings.dossierExamples.removeAll { $0.interest.utf8.elementsEqual(removed.utf8) }
+            settings.dossierReactions.removeAll { $0.interest.utf8.elementsEqual(removed.utf8) }
+            return "Removed dossier interest \(removed)."
         case ["words", "add-bulk"]:
             let mode = try MatchMode.parse(request.string("match"))
             let result = try BulkWords.edit(settings.words, input: request.requireText("words"), mode: mode)

@@ -42,6 +42,9 @@ package struct GuildSettings: Codable, Sendable {
     package var exclusions: [Exclusion] = []
     package var dossiersEnabled = false
     package var dossierInterests: [String] = []
+    package var dossierExamples: [DossierExamples] = []
+    package var dossierReactions: [DossierReaction] = []
+    package var dossierChannels: [UInt64] = []
     package var channels: [UInt64] = []
     package var pausedUntil: Date?
     package var pausedForever = false
@@ -123,7 +126,26 @@ package struct GuildSettings: Codable, Sendable {
         if !DossierInterests.isValid(dossierInterests) {
             problems.append("Choose up to 20 distinct custom interests of 1–40 characters, without surrounding whitespace or built-in names.")
         }
+        if dossierChannels.count > 50 || dossierChannels.contains(0) || Set(dossierChannels).count != dossierChannels.count {
+            problems.append("dossier_channels allows up to 50 distinct nonzero channel IDs.")
+        }
+        var normalized = self
+        var skipped: [String] = []
+        normalized.resolveDossierEntries(problems: &problems, skipped: &skipped)
+        problems += skipped
+        if normalized.dossierExamples != dossierExamples || normalized.dossierReactions != dossierReactions {
+            problems.append("Dossier entries must use their interest's own spelling and order.")
+        }
         if !problems.isEmpty { throw ValidationError(problems: problems) }
+    }
+
+    mutating func resolveDossierEntries(problems: inout [String], skipped: inout [String]) {
+        guard !dossierExamples.isEmpty || !dossierReactions.isEmpty else { return }
+        dossierExamples = DossierInterests.resolve(dossierExamples, key: "dossier_examples", names: dossierInterests,
+                                                  rejectsBuiltIns: true, problems: &problems, skipped: &skipped)
+        let names = DossierInterests.builtIn.map(\.name) + dossierInterests
+        dossierReactions = DossierInterests.resolve(dossierReactions, key: "dossier_reactions", names: names,
+                                                   rejectsBuiltIns: false, problems: &problems, skipped: &skipped)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -134,6 +156,7 @@ package struct GuildSettings: Codable, Sendable {
         case channelsCover = "channels_cover", reactionsEnabled = "reactions_enabled", talliesEnabled = "tallies_enabled"
         case exclusions
         case dossiersEnabled = "dossiers_enabled", dossierInterests = "dossier_interests"
+        case dossierExamples = "dossier_examples", dossierReactions = "dossier_reactions", dossierChannels = "dossier_channels"
         case embedsEnabled = "embeds_enabled", embedsMode = "embeds_mode", trackingSticker = "tracking_sticker"
         case trackingMode = "tracking_mode"
         case trackingStickerChance = "tracking_sticker_chance", trackingStickerCooldown = "tracking_sticker_cooldown"
@@ -159,6 +182,9 @@ package struct GuildSettings: Codable, Sendable {
         if fields.contains(.exclusions) { exclusions = try fields.decode([Exclusion].self, forKey: .exclusions) }
         if fields.contains(.dossiersEnabled) { dossiersEnabled = try fields.decode(Bool.self, forKey: .dossiersEnabled) }
         if fields.contains(.dossierInterests) { dossierInterests = try fields.decode([String].self, forKey: .dossierInterests) }
+        if fields.contains(.dossierExamples) { dossierExamples = try fields.decode([DossierExamples].self, forKey: .dossierExamples) }
+        if fields.contains(.dossierReactions) { dossierReactions = try fields.decode([DossierReaction].self, forKey: .dossierReactions) }
+        if fields.contains(.dossierChannels) { dossierChannels = try fields.decode([UInt64].self, forKey: .dossierChannels) }
         channels = try fields.decode([UInt64].self, forKey: .channels)
         pausedUntil = try fields.decodeIfPresent(Date.self, forKey: .pausedUntil)
         pausedForever = try fields.decode(Bool.self, forKey: .pausedForever)
