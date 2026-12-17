@@ -302,9 +302,43 @@ The bot asks no questionnaire questions and offers no interpretation. Set `CIABO
 
 ## Role handshake observer
 
-Swift participates in the startup [role handshake](../../spec/SPEC.md#137-role-handshake-startup-proof-of-concept).
-Set `CIABOT_SYNC_ROLE_GUILD` to the shared server ID, `CIABOT_SYNC_CHANNEL` to its private
-sync channel, and `CIABOT_SYNC_PEERS` to the other bot user IDs. Set `CIABOT_SYNC_ROLES=none`
-to announce an empty claim and log which peers own the video and dossier roles. The proof of
-concept leaves Swift's normal feature handling in place. Swift only processes `roles.json`
-in this channel and does not replicate `sync.json` data.
+Set `CIABOT_SYNC_ROLE_GUILD` to the shared server ID, `CIABOT_SYNC_CHANNEL` to its private text channel, and `CIABOT_SYNC_PEERS` to the other bot user IDs. Set `CIABOT_SYNC_ROLES=none` to announce an empty claim and log which peers own the video and dossier roles. With these four values and no explicit mode, Swift keeps the original observer behavior. It exchanges only `roles.json`, logs changes in role ownership and handles messages normally. Setting `CIABOT_SYNC_MODE=roles` selects the same behavior. [Role handshake protocol](../../spec/SPEC.md#137-role-handshake-startup-proof-of-concept)
+
+## Shared server sync
+
+State sync sends `sync.json` attachments to one Discord server. They contain settings and tally definitions, pause state, per-user counts and timestamps, enlisted users and their daily dossier totals, and saved RAADS-R scores. Bot tokens, webhook credentials and process configuration stay local. Each bot continues to use its own database for its other servers.
+
+**Before upgrading**, check for old `CIABOT_SYNC_CHANNEL` and `CIABOT_SYNC_PEERS` entries. Those two values alone now enable state sharing. Remove them if this instance should remain unsynced.
+
+| Swift `CIABOT_SYNC_MODE` | Required environment alongside channel and peers | Behavior in the shared server |
+| --- | --- | --- |
+| `roles` | Both `CIABOT_SYNC_ROLE_GUILD` and `CIABOT_SYNC_ROLES` | Role announcements and ordinary local message handling |
+| `state` | Omit both role settings | State replication, moderator push and message election |
+| `both` | Both role settings | Independent role announcements and state replication, moderator push and message election |
+
+With the mode unset, the channel and peers alone select `state`, and a complete observer configuration selects `roles`. With all four settings absent, sync is off. Only an explicit `both` enables both protocols. Unknown modes, incomplete configurations and role settings with explicit `state` produce a startup error. `CIABOT_SYNC_ACT` controls election eligibility separately and defaults to `true`.
+
+### Set up the peers
+
+1. Create a server text channel. Deny View Channel to `@everyone`, restrict access to trusted participants, and grant each bot View Channel, Send Messages, Attach Files and Read Message History. Swift checks effective permissions on ready. In `roles` and `both` it also checks the expected server ID. If validation fails, correct the logged problem and restart. While sync is disabled, the bot handles messages locally.
+2. Configure each participating bot with the same channel and a comma-separated list of every other participating bot’s **user ID**. Review who may send state before switching an observer to `both`. Swift trusts the same `CIABOT_SYNC_PEERS` list for both protocols. Go and Python also support a separate `CIABOT_SYNC_ROLE_PEERS` list for role announcements. A role claim changes the ownership log and grants no access to state.
+3. Enable **Presence Intent** on each participating Discord application, alongside Message Content Intent. When state sync runs, each eligible bot computes the same winner from the message ID, itself when active, and its trusted peers present and Online in the guild at receipt. The winner handles all message effects, including reactions, redactions, links, tallies and dossier recording. Each bot still answers its own commands. A presence or connection change can briefly produce two winners or none. Source-message IDs prevent double credit for tallies and dossiers. If Discord refuses Presence Intent, Swift retries without it and treats peers as offline. An active Swift bot then handles every message it sees, while a passive one handles none.
+
+### First push and passive rollout
+
+Start Swift as a passive participant alongside an active peer. Uncomment these settings and replace the example IDs. `none` continues to announce an empty role claim. With `CIABOT_SYNC_ACT=false`, Swift advertises Idle and skips message effects while state sync runs. It still receives peer data, publishes changes made by commands and accepts authorized pushes.
+
+```dotenv
+# CIABOT_SYNC_MODE=both
+# CIABOT_SYNC_CHANNEL=900000000000000101
+# CIABOT_SYNC_PEERS=900000000000000201,900000000000000202
+# CIABOT_SYNC_ROLE_GUILD=900000000000000301
+# CIABOT_SYNC_ROLES=none
+# CIABOT_SYNC_ACT=false
+```
+
+On first activation each bot starts at the channel head and skips older state posts. Bring every participant online before the first push. **Choose the bot with the authoritative records**, then run its `/<name>-admin sync push` in the shared server (for example, `/fbi-admin sync push`). The command sends one complete snapshot, including dossiers. All participants, including the sender, apply it. Tallies and counts, dossiers and scores found only on a receiving peer are removed. The moderator receives a private reply. An oversized snapshot is refused in full. Startup never sends a snapshot automatically.
+
+Use each bot’s moderator export with `data:true dossiers:true` to compare settings, counts, enlistments, activity totals and scores. With Swift passive, have the active peer handle a matching message and check that both tallies advance once. Stop Swift, make a change on a peer, then restart Swift and confirm its next export reflects the change.
+
+With the same SQLite database, Swift resumes after the saved channel message and reads newer posts oldest first. A failed download or database write leaves that post eligible for retry. Failed ordinary sends are retained for retry while the process runs. Once the exports agree and restart catch-up works, set `CIABOT_SYNC_ACT=true` and restart Swift to join the election. An empty role claim can remain in place.
