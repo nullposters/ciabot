@@ -277,7 +277,7 @@ private func decode<T: Decodable>(_ type: T.Type, _ object: JSON) throws -> T {
 private actor ReceivedMessages {
     var entries: [(GatewayMessage, MessageEligibility)] = []
     var currentIDs: [UInt64] = []
-    func receive(_ message: GatewayMessage, _ settings: GuildSettings, _ eligibility: MessageEligibility) {
+    func receive(_ message: GatewayMessage, _ settings: GuildSettings, _ eligibility: MessageEligibility) async {
         entries.append((message, eligibility))
         if message.isCurrent() { currentIDs.append(message.messageID) }
     }

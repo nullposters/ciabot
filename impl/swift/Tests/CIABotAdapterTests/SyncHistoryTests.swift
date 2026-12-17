@@ -21,7 +21,7 @@ func historyMessage(_ id: Int, author: Int = 9, bot: Bool = true, filename: Stri
     private actor Downloads {
         var attempted: [Int] = []
 
-        func fetch(_ url: String, maxBytes: Int) throws -> Data {
+        func fetch(_ url: String, maxBytes: Int) async throws -> Data {
             #expect(maxBytes == 8 << 20)
             let id = try #require(url.split(separator: "/").last.flatMap { Int($0) })
             attempted.append(id)

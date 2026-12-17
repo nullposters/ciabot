@@ -59,7 +59,7 @@ actor TestSyncChannel {
         return .init(200, json: json)
     }
 
-    func download(_ address: String, limit: Int) throws -> Data {
+    func download(_ address: String, limit: Int) async throws -> Data {
         let id = try #require(address.split(separator: "/").last.flatMap { Int($0) })
         let data = try #require(files[id])
         #expect(data.count <= limit)
