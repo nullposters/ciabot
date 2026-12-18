@@ -85,6 +85,12 @@ package struct DossierEnlistment: Equatable, Sendable {
     let user: UInt64
     let generation: String
     package let enlistedAt: Date
+
+    static func fresh(guild: UInt64, user: UInt64, at date: Date) throws -> Self {
+        let timestamp = date.timeIntervalSince1970
+        guard timestamp.isFinite, timestamp >= 0, user != 0 else { throw GuildStore.StoreError.invalidStoredValue }
+        return .init(guild: guild, user: user, generation: UUID().uuidString, enlistedAt: date)
+    }
 }
 
 /// The consent and channel policy needed once a queued original's thread resolves.
@@ -112,14 +118,8 @@ extension GuildStore {
         try await transaction {
             let settings = try await requireSettings(for: guild)
             guard settings.dossiersEnabled && eligible(settings) else { return false }
-            return try await insertPerson(guild: guild, user: user, at: now)
+            return try await session.insertPerson(.fresh(guild: guild, user: user, at: now))
         }
-    }
-
-    @discardableResult
-    func insertPerson(guild: UInt64, user: UInt64, at now: Date) async throws -> Bool {
-        guard now.timeIntervalSince1970.isFinite, now.timeIntervalSince1970 >= 0, user != 0 else { throw StoreError.invalidStoredValue }
-        return try await session.insertPerson(.init(guild: guild, user: user, generation: UUID().uuidString, enlistedAt: now))
     }
 
     @discardableResult
@@ -163,9 +163,7 @@ extension GuildStore {
     }
 
     func days(guild: UInt64, user: UInt64, from: Int, through: Int) async throws -> [Int: DossierTotals] {
-        let days = try await session.days(guild: guild, user: user, from: from, through: through)
-        for totals in days.values { try totals.validate() }
-        return days
+        try await session.days(guild: guild, user: user, from: from, through: through)
     }
 
     package func dossier(for guild: UInt64, user: UInt64, now: Date) async throws -> DossierSnapshot? {
@@ -180,12 +178,6 @@ extension GuildStore {
         try await transaction(writing: false) {
             try await session.topTally(for: guild, user: user)
         }
-    }
-
-    func saveDay(guild: UInt64, user: UInt64, day: Int, totals: DossierTotals) async throws {
-        guard day >= 0 else { throw StoreError.invalidTimestamp }
-        try totals.validate()
-        try await session.saveDay(guild: guild, user: user, day: day, totals: totals)
     }
 
     @discardableResult
@@ -215,7 +207,7 @@ extension GuildStore {
                 try increment(&totals.scored)
                 if let interest { try increment(&totals.interests.counts[Data(interest.utf8), default: 0]) }
             }
-            try await saveDay(guild: token.guild, user: token.user, day: day, totals: totals)
+            try await session.saveDay(guild: token.guild, user: token.user, day: day, totals: totals)
             return true
         }
     }

@@ -32,8 +32,46 @@ jobs:
     permissions:
       contents: read
 
-  build:
+  release-precheck:
     needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # Listing draft releases requires push access.
+      contents: write
+    outputs:
+      push_attempt: ${{ steps.release.outputs.push_attempt }}
+    steps:
+      - name: Check for releases of this commit or tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: swift-r${{ github.run_number }}
+        run: |
+          # A full rerun can rebuild a different digest for the same SHA. Fail closed on lookup errors.
+          matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -cs --arg tag "$TAG" --arg sha "$GITHUB_SHA" '
+              [.[][] | select(.tag_name == $tag or
+                ((.tag_name | startswith("swift-r")) and .target_commitish == $sha))]')
+          drafts=$(jq -r '.[] | select(.draft) | .tag_name' <<< "$matches")
+          if [[ -n "$drafts" ]]; then
+            echo "::error::A matching Swift release is a draft. Finish publishing it with its image.json or discard it, then rerun the workflow."
+            printf 'Matching draft tags:\n%s\n' "$drafts" >&2
+            exit 1
+          fi
+          prior=$(jq -r '.[].tag_name' <<< "$matches")
+          if [[ -n "$prior" ]]; then
+            gh release download "$prior" --repo "$GITHUB_REPOSITORY" --pattern image.json --output - |
+              jq -e --arg tag "$prior" --arg sha "$GITHUB_SHA" --arg image "$IMAGE" '
+                .format == 1 and .tag == $tag and .commit == $sha and .image == $image and
+                (.digest | test("^sha256:[0-9a-f]{64}$"))' >/dev/null
+            echo "::notice::This commit already has a Swift release. Leaving both image tags unchanged."
+            exit 0
+          fi
+          echo "push_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: release-precheck
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -47,16 +85,13 @@ jobs:
     permissions:
       contents: read
     outputs:
-      digest: ${{ steps.push.outputs.digest }}
+      image_artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - name: Check registry configuration
-        env:
-          DOCR_TOKEN: ${{ secrets.DOCR_TOKEN }}
+      - name: Require a release precheck for this attempt
+        if: needs.release-precheck.outputs.push_attempt != '' && needs.release-precheck.outputs.push_attempt != github.run_attempt
         run: |
-          if [[ -z "$DOCR_TOKEN" ]]; then
-            echo "::error::Set the DOCR_TOKEN repository secret to a DigitalOcean registry read/write credential."
-            exit 1
-          fi
+          echo "::error::The release precheck ran on an earlier attempt. Rerun all jobs to check for matching drafts before pushing."
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -73,6 +108,7 @@ jobs:
         run: |
           docker run --rm --network none --entrypoint sh "$IMAGE:$GITHUB_SHA" -ec '
             test "$STATE_DIRECTORY" = /data
+            test "$CIABOT_YTDLP" = off
             sqlite3 "$STATE_DIRECTORY/ciabot.db" "CREATE TABLE guilds (id TEXT PRIMARY KEY)"
             /opt/ciabot/ciabot --check-database
             if /opt/ciabot/ciabot --check-database --require-postgresql; then
@@ -96,6 +132,47 @@ jobs:
             --env 'DB_URL=postgresql://127.0.0.1?sslmode=disable' --env DB_USERNAME=postgres \
             --env DB_PASSWORD=ciabot-test --env DB_DBNAME=postgres \
             "$IMAGE:$GITHUB_SHA" --require-postgresql --check-database
+      - name: Save the tested image
+        if: needs.release-precheck.outputs.push_attempt == github.run_attempt
+        run: docker image save --output "$RUNNER_TEMP/ciabot.tar" "$IMAGE:$GITHUB_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        if: needs.release-precheck.outputs.push_attempt == github.run_attempt
+        with:
+          name: swift-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ciabot.tar
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: needs.build.outputs.image_artifact != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      # Both registry tags must be guarded by a lookup that can see draft releases.
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check registry configuration
+        env:
+          DOCR_TOKEN: ${{ secrets.DOCR_TOKEN }}
+        run: |
+          if [[ -z "$DOCR_TOKEN" ]]; then
+            echo "::error::Set the DOCR_TOKEN repository secret to a DigitalOcean registry read/write credential."
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.image_artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/swift-image
+          digest-mismatch: error
+      - name: Load the tested image
+        run: docker image load --input "$RUNNER_TEMP/swift-image/ciabot.tar"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: registry.digitalocean.com
@@ -107,18 +184,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: swift-r${{ github.run_number }}
         run: |
-          # A full rerun can rebuild a different digest for the same SHA. Fail closed on lookup errors.
-          prior=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-            jq -r --arg tag "$TAG" --arg sha "$GITHUB_SHA" '
-              .[] | select(.tag_name == $tag or
-                ((.tag_name | startswith("swift-r")) and .target_commitish == $sha)) | .tag_name')
-          if [[ -n "$prior" ]]; then
-            gh release download "$prior" --repo "$GITHUB_REPOSITORY" --pattern image.json --output - |
-              jq -e --arg tag "$prior" --arg sha "$GITHUB_SHA" --arg image "$IMAGE" '
-                .format == 1 and .tag == $tag and .commit == $sha and .image == $image and
-                (.digest | test("^sha256:[0-9a-f]{64}$"))' >/dev/null
-            echo "::notice::This commit already has a Swift release. Leaving both image tags unchanged."
-            exit 0
+          # A draft or published release can appear during the build and smoke tests.
+          matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -cs --arg tag "$TAG" --arg sha "$GITHUB_SHA" '
+              [.[][] | select(.tag_name == $tag or
+                ((.tag_name | startswith("swift-r")) and .target_commitish == $sha))]')
+          if [[ "$matches" != '[]' ]]; then
+            echo "::error::A Swift release or draft now matches this tag or commit. Finish or discard any matching draft, then rerun all jobs to verify the release."
+            exit 1
           fi
           docker push "$IMAGE:$GITHUB_SHA" | tee "$RUNNER_TEMP/docker-push.log"
           digest=$(awk '$2 == "digest:" { print $3 }' "$RUNNER_TEMP/docker-push.log")
@@ -128,34 +201,17 @@ jobs:
           fi
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
-  publish:
-    needs: build
-    if: needs.build.outputs.digest != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    env:
-      DIGEST: ${{ needs.build.outputs.digest }}
-    steps:
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: registry.digitalocean.com
-          username: ciabot
-          password: ${{ secrets.DOCR_TOKEN }}
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ env.DIGEST }}
+          subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
       - name: Verify the image's build provenance
         env:
           GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           gh attestation verify "oci://$IMAGE@$DIGEST" \
             --repo "$GITHUB_REPOSITORY" \
@@ -166,12 +222,27 @@ jobs:
       - name: Tag the attested image and publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           tag="swift-r${GITHUB_RUN_NUMBER}"
           jq -n --arg tag "$tag" --arg image "$IMAGE" --arg digest "$DIGEST" --arg commit "$GITHUB_SHA" \
             '{format: 1, tag: $tag, image: $image, digest: $digest, commit: $commit}' > "$RUNNER_TEMP/image.json"
 
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          # Recheck after attestation, immediately before changing the numbered tag.
+          matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -cs --arg tag "$tag" --arg sha "$GITHUB_SHA" '
+              [.[][] | select(.tag_name == $tag or
+                ((.tag_name | startswith("swift-r")) and .target_commitish == $sha))]')
+          draft=$(jq -r 'any(.[]; .draft)' <<< "$matches")
+          if [[ "$draft" == true ]]; then
+            echo "::error::A matching Swift release is a draft. Finish publishing it with its image.json or discard it, then rerun the workflow."
+            exit 1
+          fi
+          if [[ "$matches" != '[]' ]]; then
+            if [[ $(jq -r '.[].tag_name' <<< "$matches") != "$tag" ]]; then
+              echo "::error::Another Swift release now targets this commit. Rerun all jobs to verify the release."
+              exit 1
+            fi
             gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern image.json --output - \
               | diff - "$RUNNER_TEMP/image.json"
             exit

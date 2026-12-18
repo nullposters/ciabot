@@ -105,7 +105,7 @@ actor PostgreSQLDatabase: StoreDatabase {
         guard !closed else { throw PostgreSQLStoreError.connection }
         if let connection, !connection.isClosed { return }
         do {
-            connection = try await PostgresConnection.connect(configuration: configuration, id: 0, logger: Self.logger)
+            connection = try await PostgreSQLTLS.connect(configuration, logger: Self.logger)
         } catch {
             try Task.checkCancellation()
             throw PostgreSQLStoreError.connection
@@ -127,7 +127,7 @@ actor PostgreSQLDatabase: StoreDatabase {
         try Task.checkCancellation()
         try await ensureConnected()
         do {
-            _ = try await execute(writing ? "BEGIN ISOLATION LEVEL READ COMMITTED" : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            _ = try await execute(writing ? "BEGIN ISOLATION LEVEL READ COMMITTED READ WRITE" : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             if writing {
                 // Acquire separately so the first state query takes a snapshot after the preceding writer commits.
                 _ = try await execute("SELECT pg_catalog.pg_advisory_xact_lock($1)", [.integer(Self.writeLock)])
@@ -159,9 +159,9 @@ actor PostgreSQLDatabase: StoreDatabase {
         }
     }
 
-    /// The future completes after the command and all rows, including when the caller is cancelled.
+    /// Wait for all rows or retire the session at the deadline, including when the caller is cancelled.
     private func execute(_ sql: String, _ values: [StoreValue] = []) async throws -> PostgresQueryResult {
-        guard let connection, !connection.isClosed else { throw PostgreSQLStoreError.connection }
+        guard let connection else { throw PostgreSQLStoreError.connection }
         var bindings = PostgresBindings(capacity: values.count)
         for value in values {
             switch value {
@@ -170,12 +170,56 @@ actor PostgreSQLDatabase: StoreDatabase {
             case .float(let double): bindings.append(double)
             }
         }
-        let future: EventLoopFuture<PostgresQueryResult> = connection.query(
-            PostgresQuery(unsafeSQL: sql, binds: bindings), logger: Self.logger)
-        // The server enforces statement_timeout. This also bounds a silent or unreachable peer.
-        let deadline = connection.eventLoop.scheduleTask(in: .seconds(20)) { _ = connection.close() as EventLoopFuture<Void> }
-        future.whenComplete { _ in deadline.cancel() }
-        do { return try await future.get() } catch { throw PostgreSQLStoreError.query }
+        let query = PostgresQuery(unsafeSQL: sql, binds: bindings)
+        let future: EventLoopFuture<PostgresQueryResult> = Self.submitQuery(
+            on: connection.eventLoop, isOpen: { !connection.isClosed }, onTimeout: {
+                let closing: EventLoopFuture<Void> = connection.close()
+                // Keep the connection alive through asynchronous channel shutdown.
+                closing.whenComplete { [connection] _ in _ = connection.isClosed }
+            }
+        ) {
+            connection.query(query, logger: Self.logger)
+        }
+        do {
+            return try await future.get()
+        } catch is QueryDeadlineExceeded {
+            if self.connection === connection { self.connection = nil }
+            throw PostgreSQLStoreError.query
+        } catch let error as PostgreSQLStoreError {
+            throw error
+        } catch {
+            throw PostgreSQLStoreError.query
+        }
+    }
+
+    struct QueryDeadlineExceeded: Error {}
+
+    static func submitQuery<Value: Sendable>(
+        on eventLoop: any EventLoop, timeout: TimeAmount = .seconds(20),
+        isOpen: @escaping @Sendable () -> Bool, onTimeout: @escaping @Sendable () -> Void,
+        _ submit: @escaping @Sendable () -> EventLoopFuture<Value>
+    ) -> EventLoopFuture<Value> {
+        eventLoop.flatSubmit {
+            // PostgresNIO does not observe failure of the outbound write if the channel is already closed.
+            // On the channel's event loop the check and submission run in the same turn.
+            guard isOpen() else { return eventLoop.makeFailedFuture(PostgreSQLStoreError.connection) }
+            let promise = eventLoop.makePromise(of: Value.self)
+            let pending = NIOLoopBoundBox<EventLoopPromise<Value>?>(promise, eventLoop: eventLoop)
+            let deadline = eventLoop.scheduleTask(in: timeout) {
+                guard let promise = pending.value else { return }
+                // Closing can synchronously report a driver result. The deadline has already won.
+                pending.value = nil
+                onTimeout()
+                promise.fail(QueryDeadlineExceeded())
+            }
+            submit().whenComplete { result in
+                guard let promise = pending.value else { return }
+                pending.value = nil
+                deadline.cancel()
+                promise.completeWith(result)
+            }
+            return promise.futureResult
+        }
     }
 
     @discardableResult

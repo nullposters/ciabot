@@ -66,7 +66,7 @@ On pushes to `main` that change the Swift implementation or its workflows, the [
 
 Create a single App Platform worker from the DigitalOcean Container Registry image. Select the digest from the release's `image.json` and use the image's default command. Set `DISCORD_TOKEN` as an encrypted runtime variable and configure [PostgreSQL](#postgresql) for the worker. App Platform replaces the container filesystem on redeploy, so persistent bot data belongs in PostgreSQL. [Deploy from a container image](https://docs.digitalocean.com/products/app-platform/how-to/deploy-from-container-images/) · [App Platform storage](https://docs.digitalocean.com/products/app-platform/how-to/store-data/)
 
-After deployment, check the worker logs and confirm that the bot answers `/fbi status` in Discord. The image includes `yt-dlp` for video replies and the MiniLM model and encoder for [local topics](#optional-local-topics).
+After deployment, check the worker logs and confirm that the bot answers `/fbi status` in Discord. The image includes the MiniLM model and encoder for [local topics](#optional-local-topics). It also ships with `yt-dlp`, with [video downloads](#video-replies) off by default.
 
 ## PostgreSQL
 
@@ -92,6 +92,8 @@ DB_USERNAME=ciabot
 DB_PASSWORD='REPLACE_WITH_PASSWORD'
 DB_DBNAME=ciabot
 ```
+
+With `verify-full`, use a DNS name listed in the certificate's subject alternative names, or a literal IP address with a matching IP entry. A matching IP address alone cannot verify a DNS name.
 
 After startup has initialized the schema, run `swift run ciabot --check-database --require-postgresql` locally with the database variables exported, or run `/opt/ciabot/ciabot --check-database --require-postgresql` in the worker console. The read-only probe checks access to `guilds` without a Discord token. The `--require-postgresql` flag rejects SQLite during both startup and health checks.
 
@@ -146,8 +148,10 @@ Existing guilds with the original six default rules gain Facebook on load. Custo
 
 ### Video replies
 
-- For video replies, install [yt-dlp](https://github.com/yt-dlp/yt-dlp) on the bot host's `PATH` or set `CIABOT_YTDLP` to its absolute path. Use `off` to disable it. Set `/fbi-admin set embeds_mode:reply` and enable `upload` on the desired embed rule. Instagram and Facebook start with upload enabled. Reply mode leaves the original URL visible. The default replace mode never fetches videos, even if replacement fails.
-- The bot follows up to three HTTPS redirects for Facebook shares and `fb.watch` links using recognized Facebook routes only. If a video is unavailable, the bot can still post the preview link or a cleaned short link. It skips echoing an unchanged short link.
+The worker image sets `CIABOT_YTDLP=off`. Keep it off until the deployment enforces IPv4 and IPv6 egress restrictions for media requests and all extractor subprocesses. The restrictions must cover addresses returned by DNS and every redirect destination, blocking access to loopback, private and link-local services, including cloud metadata. Once those controls are in place, set `CIABOT_YTDLP=/usr/bin/yt-dlp` in the worker's runtime variables to opt in.
+
+- For a local launch, install [yt-dlp](https://github.com/yt-dlp/yt-dlp) on the bot host's `PATH` or set `CIABOT_YTDLP` to its absolute path. Set `CIABOT_YTDLP=off` to disable downloads. To allow video replies in a server, use `/fbi-admin set embeds_mode:reply` and enable `upload` on the desired embed rule. Instagram and Facebook start with upload enabled. Reply mode leaves the original URL visible. The default replace mode never fetches videos, even if replacement fails.
+- With video downloads off, Facecot previews and Facebook tracking cleanup still work. The bot skips fetching videos and resolving Facebook shares or `fb.watch` links. With downloads enabled, the bot follows up to three HTTPS redirects for those links, using recognized Facebook routes only. If a video is unavailable, the bot can still post the preview link or a cleaned short link. It skips echoing an unchanged short link.
 - The fetcher streams the first video's single-file HTTPS MP4 into memory, with 30 seconds per post and a 20, 50 or 100 MiB cap at boost levels 0–1, 2 or 3. It keeps no video archive. A missing executable, unavailable video, unsupported format, missing Attach Files permission or failed upload leaves the fixed link in the reply. Tracking sticker cooldowns reset when the bot restarts.
 - Video replies run separately from message processing. The bot handles up to two video replies at a time across servers, with one per server. While either limit is reached, further posts get fixed links immediately.
 

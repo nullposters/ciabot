@@ -80,35 +80,50 @@ extension GuildStore {
             }
             if let files = file.dossiers {
                 let today = try Self.day(at: now)
-                for (user, person) in files.sorted(by: { $0.key < $1.key }) {
-                    let retained = person.days.filter { $0.key >= today - 89 }
-                    let previous = try await storedPerson(guild: guild, user: user)
-                    let previousDays = try await days(guild: guild, user: user, from: Int.min, through: Int.max)
-                    guard previous?.enlistedAt != person.enlistedAt || previousDays != retained else { continue }
-                    if apply {
-                        // A replacement is a new consent generation, even when the file repeats the timestamp.
-                        try await deletePerson(guild: guild, user: user)
-                        try await insertPerson(guild: guild, user: user, at: person.enlistedAt)
-                        for (day, totals) in retained { try await saveDay(guild: guild, user: user, day: day, totals: totals) }
-                    }
-                    result.changes.append("Replace the dossier for user \(user) (\(previousDays.count) stored days) with the supplied enlistment and \(retained.count) days.")
-                }
+                result.changes += try await importDossiers(files, for: guild, oldestDay: today - 89, apply: apply)
             }
-            if let scores = file.raads, !scores.isEmpty {
-                let previous = try await storedRaadsScores(for: guild)
-                let changed = scores.filter { previous[$0.key] != $0.value }
-                if !changed.isEmpty {
-                    let replaced = changed.keys.count { previous[$0] != nil }
-                    if apply {
-                        for (user, score) in changed.sorted(by: { $0.key < $1.key }) {
-                            try await saveRaadsScore(score, for: guild, user: user)
-                        }
-                    }
-                    result.changes.append("RAADS-R scores: \(changed.count) to import, including \(replaced) replacements.")
-                }
+            if let scores = file.raads, let change = try await importScores(scores, for: guild, apply: apply) {
+                result.changes.append(change)
             }
             return result
         }
+    }
+
+    private func importDossiers(_ dossiers: [UInt64: DossierSnapshot], for guild: UInt64, oldestDay: Int,
+                                apply: Bool) async throws -> [String] {
+        var changes = [String]()
+        for batch in StoreSession.importBatches(dossiers.sorted { $0.key < $1.key }) {
+            let stored = try await session.dossierSummaries(for: batch.map(\.key), guild: guild)
+            let incoming = batch.map { user, person in
+                let days = person.days.filter { $0.key >= oldestDay }
+                return (user: user, snapshot: DossierSnapshot(enlistedAt: person.enlistedAt, days: days))
+            }
+            let candidates = incoming.filter { user, person in
+                stored[user]?.enlistedAt == person.enlistedAt && stored[user]?.dayCount == person.days.count
+            }
+            let unchanged = try await session.dossiersWithMatchingDays(Dictionary(uniqueKeysWithValues: candidates), for: guild)
+            let replacements = incoming.filter { !unchanged.contains($0.user) }
+            for (user, person) in replacements {
+                let previousDayCount = stored[user]?.dayCount ?? 0
+                changes.append("Replace the dossier for user \(user) (\(previousDayCount) stored days) with the supplied enlistment and \(person.days.count) days.")
+            }
+            if apply { try await session.replaceDossierBatch(replacements, for: guild) }
+        }
+        return changes
+    }
+
+    private func importScores(_ scores: [UInt64: Int], for guild: UInt64, apply: Bool) async throws -> String? {
+        var changed = 0
+        var replaced = 0
+        for batch in StoreSession.importBatches(scores.sorted { $0.key < $1.key }) {
+            let previous = try await session.raadsScores(for: batch.map(\.key), guild: guild)
+            let updates = batch.filter { previous[$0.key] != $0.value }
+            changed += updates.count
+            replaced += updates.count { previous[$0.key] != nil }
+            if apply { try await session.saveRaadsScoreBatch(updates, for: guild) }
+        }
+        guard changed > 0 else { return nil }
+        return "RAADS-R scores: \(changed) to import, including \(replaced) replacements."
     }
 
     private func countMap(_ name: String, guild: UInt64) async throws -> [UInt64: TallyCount] {

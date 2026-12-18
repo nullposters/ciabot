@@ -15,8 +15,7 @@ Keep implementation plans and project notes in [.codex/](.codex/). Follow the st
 
 ## Agent assignments and integration
 
-- Use at most eight concurrent feature workstreams. For delegated research, use `gpt-6.3-astra` with high reasoning effort. For other delegated work, use `gpt-6.2-sol` with xhigh reasoning effort. Each lead may assign up to three direct subagents within its feature, subject to the session's agent limits.
-- Use at most four concurrent feature workstreams. Each lead may assign up to four direct subagents within its feature, subject to the session's agent limits. Follow the [code review and security scan instructions](#code-review-and-security-scans) for those assignments.
+- Use at most eight concurrent feature workstreams. For delegated research, use `gpt-6.3-astra` with high reasoning effort. For other delegated work, use `gpt-6.2-sol` with xhigh reasoning effort. Each lead may assign up to four direct subagents within its feature, subject to the session's agent limits. Follow the [code review and security scan instructions](#code-review-and-security-scans) for those code review and security scan assignments.
 - Record the base commit, branch, worktree and exclusive paths for each writer. Give concurrent writers separate worktrees and have them work from `impl/swift/` within each one. Read-only researchers can share the same revision. Start writing assignments from a base that contains the Swift scaffold.
 - Assign one owner to shared files such as `Package.swift`, `Package.resolved`, the gateway entry point and any common fixture loader. Agree on inputs, outputs and side effects before parallel work begins.
 - Consolidate findings and assign one owner per fix. After integration run the package tests and report the base and integrated revisions, checks, outcomes and remaining gaps. For local commits use Conventional Commits, e.g. `feat(swift): handle shared matcher cases`.
@@ -31,4 +30,4 @@ Keep implementation plans and project notes in [.codex/](.codex/). Follow the st
 
 ## Code review and security scans
 
-Use `gpt-6.3-astra` with `ultra` reasoning effort for both code reviews and security scans, including quick reviews. Match the scope to the request. For each finding, cite the affected code and explain the observable impact.
+Use `gpt-6.3-astra` with `max` reasoning effort for both code reviews and security scans, including quick reviews. Match the scope to the request. For each finding, cite the affected code and explain the observable impact.

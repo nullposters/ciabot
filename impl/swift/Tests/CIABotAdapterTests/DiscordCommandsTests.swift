@@ -1,9 +1,9 @@
-import CIABotCore
 import DiscordBM
 import Foundation
 import Testing
 
 @testable import CIABot
+@testable import CIABotCore
 
 private let botToken = "dummy-bot-credential"
 private let interactionToken = "dummy-interaction-credential"
@@ -20,7 +20,7 @@ private final class Diagnostics: @unchecked Sendable {
 }
 
 private func withAdapter(
-    replies: [RecordingDiscordClient.Reply], devGuild: String? = nil,
+    replies: [RecordingDiscordClient.Reply], devGuild: String? = nil, database: LostCommitResponseDatabase? = nil,
     _ body: (DiscordCommands, RecordingDiscordClient, GuildStore, Diagnostics) async throws -> Void
 ) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -29,7 +29,9 @@ private func withAdapter(
     var environment = ["DISCORD_TOKEN": botToken, "STATE_DIRECTORY": directory.path]
     environment["CIABOT_DEV_GUILD_ID"] = devGuild
     let settings = try StartupSettings(environment: environment)
-    let store = try await GuildStore.open(settings: settings)
+    let store: GuildStore
+    if let database { store = GuildStore(database: database) }
+    else { store = try await GuildStore.open(settings: settings) }
     let client = RecordingDiscordClient(replies)
     let log = Diagnostics()
     let commands = DiscordCommands(client: client, settings: settings, store: store, diagnostic: log.add)
@@ -368,6 +370,56 @@ private func rejectedMutationAcknowledgement() async throws {
         #expect(try await store.settings(for: 42).trackingSticker == 55)
         #expect(log.text.contains("Acknowledge command") && log.text.contains("HTTP 404"))
         #expect(!log.text.contains(apiErrorText) && !log.text.contains(interactionToken))
+    }
+}
+
+@Test("An unconfirmed slash command write asks the user to check saved state", arguments: [true, false])
+private func discordUnconfirmedCommit(writing: Bool) async throws {
+    let database = try await LostCommitResponseDatabase()
+    await database.loseResponse(writing: writing, after: writing ? 1 : 0)
+    try await withAdapter(replies: [.init(204), .init()], database: database) { commands, client, store, log in
+        let field: JSONObject = ["name": "tally", "type": 3, "value": "js"]
+        let request = writing
+            ? try interaction("cia-admin", options: [group("tally", sub("delete", [field]))])
+            : try interaction("cia", options: [sub("status")])
+        await commands.handle(request)
+        let calls = await client.calls
+        try #require(calls.count == 2)
+        try verifyDeferral(calls[0])
+        let reply = try verifyEdit(calls[1])
+        let content = try #require(reply["content"] as? String)
+        if writing {
+            #expect(content == "The change may have been saved. Check the current state before retrying.")
+            #expect(try await store.tallies(for: 42).all.isEmpty)
+        } else {
+            #expect(content == "Something went wrong. Please try again later.")
+            #expect(try await store.tallies(for: 42).all.map(\.name) == ["js"])
+        }
+        #expect(await database.writeCount == (writing ? 2 : 1))
+        #expect(!content.contains("PostgreSQL") && !log.text.contains("PostgreSQL"))
+    }
+}
+
+@Test("A lost guild observation response stops the slash command", arguments: [false, true], [false, true])
+private func discordUnconfirmedGuildObservation(existingGuild: Bool, deletesTally: Bool) async throws {
+    let database = try await LostCommitResponseDatabase()
+    try await withAdapter(replies: [.init(204), .init()], database: database) { commands, client, store, log in
+        if existingGuild { try await store.observe(42) }
+        let priorWrites = await database.writeCount
+        await database.loseResponse(writing: true)
+        let field: JSONObject = ["name": "tally", "type": 3, "value": "js"]
+        let request = deletesTally
+            ? try interaction("cia-admin", options: [group("tally", sub("delete", [field]))])
+            : try interaction("cia", options: [sub("status")])
+        await commands.handle(request)
+        let calls = await client.calls
+        try #require(calls.count == 2)
+        try verifyDeferral(calls[0])
+        let reply = try verifyEdit(calls[1])
+        #expect(reply["content"] as? String == "Could not verify server settings. Please try again later.")
+        #expect(log.text == "Could not confirm server settings before handling a slash command.")
+        #expect(try await store.tallies(for: 42).all.map(\.name) == ["js"])
+        #expect(await database.writeCount == priorWrites + 1)
     }
 }
 

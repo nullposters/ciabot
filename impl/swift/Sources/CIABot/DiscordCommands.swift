@@ -5,6 +5,9 @@ import Foundation
 actor DiscordCommands {
     enum RegistrationError: Error { case failed }
 
+    static let uncertainWriteReply = "The change may have been saved. Check the current state before retrying."
+    static let uncertainObservationReply = "Could not verify server settings. Please try again later."
+
     private let client: any DiscordClient
     private let dispatch: CommandDispatch
     private let transfer: SettingsTransfer
@@ -105,16 +108,22 @@ actor DiscordCommands {
             response = try await dispatch.handle(request, stickers: stickers, dossierMember: member, caller: caller, deferBoard: { [client] in
                 try await boardAcknowledgement.send(client: client, interaction: interaction)
             }, memberRoles: { user in await self.roles(of: user, guild: request.guildID) })
-            if await boardAcknowledgement.sent { deferred = true }
         } catch AdapterError.acknowledgement {
             diagnostic("Acknowledge leaderboard failed.")
             return
         } catch let error as CommandInputError {
             response = autocomplete ? .suggestions([]) : .failure(error.description)
+        } catch GuildStore.StoreError.uncertainObservation {
+            diagnostic("Could not confirm server settings before handling a slash command.")
+            response = autocomplete ? .suggestions([]) : .failure(Self.uncertainObservationReply)
+        } catch GuildStore.StoreError.uncertainWrite {
+            diagnostic("Could not confirm a slash command write.")
+            response = autocomplete ? .suggestions([]) : .failure(Self.uncertainWriteReply)
         } catch {
             report("Handle slash command", guildID: guildID, error: error)
             response = autocomplete ? .suggestions([]) : .failure()
         }
+        if await boardAcknowledgement.sent { deferred = true }
         do {
             try await send(response, to: interaction, deferred: deferred)
         } catch {

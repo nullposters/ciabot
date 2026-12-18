@@ -50,6 +50,39 @@ extension StoreDatabase {
 struct StoreSession: Sendable {
     let database: any StoreDatabase
 
+    // At most two shared bindings and three per row fit even SQLite's older 999-variable limit.
+    private static let importBatchSize = 300
+
+    static func importBatches<Row>(_ rows: [Row]) -> some Sequence<ArraySlice<Row>> {
+        stride(from: 0, to: rows.count, by: importBatchSize).lazy.map { start in
+            rows[start..<min(start + importBatchSize, rows.count)]
+        }
+    }
+
+    /// All identifiers and conflict clauses are fixed by the caller. Build placeholders
+    /// and bind shared values once, even when every row uses them.
+    private func insertBatch<Rows: Collection>(
+        _ rows: Rows, into tableAndColumns: String, sharing shared: [StoreValue],
+        onConflict: String = "", values: (Rows.Element) throws -> [StoreValue]
+    ) async throws {
+        guard !rows.isEmpty else { return }
+        try Task.checkCancellation()
+        let sharedPlaceholders = shared.indices.map { "$\($0 + 1)" }
+        var bindings = shared
+        bindings.reserveCapacity(shared.count + rows.count * 3)
+        let placeholders = try rows.map { row in
+            let start = bindings.count
+            bindings += try values(row)
+            let rowPlaceholders = (start..<bindings.count).map { "$\($0 + 1)" }
+            return "(" + (sharedPlaceholders + rowPlaceholders).joined(separator: ", ") + ")"
+        }.joined(separator: ", ")
+        _ = try await database.query("INSERT INTO \(tableAndColumns) VALUES \(placeholders) \(onConflict)", bindings)
+    }
+
+    private static func userBatch(_ users: [UInt64], guild: UInt64) -> (placeholders: String, bindings: [StoreValue]) {
+        (users.indices.map { "$\($0 + 2)" }.joined(separator: ", "), [.id(guild)] + users.map(StoreValue.id))
+    }
+
     struct Tally: Sendable {
         let definition: TallyDefinition
         let generation: String
@@ -139,25 +172,11 @@ struct StoreSession: Sendable {
     /// The caller holds the write transaction across the reset and all inserts.
     func replaceCounts(_ counts: [UInt64: TallyCount], for name: String, guild: UInt64) async throws {
         try await resetTally(name, for: guild)
-        let rows = counts.sorted { $0.key < $1.key }
-        // Two shared bindings and three per row fit even SQLite's older 999-variable limit.
-        let batchSize = 300
-        for start in stride(from: 0, to: rows.count, by: batchSize) {
-            try Task.checkCancellation()
-            let batch = rows[start..<min(start + batchSize, rows.count)]
-            var bindings: [StoreValue] = [.id(guild), .text(name)]
-            bindings.reserveCapacity(2 + batch.count * 3)
-            let placeholders = batch.map { user, count in
-                let first = bindings.count + 1
-                bindings.append(.id(user))
-                bindings.append(.id(count.total))
-                bindings.append(.float(count.lastCountedAt.timeIntervalSinceReferenceDate))
-                return "($1, $2, $\(first), $\(first + 1), $\(first + 2))"
-            }.joined(separator: ", ")
-            _ = try await database.query("""
-                INSERT INTO tally_counts (guild_id, tally_name, author_id, total, last_counted_at)
-                VALUES \(placeholders)
-                """, bindings)
+        for batch in Self.importBatches(counts.sorted { $0.key < $1.key }) {
+            try await insertBatch(batch, into: "tally_counts (guild_id, tally_name, author_id, total, last_counted_at)",
+                                  sharing: [.id(guild), .text(name)]) { user, count in
+                [.id(user), .id(count.total), .float(count.lastCountedAt.timeIntervalSinceReferenceDate)]
+            }
         }
     }
 
@@ -222,16 +241,169 @@ struct StoreSession: Sendable {
             .map { try ($0.id("user_id"), $0.enlistedAt()) }
     }
 
+    func dossierSummaries(for users: [UInt64], guild: UInt64) async throws
+        -> [UInt64: (enlistedAt: Date, dayCount: Int)] {
+        let (placeholders, bindings) = Self.userBatch(users, guild: guild)
+        let rows = try await database.query("""
+            SELECT p.user_id, p.enlisted, p.generation,
+                (SELECT count(*) FROM dossier_days AS d WHERE d.guild_id = p.guild_id AND d.user_id = p.user_id) AS day_count
+            FROM dossier_people AS p
+            WHERE p.guild_id = $1 AND p.user_id IN (\(placeholders))
+            """, bindings)
+        return try Dictionary(uniqueKeysWithValues: rows.map { row in
+            guard row.column("generation")?.string != nil, let dayCount = row.column("day_count")?.integer else {
+                throw GuildStore.StoreError.invalidStoredValue
+            }
+            return (try row.id("user_id"), (try row.enlistedAt(), dayCount))
+        })
+    }
+
+    private struct DossierDayKey: Hashable {
+        let user: UInt64
+        let day: Int
+
+        init(user: UInt64, day: Int) {
+            self.user = user
+            self.day = day
+        }
+
+        init(_ row: StoreRow) throws {
+            guard let day = row.column("day")?.integer, day >= 0 else {
+                throw GuildStore.StoreError.invalidStoredValue
+            }
+            self.init(user: try row.id("user_id"), day: day)
+        }
+    }
+
+    private static let dossierReadPageBytes = 1024 * 1024
+
+    /// Only candidates with equal enrollment times and day counts need exact comparison.
+    /// Probe the expected day keys and their byte lengths before pulling stored JSON.
+    func dossiersWithMatchingDays(_ candidates: [UInt64: DossierSnapshot], for guild: UInt64) async throws -> Set<UInt64> {
+        var matching = Set(candidates.keys)
+        let keys = candidates.sorted { $0.key < $1.key }.flatMap { user, person in
+            person.days.keys.sorted().map { DossierDayKey(user: user, day: $0) }
+        }
+        for batch in Self.importBatches(keys) {
+            try Task.checkCancellation()
+            let expected = batch.filter { matching.contains($0.user) }
+            guard !expected.isEmpty else { continue }
+            let sizes = try await dossierDayRows(expected, for: guild, selecting: "octet_length(d.totals) AS byte_count")
+            let measurements = try sizes.map { row in
+                guard let size = row.column("byte_count")?.integer, size >= 0 else {
+                    throw GuildStore.StoreError.invalidStoredValue
+                }
+                return (key: try DossierDayKey(row), size: size)
+            }
+            let missing = Set(expected).subtracting(measurements.map(\.key))
+            matching.subtract(missing.map(\.user))
+            var page = [DossierDayKey]()
+            var remaining = Self.dossierReadPageBytes
+            for (key, size) in measurements where matching.contains(key.user) {
+                if !page.isEmpty, size > remaining {
+                    matching.subtract(try await changedDossierDays(page, in: candidates, for: guild))
+                    page.removeAll(keepingCapacity: true)
+                    remaining = Self.dossierReadPageBytes
+                }
+                // One day larger than the budget is read on its own.
+                if matching.contains(key.user) {
+                    page.append(key)
+                    remaining -= size
+                }
+            }
+            matching.subtract(try await changedDossierDays(page, in: candidates, for: guild))
+        }
+        return matching
+    }
+
+    private func changedDossierDays(_ keys: [DossierDayKey], in candidates: [UInt64: DossierSnapshot],
+                                    for guild: UInt64) async throws -> Set<UInt64> {
+        guard !keys.isEmpty else { return [] }
+        try Task.checkCancellation()
+        let rows = try await dossierDayRows(keys, for: guild, selecting: "d.totals")
+        guard rows.count == keys.count else { throw GuildStore.StoreError.invalidStoredValue }
+        var changed = Set<UInt64>()
+        for row in rows {
+            let user = try row.id("user_id")
+            let (day, totals) = try Self.dossierDay(row)
+            if candidates[user]?.days[day] != totals { changed.insert(user) }
+        }
+        return changed
+    }
+
+    private func dossierDayRows(_ keys: [DossierDayKey], for guild: UInt64, selecting column: String) async throws -> [StoreRow] {
+        var bindings: [StoreValue] = [.id(guild)]
+        bindings.reserveCapacity(1 + keys.count * 2)
+        let pairs = keys.map { key in
+            let start = bindings.count + 1
+            bindings += [.id(key.user), .integer(key.day)]
+            return "($\(start), $\(start + 1))"
+        }.joined(separator: ", ")
+        // SQLite assigns numbered names like $1 by first appearance. Bind the guild first on both backends.
+        return try await database.query("""
+            SELECT d.user_id, d.day, \(column)
+            FROM dossier_days AS d
+            WHERE d.guild_id = $1 AND (d.user_id, d.day) IN (VALUES \(pairs))
+            """, bindings)
+    }
+
+    /// The import transaction covers the cascading delete and every insert.
+    func replaceDossierBatch(_ dossiers: [(user: UInt64, snapshot: DossierSnapshot)], for guild: UInt64) async throws {
+        guard !dossiers.isEmpty else { return }
+        let (placeholders, bindings) = Self.userBatch(dossiers.map(\.user), guild: guild)
+        _ = try await database.query("""
+            DELETE FROM dossier_people WHERE guild_id = $1 AND user_id IN (\(placeholders))
+            """, bindings)
+        try await insertBatch(dossiers, into: "dossier_people (guild_id, user_id, enlisted, generation)",
+                              sharing: [.id(guild)]) { user, snapshot in
+            // Replacing a dossier changes consent even when the timestamp stays the same.
+            let person = try DossierEnlistment.fresh(guild: guild, user: user, at: snapshot.enlistedAt)
+            return [.id(user), .float(person.enlistedAt.timeIntervalSince1970), .text(person.generation)]
+        }
+        var days = [(user: UInt64, day: Int, totals: DossierTotals)]()
+        for (user, snapshot) in dossiers {
+            for (day, totals) in snapshot.days.sorted(by: { $0.key < $1.key }) {
+                days.append((user, day, totals))
+                if days.count == Self.importBatchSize {
+                    try await insertDossierDayBatch(days, for: guild)
+                    days.removeAll(keepingCapacity: true)
+                }
+            }
+        }
+        try await insertDossierDayBatch(days, for: guild)
+    }
+
+    private func insertDossierDayBatch(_ days: [(user: UInt64, day: Int, totals: DossierTotals)],
+                                       for guild: UInt64) async throws {
+        try await insertBatch(days, into: "dossier_days (guild_id, user_id, day, totals)",
+                              sharing: [.id(guild)]) { user, day, totals in
+            [.id(user)] + (try Self.dossierDayValues(day, totals))
+        }
+    }
+
     func days(guild: UInt64, user: UInt64, from: Int, through: Int) async throws -> [Int: DossierTotals] {
         let rows = try await database.query("""
             SELECT day,totals FROM dossier_days WHERE guild_id = $1 AND user_id = $2 AND day BETWEEN $3 AND $4
             """, [.id(guild), .id(user), .integer(from), .integer(through)])
         var result: [Int: DossierTotals] = [:]
         for row in rows {
-            guard let day = row.column("day")?.integer, day >= 0 else { throw GuildStore.StoreError.invalidStoredValue }
-            result[day] = try row.decode("totals")
+            let (day, totals) = try Self.dossierDay(row)
+            result[day] = totals
         }
         return result
+    }
+
+    private static func dossierDay(_ row: StoreRow) throws -> (Int, DossierTotals) {
+        guard let day = row.column("day")?.integer, day >= 0 else { throw GuildStore.StoreError.invalidStoredValue }
+        let totals: DossierTotals = try row.decode("totals")
+        try totals.validate()
+        return (day, totals)
+    }
+
+    private static func dossierDayValues(_ day: Int, _ totals: DossierTotals) throws -> [StoreValue] {
+        guard day >= 0 else { throw GuildStore.StoreError.invalidTimestamp }
+        try totals.validate()
+        return [.integer(day), try .json(totals)]
     }
 
     func topTally(for guild: UInt64, user: UInt64) async throws -> (name: String, count: UInt64)? {
@@ -251,7 +423,7 @@ struct StoreSession: Sendable {
         _ = try await database.query("""
             INSERT INTO dossier_days (guild_id,user_id,day,totals) VALUES ($1,$2,$3,$4)
             ON CONFLICT (guild_id,user_id,day) DO UPDATE SET totals = excluded.totals
-            """, [.id(guild), .id(user), .integer(day), try .json(totals)])
+            """, [.id(guild), .id(user)] + (try Self.dossierDayValues(day, totals)))
     }
 
     func pruneDays(before oldest: Int) async throws {
@@ -267,8 +439,30 @@ struct StoreSession: Sendable {
     func saveRaadsScore(_ score: Int, for guild: UInt64, user: UInt64) async throws {
         _ = try await database.query("""
             INSERT INTO raads_scores (guild_id, user_id, score) VALUES ($1, $2, $3)
-            ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score
-            """, [.id(guild), .id(user), .integer(score)])
+            \(Self.raadsScoreConflict)
+            """, [.id(guild)] + (try Self.raadsScoreValues(score, user: user)))
+    }
+
+    func raadsScores(for users: [UInt64], guild: UInt64) async throws -> [UInt64: Int] {
+        let (placeholders, bindings) = Self.userBatch(users, guild: guild)
+        let rows = try await database.query("""
+            SELECT user_id, score FROM raads_scores WHERE guild_id = $1 AND user_id IN (\(placeholders))
+            """, bindings)
+        return try Dictionary(uniqueKeysWithValues: rows.map { try ($0.id("user_id"), Self.score($0)) })
+    }
+
+    func saveRaadsScoreBatch(_ scores: [(key: UInt64, value: Int)], for guild: UInt64) async throws {
+        try await insertBatch(scores, into: "raads_scores (guild_id, user_id, score)", sharing: [.id(guild)],
+                              onConflict: Self.raadsScoreConflict) { user, score in
+            try Self.raadsScoreValues(score, user: user)
+        }
+    }
+
+    private static let raadsScoreConflict = "ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score"
+
+    private static func raadsScoreValues(_ score: Int, user: UInt64) throws -> [StoreValue] {
+        guard user > 0, RaadsCommands.scores.contains(score) else { throw GuildStore.StoreError.invalidStoredValue }
+        return [.id(user), .integer(score)]
     }
 
     func rankedRaadsScores(for guild: UInt64, limit: Int? = nil) async throws -> [(user: UInt64, score: Int)] {

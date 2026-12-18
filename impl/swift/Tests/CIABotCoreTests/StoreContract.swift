@@ -31,6 +31,7 @@ struct StoreContract {
             Scenario("numeric ranking, exclusions and guild isolation") { try await $0.rankings() },
             Scenario("export during a configuration change sees a complete snapshot") { try await $0.concurrentExport() },
             Scenario("multi-batch tally replacement persists every count") { try await $0.batchedTallyImport() },
+            Scenario("multi-batch dossier and score import preserves omitted records") { try await $0.batchedDossierAndScoreImport() },
         ]
         return try storeScenarios + imports.map(activityImport) + scores.map(scoreImport)
     }
@@ -301,6 +302,36 @@ private extension StoreContract {
                                         dossiers: [:], raads: [:])
         let expected = ActivityDataFile(pause: .cleared, tallies: ["js": counts], dossiers: [:], raads: [:])
         let replacement = ActivityDataFile(tallies: ["js": counts])
+        try await verifyImport(ActivityDataFile.decode(replacement.encode()), at: now, before: baseline,
+                               want: expected, skipped: [], ignored: [])
+    }
+
+    func batchedDossierAndScoreImport() async throws {
+        let day = try GuildStore.day(at: now)
+        let enlistedAt = now.addingTimeInterval(-90 * 86_400)
+        let omitted = UInt64.max - 1
+        let users = Array(UInt64(1)...605) + [.max]
+        let empty = DossierSnapshot(enlistedAt: enlistedAt, days: [:])
+        let old = DossierSnapshot(enlistedAt: enlistedAt, days: [day - 1: .init(messages: 4)])
+        let dossiers = Dictionary(uniqueKeysWithValues: users.map { user in
+            let person = user == 2 ? empty : DossierSnapshot(enlistedAt: enlistedAt, days: [
+                day - 89: .init(messages: 3, channels: [String(UInt64.max): 3]),
+                day: .init(messages: Int(user % 7) + 1, interests: ["coffee": 1]),
+            ])
+            return (user, person)
+        })
+        let first = try #require(dossiers[1])
+        var importedDossiers = dossiers
+        importedDossiers[1] = DossierSnapshot(enlistedAt: enlistedAt, days:
+            first.days.merging([day - 90: .init(messages: 9)], uniquingKeysWith: { first, _ in first }))
+        let scores = Dictionary(uniqueKeysWithValues: users.map { ($0, Int($0 % 241)) })
+        let baseline = ActivityDataFile(pause: .cleared, tallies: ["js": [:]], dossiers: [
+            1: old, 2: empty, omitted: old,
+        ], raads: [1: 80, 2: 2, omitted: 240])
+        let expected = ActivityDataFile(pause: .cleared, tallies: ["js": [:]],
+                                        dossiers: dossiers.merging([omitted: old], uniquingKeysWith: { first, _ in first }),
+                                        raads: scores.merging([omitted: 240], uniquingKeysWith: { first, _ in first }))
+        let replacement = ActivityDataFile(dossiers: importedDossiers, raads: scores)
         try await verifyImport(ActivityDataFile.decode(replacement.encode()), at: now, before: baseline,
                                want: expected, skipped: [], ignored: [])
     }

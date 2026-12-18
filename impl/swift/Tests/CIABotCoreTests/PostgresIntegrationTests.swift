@@ -103,6 +103,56 @@ struct PostgresIntegrationTests {
         }
     }
 
+    private func trackInserts(into tables: String..., using admin: PostgreSQLDatabase) async throws {
+        // Count successful INSERT statements in a sequence, which survives rollback.
+        try await admin.query("CREATE SEQUENCE test_insert_statements")
+        try await admin.query("""
+            CREATE FUNCTION test_record_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                PERFORM nextval('test_insert_statements');
+                RETURN NULL;
+            END;
+            $$
+            """)
+        for table in tables {
+            try await admin.query("""
+                CREATE TRIGGER test_record_insert AFTER INSERT ON \(table)
+                FOR EACH STATEMENT EXECUTE FUNCTION test_record_insert()
+                """)
+        }
+    }
+
+    private func successfulInserts(using admin: PostgreSQLDatabase) async throws -> Int {
+        let rows = try await admin.query("""
+            SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS count
+            FROM test_insert_statements
+            """)
+        return try #require(rows.first?.column("count")?.integer)
+    }
+
+    @Test func largeActivityImportsUseBoundedInsertBatches() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            let contract = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            try await contract.withStore { store in
+                let now = Date(timeIntervalSince1970: 86_400)
+                try await store.observe(1)
+                try await trackInserts(into: "raads_scores", "dossier_people", "dossier_days", using: admin)
+
+                let scores = Dictionary(uniqueKeysWithValues: (1...100_000).map { (UInt64($0), $0 % 241) })
+                _ = try await store.importActivity(.init(raads: scores), for: 1, now: now, apply: true)
+                #expect(try await successfulInserts(using: admin) == 334)
+                let rows = try await admin.query("SELECT count(*) AS total FROM raads_scores")
+                #expect(rows.first?.column("total")?.integer == scores.count)
+
+                let snapshot = DossierSnapshot(enlistedAt: now, days: [1: .init(messages: 1)])
+                let dossiers = Dictionary(uniqueKeysWithValues: (1...601).map { (UInt64($0), snapshot) })
+                _ = try await store.importActivity(.init(dossiers: dossiers), for: 1, now: now, apply: true)
+                // Three batches of people and three of their daily totals.
+                #expect(try await successfulInserts(using: admin) == 334 + 3 + 3)
+            }
+        }
+    }
+
     @Test func laterTallyBatchFailureRollsBack() async throws {
         try await PostgreSQLTestSchema.withSchema { location, schema, admin in
             let contract = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
@@ -118,20 +168,7 @@ struct PostgresIntegrationTests {
                 try await writer.observe(guild)
                 _ = try await writer.importActivity(baseline, for: guild, now: now, apply: true)
                 try await contract.withStore { reader in
-                    // Count successful INSERT statements in a sequence, which survives rollback.
-                    try await admin.query("CREATE SEQUENCE test_tally_insert_statements")
-                    try await admin.query("""
-                        CREATE FUNCTION test_record_tally_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-                        BEGIN
-                            PERFORM nextval('test_tally_insert_statements');
-                            RETURN NULL;
-                        END;
-                        $$
-                        """)
-                    try await admin.query("""
-                        CREATE TRIGGER test_record_tally_insert AFTER INSERT ON tally_counts
-                        FOR EACH STATEMENT EXECUTE FUNCTION test_record_tally_insert()
-                        """)
+                    try await trackInserts(into: "tally_counts", using: admin)
                     try await admin.query("""
                         ALTER TABLE tally_counts ADD CONSTRAINT test_reject_author
                         CHECK (author_id <> '18446744073709551615')
@@ -139,11 +176,7 @@ struct PostgresIntegrationTests {
                     await #expect(throws: PostgreSQLStoreError.query) {
                         try await writer.importActivity(replacement, for: guild, now: now, apply: true)
                     }
-                    let inserts = try await admin.query("""
-                        SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS count
-                        FROM test_tally_insert_statements
-                        """)
-                    #expect(inserts.first?.column("count")?.integer == 1)
+                    #expect(try await successfulInserts(using: admin) == 1)
                     let rolledBack = try await reader.activityData(for: guild, includeDossiers: true, now: now)
                     #expect(try rolledBack.encode() == baseline.encode())
 
@@ -168,12 +201,13 @@ struct PostgresIntegrationTests {
                  "dossiers":[{"user":"8","enlisted":1.125,"days":[{"day":1,"totals":{"messages":3}}]}],
                  "raads":[{"user":"5","score":80}]}
                 """#.utf8))
-            let replacement = try ActivityDataFile.decode(Data(#"""
+            var replacement = try ActivityDataFile.decode(Data(#"""
                 {"ciabot_data":1,"pause":90000.125,
                  "tallies":[{"name":"js","counts":[{"user":"5","count":27,"last":86400.25}]}],
-                 "dossiers":[{"user":"8","enlisted":2.25,"days":[{"day":1,"totals":{"messages":7}}]}],
-                 "raads":[{"user":"5","score":100},{"user":"8","score":123}]}
+                 "dossiers":[{"user":"8","enlisted":2.25,"days":[{"day":1,"totals":{"messages":7}}]}]}
                 """#.utf8))
+            replacement.raads = Dictionary(uniqueKeysWithValues: (1...300).map { (UInt64($0), 100) }
+                + [(UInt64.max, 123)])
             try await contract.withStore { writer in
                 try await writer.observe(guild)
                 _ = try await writer.importActivity(baseline, for: guild, now: now, apply: true)
@@ -181,12 +215,15 @@ struct PostgresIntegrationTests {
                     let consent = try await #require(reader.enlistment(for: guild, user: 8))
                     let preview = try await writer.importActivity(replacement, for: guild, now: now, apply: false)
                     #expect(preview.changes.count == 4)
+                    #expect(preview.changes.last == "RAADS-R scores: 301 to import, including 1 replacements.")
 
-                    // The scores run after settings, tally counts and dossiers. User 8 writes last.
+                    // The second score batch fails after settings, tally counts, dossiers and the first score batch.
+                    try await trackInserts(into: "raads_scores", using: admin)
                     try await admin.query("ALTER TABLE raads_scores ADD CONSTRAINT test_reject_score CHECK (score <> 123)")
                     await #expect(throws: PostgreSQLStoreError.query) {
                         try await writer.importActivity(replacement, for: guild, now: now, apply: true)
                     }
+                    #expect(try await successfulInserts(using: admin) == 1)
                     let rolledBack = try await reader.activityData(for: guild, includeDossiers: true, now: now)
                     #expect(try rolledBack.encode() == baseline.encode())
                     #expect(try await reader.enlistment(for: guild, user: 8) == consent)

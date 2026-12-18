@@ -8,6 +8,10 @@ package actor GuildStore {
         case cannotRenameTally
         case invalidTimestamp
         case invalidStoredValue
+        /// The write may have succeeded even though its commit was not confirmed.
+        case uncertainWrite
+        /// The commit of the preliminary guild observation could not be confirmed.
+        case uncertainObservation
     }
 
     let session: StoreSession
@@ -15,7 +19,7 @@ package actor GuildStore {
     private var inUse = false
     private var waiters: [() -> Void] = []
 
-    private init(database: any StoreDatabase) {
+    init(database: any StoreDatabase) {
         session = StoreSession(database: database)
     }
 
@@ -61,14 +65,18 @@ package actor GuildStore {
     /// Only inserting a new guild seeds tallies. An existing guild can intentionally have none.
     @discardableResult
     package func observe(_ guildID: UInt64) async throws -> GuildSettings {
-        try await transaction {
-            if let existing = try await storedSettings(for: guildID) { return existing }
-            let settings = GuildSettings.defaults
-            try await session.insertGuild(guildID, settings: settings)
-            for tally in TallyDefinitions.defaults.all {
-                try await session.insertTally(tally, for: guildID)
+        do {
+            return try await transaction {
+                if let existing = try await storedSettings(for: guildID) { return existing }
+                let settings = GuildSettings.defaults
+                try await session.insertGuild(guildID, settings: settings)
+                for tally in TallyDefinitions.defaults.all {
+                    try await session.insertTally(tally, for: guildID)
+                }
+                return settings
             }
-            return settings
+        } catch StoreError.uncertainWrite {
+            throw StoreError.uncertainObservation
         }
     }
 
@@ -216,6 +224,9 @@ package actor GuildStore {
         } catch {
             // The adapters wait for rollback or discard the connection before returning.
             try? await session.database.rollback()
+            if writing, case PostgreSQLStoreError.uncertainCommit = error {
+                throw StoreError.uncertainWrite
+            }
             throw error
         }
     }

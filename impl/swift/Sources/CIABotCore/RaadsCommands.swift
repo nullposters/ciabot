@@ -70,17 +70,12 @@ extension GuildStore {
 
     package func setRaadsScore(_ score: Int, for guild: UInt64, user: UInt64) async throws {
         try await transaction {
-            try await saveRaadsScore(score, for: guild, user: user)
+            try await session.saveRaadsScore(score, for: guild, user: user)
         }
     }
 
     func storedRaadsScore(for guild: UInt64, user: UInt64) async throws -> Int? {
         try await session.raadsScore(for: guild, user: user)
-    }
-
-    func saveRaadsScore(_ score: Int, for guild: UInt64, user: UInt64) async throws {
-        guard user > 0, RaadsCommands.scores.contains(score) else { throw StoreError.invalidStoredValue }
-        try await session.saveRaadsScore(score, for: guild, user: user)
     }
 
     func storedRaadsScores(for guild: UInt64) async throws -> [UInt64: Int] {

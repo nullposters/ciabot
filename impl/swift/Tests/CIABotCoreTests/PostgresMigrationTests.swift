@@ -103,6 +103,33 @@ struct PostgresIntegrationTestsMigrations {
         }
     }
 
+    @Test func transactionsUseExplicitAccessModes() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            let database = try await PostgreSQLDatabase.open(location, schema: schema)
+            do {
+                try await database.query("SET default_transaction_read_only = on")
+                try await database.begin(writing: true)
+                try await database.query("INSERT INTO guilds VALUES ('123', '{}')")
+                try await database.commit()
+
+                try await database.query("SET default_transaction_read_only = off")
+                try await database.begin(writing: false)
+                let guilds = try await database.query("SELECT id FROM guilds")
+                #expect(guilds.map { $0.column("id")?.string } == ["123"])
+                await #expect(throws: PostgreSQLStoreError.query) {
+                    try await database.query("INSERT INTO guilds VALUES ('456', '{}')")
+                }
+                try await database.rollback()
+            } catch {
+                try? await database.close()
+                throw error
+            }
+            try await database.close()
+            let guilds = try await admin.query("SELECT id FROM guilds")
+            #expect(guilds.map { $0.column("id")?.string } == ["123"])
+        }
+    }
+
     @Test func lockTimeoutReleasesReservationAndBrokenCommitRecovers() async throws {
         try await PostgreSQLTestSchema.withSchema { location, schema, admin in
             let database = try await PostgreSQLDatabase.open(location, schema: schema)
