@@ -62,12 +62,12 @@ To recover, stop the local bot and point `CIABOT_DB` at a copy of the backup.
 
 ## Deploy to DigitalOcean App Platform
 
-On pull requests, [Swift checks](../../.github/workflows/swift.yml) use the `swift` environment without creating a deployment. GitHub requires **@emilybelnavis** to approve the checks. Review workflow changes before approving because the environment holds registry credentials. The checks run with read-only repository access and do not publish images.
+[Swift checks](../../.github/workflows/swift.yml) run automatically on pull requests that change `impl/swift/`, `spec/` or either Swift workflow. They use the `swift` environment with read-only repository access. They require no environment approval, create no deployment and have no access to `DOCR_TOKEN`.
 
 The [Swift release workflow](../../.github/workflows/swift-release.yml) runs on pushes to `main` that change Swift code, build files or either Swift workflow. Changes limited to Markdown files or tests under `impl/swift` skip publication.
 
-1. The release workflow runs the same checks automatically and reads the bot's version with `ciabot --version`. Native Linux runners build and smoke-test the AMD64 and ARM64 images, including their version, database probes and bundled tools.
-2. For a new version, the workflow waits for **@emilybelnavis** to approve publication in the `swift` environment. Only the publish job reads `DOCR_TOKEN`. Keep administrator bypass disabled and rotate the registry read/write credential in that environment before it expires.
+1. The checks, release precheck and image builds run automatically in `swift`. The checks read the bot's version with `ciabot --version`. Native Linux runners build and smoke-test the AMD64 and ARM64 images, including their version, database probes and bundled tools.
+2. For a new version, the publish job waits for **@emilybelnavis** to approve the `swift-release` deployment. Only this environment holds `DOCR_TOKEN`. Keep administrator bypass disabled and rotate the registry read/write credential there before it expires.
 3. The approved job loads the tested images, pushes them to DigitalOcean Container Registry and signs a provenance attestation for the combined image index. After verifying the attestation, it points `latest` at that index and publishes the GitHub release.
 
 Set [`CIABot.version`](Sources/CIABot/CIABot.swift) before merging a new release. Use `X.Y.Z` for stable releases. The suffixes `-alpha`, `-beta` and `-rc` mark GitHub prereleases and can include a number, such as `-rc.1`. If the version is already published, the workflow still tests and builds both images, then skips approval and publication.
