@@ -1,5 +1,4 @@
 import Foundation
-import SQLiteNIO
 
 /// RAADS-R replies are ephemeral. Anyone in the guild can read its leaderboard (§12.1).
 package enum RaadsCommands {
@@ -63,25 +62,6 @@ package enum RaadsCommands {
 }
 
 extension GuildStore {
-    func createRaadsTable() async throws {
-        _ = try await database.query("""
-            CREATE TABLE IF NOT EXISTS raads_scores (
-                guild_id TEXT NOT NULL, user_id TEXT NOT NULL,
-                score INTEGER NOT NULL CHECK (score BETWEEN 0 AND 240),
-                PRIMARY KEY (guild_id, user_id))
-            """)
-        // Upgrade the opt-in board and its partial index, preserving each member's score.
-        let columns = try await database.query("PRAGMA table_info(raads_scores)")
-        if columns.contains(where: { $0.column("name")?.string == "on_leaderboard" }) {
-            _ = try await database.query("DROP INDEX IF EXISTS raads_ranking")
-            _ = try await database.query("ALTER TABLE raads_scores DROP COLUMN on_leaderboard")
-        }
-        _ = try await database.query("""
-            CREATE INDEX IF NOT EXISTS raads_ranking
-                ON raads_scores (guild_id, score DESC, length(user_id), user_id)
-            """)
-    }
-
     package func raadsScore(for guild: UInt64, user: UInt64) async throws -> Int? {
         try await transaction(writing: false) {
             try await storedRaadsScore(for: guild, user: user)
@@ -90,62 +70,29 @@ extension GuildStore {
 
     package func setRaadsScore(_ score: Int, for guild: UInt64, user: UInt64) async throws {
         try await transaction {
-            try await saveRaadsScore(score, for: guild, user: user)
+            try await session.saveRaadsScore(score, for: guild, user: user)
         }
     }
 
     func storedRaadsScore(for guild: UInt64, user: UInt64) async throws -> Int? {
-        let rows = try await database.query("SELECT score FROM raads_scores WHERE guild_id = ? AND user_id = ?",
-                                            [.text(String(guild)), .text(String(user))])
-        return try rows.first.map(Self.raadsScore(from:))
-    }
-
-    func saveRaadsScore(_ score: Int, for guild: UInt64, user: UInt64) async throws {
-        guard user > 0, RaadsCommands.scores.contains(score) else { throw StoreError.invalidStoredValue }
-        _ = try await database.query("""
-            INSERT INTO raads_scores (guild_id, user_id, score) VALUES (?, ?, ?)
-            ON CONFLICT (guild_id, user_id) DO UPDATE SET score = excluded.score
-            """, [.text(String(guild)), .text(String(user)), .integer(score)])
+        try await session.raadsScore(for: guild, user: user)
     }
 
     func storedRaadsScores(for guild: UInt64) async throws -> [UInt64: Int] {
-        let entries = try await rankedRaadsScores(for: guild, limit: -1)
+        let entries = try await session.rankedRaadsScores(for: guild)
         return Dictionary(uniqueKeysWithValues: entries)
     }
 
     func raadsLeaderboard(for guild: UInt64) async throws -> [(user: UInt64, score: Int)] {
         try await transaction(writing: false) {
-            try await rankedRaadsScores(for: guild, limit: 10)
+            try await session.rankedRaadsScores(for: guild, limit: 10)
         }
-    }
-
-    private func rankedRaadsScores(for guild: UInt64, limit: Int) async throws -> [(user: UInt64, score: Int)] {
-        // Snowflakes use unsigned decimal text. Sort by length then digits to avoid signed overflow.
-        let rows = try await database.query("""
-            SELECT user_id, score FROM raads_scores WHERE guild_id = ?
-            ORDER BY score DESC, length(user_id), user_id LIMIT ?
-            """, [.text(String(guild)), .integer(limit)])
-        return try rows.map { row in
-            guard case .text(let raw) = row.column("user_id"), let user = UInt64(raw), user > 0, String(user) == raw else {
-                throw StoreError.invalidStoredValue
-            }
-            return (user, try Self.raadsScore(from: row))
-        }
-    }
-
-    private static func raadsScore(from row: SQLiteRow) throws -> Int {
-        guard case .integer(let score) = row.column("score"), RaadsCommands.scores.contains(score) else {
-            throw StoreError.invalidStoredValue
-        }
-        return score
     }
 
     @discardableResult
     package func forgetRaadsScore(for guild: UInt64, user: UInt64) async throws -> Bool {
         try await transaction {
-            let rows = try await database.query("DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ? RETURNING user_id",
-                                                [.text(String(guild)), .text(String(user))])
-            return !rows.isEmpty
+            try await session.deleteRaadsScore(for: guild, user: user)
         }
     }
 }

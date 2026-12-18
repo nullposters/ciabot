@@ -7,6 +7,7 @@ import Testing
 struct TemporaryGuildDatabase {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let settings: StartupSettings
+    var path: String { directory.appendingPathComponent("ciabot.db").path }
 
     init() throws {
         settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "STATE_DIRECTORY": directory.path])
@@ -25,7 +26,7 @@ struct TemporaryGuildDatabase {
     }
 
     func withSQL(_ body: (SQLiteConnection) async throws -> Void) async throws {
-        let connection = try await SQLiteConnection.open(storage: .file(path: settings.databasePath))
+        let connection = try await SQLiteConnection.open(storage: .file(path: path))
         do {
             try await body(connection)
         } catch {
@@ -62,7 +63,7 @@ private func observeAndReopenGuildStore() async throws {
         #expect(other.embedFixes == EmbedRules.defaults.all)
         #expect(try await store.tallies(for: guild - 1).all.map(\.name) == ["js"])
     }
-    #expect(FileManager.default.fileExists(atPath: database.settings.databasePath))
+    #expect(FileManager.default.fileExists(atPath: database.path))
     try await database.withStore { store in
         let reopened = try await store.observe(guild)
         #expect(reopened.bypassPrefix == "!")
@@ -331,4 +332,69 @@ private func failedGuildStoreRollback() async throws {
     try await db.withStore { store in
         await #expect(throws: GuildSettings.ValidationError.self) { try await store.observe(333) }
     }
+}
+
+@Test("SQLite health probe opens the configured file read-only")
+private func sqliteHealthProbe() async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    let path = database.directory.appendingPathComponent("probe file #?.db").path
+    let location = DatabaseLocation.sqlite(path: path)
+
+    await #expect(throws: (any Error).self) { try await GuildStore.probe(location: location) }
+    #expect(!FileManager.default.fileExists(atPath: path))
+
+    let connection = try await SQLiteConnection.open(storage: .file(path: path))
+    try await connection.close()
+    await #expect(throws: (any Error).self) { try await GuildStore.probe(location: location) }
+    let uninitialized = try await SQLiteConnection.open(storage: .file(path: path))
+    let tables = try await uninitialized.query("SELECT name FROM sqlite_schema WHERE type = 'table'")
+    try await uninitialized.close()
+    #expect(tables.isEmpty)
+
+    let store = try await GuildStore.open(location: location)
+    try await store.close()
+    try await GuildStore.probe(location: location)
+}
+
+@Test("SQLite health probes preserve file URI paths and force read-only access", arguments: [
+    ("file:", ""),
+    ("file:", "?mode=rw"),
+    ("file://localhost", "?mo%64e=rwc&vfs=unix&cache=private#fragment?mode=rwc"),
+    ("file://", "?unused=?mode=rw&mode=rw"),
+])
+private func sqliteHealthProbeURI(prefix: String, query: String) async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    let name = "probe file #?%25.db"
+    let file = database.directory.appendingPathComponent(name)
+    let uri = prefix + file.path(percentEncoded: true) + query
+    let location = try DatabaseLocation(environment: ["CIABOT_DB": uri])
+
+    await #expect(throws: (any Error).self) { try await GuildStore.probe(location: location) }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: database.directory.path).isEmpty)
+
+    let store = try await GuildStore.open(location: .sqlite(path: file.path))
+    _ = try await store.observe(25)
+    try await store.close()
+    try await GuildStore.probe(location: location)
+
+    let readOnly = try await SQLiteStoreDatabase.openReadOnly(path: uri)
+    let error = try await #require(throws: SQLiteError.self) {
+        try await readOnly.query("DELETE FROM guilds")
+    }
+    try await readOnly.close()
+    #expect(error.reason == .readOnly)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: database.directory.path) == [name])
+}
+
+@Test("SQLite health probes do not substitute a disk file for a memory URI")
+private func sqliteHealthProbeMemory() async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { _ in }
+    let uri = "file:\(database.directory.path(percentEncoded: true))/ciabot.db?%6Dode=mem%6Fry"
+    let location = try DatabaseLocation(environment: ["CIABOT_DB": uri])
+
+    await #expect(throws: (any Error).self) { try await GuildStore.probe(location: location) }
 }

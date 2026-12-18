@@ -1,9 +1,9 @@
-import CIABotCore
 import DiscordBM
 import Foundation
 import Testing
 
 @testable import CIABot
+@testable import CIABotCore
 
 private typealias Object = [String: Any]
 private typealias Call = RecordingDiscordClient.Call
@@ -36,15 +36,20 @@ private func interaction(_ route: String, owner: String = "51", guild: String = 
     return try JSONDecoder().decode(Interaction.self, from: JSONSerialization.data(withJSONObject: event))
 }
 
-private func withTransfer(_ replies: [Response], bytes: Data = Data(),
+private func withTransfer(_ replies: [Response], bytes: Data = Data(), database: LostCommitResponseDatabase? = nil,
+                          expectDownload: Bool = true,
+                          diagnostic: @escaping @Sendable (String) -> Void = { Issue.record("\($0)") },
                           body: (DiscordCommands, RecordingDiscordClient, GuildStore) async throws -> Void) async throws {
     let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:", "CIABOT_COMMAND_NAME": "fbi"])
-    let store = try await GuildStore.open(settings: settings)
+    let store: GuildStore
+    if let database { store = GuildStore(database: database) }
+    else { store = try await GuildStore.open(settings: settings) }
     let client = RecordingDiscordClient(replies)
     let commands = DiscordCommands(client: client, settings: settings, store: store, download: { address in
+        #expect(expectDownload, "Unexpected attempt to download the import attachment")
         #expect(address == "https://cdn.discordapp.com/attachments/example")
         return bytes
-    }, diagnostic: { Issue.record("\($0)") })
+    }, diagnostic: diagnostic)
     do {
         try await body(commands, client, store)
         for call in await client.calls {
@@ -323,6 +328,52 @@ private func buttons(_ call: Call) throws -> [String] {
             #expect(!result.enabled && result.bypassPrefix == "!")
             #expect(try await store.tallies(for: 42).all.isEmpty)
             #expect(await client.calls.count == 16)
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func uncertainImportCommitRequiresCheckingCurrentState(settingsFile: Bool) async throws {
+        let database = try await LostCommitResponseDatabase()
+        let file = Data((settingsFile ? "format = 1\nenabled = false\n" : #"{"ciabot_data":1,"pause":"forever"}"#).utf8)
+        let requestAndConfirmation = settingsFile ? inventory + inventory : callbacks + callbacks
+        try await withTransfer(requestAndConfirmation + callbacks, bytes: file, database: database, diagnostic: {
+            #expect($0 == "Could not confirm a settings or activity transfer write.")
+        }) { commands, client, store in
+            await commands.handle(try interaction("import"))
+            let id = try buttons(try #require(await client.calls.last))[0]
+            await database.loseResponse(writing: true)
+            await commands.handle(try interaction(id))
+            let edit = try #require(await client.calls.last).json(as: Object.self)
+            #expect(edit["content"] as? String == "The change may have been saved. Check the current state before retrying.")
+            #expect(edit["components"] == nil)
+
+            let settings = try await store.settings(for: 42)
+            #expect(settings.enabled == !settingsFile && settings.pausedForever == !settingsFile)
+            await commands.handle(try interaction(id))
+            let duplicate = try #require(await client.calls.last).json(as: Object.self)
+            #expect((duplicate["content"] as? String)?.contains("was already used") == true)
+            #expect(await database.writeCount == 2)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func uncertainGuildObservationStopsImportBeforeDownload(existingGuild: Bool) async throws {
+        let database = try await LostCommitResponseDatabase()
+        let bytes = Data(#"{"ciabot_data":1,"pause":"forever"}"#.utf8)
+        try await withTransfer(callbacks, bytes: bytes, database: database, expectDownload: false, diagnostic: {
+            #expect($0 == "Could not confirm server settings before processing a transfer.")
+        }) { commands, client, store in
+            if existingGuild { try await store.observe(42) }
+            let priorWrites = await database.writeCount
+            await database.loseResponse(writing: true)
+            await commands.handle(try interaction("import"))
+            let calls = await client.calls
+            try #require(calls.count == 2)
+            let edit = try calls[1].json(as: Object.self)
+            #expect(edit["content"] as? String == "Could not verify server settings. Please try again later.")
+            #expect(edit["components"] == nil)
+            #expect(try await !store.settings(for: 42).pausedForever)
+            #expect(await database.writeCount == priorWrites + 1)
         }
     }
 
