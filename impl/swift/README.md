@@ -62,9 +62,24 @@ To recover, stop the local bot and point `CIABOT_DB` at a copy of the backup.
 
 ## Deploy to DigitalOcean App Platform
 
-On pushes to `main` that change the Swift implementation or its workflows, the [Swift release workflow](../../.github/workflows/swift-release.yml) runs the [debug test suite](../../.github/workflows/swift.yml), builds and smoke-tests the `linux/amd64` production image, and pushes it to `registry.digitalocean.com/nullposters/ciabot-swift`. It publishes a signed build-provenance attestation to GitHub and the registry, then creates a `swift-r<N>` GitHub release with an `image.json` that records the image digest and source commit. The registry carries both the commit SHA and the numbered release tag. Reruns check for an existing release before pushing so a rebuild cannot move a published commit tag. Publishing uses the `DOCR_TOKEN` repository secret, which holds a read/write registry credential. Replace that secret when the credential expires.
+The [Swift release workflow](../../.github/workflows/swift-release.yml) runs on pushes to `main` that change Swift code, build files or either Swift workflow. Changes limited to Markdown files or tests under `impl/swift` skip publication.
 
-Create a single App Platform worker from the DigitalOcean Container Registry image. Select the digest from the release's `image.json` and use the image's default command. Set `DISCORD_TOKEN` as an encrypted runtime variable and configure [PostgreSQL](#postgresql) for the worker. App Platform replaces the container filesystem on redeploy, so persistent bot data belongs in PostgreSQL. [Deploy from a container image](https://docs.digitalocean.com/products/app-platform/how-to/deploy-from-container-images/) · [App Platform storage](https://docs.digitalocean.com/products/app-platform/how-to/store-data/)
+1. The [checks](../../.github/workflows/swift.yml) run the debug suite with PostgreSQL and read the bot's version with `ciabot --version`. Native Linux runners build and smoke-test the AMD64 and ARM64 images, including their version, database probes and bundled tools.
+2. For a new version, the workflow waits for **@emilybelnavis** to approve the `swift-production` deployment. Only the publish job uses that environment and its `DOCR_TOKEN` secret. Keep administrator bypass disabled and rotate the registry read/write credential in that environment before it expires.
+3. The approved job loads the tested images, pushes them to DigitalOcean Container Registry and signs a provenance attestation for the combined image index. After verifying the attestation, it points `latest` at that index and publishes the GitHub release.
+
+Set [`CIABot.version`](Sources/CIABot/CIABot.swift) before merging a new release. Use `X.Y.Z` for stable releases. The suffixes `-alpha`, `-beta` and `-rc` mark GitHub prereleases and can include a number, such as `-rc.1`. If the version is already published, the workflow still tests and builds both images, then skips approval and publication.
+
+For example, version `1.0.0-beta` produces the Git tag and GitHub release title `swift-v1.0.0-beta`. The attached `ciabot-swift-v1.0.0-beta.json` records the source commit, the attested index digest and both platform digests.
+
+| Tag on `registry.digitalocean.com/nullposters/ciabot-swift` | Image |
+| --- | --- |
+| `v-1.0.0-beta` | Both architectures for that version |
+| `latest` or no tag | Latest approved version for the host architecture |
+| `latest-amd64` | Linux AMD64 |
+| `latest-arm64` | Linux ARM64 |
+
+Create a single App Platform worker from the DigitalOcean Container Registry image. Select the `digest` from the release's JSON file and use the image's default command. Set `DISCORD_TOKEN` as an encrypted runtime variable and configure [PostgreSQL](#postgresql) for the worker. App Platform replaces the container filesystem on redeploy, so persistent bot data belongs in PostgreSQL. [Deploy from a container image](https://docs.digitalocean.com/products/app-platform/how-to/deploy-from-container-images/) · [App Platform storage](https://docs.digitalocean.com/products/app-platform/how-to/store-data/)
 
 After deployment, check the worker logs and confirm that the bot answers `/fbi status` in Discord. The image includes the MiniLM model and encoder for [local topics](#optional-local-topics). It also ships with `yt-dlp`, with [video downloads](#video-replies) off by default.
 

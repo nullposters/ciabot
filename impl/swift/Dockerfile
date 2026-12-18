@@ -1,11 +1,12 @@
 FROM swift:6.4.2-noble AS build
+ARG TARGETARCH
 WORKDIR /build
 COPY Package.swift Package.resolved ./
 COPY Sources/ Sources/
 COPY Tests/ Tests/
 
 # Reuse dependency checkouts and compiled modules on the selected builder.
-RUN --mount=type=cache,id=ciabot-swift-build,target=/build/.build,sharing=locked \
+RUN --mount=type=cache,id=ciabot-swift-build-${TARGETARCH},target=/build/.build,sharing=locked \
     swift build -c release --force-resolved-versions --static-swift-stdlib && \
     install -D .build/release/ciabot /release/ciabot && \
     strip --strip-debug /release/ciabot && \

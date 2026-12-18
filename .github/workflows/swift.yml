@@ -6,7 +6,12 @@ on:
       - "impl/swift/**"
       - "spec/**"
       - ".github/workflows/swift.yml"
+      - ".github/workflows/swift-release.yml"
   workflow_call:
+    outputs:
+      version:
+        description: Version reported by the tested Swift executable
+        value: ${{ jobs.check.outputs.version }}
 
 permissions:
   contents: read
@@ -16,6 +21,8 @@ jobs:
     name: Swift checks
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     services:
       postgres:
         image: postgres:16
@@ -40,3 +47,18 @@ jobs:
             --env CIABOT_TEST_POSTGRES_URL \
             --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/impl/swift \
             swift:6.4.2-noble swift test -c debug --force-resolved-versions
+      - name: Read and validate the bot version
+        id: version
+        shell: bash
+        run: |
+          version=$(docker run --rm --network none \
+            --volume "$GITHUB_WORKSPACE:/workspace:ro" --workdir /workspace/impl/swift \
+            swift:6.4.2-noble .build/debug/ciabot --version)
+          number='(0|[1-9][0-9]*)'
+          pattern="^$number\\.$number\\.$number(-(alpha|beta|rc)(\\.$number)?)?$"
+          # Docker tags have a 128-character limit including the v- prefix.
+          if [[ ! "$version" =~ $pattern || ${#version} -gt 126 ]]; then
+            echo "::error::Expected X.Y.Z with an optional -alpha, -beta or -rc suffix and optional prerelease number."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"

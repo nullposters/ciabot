@@ -4,9 +4,15 @@ import Foundation
 
 @main
 struct CIABot {
+    static let version = "1.0.0-beta"
+
     static func main() async {
         let diagnostic: @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         let arguments = CommandLine.arguments
+        if arguments.contains("--version") {
+            print(version)
+            return
+        }
         let environment = ProcessInfo.processInfo.environment
         if let status = await databaseCheckExitCode(arguments: arguments, environment: environment, diagnostic: diagnostic) {
             exit(status)
