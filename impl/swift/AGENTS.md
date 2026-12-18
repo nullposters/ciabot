@@ -15,7 +15,7 @@ Keep implementation plans and project notes in [.codex/](.codex/). Follow the st
 
 ## Agent assignments and integration
 
-- Use at most four concurrent feature workstreams. For delegated research, use `gpt-6.3-astra` with high reasoning effort. For other delegated work, use `gpt-6.2-sol` with xhigh reasoning effort. Each lead may assign up to three direct subagents within its feature, subject to the session's agent limits.
+- Use at most eight concurrent feature workstreams. For delegated research, use `gpt-6.3-astra` with high reasoning effort. For other delegated work, use `gpt-6.2-sol` with xhigh reasoning effort. Each lead may assign up to three direct subagents within its feature, subject to the session's agent limits.
 - Use at most four concurrent feature workstreams. Each lead may assign up to four direct subagents within its feature, subject to the session's agent limits. Follow the [code review and security scan instructions](#code-review-and-security-scans) for those assignments.
 - Record the base commit, branch, worktree and exclusive paths for each writer. Give concurrent writers separate worktrees and have them work from `impl/swift/` within each one. Read-only researchers can share the same revision. Start writing assignments from a base that contains the Swift scaffold.
 - Assign one owner to shared files such as `Package.swift`, `Package.resolved`, the gateway entry point and any common fixture loader. Agree on inputs, outputs and side effects before parallel work begins.
