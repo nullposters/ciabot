@@ -156,7 +156,7 @@ jobs:
     needs: [checks, release-precheck, build]
     if: needs.release-precheck.outputs.publish == 'true'
     # Only this job can access DOCR_TOKEN, after @emilybelnavis approves the deployment.
-    environment: swift-production
+    environment: swift
     # An outstanding approval must not block tests and builds on later merges.
     concurrency:
       group: swift-release
@@ -180,8 +180,8 @@ jobs:
           # Fail closed if the environment rules change or an administrator bypasses them.
           if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
             jq -e 'any(.[]; .state == "approved" and .user.login == "emilybelnavis" and
-              any(.environments[]; .name == "swift-production"))' >/dev/null; then
-            echo "::error::Could not verify @emilybelnavis's approval of swift-production for this run."
+              any(.environments[]; .name == "swift"))' >/dev/null; then
+            echo "::error::Could not verify @emilybelnavis's approval of swift for this run."
             exit 1
           fi
       - name: Check registry configuration
@@ -189,7 +189,7 @@ jobs:
           DOCR_TOKEN: ${{ secrets.DOCR_TOKEN }}
         run: |
           if [[ -z "$DOCR_TOKEN" ]]; then
-            echo "::error::Set DOCR_TOKEN in the swift-production environment."
+            echo "::error::Set DOCR_TOKEN in the swift environment."
             exit 1
           fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
