@@ -11,7 +11,7 @@ on:
     outputs:
       version:
         description: Version reported by the tested Swift executable
-        value: ${{ jobs.check.outputs.version }}
+        value: ${{ jobs.release-checks.outputs.version }}
 
 permissions:
   contents: read
@@ -19,11 +19,13 @@ permissions:
 jobs:
   check:
     name: Swift checks
+    if: github.event_name == 'pull_request'
+    environment:
+      name: swift
+      deployment: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    outputs:
-      version: ${{ steps.version.outputs.version }}
-    services:
+    services: &swift-services
       postgres:
         image: postgres:16
         env:
@@ -34,7 +36,7 @@ jobs:
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U BotUser -d ciabot_test"
           --health-interval 2s --health-timeout 5s --health-retries 10
-    steps:
+    steps: &swift-checks
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -62,3 +64,14 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # The release workflow requests approval only after both images are built.
+  release-checks:
+    name: Swift release checks
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    services: *swift-services
+    steps: *swift-checks

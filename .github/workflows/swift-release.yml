@@ -155,7 +155,7 @@ jobs:
     name: Publish swift-v${{ needs.checks.outputs.version }}
     needs: [checks, release-precheck, build]
     if: needs.release-precheck.outputs.publish == 'true'
-    # Only this job can access DOCR_TOKEN, after @emilybelnavis approves the deployment.
+    # Only this job reads DOCR_TOKEN, after @emilybelnavis approves publication.
     environment: swift
     # An outstanding approval must not block tests and builds on later merges.
     concurrency:
