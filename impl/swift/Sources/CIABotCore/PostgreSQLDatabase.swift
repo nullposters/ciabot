@@ -200,7 +200,7 @@ actor PostgreSQLDatabase: StoreDatabase {
         try await begin(writing: true)
         do {
             let ownership = try await query("""
-                SELECT (nspowner = (CURRENT_USER::pg_catalog.regrole)::oid)::integer AS owned
+                SELECT (pg_catalog.pg_get_userbyid(nspowner) = CURRENT_USER)::integer AS owned
                 FROM pg_catalog.pg_namespace WHERE nspname = $1
                 """, [.text(schema)])
             if let row = ownership.first {

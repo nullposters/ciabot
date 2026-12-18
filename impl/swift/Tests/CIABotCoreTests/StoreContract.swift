@@ -23,7 +23,7 @@ struct StoreContract {
         try #require(!imports.isEmpty && !scores.isEmpty)
         let storeScenarios = [
             Scenario("concurrent first observation and settings edits") { try await $0.concurrentEdits() },
-            Scenario("throwing and cancelled edits release the writer") { try await $0.failedEdits() },
+            Scenario("rollback on edit failure or cancellation after a write") { try await $0.failedEdits() },
             Scenario("twelve simultaneous credits without cooldown") { try await $0.concurrentCredits(cooldown: 0) },
             Scenario("twelve simultaneous credits with cooldown") { try await $0.concurrentCredits(cooldown: 60) },
             Scenario("deleted and reordered tally generations survive reopening") { try await $0.tallyGenerations() },
@@ -100,15 +100,19 @@ struct StoreContract {
                     }
                 }
                 let edit = Task {
-                    try await first.updateSettings(for: guild) {
-                        $0.bypassPrefix = "cancelled"
+                    try await first.transaction {
+                        var settings = try await first.requireSettings(for: guild)
+                        settings.bypassPrefix = "cancelled"
+                        try await first.saveSettings(settings, for: guild)
+                        #expect(try await first.requireSettings(for: guild).bypassPrefix == "cancelled")
+                        // Return normally so the transaction runner must detect cancellation before commit.
                         withUnsafeCurrentTask { $0?.cancel() }
-                        try Task.checkCancellation()
                     }
                 }
                 await #expect(throws: CancellationError.self) { try await edit.value }
                 try await second.updateSettings(for: guild) { settings in
-                    #expect(settings.enabled && settings.bypassPrefix == GuildSettings.defaults.bypassPrefix)
+                    #expect(settings.enabled)
+                    #expect(settings.bypassPrefix == GuildSettings.defaults.bypassPrefix)
                     settings.bypassPrefix = "saved"
                 }
                 #expect(try await first.settings(for: guild).bypassPrefix == "saved")

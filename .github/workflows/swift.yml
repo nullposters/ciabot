@@ -15,14 +15,28 @@ jobs:
   check:
     name: Swift checks
     runs-on: ubuntu-latest
-    container: swift:6.4.2-noble
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: impl/swift
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          # Reopening the schema must preserve the case of the owner's role name.
+          POSTGRES_USER: BotUser
+          POSTGRES_PASSWORD: ciabot-test
+          POSTGRES_DB: ciabot_test
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U BotUser -d ciabot_test"
+          --health-interval 2s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Unit tests and shared cases
-        run: swift test -c debug --force-resolved-versions
+      - name: Unit tests, shared cases and PostgreSQL integration tests
+        env:
+          CIABOT_TEST_POSTGRES_URL: postgresql://BotUser:ciabot-test@127.0.0.1/ciabot_test?sslmode=disable
+        # Share loopback with PostgreSQL so plaintext stays local and no port is published.
+        run: |
+          docker run --rm --network "container:${{ job.services.postgres.id }}" \
+            --env CIABOT_TEST_POSTGRES_URL \
+            --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/impl/swift \
+            swift:6.4.2-noble swift test -c debug --force-resolved-versions
