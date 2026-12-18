@@ -6,7 +6,6 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [
         .executable(name: "ciabot", targets: ["CIABot"]),
-        .executable(name: "ciabot-migrate", targets: ["DatabaseMigration"]),
     ],
     dependencies: [
         .package(url: "https://github.com/DiscordBM/DiscordBM", exact: "1.16.2"),
@@ -26,7 +25,6 @@ let package = Package(
             name: "CIABot",
             dependencies: ["CIABotCore", .product(name: "DiscordBM", package: "DiscordBM")]
         ),
-        .executableTarget(name: "DatabaseMigration", dependencies: ["CIABotCore"], path: "Tools/DatabaseMigration"),
         .testTarget(
             name: "CIABotCoreTests",
             dependencies: ["CIABotCore", .product(name: "SQLiteNIO", package: "sqlite-nio"),

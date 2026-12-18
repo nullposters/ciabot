@@ -1,0 +1,170 @@
+# Publish tested linux/amd64 images to DOCR and announce their attested digests
+# in swift-r<N> GitHub releases.
+name: Release swift
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "impl/swift/**"
+      - "!impl/swift/**/*.md"
+      - "!impl/swift/Tests/**"
+      - "spec/**"
+      - ".github/workflows/swift.yml"
+      - ".github/workflows/swift-release.yml"
+
+permissions: {}
+
+concurrency:
+  group: swift-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: registry.digitalocean.com/nullposters/ciabot-swift
+
+jobs:
+  checks:
+    if: github.repository == 'nullposters/ciabot'
+    uses: ./.github/workflows/swift.yml
+    permissions:
+      contents: read
+
+  build:
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Check registry configuration
+        env:
+          DOCR_TOKEN: ${{ secrets.DOCR_TOKEN }}
+        run: |
+          if [[ -z "$DOCR_TOKEN" ]]; then
+            echo "::error::Set the DOCR_TOKEN repository secret to a DigitalOcean registry read/write credential."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build production image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: impl/swift
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+      - name: Smoke-test the database probe and bundled tools
+        run: |
+          docker run --rm --network none --entrypoint sh "$IMAGE:$GITHUB_SHA" -ec '
+            sqlite3 "$CIABOT_DB" "CREATE TABLE guilds (id INTEGER PRIMARY KEY)"
+            /opt/ciabot/ciabot --check-database
+            yt-dlp --version >&2
+            printf "%s" "topic model readiness" | timeout 30s "$CIABOT_TOPIC_EXECUTABLE" \
+              --file /dev/stdin --model "$CIABOT_TOPIC_MODEL" --pooling mean --embd-normalize 2 \
+              --embd-output-format array --no-escape --log-verbosity 1 \
+              --n-gpu-layers 0 --threads 2 --ctx-size 512 --batch-size 512
+          ' | jq -e 'type == "array" and length == 1 and
+            (.[0] | type == "array" and length == 384 and all(type == "number") and any(. != 0))' >/dev/null
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: registry.digitalocean.com
+          username: ciabot
+          password: ${{ secrets.DOCR_TOKEN }}
+      - name: Push the tested image and record its digest
+        id: push
+        run: |
+          docker push "$IMAGE:$GITHUB_SHA" | tee "$RUNNER_TEMP/docker-push.log"
+          digest=$(awk '$2 == "digest:" { print $3 }' "$RUNNER_TEMP/docker-push.log")
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Docker did not report a single image manifest digest."
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      DIGEST: ${{ needs.build.outputs.digest }}
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: registry.digitalocean.com
+          username: ciabot
+          password: ${{ secrets.DOCR_TOKEN }}
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ env.DIGEST }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Verify the image's build provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "oci://$IMAGE@$DIGEST" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/swift-release.yml" \
+            --source-ref refs/heads/main \
+            --source-digest "$GITHUB_SHA" \
+            --deny-self-hosted-runners
+      - name: Tag the attested image and publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="swift-r${GITHUB_RUN_NUMBER}"
+          jq -n --arg tag "$tag" --arg image "$IMAGE" --arg digest "$DIGEST" --arg commit "$GITHUB_SHA" \
+            '{format: 1, tag: $tag, image: $image, digest: $digest, commit: $commit}' > "$RUNNER_TEMP/image.json"
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern image.json --output - \
+              | diff - "$RUNNER_TEMP/image.json"
+            exit
+          fi
+
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:$tag" "$IMAGE@$DIGEST"
+          tagged_digest=$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -er .digest)
+          if [[ "$tagged_digest" != "$DIGEST" ]]; then
+            echo "::error::The release tag does not resolve to the attested digest."
+            exit 1
+          fi
+
+          gh release create "$tag" "$RUNNER_TEMP/image.json" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$tag (Swift bot)" \
+            --latest=false \
+            --notes-file - <<NOTES
+          The Swift bot's production image, built from $GITHUB_SHA for linux/amd64:
+
+          \`\`\`
+          $IMAGE@$DIGEST
+          \`\`\`
+
+          Authenticate to DigitalOcean Container Registry, then verify the build provenance:
+
+          \`\`\`sh
+          gh attestation verify oci://$IMAGE@$DIGEST \\
+            --repo $GITHUB_REPOSITORY \\
+            --signer-workflow $GITHUB_REPOSITORY/.github/workflows/swift-release.yml \\
+            --source-ref refs/heads/main \\
+            --source-digest $GITHUB_SHA \\
+            --deny-self-hosted-runners
+          \`\`\`
+          NOTES

@@ -14,7 +14,7 @@ package enum DatabaseLocation: Sendable, CustomStringConvertible, CustomReflecta
         case invalidDatabaseLocation
 
         package var description: String {
-            "Set CIABOT_DB to a SQLite path, or configure DB_URL, DB_USERNAME, DB_PASSWORD and DB_DBNAME for PostgreSQL. DB_PORT is optional and must be between 1 and 65535."
+            "Set CIABOT_DB to a SQLite path or to postgresql. PostgreSQL requires DB_URL, DB_USERNAME, DB_PASSWORD and DB_DBNAME. DB_PORT is optional and must be between 1 and 65535."
         }
 
         package var errorDescription: String? { description }
@@ -30,11 +30,22 @@ package enum DatabaseLocation: Sendable, CustomStringConvertible, CustomReflecta
     package var customMirror: Mirror { Mirror(self, children: [:]) }
 
     package init(environment: [String: String]) throws(ValidationError) {
+        let value = environment["CIABOT_DB"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let selectsPostgreSQL = value == "postgresql"
+        if !value.isEmpty && !selectsPostgreSQL {
+            guard value.prefixMatch(of: #/[A-Za-z][A-Za-z0-9+.\-]*:/#) == nil else {
+                throw .invalidDatabaseLocation
+            }
+            self = .sqlite(path: value)
+            return
+        }
+
         let keys = ["DB_URL", "DB_USERNAME", "DB_PASSWORD", "DB_DBNAME"]
         let rawPort = environment["DB_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let caPath = environment["DB_SSLROOTCERT"].flatMap { $0.isEmpty ? nil : $0 }
         let caPEM = environment["DB_CACERT"].flatMap { $0.isEmpty ? nil : $0 }
-        if !rawPort.isEmpty || caPath != nil || caPEM != nil || keys.contains(where: { !(environment[$0] ?? "").isEmpty }) {
+        if selectsPostgreSQL || !rawPort.isEmpty || caPath != nil || caPEM != nil
+            || keys.contains(where: { !(environment[$0] ?? "").isEmpty }) {
             guard let url = environment["DB_URL"],
                   let components = URLComponents(string: url, encodingInvalidCharacters: false),
                   components.percentEncodedUser == nil, components.percentEncodedPassword == nil,
@@ -60,23 +71,14 @@ package enum DatabaseLocation: Sendable, CustomStringConvertible, CustomReflecta
             return
         }
 
-        let value = environment["CIABOT_DB"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !value.isEmpty else {
-            let firstDirectory = environment["STATE_DIRECTORY"]?
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first
-            if let firstDirectory, !firstDirectory.isEmpty {
-                self = .sqlite(path: (String(firstDirectory) as NSString).appendingPathComponent("ciabot.db"))
-            } else {
-                self = .sqlite(path: "./ciabot.db")
-            }
-            return
+        let firstDirectory = environment["STATE_DIRECTORY"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first
+        if let firstDirectory, !firstDirectory.isEmpty {
+            self = .sqlite(path: (String(firstDirectory) as NSString).appendingPathComponent("ciabot.db"))
+        } else {
+            self = .sqlite(path: "./ciabot.db")
         }
-
-        guard value.prefixMatch(of: #/[A-Za-z][A-Za-z0-9+.\-]*:/#) == nil else {
-            throw .invalidDatabaseLocation
-        }
-        self = .sqlite(path: value)
     }
 
 }

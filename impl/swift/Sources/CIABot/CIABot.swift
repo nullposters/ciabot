@@ -36,7 +36,7 @@ struct CIABot {
             exit(EXIT_FAILURE)
         }
         if arguments.contains("--require-postgresql"), case .sqlite = settings.databaseLocation {
-            diagnostic("Set DB_URL, DB_USERNAME, DB_PASSWORD and DB_DBNAME for this deployment.")
+            diagnostic("Set CIABOT_DB=postgresql and configure DB_URL, DB_USERNAME, DB_PASSWORD and DB_DBNAME for this deployment.")
             exit(EXIT_FAILURE)
         }
         let store: GuildStore

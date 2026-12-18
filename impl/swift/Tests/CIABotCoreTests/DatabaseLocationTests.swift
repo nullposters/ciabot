@@ -109,7 +109,7 @@ import Testing
     @Test func splitConfigurationPreservesRawCredentials() throws {
         let password = " p%40@:/ "
         let settings = ["DB_URL": "postgresql://[::1]:5433?sslmode=disable", "DB_USERNAME": "ops@example",
-                        "DB_PASSWORD": password, "DB_DBNAME": "cia data", "CIABOT_DB": "/tmp/unused.db"]
+                        "DB_PASSWORD": password, "DB_DBNAME": "cia data", "CIABOT_DB": " postgresql "]
         guard case .postgresql(let connection) = try DatabaseLocation(environment: settings) else {
             Issue.record("Expected PostgreSQL")
             return
@@ -134,6 +134,24 @@ import Testing
             #expect(throws: DatabaseLocation.ValidationError.invalidDatabaseLocation) {
                 try DatabaseLocation(environment: invalid)
             }
+        }
+    }
+
+    @Test func explicitSQLitePathTakesPrecedenceOverPostgreSQLSettings() throws {
+        let location = try DatabaseLocation(environment: [
+            "CIABOT_DB": "/tmp/ciabot.db", "DB_URL": "postgresql://db.example", "DB_USERNAME": "bot",
+            "DB_PASSWORD": "dummy", "DB_DBNAME": "cia",
+        ])
+        guard case .sqlite(let path) = location else {
+            Issue.record("Expected SQLite")
+            return
+        }
+        #expect(path == "/tmp/ciabot.db")
+    }
+
+    @Test func explicitPostgreSQLRequiresConnectionSettings() {
+        #expect(throws: DatabaseLocation.ValidationError.invalidDatabaseLocation) {
+            try DatabaseLocation(environment: ["CIABOT_DB": "postgresql"])
         }
     }
 
