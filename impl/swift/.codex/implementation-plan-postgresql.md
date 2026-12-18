@@ -23,16 +23,15 @@ If the integration revision includes [`SyncStore.swift`](https://github.com/null
 
 ## Selecting the store
 
-20a defines how to interpret the existing variable. In 20e, [StartupSettings](../Sources/CIABotCore/StartupSettings.swift) will pass the parsed location to `GuildStore.open` through [CIABot.main](../Sources/CIABot/CIABot.swift).
+[StartupSettings](../Sources/CIABotCore/StartupSettings.swift) passes the parsed location to the store before [CIABot.main](../Sources/CIABot/CIABot.swift) connects to Discord.
 
-| Trimmed `CIABOT_DB` | Result |
+| Configuration | Result |
 | --- | --- |
-| Missing or blank | Keep the first `STATE_DIRECTORY` entry plus `ciabot.db`, falling back to `./ciabot.db` when the first entry is empty or absent. |
-| A path or `:memory:` | Pass the existing value to SQLite. Preserve spaces in paths. |
-| `postgres://` or `postgresql://` URL | Use PostgreSQL. Require host, user and database. Default to port 5432 and verified TLS (`sslmode=verify-full`). Allow `sslmode=disable` only for explicit loopback development. |
-| Malformed PostgreSQL URL, unsupported URL scheme or unknown option | Fail startup naming `CIABOT_DB`. Never try to open the value as a file. |
+| All PostgreSQL settings absent or empty | Use `CIABOT_DB` as a SQLite path, including `:memory:`. A blank or absent path uses the first `STATE_DIRECTORY` entry plus `ciabot.db`, falling back to `./ciabot.db` when the first entry is empty or absent. |
+| `DB_URL`, `DB_USERNAME`, `DB_PASSWORD` and `DB_DBNAME` supplied | Use PostgreSQL. The URL is an endpoint with a `postgres://` or `postgresql://` scheme, host, optional port and optional `sslmode`. Verified TLS and port 5432 are defaults. Optional `DB_PORT` overrides the URL port. Explicit `sslmode=require` uses TLS without verifying the server certificate. Allow `sslmode=disable` only for explicit loopback development. |
+| Partial PostgreSQL settings, malformed URL or unknown option | Fail startup with a redacted diagnostic. |
 
-Use a typed location with a redacted description. Decode escaped credentials once. Keep the URL, passwords, SQL parameters and raw driver errors out of logs, test failures, child processes and exports. Open and migrate before constructing the Discord client. Give distinct, safe diagnostics for configuration, connection and schema failures. A PostgreSQL failure must never select SQLite.
+Use a typed location with a redacted description. Use the split credential values literally. Decode escaped credentials once in the standalone integration test URL. Keep the URL, passwords, SQL parameters and raw driver errors out of logs, test failures, child processes and exports. Open and migrate before constructing the Discord client. Give distinct, safe diagnostics for configuration, connection and schema failures. A PostgreSQL failure must never select SQLite.
 
 ## 20c–20e · Keep one implementation of the bot's rules
 

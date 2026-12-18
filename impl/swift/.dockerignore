@@ -3,6 +3,7 @@
 !Package.resolved
 !Sources/**/*.swift
 !Tests/**/*.swift
+!Tools/DatabaseMigration/*.swift
 # A directory matching a filename pattern must not include its contents.
 **/*.swift/**
 Package.resolved/**

@@ -10,6 +10,13 @@ services:
     environment:
       # A path from a host installation must never put SQLite outside the volume.
       CIABOT_DB: /data/ciabot.db
+      DB_URL: ""
+      DB_PORT: ""
+      DB_SSLROOTCERT: ""
+      DB_CACERT: ""
+      DB_USERNAME: ""
+      DB_PASSWORD: ""
+      DB_DBNAME: ""
     volumes:
       - ciabot-data:/data
     read_only: true

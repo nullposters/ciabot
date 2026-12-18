@@ -1,0 +1,132 @@
+import Foundation
+import Testing
+@testable import CIABotCore
+
+enum PostgreSQLTestSchema {
+    static var configured: Bool { ProcessInfo.processInfo.environment["CIABOT_TEST_POSTGRES_URL"] != nil }
+
+    static func withSchema(
+        _ body: (PostgreSQLConnection, String, PostgreSQLDatabase) async throws -> Void
+    ) async throws {
+        guard let url = ProcessInfo.processInfo.environment["CIABOT_TEST_POSTGRES_URL"] else {
+            throw DatabaseLocation.ValidationError.invalidDatabaseLocation
+        }
+        let location = try PostgreSQLConnection(testURL: url)
+        let schema = "ciabot_test_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let admin = try await PostgreSQLDatabase.connect(location, schema: schema)
+        do {
+            // Plain CREATE establishes ownership for cleanup, even if startup or the test fails.
+            try await admin.query("CREATE SCHEMA \"\(schema)\"")
+            do { try await body(location, schema, admin) }
+            catch {
+                try await admin.query("DROP SCHEMA \"\(schema)\" CASCADE")
+                throw error
+            }
+            try await admin.query("DROP SCHEMA \"\(schema)\" CASCADE")
+        } catch {
+            try? await admin.close()
+            throw error
+        }
+        try await admin.close()
+    }
+}
+
+@Suite(.enabled(if: PostgreSQLTestSchema.configured))
+struct PostgresIntegrationTestsMigrations {
+    private func openAndClose(_ location: PostgreSQLConnection, _ schema: String) async throws {
+        let database = try await PostgreSQLDatabase.open(location, schema: schema)
+        try await database.close()
+    }
+
+    private func versions(_ admin: PostgreSQLDatabase) async throws -> [Int] {
+        try await admin.query("SELECT version FROM schema_migrations ORDER BY version").compactMap {
+            $0.column("version")?.integer
+        }
+    }
+
+    @Test func concurrentStartupAndReopen() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            async let first: Void = openAndClose(location, schema)
+            async let second: Void = openAndClose(location, schema)
+            _ = try await (first, second)
+            #expect(try await versions(admin) == [1, 2])
+            try await openAndClose(location, schema)
+            #expect(try await versions(admin) == [1, 2])
+        }
+    }
+
+    @Test func upgradeAndFailedMigrationPreservePopulatedV1() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            try await openAndClose(location, schema)
+            try await admin.query("INSERT INTO raads_scores VALUES ('123', '456', 100)")
+            try await admin.query("DROP INDEX tally_ranking, dossier_expiry, raads_ranking")
+            try await admin.query("DELETE FROM schema_migrations WHERE version = 2")
+            // Conflict on the second v2 statement after the first index has been built.
+            try await admin.query("CREATE INDEX dossier_expiry ON raads_scores (score)")
+            await #expect(throws: PostgreSQLStoreError.schema) { try await openAndClose(location, schema) }
+            #expect(try await versions(admin) == [1])
+            let partialIndex = try await admin.query("SELECT 1 FROM pg_indexes WHERE schemaname = $1 AND indexname = 'tally_ranking'", [.text(schema)])
+            #expect(partialIndex.isEmpty)
+            let scores = try await admin.query("SELECT score FROM raads_scores WHERE guild_id = '123'")
+            #expect(scores.first?.column("score")?.integer == 100)
+            try await admin.query("DROP INDEX dossier_expiry")
+            try await openAndClose(location, schema)
+            #expect(try await versions(admin) == [1, 2])
+            let upgraded = try await admin.query("SELECT score FROM raads_scores WHERE user_id = '456'")
+            #expect(upgraded.first?.column("score")?.integer == 100)
+        }
+    }
+
+    @Test func refusesUnversionedAndFutureSchema() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            try await admin.query("CREATE TABLE unrelated (v integer)")
+            await #expect(throws: PostgreSQLStoreError.schema) { try await openAndClose(location, schema) }
+            let ledger = try await admin.query("SELECT 1 FROM pg_tables WHERE schemaname = $1 AND tablename = 'schema_migrations'", [.text(schema)])
+            #expect(ledger.isEmpty)
+            try await admin.query("DROP TABLE unrelated")
+            try await openAndClose(location, schema)
+            try await admin.query("INSERT INTO schema_migrations (version) VALUES (3)")
+            await #expect(throws: PostgreSQLStoreError.schema) { try await openAndClose(location, schema) }
+            #expect(try await versions(admin) == [1, 2, 3])
+        }
+    }
+
+    @Test func probeRequiresExistingGuildsWithoutMutation() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            await #expect(throws: PostgreSQLStoreError.self) { try await PostgreSQLDatabase.probe(location, schema: schema) }
+            let tables = try await admin.query("SELECT 1 FROM pg_tables WHERE schemaname = $1", [.text(schema)])
+            #expect(tables.isEmpty)
+            try await openAndClose(location, schema)
+            try await PostgreSQLDatabase.probe(location, schema: schema)
+            let guilds = try await admin.query("SELECT 1 FROM guilds")
+            #expect(guilds.isEmpty)
+        }
+    }
+
+    @Test func lockTimeoutReleasesReservationAndBrokenCommitRecovers() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            let database = try await PostgreSQLDatabase.open(location, schema: schema)
+            do {
+                try await database.query("SET lock_timeout = '100ms'")
+                try await admin.begin(writing: true)
+                await #expect(throws: PostgreSQLStoreError.self) { try await database.begin(writing: true) }
+                try await admin.rollback()
+                try await database.begin(writing: true)
+                try await database.query("INSERT INTO raads_scores VALUES ('12', '34', 55)")
+                let rows = try await database.query("SELECT pg_backend_pid() AS pid")
+                let pid = try #require(rows.first?.column("pid")?.integer)
+                try await admin.query("SELECT 1 FROM pg_terminate_backend($1::integer, 5000)", [.integer(pid)])
+                await #expect(throws: PostgreSQLStoreError.uncertainCommit) { try await database.commit() }
+                try await database.begin(writing: false)
+                let scores = try await database.query("SELECT 1 FROM raads_scores")
+                #expect(scores.isEmpty)
+                try await database.commit()
+            } catch {
+                try? await admin.rollback()
+                try? await database.close()
+                throw error
+            }
+            try await database.close()
+        }
+    }
+}

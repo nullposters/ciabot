@@ -1,5 +1,4 @@
 import Foundation
-import SQLiteNIO
 
 package struct ActivityImportResult: Sendable {
     package var changes = [String]()
@@ -13,7 +12,7 @@ extension GuildStore {
         try await activitySnapshot(for: guild, includeDossiers: includeDossiers, now: now).data
     }
 
-    /// Capture definitions, counts, scores and optional dossiers in one SQLite read transaction.
+    /// Capture definitions, counts, scores and optional dossiers in one read transaction.
     /// Encoding the two files afterwards cannot see a concurrent edit or tally deletion.
     func activitySnapshot(for guild: UInt64, includeDossiers: Bool, now: Date) async throws
         -> (settings: GuildSettings, tallies: TallyDefinitions, data: ActivityDataFile) {
@@ -31,15 +30,10 @@ extension GuildStore {
             document.raads = try await storedRaadsScores(for: guild)
             if includeDossiers {
                 let today = try Self.day(at: now)
-                let rows = try await database.query("SELECT user_id,enlisted FROM dossier_people WHERE guild_id = ?", [.text(String(guild))])
                 var people = [UInt64: DossierSnapshot]()
-                for row in rows {
-                    guard case .text(let raw) = row.column("user_id"), let user = UInt64(raw), user > 0, String(user) == raw,
-                          let enlisted = row.column("enlisted")?.double, enlisted.isFinite, enlisted >= 0 else {
-                        throw StoreError.invalidStoredValue
-                    }
+                for (user, enlistedAt) in try await session.people(for: guild) {
                     let recorded = try await days(guild: guild, user: user, from: today - 89, through: today)
-                    people[user] = .init(enlistedAt: Date(timeIntervalSince1970: enlisted), days: recorded)
+                    people[user] = .init(enlistedAt: enlistedAt, days: recorded)
                 }
                 document.dossiers = people
             }
@@ -118,7 +112,7 @@ extension GuildStore {
     }
 
     private func countMap(_ name: String, guild: UInt64) async throws -> [UInt64: TallyCount] {
-        let rows = try await rankedCounts(name, for: guild)
+        let rows = try await session.rankedCounts(name, for: guild)
         var counts = [UInt64: TallyCount]()
         for (userID, count) in rows {
             guard count.lastCountedAt.timeIntervalSince1970 >= 0,
@@ -128,12 +122,10 @@ extension GuildStore {
     }
 
     private func replaceCounts(_ counts: [UInt64: TallyCount], name: String, guild: UInt64) async throws {
-        let key: [SQLiteData] = [.text(String(guild)), .text(name)]
-        _ = try await database.query("DELETE FROM tally_counts WHERE guild_id = ? AND tally_name = ?", key)
+        try await session.resetTally(name, for: guild)
         for (user, count) in counts {
-            _ = try await database.query("""
-                INSERT INTO tally_counts (guild_id,tally_name,author_id,total,last_counted_at) VALUES (?,?,?,?,?)
-                """, key + [.text(String(user)), .text(String(count.total)), .float(count.lastCountedAt.timeIntervalSinceReferenceDate)])
+            let key = TallyCount.Key(guildID: guild, tallyName: name, originalAuthorID: user)
+            try await session.saveCount(count, for: key)
         }
     }
 }

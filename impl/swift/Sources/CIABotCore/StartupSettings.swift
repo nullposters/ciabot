@@ -3,6 +3,7 @@ import Foundation
 package struct StartupSettings: CustomStringConvertible {
     package enum ValidationError: Error, CustomStringConvertible {
         case missingToken
+        case invalidDatabaseLocation
         case invalidDevGuildID
         case invalidCommandName
         case reservedCommandName
@@ -14,6 +15,8 @@ package struct StartupSettings: CustomStringConvertible {
             switch self {
             case .missingToken:
                 "Set DISCORD_TOKEN to a nonblank bot token."
+            case .invalidDatabaseLocation:
+                DatabaseLocation.ValidationError.invalidDatabaseLocation.description
             case .invalidDevGuildID:
                 "CIABOT_DEV_GUILD_ID must be a nonzero Discord server ID."
             case .invalidCommandName:
@@ -31,7 +34,7 @@ package struct StartupSettings: CustomStringConvertible {
     }
 
     package let token: String
-    package let databasePath: String
+    package let databaseLocation: DatabaseLocation
     package let devGuildID: UInt64?
     package let commandName: String
     /// The page `/cia raads take` links to, or an empty string for none (spec §2.1, §12).
@@ -46,7 +49,8 @@ package struct StartupSettings: CustomStringConvertible {
             throw .missingToken
         }
         self.token = token
-        databasePath = Self.resolveDatabasePath(environment)
+        do { databaseLocation = try DatabaseLocation(environment: environment) }
+        catch { throw .invalidDatabaseLocation }
 
         if let rawGuildID = environment["CIABOT_DEV_GUILD_ID"] {
             let value = rawGuildID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -74,18 +78,5 @@ package struct StartupSettings: CustomStringConvertible {
         }
         raadsURL = link
         syncRoles = try SyncRoleSettings.read(environment)
-    }
-
-    private static func resolveDatabasePath(_ environment: [String: String]) -> String {
-        if let path = environment["CIABOT_DB"]?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
-            return path
-        }
-        if let firstDirectory = environment["STATE_DIRECTORY"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first,
-            !firstDirectory.isEmpty {
-            return (String(firstDirectory) as NSString).appendingPathComponent("ciabot.db")
-        }
-        return "./ciabot.db"
     }
 }

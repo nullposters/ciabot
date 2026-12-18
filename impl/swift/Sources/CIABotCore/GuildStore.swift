@@ -1,5 +1,4 @@
 import Foundation
-import SQLiteNIO
 
 package actor GuildStore {
     package enum StoreError: Error, Equatable {
@@ -11,109 +10,52 @@ package actor GuildStore {
         case invalidStoredValue
     }
 
-    // SQL in the store's extensions shares this connection exclusively inside transaction blocks.
-    let database: SQLiteConnection
-    private let threadPool: NIOThreadPool
+    let session: StoreSession
     private var isRetired = false
     private var inUse = false
-    private var waiters: [@Sendable () -> Void] = []
+    private var waiters: [() -> Void] = []
 
-    private init(database: SQLiteConnection, threadPool: NIOThreadPool) {
-        self.database = database
-        self.threadPool = threadPool
-    }
-
-    deinit {
-        if !database.isClosed {
-            database.close().whenComplete { [threadPool] _ in
-                threadPool.shutdownGracefully { _ in }
-            }
-        }
+    private init(database: any StoreDatabase) {
+        session = StoreSession(database: database)
     }
 
     package static func open(settings: StartupSettings) async throws -> GuildStore {
-        // A connection waiting on SQLite's write lock must leave the lock owner a worker to commit.
-        let threadPool = NIOThreadPool(numberOfThreads: 1)
-        threadPool.start()
-        let database: SQLiteConnection
-        do {
-            database = try await SQLiteConnection.open(
-                storage: .file(path: settings.databasePath), threadPool: threadPool,
-                on: MultiThreadedEventLoopGroup.singleton.any()
-            )
-        } catch {
-            try await threadPool.shutdownGracefully()
-            throw error
-        }
-        let store = GuildStore(database: database, threadPool: threadPool)
-        do {
-            _ = try await database.query("PRAGMA busy_timeout = 5000")
-            _ = try await database.query("PRAGMA foreign_keys = ON")
-            try await store.createTables()
-            return store
-        } catch {
-            try await store.close()
-            throw error
+        try await open(location: settings.databaseLocation)
+    }
+
+    package static func open(location: DatabaseLocation) async throws -> GuildStore {
+        switch location {
+        case .sqlite(let path):
+            GuildStore(database: try await SQLiteStoreDatabase.open(path: path))
+        case .postgresql(let connection):
+            try await open(postgresql: connection)
         }
     }
 
-    private func createTables() async throws {
-        try await transaction {
-            _ = try await database.query("""
-                CREATE TABLE IF NOT EXISTS guilds (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    settings TEXT NOT NULL
-                )
-                """)
-            _ = try await database.query("""
-                CREATE TABLE IF NOT EXISTS tallies (
-                    position INTEGER PRIMARY KEY,
-                    guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
-                    name TEXT NOT NULL,
-                    definition TEXT NOT NULL,
-                    generation TEXT NOT NULL,
-                    UNIQUE (guild_id, name)
-                )
-                """)
-            // Positions can be reused after deletion and reassigned by settings imports.
-            let columns = try await database.query("PRAGMA table_info(tallies)")
-            if !columns.contains(where: { $0.column("name")?.string == "generation" }) {
-                _ = try await database.query("ALTER TABLE tallies ADD COLUMN generation TEXT NOT NULL DEFAULT ''")
-                _ = try await database.query("UPDATE tallies SET generation = hex(randomblob(16))")
-            }
-            _ = try await database.query("""
-                CREATE TABLE IF NOT EXISTS tally_counts (
-                    guild_id TEXT NOT NULL,
-                    tally_name TEXT NOT NULL,
-                    author_id TEXT NOT NULL,
-                    total TEXT NOT NULL CHECK (total <> '0'),
-                    last_counted_at REAL NOT NULL,
-                    PRIMARY KEY (guild_id, tally_name, author_id),
-                    FOREIGN KEY (guild_id, tally_name) REFERENCES tallies(guild_id, name) ON DELETE CASCADE
-                )
-                """)
-            // IDs and totals use unsigned decimal text. Length then digits orders the full UInt64 range.
-            _ = try await database.query("""
-                CREATE INDEX IF NOT EXISTS tally_ranking ON tally_counts (
-                    guild_id, tally_name, length(total) DESC, total DESC, last_counted_at, length(author_id), author_id
-                )
-                """)
-            try await createDossierTables()
-            try await createRaadsTable()
+    static func open(postgresql connection: PostgreSQLConnection, schema: String = "ciabot") async throws -> GuildStore {
+        GuildStore(database: try await PostgreSQLDatabase.open(connection, schema: schema))
+    }
+
+    package static func startupDiagnostic(for error: any Error) -> String {
+        if let failure = error as? PostgreSQLStoreError { return failure.description }
+        return "Could not open the SQLite guild store. Check CIABOT_DB and its directory."
+    }
+
+    package static func probe(location: DatabaseLocation) async throws {
+        switch location {
+        case .sqlite(let path):
+            try await SQLiteStoreDatabase.probe(path: path)
+        case .postgresql(let connection):
+            try await PostgreSQLDatabase.probe(connection)
         }
     }
 
     package func close() async throws {
         await acquireConnection()
         defer { releaseConnection() }
-        try await closeConnection()
-    }
-
-    private func closeConnection() async throws {
+        guard !isRetired else { return }
         isRetired = true
-        guard !database.isClosed else { return }
-        try await database.close().get()
-        try await threadPool.shutdownGracefully()
+        try await session.database.close()
     }
 
     /// Only inserting a new guild seeds tallies. An existing guild can intentionally have none.
@@ -122,11 +64,9 @@ package actor GuildStore {
         try await transaction {
             if let existing = try await storedSettings(for: guildID) { return existing }
             let settings = GuildSettings.defaults
-            _ = try await database.query("INSERT INTO guilds (id, settings) VALUES (?, ?)", [
-                .text(String(guildID)), try Self.json(settings),
-            ])
+            try await session.insertGuild(guildID, settings: settings)
             for tally in TallyDefinitions.defaults.all {
-                try await insert(tally, for: guildID)
+                try await session.insertTally(tally, for: guildID)
             }
             return settings
         }
@@ -161,16 +101,9 @@ package actor GuildStore {
     }
 
     private func storedTallySnapshot(for guildID: UInt64) async throws -> TallySnapshot {
-        let rows = try await database.query(
-            "SELECT definition, generation FROM tallies WHERE guild_id = ? ORDER BY position", [.text(String(guildID))]
-        )
-        var generations = [String: String]()
-        let definitions = try TallyDefinitions(rows.map { row in
-            let tally = try Self.decode(TallyDefinition.self, from: row, column: "definition")
-            guard let generation = row.column("generation")?.string else { throw StoreError.invalidStoredValue }
-            generations[tally.name] = generation
-            return tally
-        })
+        let rows = try await session.tallies(for: guildID)
+        let definitions = try TallyDefinitions(rows.map(\.definition))
+        let generations = Dictionary(uniqueKeysWithValues: rows.map { ($0.definition.name, $0.generation) })
         return TallySnapshot(definitions: definitions, generations: generations)
     }
 
@@ -180,12 +113,6 @@ package actor GuildStore {
 
     func storedTallies(for guildID: UInt64) async throws -> TallyDefinitions {
         try await storedTallySnapshot(for: guildID).definitions
-    }
-
-    private func insert(_ tally: TallyDefinition, for guildID: UInt64) async throws {
-        _ = try await database.query("""
-            INSERT INTO tallies (guild_id, name, definition, generation) VALUES (?, ?, ?, hex(randomblob(16)))
-            """, [.text(String(guildID)), .text(tally.name), try Self.json(tally)])
     }
 
     /// Run planning against one consistent snapshot, and optionally save the plan under the same lock.
@@ -211,16 +138,11 @@ package actor GuildStore {
             if try encoder.encode(oldTallies.all) != encoder.encode(tallies.all) {
                 let names = Set(tallies.all.map(\.name))
                 for removed in oldTallies.all where !names.contains(removed.name) {
-                    _ = try await database.query("DELETE FROM tallies WHERE guild_id = ? AND name = ?",
-                                                 [.text(String(guildID)), .text(removed.name)])
+                    try await session.deleteTally(removed.name, for: guildID)
                 }
                 // Reorder retained tallies without replacing their generation or counts.
                 for tally in tallies.all {
-                    _ = try await database.query("""
-                        INSERT INTO tallies (guild_id, name, definition, generation) VALUES (?, ?, ?, hex(randomblob(16)))
-                        ON CONFLICT (guild_id, name) DO UPDATE
-                        SET position = excluded.position, definition = excluded.definition
-                        """, [.text(String(guildID)), .text(tally.name), try Self.json(tally)])
+                    try await session.reorderTally(tally, for: guildID)
                 }
             }
             return result
@@ -228,9 +150,7 @@ package actor GuildStore {
     }
 
     func saveSettings(_ settings: GuildSettings, for guildID: UInt64) async throws {
-        _ = try await database.query("UPDATE guilds SET settings = ? WHERE id = ?", [
-            try Self.json(settings), .text(String(guildID)),
-        ])
+        try await session.saveSettings(settings, for: guildID)
     }
 
     func requireSettings(for guildID: UInt64) async throws -> GuildSettings {
@@ -239,20 +159,9 @@ package actor GuildStore {
     }
 
     private func storedSettings(for guildID: UInt64) async throws -> GuildSettings? {
-        let rows = try await database.query("SELECT settings FROM guilds WHERE id = ?", [.text(String(guildID))])
-        guard let row = rows.first else { return nil }
-        let settings = try Self.decode(GuildSettings.self, from: row, column: "settings")
+        guard let settings = try await session.settings(for: guildID) else { return nil }
         try settings.validate(guildID: guildID)
         return settings
-    }
-
-    static func json(_ value: some Encodable) throws -> SQLiteData {
-        .text(String(decoding: try JSONEncoder().encode(value), as: UTF8.self))
-    }
-
-    static func decode<T: Decodable>(_ type: T.Type, from row: SQLiteRow, column: String) throws -> T {
-        guard case .text(let json) = row.column(column) else { throw StoreError.invalidStoredValue }
-        return try JSONDecoder().decode(type, from: Data(json.utf8))
     }
 
     func transaction<Result: Sendable>(
@@ -262,15 +171,32 @@ package actor GuildStore {
         return try await runTransaction(writing: writing, operation)
     }
 
+    private final class ReadTurn {
+        var granted = false
+        var continuation: CheckedContinuation<Void, Never>?
+
+        func grant() {
+            granted = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
     /// Reserve a place in the same FIFO as writes before returning to the gateway.
-    /// The delivery worker awaits the result, so intake need not wait for SQLite.
+    /// The delivery worker awaits the result, so intake need not wait for storage.
     func queueRead<Result: Sendable>(
         _ operation: @escaping @Sendable (isolated GuildStore) async throws -> Result
     ) -> Task<Result, Error> {
-        let turn = database.eventLoop.makePromise(of: Void.self)
-        reserveConnection { turn.succeed(()) }
+        let turn = ReadTurn()
+        reserveConnection { turn.grant() }
         return Task {
-            try await turn.futureResult.get()
+            await withCheckedContinuation { continuation in
+                if turn.granted {
+                    continuation.resume()
+                } else {
+                    turn.continuation = continuation
+                }
+            }
             return try await runTransaction(writing: false) { try await operation(self) }
         }
     }
@@ -280,20 +206,17 @@ package actor GuildStore {
     ) async throws -> Result {
         defer { releaseConnection() }
         guard !isRetired else { throw StoreError.closed }
-        // Acquire SQLite's write lock before reading the value a mutation will change.
-        _ = try await database.query(writing ? "BEGIN IMMEDIATE" : "BEGIN")
+        try Task.checkCancellation()
+        try await session.database.begin(writing: writing)
         do {
             let result = try await operation()
-            _ = try await database.query("COMMIT")
+            try Task.checkCancellation()
+            try await session.database.commit()
             return result
-        } catch let transactionError {
-            do {
-                // Await the future so caller cancellation cannot skip cleanup and leave the write lock held.
-                _ = try await database.query("ROLLBACK").get()
-            } catch {
-                try await closeConnection()
-            }
-            throw transactionError
+        } catch {
+            // The adapters wait for rollback or discard the connection before returning.
+            try? await session.database.rollback()
+            throw error
         }
     }
 
@@ -305,7 +228,7 @@ package actor GuildStore {
         }
     }
 
-    private func reserveConnection(_ start: @escaping @Sendable () -> Void) {
+    private func reserveConnection(_ start: @escaping () -> Void) {
         if inUse {
             waiters.append(start)
         } else {
@@ -329,7 +252,7 @@ extension GuildStore {
             _ = try await requireSettings(for: guildID)
             let previous = try await storedTallies(for: guildID)
             _ = try TallyDefinitions(previous.all + [tally])
-            try await insert(tally, for: guildID)
+            try await session.insertTally(tally, for: guildID)
         }
     }
 
@@ -350,9 +273,7 @@ extension GuildStore {
             let previous = try await requireTally(name, for: guildID)
             let (updated, result) = try edit(previous)
             guard updated.name == name else { throw StoreError.cannotRenameTally }
-            _ = try await database.query("UPDATE tallies SET definition = ? WHERE guild_id = ? AND name = ?", [
-                try Self.json(updated), .text(String(guildID)), .text(name),
-            ])
+            try await session.updateTally(updated, for: guildID)
             return result
         }
     }
@@ -360,32 +281,24 @@ extension GuildStore {
     package func resetTally(_ name: String, for guildID: UInt64) async throws {
         try await transaction {
             _ = try await requireTally(name, for: guildID)
-            _ = try await database.query("DELETE FROM tally_counts WHERE guild_id = ? AND tally_name = ?", [
-                .text(String(guildID)), .text(name),
-            ])
+            try await session.resetTally(name, for: guildID)
         }
     }
 
     package func deleteTally(_ name: String, for guildID: UInt64) async throws {
         try await transaction {
-            let deleted = try await database.query("DELETE FROM tallies WHERE guild_id = ? AND name = ? RETURNING name", [
-                .text(String(guildID)), .text(name),
-            ])
-            guard !deleted.isEmpty else { throw StoreError.unknownTally(name) }
+            guard try await session.deleteTally(name, for: guildID) else { throw StoreError.unknownTally(name) }
         }
     }
 
     private func requireTally(
         _ name: String, for guildID: UInt64, matchedIn snapshot: TallySnapshot? = nil
     ) async throws -> TallyDefinition {
-        let rows = try await database.query("SELECT definition, generation FROM tallies WHERE guild_id = ? AND name = ?", [
-            .text(String(guildID)), .text(name),
-        ])
-        guard let row = rows.first else { throw StoreError.unknownTally(name) }
-        if let snapshot, snapshot.generations[name] != row.column("generation")?.string {
+        guard let tally = try await session.tally(name, for: guildID) else { throw StoreError.unknownTally(name) }
+        if let snapshot, snapshot.generations[name] != tally.generation {
             throw StoreError.unknownTally(name)
         }
-        return try Self.decode(TallyDefinition.self, from: row, column: "definition")
+        return tally.definition
     }
 
     /// Apply a tally matched against the original message. Cooldown suppresses only the increment.
@@ -401,22 +314,9 @@ extension GuildStore {
             let update = TallyCountUpdate(
                 tally: tally, guildID: guildID, originalAuthorID: originalAuthorID, messageTimestamp: timestamp
             )
-            let key: [SQLiteData] = [
-                .text(String(update.key.guildID)), .text(update.key.tallyName), .text(String(update.key.originalAuthorID)),
-            ]
-            let rows = try await database.query("""
-                SELECT total, last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ? AND author_id = ?
-                """, key)
-            let previous = try rows.first.map(Self.count(from:))
+            let previous = try await session.count(for: update.key)
             let next = try update.countToSave(after: previous)
-            if let next {
-                _ = try await database.query("""
-                    INSERT INTO tally_counts (guild_id, tally_name, author_id, total, last_counted_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT (guild_id, tally_name, author_id) DO UPDATE SET
-                        total = excluded.total, last_counted_at = excluded.last_counted_at
-                    """, key + [.text(String(next.total)), .float(next.lastCountedAt.timeIntervalSinceReferenceDate)])
-            }
+            if let next { try await session.saveCount(next, for: update.key) }
             return (next, update.reaction)
         }
     }
@@ -424,7 +324,7 @@ extension GuildStore {
     package func leaderboard(_ name: String, for guildID: UInt64) async throws -> TallyLeaderboard {
         try await transaction(writing: false) {
             let tally = try await requireTally(name, for: guildID)
-            let rows = try await rankedCounts(name, for: guildID, limit: 10)
+            let rows = try await session.rankedCounts(name, for: guildID, limit: 10)
             var counts: [TallyCount.Key: TallyCount] = [:]
             for (author, count) in rows {
                 let key = TallyCount.Key(guildID: guildID, tallyName: name, originalAuthorID: author)
@@ -439,35 +339,8 @@ extension GuildStore {
         try await transaction(writing: false) {
             let tally = try await requireTally(name, for: guildID)
             // Only role lookups consume the extra twenty places allowed by §5.4.
-            let counts = try await rankedCounts(name, for: guildID, excluding: users, limit: 30)
+            let counts = try await session.rankedCounts(name, for: guildID, excluding: users, limit: 30)
             return (tally, counts.map { ($0.userID, $0.count.total) })
         }
-    }
-
-    func rankedCounts(_ name: String, for guildID: UInt64, excluding users: [UInt64] = [], limit: Int = -1) async throws
-        -> [(userID: UInt64, count: TallyCount)] {
-        var bindings: [SQLiteData] = [.text(String(guildID)), .text(name)]
-        let placeholders = Array(repeating: "?", count: users.count).joined(separator: ",")
-        let filter = users.isEmpty ? "" : "AND author_id NOT IN (\(placeholders))"
-        bindings += users.map { .text(String($0)) }
-        bindings.append(.integer(SQLiteInt64(limit)))
-        let rows = try await database.query("""
-            SELECT author_id, total, last_counted_at FROM tally_counts WHERE guild_id = ? AND tally_name = ? \(filter)
-            ORDER BY length(total) DESC, total DESC, last_counted_at, length(author_id), author_id LIMIT ?
-            """, bindings)
-        return try rows.map { row in
-            guard case .text(let raw) = row.column("author_id"), let author = UInt64(raw), author > 0,
-                  String(author) == raw else {
-                throw StoreError.invalidStoredValue
-            }
-            return (author, try Self.count(from: row))
-        }
-    }
-
-    private static func count(from row: SQLiteRow) throws -> TallyCount {
-        guard let total = row.column("total")?.string.flatMap(UInt64.init), total > 0,
-            let timestamp = row.column("last_counted_at")?.double, timestamp.isFinite
-        else { throw StoreError.invalidStoredValue }
-        return TallyCount(total: total, lastCountedAt: Date(timeIntervalSinceReferenceDate: timestamp))
     }
 }

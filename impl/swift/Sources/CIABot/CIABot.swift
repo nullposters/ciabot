@@ -6,14 +6,28 @@ import Foundation
 struct CIABot {
     static func main() async {
         let diagnostic: @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
+        let arguments = CommandLine.arguments
+        let environment = ProcessInfo.processInfo.environment
+        if arguments.contains("--check-database") {
+            do {
+                let location = try DatabaseLocation(environment: environment)
+                try await GuildStore.probe(location: location)
+                return
+            } catch let error as DatabaseLocation.ValidationError {
+                diagnostic(error.description)
+            } catch {
+                diagnostic("The guild store health check failed.")
+            }
+            exit(EXIT_FAILURE)
+        }
+
         let readiness: GatewayReadiness?
         do {
-            readiness = CommandLine.arguments.contains("--gateway-healthcheck") ? try GatewayReadiness() : nil
+            readiness = arguments.contains("--gateway-healthcheck") ? try GatewayReadiness() : nil
         } catch {
             diagnostic("Could not reset the gateway health check file.")
             exit(EXIT_FAILURE)
         }
-        let environment = ProcessInfo.processInfo.environment
         let settings: StartupSettings
         do {
             settings = try StartupSettings(environment: environment)
@@ -21,11 +35,15 @@ struct CIABot {
             diagnostic(error.description)
             exit(EXIT_FAILURE)
         }
+        if arguments.contains("--require-postgresql"), case .sqlite = settings.databaseLocation {
+            diagnostic("Set DB_URL, DB_USERNAME, DB_PASSWORD and DB_DBNAME for this deployment.")
+            exit(EXIT_FAILURE)
+        }
         let store: GuildStore
         do {
             store = try await GuildStore.open(settings: settings)
         } catch {
-            diagnostic("Could not open the guild store. Check CIABOT_DB and its directory.")
+            diagnostic(GuildStore.startupDiagnostic(for: error))
             exit(EXIT_FAILURE)
         }
 
