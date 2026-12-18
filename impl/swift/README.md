@@ -23,6 +23,8 @@ Before deleting the original, CIABot reads both messages in the source channel. 
 
 Use Swift 6.4.2 to match Linux CI. From this directory, run `swift test --force-resolved-versions` to exercise all 17 shared fixture files, SQLite tests and offline Discord adapter tests. On macOS with Command Line Tools, if Swift cannot find TestingMacros, use `swift test --force-resolved-versions -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`.
 
+To include the PostgreSQL tests, set `CIABOT_TEST_POSTGRES_URL` to a disposable database before running the suite. The tests create and drop isolated schemas. CI uses PostgreSQL 16 with a mixed-case login and tests both database probes in the built image.
+
 To run your own instance, enable Message Content Intent on your Discord test application and invite it to a test server with the scopes and permissions above. Set `CIABOT_DEV_GUILD_ID` to the test server ID for guild-only command registration. To keep the bot token in a private local file, create `impl/swift/.env` with these assignments and replace the placeholder with your test token.
 
 ```dotenv
@@ -43,7 +45,9 @@ Debug builds (`swift run ciabot`) write one line to standard error for every inc
 
 CIABot reads startup settings from the process environment. Omitting `CIABOT_COMMAND_NAME` uses `cia`. See [spec §2.1](../../spec/SPEC.md#21-environment-variables) for the optional settings and their defaults.
 
-Set `CIABOT_DB` to a SQLite path or to `postgresql` with the four [PostgreSQL settings](#postgresql). A SQLite path takes precedence over PostgreSQL settings. If `CIABOT_DB` is blank or absent, the bot selects PostgreSQL when any PostgreSQL setting is supplied. Otherwise it stores `ciabot.db` in the first `STATE_DIRECTORY` entry or the current directory. It requests Guilds, Guild Messages and Message Content. The administrator command defaults to Manage Messages and can be delegated in Discord's server integration settings.
+An explicit SQLite path or `file:` URI in `CIABOT_DB` takes precedence over [PostgreSQL settings](#postgresql). With `CIABOT_DB` blank or absent, supplying any PostgreSQL setting selects PostgreSQL and incomplete settings fail startup. With neither configured, the bot stores `ciabot.db` in the first `STATE_DIRECTORY` entry or the current directory. The container sets `STATE_DIRECTORY=/data`, so its SQLite fallback is `/data/ciabot.db`. Set `CIABOT_DB=postgresql` to require PostgreSQL even if all connection settings are missing.
+
+The bot requests Guilds, Guild Messages and Message Content. The administrator command defaults to Manage Messages and can be delegated in Discord's server integration settings.
 
 ### Back up local SQLite
 
@@ -58,7 +62,7 @@ To recover, stop the local bot and point `CIABOT_DB` at a copy of the backup.
 
 ## Deploy to DigitalOcean App Platform
 
-The [Swift release workflow](../../.github/workflows/swift-release.yml) runs the [debug test suite](../../.github/workflows/swift.yml), builds and smoke-tests the `linux/amd64` production image, and pushes it to `registry.digitalocean.com/nullposters/ciabot-swift`. It publishes a signed build-provenance attestation to GitHub and the registry, then creates a `swift-r<N>` GitHub release with an `image.json` that records the image digest and source commit. The registry carries both the commit SHA and the numbered release tag. Publishing uses the `DOCR_TOKEN` repository secret, which holds a read/write registry credential. Replace that secret when the credential expires.
+On pushes to `main` that change the Swift implementation or its workflows, the [Swift release workflow](../../.github/workflows/swift-release.yml) runs the [debug test suite](../../.github/workflows/swift.yml), builds and smoke-tests the `linux/amd64` production image, and pushes it to `registry.digitalocean.com/nullposters/ciabot-swift`. It publishes a signed build-provenance attestation to GitHub and the registry, then creates a `swift-r<N>` GitHub release with an `image.json` that records the image digest and source commit. The registry carries both the commit SHA and the numbered release tag. Reruns check for an existing release before pushing so a rebuild cannot move a published commit tag. Publishing uses the `DOCR_TOKEN` repository secret, which holds a read/write registry credential. Replace that secret when the credential expires.
 
 Create a single App Platform worker from the DigitalOcean Container Registry image. Select the digest from the release's `image.json` and use the image's default command. Set `DISCORD_TOKEN` as an encrypted runtime variable and configure [PostgreSQL](#postgresql) for the worker. App Platform replaces the container filesystem on redeploy, so persistent bot data belongs in PostgreSQL. [Deploy from a container image](https://docs.digitalocean.com/products/app-platform/how-to/deploy-from-container-images/) · [App Platform storage](https://docs.digitalocean.com/products/app-platform/how-to/store-data/)
 
@@ -89,7 +93,7 @@ DB_PASSWORD='REPLACE_WITH_PASSWORD'
 DB_DBNAME=ciabot
 ```
 
-After startup has initialized the schema, run `swift run ciabot --check-database` locally with the database variables exported, or run `/opt/ciabot/ciabot --check-database` in the worker console. The read-only probe checks access to `guilds` without a Discord token.
+After startup has initialized the schema, run `swift run ciabot --check-database --require-postgresql` locally with the database variables exported, or run `/opt/ciabot/ciabot --check-database --require-postgresql` in the worker console. The read-only probe checks access to `guilds` without a Discord token. The `--require-postgresql` flag rejects SQLite during both startup and health checks.
 
 ### Back up and restore PostgreSQL
 

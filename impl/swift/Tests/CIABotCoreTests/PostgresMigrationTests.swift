@@ -110,6 +110,8 @@ struct PostgresIntegrationTestsMigrations {
                 try await database.query("SET lock_timeout = '100ms'")
                 try await admin.begin(writing: true)
                 await #expect(throws: PostgreSQLStoreError.self) { try await database.begin(writing: true) }
+                // Other schemas share the writer lock. Only the deliberate contention above needs a short timeout.
+                try await database.query("RESET lock_timeout")
                 try await admin.rollback()
                 try await database.begin(writing: true)
                 try await database.query("INSERT INTO raads_scores VALUES ('12', '34', 55)")
@@ -127,6 +129,47 @@ struct PostgresIntegrationTestsMigrations {
                 throw error
             }
             try await database.close()
+        }
+    }
+
+    @Test func idleTransactionTimeoutReleasesOrphanedWriteLock() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            let timeout = try await admin.query("""
+                SELECT setting::integer AS milliseconds, source FROM pg_catalog.pg_settings
+                WHERE name = 'idle_in_transaction_session_timeout'
+                """)
+            #expect(timeout.first?.column("milliseconds")?.integer == 30_000)
+            #expect(timeout.first?.column("source")?.string == "client")
+
+            let holder = try await PostgreSQLDatabase.open(location, schema: schema)
+            do {
+                try await holder.begin(writing: true)
+                try await holder.query("INSERT INTO guilds VALUES ('123', '{}')")
+                let rows = try await holder.query("SELECT pg_backend_pid() AS pid")
+                let pid = try #require(rows.first?.column("pid")?.integer)
+                let locks = try await admin.query("""
+                    SELECT 1 FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND pid = $1 AND granted
+                    """, [.integer(pid)])
+                try #require(locks.count == 1)
+                try await holder.query("SET LOCAL idle_in_transaction_session_timeout = '250ms'")
+
+                // Acquiring the same lock waits for PostgreSQL to abort the idle transaction.
+                try await admin.begin(writing: true)
+                let guilds = try await admin.query("SELECT id FROM guilds")
+                #expect(guilds.isEmpty)
+                try await admin.query("INSERT INTO guilds VALUES ('456', '{}')")
+                try await admin.commit()
+                await #expect(throws: PostgreSQLStoreError.uncertainCommit) { try await holder.commit() }
+                try await holder.begin(writing: false)
+                let committed = try await holder.query("SELECT id FROM guilds")
+                #expect(committed.map { $0.column("id")?.string } == ["456"])
+                try await holder.commit()
+            } catch {
+                try? await admin.rollback()
+                try? await holder.close()
+                throw error
+            }
+            try await holder.close()
         }
     }
 }

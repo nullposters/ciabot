@@ -56,6 +56,8 @@ actor PostgreSQLDatabase: StoreDatabase {
         config.options.connectTimeout = .seconds(5)
         config.options.additionalStartupParameters = [
             ("search_path", "\"\(schema)\", pg_temp"), ("lock_timeout", "5s"), ("statement_timeout", "15s"),
+            // Release transaction locks if a disconnected client stops issuing commands.
+            ("idle_in_transaction_session_timeout", "30s"),
         ]
         configuration = config
     }

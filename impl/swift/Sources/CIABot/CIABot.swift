@@ -8,17 +8,8 @@ struct CIABot {
         let diagnostic: @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
         let arguments = CommandLine.arguments
         let environment = ProcessInfo.processInfo.environment
-        if arguments.contains("--check-database") {
-            do {
-                let location = try DatabaseLocation(environment: environment)
-                try await GuildStore.probe(location: location)
-                return
-            } catch let error as DatabaseLocation.ValidationError {
-                diagnostic(error.description)
-            } catch {
-                diagnostic("The guild store health check failed.")
-            }
-            exit(EXIT_FAILURE)
+        if let status = await databaseCheckExitCode(arguments: arguments, environment: environment, diagnostic: diagnostic) {
+            exit(status)
         }
 
         let readiness: GatewayReadiness?
@@ -35,8 +26,8 @@ struct CIABot {
             diagnostic(error.description)
             exit(EXIT_FAILURE)
         }
-        if arguments.contains("--require-postgresql"), case .sqlite = settings.databaseLocation {
-            diagnostic("Set CIABOT_DB=postgresql and configure DB_URL, DB_USERNAME, DB_PASSWORD and DB_DBNAME for this deployment.")
+        if let message = databaseRequirementDiagnostic(for: settings.databaseLocation, arguments: arguments) {
+            diagnostic(message)
             exit(EXIT_FAILURE)
         }
         let store: GuildStore
@@ -122,5 +113,31 @@ struct CIABot {
             try? await store.close()
             exit(EXIT_FAILURE)
         }
+    }
+
+    static func databaseCheckExitCode(
+        arguments: [String], environment: [String: String], diagnostic: (String) -> Void,
+        probe: (DatabaseLocation) async throws -> Void = GuildStore.probe(location:)
+    ) async -> Int32? {
+        guard arguments.contains("--check-database") else { return nil }
+        do {
+            let location = try DatabaseLocation(environment: environment)
+            if let message = databaseRequirementDiagnostic(for: location, arguments: arguments) {
+                diagnostic(message)
+                return EXIT_FAILURE
+            }
+            try await probe(location)
+            return EXIT_SUCCESS
+        } catch let error as DatabaseLocation.ValidationError {
+            diagnostic(error.description)
+        } catch {
+            diagnostic("The guild store health check failed.")
+        }
+        return EXIT_FAILURE
+    }
+
+    private static func databaseRequirementDiagnostic(for location: DatabaseLocation, arguments: [String]) -> String? {
+        guard arguments.contains("--require-postgresql"), case .sqlite = location else { return nil }
+        return "Set CIABOT_DB=postgresql and configure DB_URL, DB_USERNAME, DB_PASSWORD and DB_DBNAME for this deployment."
     }
 }

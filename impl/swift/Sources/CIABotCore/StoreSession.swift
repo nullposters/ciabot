@@ -136,6 +136,31 @@ struct StoreSession: Sendable {
                   .float(count.lastCountedAt.timeIntervalSinceReferenceDate)])
     }
 
+    /// The caller holds the write transaction across the reset and all inserts.
+    func replaceCounts(_ counts: [UInt64: TallyCount], for name: String, guild: UInt64) async throws {
+        try await resetTally(name, for: guild)
+        let rows = counts.sorted { $0.key < $1.key }
+        // Two shared bindings and three per row fit even SQLite's older 999-variable limit.
+        let batchSize = 300
+        for start in stride(from: 0, to: rows.count, by: batchSize) {
+            try Task.checkCancellation()
+            let batch = rows[start..<min(start + batchSize, rows.count)]
+            var bindings: [StoreValue] = [.id(guild), .text(name)]
+            bindings.reserveCapacity(2 + batch.count * 3)
+            let placeholders = batch.map { user, count in
+                let first = bindings.count + 1
+                bindings.append(.id(user))
+                bindings.append(.id(count.total))
+                bindings.append(.float(count.lastCountedAt.timeIntervalSinceReferenceDate))
+                return "($1, $2, $\(first), $\(first + 1), $\(first + 2))"
+            }.joined(separator: ", ")
+            _ = try await database.query("""
+                INSERT INTO tally_counts (guild_id, tally_name, author_id, total, last_counted_at)
+                VALUES \(placeholders)
+                """, bindings)
+        }
+    }
+
     func rankedCounts(_ name: String, for guild: UInt64, excluding users: [UInt64] = [], limit: Int? = nil) async throws
         -> [(userID: UInt64, count: TallyCount)] {
         var bindings: [StoreValue] = [.id(guild), .text(name)]

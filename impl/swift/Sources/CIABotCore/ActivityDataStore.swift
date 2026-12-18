@@ -70,7 +70,7 @@ extension GuildStore {
                     guard known.contains(name) else { result.skipped.append(name); continue }
                     let before = try await countMap(name, guild: guild)
                     guard counts != before else { continue }
-                    if apply { try await replaceCounts(counts, name: name, guild: guild) }
+                    if apply { try await session.replaceCounts(counts, for: name, guild: guild) }
                     if counts.isEmpty {
                         result.changes.append("Clear all \(before.count) stored counts for tally \(name).")
                     } else {
@@ -119,13 +119,5 @@ extension GuildStore {
                   counts.updateValue(count, forKey: userID) == nil else { throw StoreError.invalidStoredValue }
         }
         return counts
-    }
-
-    private func replaceCounts(_ counts: [UInt64: TallyCount], name: String, guild: UInt64) async throws {
-        try await session.resetTally(name, for: guild)
-        for (user, count) in counts {
-            let key = TallyCount.Key(guildID: guild, tallyName: name, originalAuthorID: user)
-            try await session.saveCount(count, for: key)
-        }
     }
 }

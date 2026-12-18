@@ -356,3 +356,45 @@ private func sqliteHealthProbe() async throws {
     try await store.close()
     try await GuildStore.probe(location: location)
 }
+
+@Test("SQLite health probes preserve file URI paths and force read-only access", arguments: [
+    ("file:", ""),
+    ("file:", "?mode=rw"),
+    ("file://localhost", "?mo%64e=rwc&vfs=unix&cache=private#fragment?mode=rwc"),
+    ("file://", "?unused=?mode=rw&mode=rw"),
+])
+private func sqliteHealthProbeURI(prefix: String, query: String) async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    let name = "probe file #?%25.db"
+    let file = database.directory.appendingPathComponent(name)
+    let uri = prefix + file.path(percentEncoded: true) + query
+    let location = try DatabaseLocation(environment: ["CIABOT_DB": uri])
+
+    await #expect(throws: (any Error).self) { try await GuildStore.probe(location: location) }
+    #expect(try FileManager.default.contentsOfDirectory(atPath: database.directory.path).isEmpty)
+
+    let store = try await GuildStore.open(location: .sqlite(path: file.path))
+    _ = try await store.observe(25)
+    try await store.close()
+    try await GuildStore.probe(location: location)
+
+    let readOnly = try await SQLiteStoreDatabase.openReadOnly(path: uri)
+    let error = try await #require(throws: SQLiteError.self) {
+        try await readOnly.query("DELETE FROM guilds")
+    }
+    try await readOnly.close()
+    #expect(error.reason == .readOnly)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: database.directory.path) == [name])
+}
+
+@Test("SQLite health probes do not substitute a disk file for a memory URI")
+private func sqliteHealthProbeMemory() async throws {
+    let database = try TemporaryGuildDatabase()
+    defer { try? FileManager.default.removeItem(at: database.directory) }
+    try await database.withStore { _ in }
+    let uri = "file:\(database.directory.path(percentEncoded: true))/ciabot.db?%6Dode=mem%6Fry"
+    let location = try DatabaseLocation(environment: ["CIABOT_DB": uri])
+
+    await #expect(throws: (any Error).self) { try await GuildStore.probe(location: location) }
+}

@@ -9,7 +9,6 @@ on:
       - "impl/swift/**"
       - "!impl/swift/**/*.md"
       - "!impl/swift/Tests/**"
-      - "spec/**"
       - ".github/workflows/swift.yml"
       - ".github/workflows/swift-release.yml"
 
@@ -37,6 +36,14 @@ jobs:
     needs: checks
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ciabot-test
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 10
     permissions:
       contents: read
     outputs:
@@ -62,11 +69,16 @@ jobs:
           load: true
           provenance: false
           tags: ${{ env.IMAGE }}:${{ github.sha }}
-      - name: Smoke-test the database probe and bundled tools
+      - name: Check the SQLite fallback and bundled tools
         run: |
           docker run --rm --network none --entrypoint sh "$IMAGE:$GITHUB_SHA" -ec '
-            sqlite3 "$CIABOT_DB" "CREATE TABLE guilds (id INTEGER PRIMARY KEY)"
+            test "$STATE_DIRECTORY" = /data
+            sqlite3 "$STATE_DIRECTORY/ciabot.db" "CREATE TABLE guilds (id TEXT PRIMARY KEY)"
             /opt/ciabot/ciabot --check-database
+            if /opt/ciabot/ciabot --check-database --require-postgresql; then
+              echo "PostgreSQL was required but the SQLite probe passed" >&2
+              exit 1
+            fi
             yt-dlp --version >&2
             printf "%s" "topic model readiness" | timeout 30s "$CIABOT_TOPIC_EXECUTABLE" \
               --file /dev/stdin --model "$CIABOT_TOPIC_MODEL" --pooling mean --embd-normalize 2 \
@@ -74,6 +86,16 @@ jobs:
               --n-gpu-layers 0 --threads 2 --ctx-size 512 --batch-size 512
           ' | jq -e 'type == "array" and length == 1 and
             (.[0] | type == "array" and length == 384 and all(type == "number") and any(. != 0))' >/dev/null
+      - name: Check PostgreSQL selection with only the four connection settings
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_CONTAINER" psql -v ON_ERROR_STOP=1 -U postgres -d postgres \
+            -c 'CREATE SCHEMA ciabot; CREATE TABLE ciabot.guilds (id text PRIMARY KEY)'
+          docker run --rm --network "container:$POSTGRES_CONTAINER" \
+            --env 'DB_URL=postgresql://127.0.0.1?sslmode=disable' --env DB_USERNAME=postgres \
+            --env DB_PASSWORD=ciabot-test --env DB_DBNAME=postgres \
+            "$IMAGE:$GITHUB_SHA" --require-postgresql --check-database
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: registry.digitalocean.com
@@ -81,7 +103,23 @@ jobs:
           password: ${{ secrets.DOCR_TOKEN }}
       - name: Push the tested image and record its digest
         id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: swift-r${{ github.run_number }}
         run: |
+          # A full rerun can rebuild a different digest for the same SHA. Fail closed on lookup errors.
+          prior=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -r --arg tag "$TAG" --arg sha "$GITHUB_SHA" '
+              .[] | select(.tag_name == $tag or
+                ((.tag_name | startswith("swift-r")) and .target_commitish == $sha)) | .tag_name')
+          if [[ -n "$prior" ]]; then
+            gh release download "$prior" --repo "$GITHUB_REPOSITORY" --pattern image.json --output - |
+              jq -e --arg tag "$prior" --arg sha "$GITHUB_SHA" --arg image "$IMAGE" '
+                .format == 1 and .tag == $tag and .commit == $sha and .image == $image and
+                (.digest | test("^sha256:[0-9a-f]{64}$"))' >/dev/null
+            echo "::notice::This commit already has a Swift release. Leaving both image tags unchanged."
+            exit 0
+          fi
           docker push "$IMAGE:$GITHUB_SHA" | tee "$RUNNER_TEMP/docker-push.log"
           digest=$(awk '$2 == "digest:" { print $3 }' "$RUNNER_TEMP/docker-push.log")
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -92,6 +130,7 @@ jobs:
 
   publish:
     needs: build
+    if: needs.build.outputs.digest != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

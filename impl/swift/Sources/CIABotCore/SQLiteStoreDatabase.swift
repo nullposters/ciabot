@@ -23,10 +23,50 @@ final class SQLiteStoreDatabase: StoreDatabase {
     }
 
     static func openReadOnly(path: String) async throws -> SQLiteStoreDatabase {
-        // SQLiteNIO accepts SQLite URI filenames. Construct one from the file path
-        // so punctuation in an operator's path cannot become URI options.
-        let uri = path == ":memory:" ? path : URL(fileURLWithPath: path).absoluteString + "?mode=ro"
-        return try await open(path: uri, probe: true)
+        try await open(path: readOnlyFilename(path), probe: true)
+    }
+
+    private static func readOnlyFilename(_ path: String) throws -> String {
+        guard !path.isEmpty, path != ":memory:", !path.utf8.contains(0) else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        if !path.utf8.starts(with: "file:".utf8) {
+            // Escape literal paths without normalizing their spelling or interpreting an authority.
+            guard let escaped = path.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else {
+                throw CocoaError(.fileReadInvalidFileName)
+            }
+            return "file:\(escaped)?mode=ro"
+        }
+
+        // SQLite parses ASCII delimiters and ignores fragments. Keep the URI spelling and
+        // options intact because a VFS can use them to select the actual database file.
+        let uri = path.unicodeScalars.prefix { $0 != "#" }
+        let parts = uri.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let filename = decodeURIPart(parts[0].dropFirst("file:".count))
+        guard filename != "", filename != ":memory:" else {
+            throw CocoaError(.fileReadInvalidFileName)
+        }
+        guard let query = parts.dropFirst().first else {
+            return "\(String(uri))?mode=ro"
+        }
+        for option in query.split(separator: "&").reversed() {
+            let pair = option.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard decodeURIPart(pair[0]) == "mode" else { continue }
+            // Changing a memory database to read-only would probe an unrelated disk file.
+            if let value = pair.dropFirst().first, decodeURIPart(value) == "memory" {
+                throw CocoaError(.fileReadInvalidFileName)
+            }
+            break
+        }
+        // SQLite applies access modes in order, so the last mode can narrow the access to read-only.
+        return "\(String(uri))&mode=ro"
+    }
+
+    private static func decodeURIPart(_ part: String.UnicodeScalarView.SubSequence) -> String? {
+        // SQLite ignores the remainder of a URI component after an encoded NUL.
+        let value = String(part)
+        let prefix = value.range(of: "%00").map { String(value[..<$0.lowerBound]) } ?? value
+        return prefix.removingPercentEncoding
     }
 
     static func probe(path: String) async throws {

@@ -51,7 +51,7 @@ COPY --from=topic-model --chmod=0644 /all-MiniLM-L6-v2-ggml-model-f16.gguf \
     /opt/ciabot/all-MiniLM-L6-v2-ggml-model-f16.gguf
 WORKDIR /data
 USER ciabot
-ENV CIABOT_DB=/data/ciabot.db \
+ENV STATE_DIRECTORY=/data \
     CIABOT_TOPIC_EXECUTABLE=/opt/ciabot/bin/llama-embedding \
     CIABOT_TOPIC_MODEL=/opt/ciabot/all-MiniLM-L6-v2-ggml-model-f16.gguf
 HEALTHCHECK --start-period=100s --interval=10s --timeout=5s --retries=3 \

@@ -1,9 +1,9 @@
 import Foundation
 
 package struct StartupSettings: CustomStringConvertible {
-    package enum ValidationError: Error, CustomStringConvertible {
+    package enum ValidationError: Error, Equatable, CustomStringConvertible {
         case missingToken
-        case invalidDatabaseLocation
+        case invalidDatabaseLocation(DatabaseLocation.ValidationError)
         case invalidDevGuildID
         case invalidCommandName
         case reservedCommandName
@@ -15,8 +15,8 @@ package struct StartupSettings: CustomStringConvertible {
             switch self {
             case .missingToken:
                 "Set DISCORD_TOKEN to a nonblank bot token."
-            case .invalidDatabaseLocation:
-                DatabaseLocation.ValidationError.invalidDatabaseLocation.description
+            case .invalidDatabaseLocation(let error):
+                error.description
             case .invalidDevGuildID:
                 "CIABOT_DEV_GUILD_ID must be a nonzero Discord server ID."
             case .invalidCommandName:
@@ -50,7 +50,7 @@ package struct StartupSettings: CustomStringConvertible {
         }
         self.token = token
         do { databaseLocation = try DatabaseLocation(environment: environment) }
-        catch { throw .invalidDatabaseLocation }
+        catch { throw .invalidDatabaseLocation(error) }
 
         if let rawGuildID = environment["CIABOT_DEV_GUILD_ID"] {
             let value = rawGuildID.trimmingCharacters(in: .whitespacesAndNewlines)

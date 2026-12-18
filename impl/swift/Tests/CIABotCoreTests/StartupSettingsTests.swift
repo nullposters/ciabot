@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 
 @testable import CIABotCore
@@ -113,7 +114,45 @@ func rejectsReservedCommandNames(value: String) {
     #expect(database.host == "db.example")
     #expect(!String(reflecting: settings).contains("dummy%40password"))
     #expect(!String(reflecting: settings).contains("dummy@password"))
-    #expect(throws: StartupSettings.ValidationError.invalidDatabaseLocation) {
+    #expect(throws: StartupSettings.ValidationError.invalidDatabaseLocation(.invalidCIABotDB)) {
         try StartupSettings(environment: ["DISCORD_TOKEN": dummyToken, "CIABOT_DB": "postgres://missing-user/ciabot"])
+    }
+}
+
+@Test func startupDatabaseDiagnosticsNameTheAffectedSettingsWithoutValues() {
+    let dummyPassword = "dummy@password"
+    let encodedPassword = "dummy%40password"
+    let dummyPEM = "dummy-PEM-contents"
+    let dummyPath = "/tmp/dummy-ca-path.pem"
+    let defaults = [
+        "DISCORD_TOKEN": dummyToken, "DB_URL": "postgres://localhost?sslmode=disable",
+        "DB_USERNAME": "bot", "DB_PASSWORD": dummyPassword, "DB_DBNAME": "ciabot",
+    ]
+    let cases: [([String: String], [String])] = [
+        (["DB_PASSWORD": ""], ["DB_PASSWORD"]),
+        (["DB_PORT": "nope"], ["DB_PORT"]),
+        (["DB_URL": "postgres://bot:\(encodedPassword)@localhost"], ["DB_URL", "DB_USERNAME", "DB_PASSWORD"]),
+        (["DB_CACERT": dummyPEM], ["DB_URL", "sslmode=disable", "DB_CACERT"]),
+        (["DB_SSLROOTCERT": dummyPath], ["DB_URL", "sslmode=disable", "DB_SSLROOTCERT"]),
+        (["DB_CACERT": dummyPEM, "DB_SSLROOTCERT": dummyPath], ["DB_URL", "sslmode=disable", "DB_CACERT", "DB_SSLROOTCERT"]),
+    ]
+    for (overrides, expectedNames) in cases {
+        do {
+            _ = try StartupSettings(environment: defaults.merging(overrides) { _, override in override })
+            Issue.record("Expected invalid database settings")
+        } catch {
+            guard case .invalidDatabaseLocation(let databaseError) = error else {
+                Issue.record("Expected a database setting error")
+                continue
+            }
+            #expect(error.description == databaseError.localizedDescription)
+            for name in expectedNames {
+                #expect(error.description.contains(name))
+            }
+            let redacted = [dummyToken, dummyPassword, encodedPassword, dummyPEM, dummyPath].allSatisfy { secret in
+                !error.description.contains(secret) && !String(reflecting: error).contains(secret)
+            }
+            #expect(redacted)
+        }
     }
 }

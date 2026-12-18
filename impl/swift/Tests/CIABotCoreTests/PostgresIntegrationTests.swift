@@ -103,6 +103,60 @@ struct PostgresIntegrationTests {
         }
     }
 
+    @Test func laterTallyBatchFailureRollsBack() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            let contract = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            let guild: UInt64 = 11
+            let now = Date(timeIntervalSince1970: 86_400.625)
+            let count = TallyCount(total: 27, lastCountedAt: now)
+            let counts = Dictionary(uniqueKeysWithValues: (1...300).map { (UInt64($0), count) }
+                + [(UInt64.max, count)])
+            let baseline = ActivityDataFile(pause: .cleared, tallies: ["js": [5: count]], dossiers: [:], raads: [:])
+            let replacement = ActivityDataFile(pause: .forever, tallies: ["js": counts], dossiers: [:], raads: [:])
+
+            try await contract.withStore { writer in
+                try await writer.observe(guild)
+                _ = try await writer.importActivity(baseline, for: guild, now: now, apply: true)
+                try await contract.withStore { reader in
+                    // Count successful INSERT statements in a sequence, which survives rollback.
+                    try await admin.query("CREATE SEQUENCE test_tally_insert_statements")
+                    try await admin.query("""
+                        CREATE FUNCTION test_record_tally_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN
+                            PERFORM nextval('test_tally_insert_statements');
+                            RETURN NULL;
+                        END;
+                        $$
+                        """)
+                    try await admin.query("""
+                        CREATE TRIGGER test_record_tally_insert AFTER INSERT ON tally_counts
+                        FOR EACH STATEMENT EXECUTE FUNCTION test_record_tally_insert()
+                        """)
+                    try await admin.query("""
+                        ALTER TABLE tally_counts ADD CONSTRAINT test_reject_author
+                        CHECK (author_id <> '18446744073709551615')
+                        """)
+                    await #expect(throws: PostgreSQLStoreError.query) {
+                        try await writer.importActivity(replacement, for: guild, now: now, apply: true)
+                    }
+                    let inserts = try await admin.query("""
+                        SELECT CASE WHEN is_called THEN last_value ELSE 0 END AS count
+                        FROM test_tally_insert_statements
+                        """)
+                    #expect(inserts.first?.column("count")?.integer == 1)
+                    let rolledBack = try await reader.activityData(for: guild, includeDossiers: true, now: now)
+                    #expect(try rolledBack.encode() == baseline.encode())
+
+                    try await admin.query("ALTER TABLE tally_counts DROP CONSTRAINT test_reject_author")
+                    let retry = try await writer.importActivity(replacement, for: guild, now: now, apply: true)
+                    #expect(retry.changes.count == 2)
+                    let committed = try await reader.activityData(for: guild, includeDossiers: true, now: now)
+                    #expect(try committed.encode() == replacement.encode())
+                }
+            }
+        }
+    }
+
     @Test func lateActivityImportFailureRollsBack() async throws {
         try await PostgreSQLTestSchema.withSchema { location, schema, admin in
             let contract = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }

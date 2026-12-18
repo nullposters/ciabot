@@ -30,6 +30,7 @@ struct StoreContract {
             Scenario("replaced consent and the 90-day window") { try await $0.dossierConsent() },
             Scenario("numeric ranking, exclusions and guild isolation") { try await $0.rankings() },
             Scenario("export during a configuration change sees a complete snapshot") { try await $0.concurrentExport() },
+            Scenario("multi-batch tally replacement persists every count") { try await $0.batchedTallyImport() },
         ]
         return try storeScenarios + imports.map(activityImport) + scores.map(scoreImport)
     }
@@ -288,6 +289,22 @@ struct StoreContract {
 }
 
 private extension StoreContract {
+    func batchedTallyImport() async throws {
+        let counts = Dictionary(uniqueKeysWithValues: (1...1_000).map { index in
+            let user = index == 1_000 ? UInt64.max : UInt64(index)
+            let total = index == 1_000 ? UInt64.max : UInt64(index * 2)
+            let timestamp = now.addingTimeInterval(-Double(index) / 8)
+            return (user, TallyCount(total: total, lastCountedAt: timestamp))
+        })
+        let obsolete = TallyCount(total: 10, lastCountedAt: now)
+        let baseline = ActivityDataFile(pause: .cleared, tallies: ["js": [1: obsolete, guild - 1: obsolete]],
+                                        dossiers: [:], raads: [:])
+        let expected = ActivityDataFile(pause: .cleared, tallies: ["js": counts], dossiers: [:], raads: [:])
+        let replacement = ActivityDataFile(tallies: ["js": counts])
+        try await verifyImport(ActivityDataFile.decode(replacement.encode()), at: now, before: baseline,
+                               want: expected, skipped: [], ignored: [])
+    }
+
     // The fixture indexes tallies by name, while a portable activity file lists name/count pairs.
     struct ImportState: Decodable {
         let tallies: [String: ActivityFixtureValue]

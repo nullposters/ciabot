@@ -13,6 +13,10 @@ import Testing
             (["CIABOT_DB": " :memory: ", "STATE_DIRECTORY": "/elsewhere"], ":memory:"),
             (["CIABOT_DB": " /var/lib/my database.db ", "STATE_DIRECTORY": "/elsewhere"], "/var/lib/my database.db"),
             (["CIABOT_DB": "./data/postgres:copy.db"], "./data/postgres:copy.db"),
+            (["CIABOT_DB": "ciabot:prod.db"], "ciabot:prod.db"),
+            (["CIABOT_DB": "file:/var/lib/ciabot.db?mode=rw"], "file:/var/lib/ciabot.db?mode=rw"),
+            (["CIABOT_DB": "file://localhost/var/lib/ciabot%23prod.db?mode=rwc"], "file://localhost/var/lib/ciabot%23prod.db?mode=rwc"),
+            (["CIABOT_DB": "file:relative%3Fname.db?cache=private"], "file:relative%3Fname.db?cache=private"),
         ]
         for (environment, expected) in cases {
             let location = try DatabaseLocation(environment: environment)
@@ -21,6 +25,16 @@ import Testing
                 continue
             }
             #expect(path == expected)
+        }
+    }
+
+    @Test(arguments: [
+        "postgres://host/db", "PostgreSQL://host/db", "https://host/db", "mysql://host/db",
+        "file://server/ciabot.db", "ciabot.db\0suffix",
+    ])
+    func rejectsInvalidCIABotDB(value: String) {
+        #expect(throws: DatabaseLocation.ValidationError.invalidCIABotDB) {
+            try DatabaseLocation(environment: ["CIABOT_DB": value])
         }
     }
 
@@ -120,19 +134,41 @@ import Testing
         #expect(connection.password == password)
         #expect(connection.database == "cia data")
         #expect(connection.sslMode == .disable)
-        for key in ["DB_URL", "DB_USERNAME", "DB_PASSWORD", "DB_DBNAME"] {
+        let required: [DatabaseLocation.PostgreSQLSetting] = [.url, .username, .password, .database]
+        for field in required {
             var incomplete = settings
-            incomplete[key] = nil
-            #expect(throws: DatabaseLocation.ValidationError.invalidDatabaseLocation) {
+            incomplete[field.rawValue] = nil
+            #expect(throws: DatabaseLocation.ValidationError.missingPostgreSQLSetting(field)) {
+                try DatabaseLocation(environment: incomplete)
+            }
+            incomplete[field.rawValue] = ""
+            #expect(throws: DatabaseLocation.ValidationError.missingPostgreSQLSetting(field)) {
+                try DatabaseLocation(environment: incomplete)
+            }
+            incomplete[field.rawValue] = "dummy\0value"
+            #expect(throws: DatabaseLocation.ValidationError.invalidPostgreSQLSetting(field)) {
                 try DatabaseLocation(environment: incomplete)
             }
         }
-        for url in ["postgres://user@host", "postgres://host/database", "postgres://host:", "https://host",
-                    "postgres://host?sslmode=disable", "postgres://host?unknown=x"] {
-            var invalid = settings
-            invalid["DB_URL"] = url
-            #expect(throws: DatabaseLocation.ValidationError.invalidDatabaseLocation) {
-                try DatabaseLocation(environment: invalid)
+    }
+
+    @Test func rejectsMalformedPostgreSQLSettings() {
+        let cases: [(String, DatabaseLocation.ValidationError)] = [
+            ("postgres://user@host", .postgreSQLURLContainsCredentials),
+            ("postgres://host/database", .postgreSQLURLContainsDatabase),
+            ("postgres://host:", .invalidPostgreSQLURL),
+            ("https://host", .invalidPostgreSQLURL),
+            ("postgres://ho%st", .invalidPostgreSQLURL),
+            ("postgres://host#ignored", .invalidPostgreSQLURL),
+            ("postgres://host?sslmode=disable", .tlsDisabledForRemoteHost),
+            ("postgres://host?unknown=x", .invalidPostgreSQLSSLMode),
+            ("postgres://host?sslmode=require&sslmode=verify-full", .invalidPostgreSQLSSLMode),
+        ]
+        for (url, error) in cases {
+            #expect(throws: error) {
+                try DatabaseLocation(environment: [
+                    "DB_URL": url, "DB_USERNAME": "bot", "DB_PASSWORD": "dummy", "DB_DBNAME": "cia",
+                ])
             }
         }
     }
@@ -150,7 +186,7 @@ import Testing
     }
 
     @Test func explicitPostgreSQLRequiresConnectionSettings() {
-        #expect(throws: DatabaseLocation.ValidationError.invalidDatabaseLocation) {
+        #expect(throws: DatabaseLocation.ValidationError.missingPostgreSQLSetting(.url)) {
             try DatabaseLocation(environment: ["CIABOT_DB": "postgresql"])
         }
     }
@@ -194,11 +230,11 @@ import Testing
         #expect(try port(["DB_URL": "postgresql://host:5433", "DB_PORT": "6432"]) == 6432)
         #expect(try port(["DB_URL": "postgresql://host:5433", "DB_PORT": " "]) == 5433)
         for invalid in ["0", "65536", "+5432", "5432.0", "abc"] {
-            #expect(throws: DatabaseLocation.ValidationError.invalidDatabaseLocation) {
+            #expect(throws: DatabaseLocation.ValidationError.invalidPostgreSQLPort) {
                 try port(["DB_PORT": invalid])
             }
         }
-        #expect(throws: DatabaseLocation.ValidationError.invalidDatabaseLocation) {
+        #expect(throws: DatabaseLocation.ValidationError.missingPostgreSQLSetting(.url)) {
             try DatabaseLocation(environment: ["DB_PORT": "6432"])
         }
     }
