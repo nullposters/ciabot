@@ -78,6 +78,11 @@ impl/go/scripts/sign-release r123                  # Linux, macOS, WSL, Git Bash
 impl/go/scripts/sign-release.ps1 r123              # PowerShell
 ```
 
+Set `CIABOT_UPDATER_SSH` to a host's SSH alias or `user@host`, and the script also prints when that
+host next checks for a release. If its timer isn't called `ciabot-updater.timer`, set
+`CIABOT_UPDATER_TIMER` too. It needs a key that logs in without asking and a known host key; if the
+host can't be asked, the release is signed all the same.
+
 Once the signature is up, it retitles the release from `r<N> (unsigned)` to `r<N> (signed)` and rewrites its
 notes. Hosts go by the signature alone, so a release whose page still says unsigned is deployed all the same.
 

@@ -5,6 +5,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fails=0
+host="" timer="" # CIABOT_UPDATER_SSH and CIABOT_UPDATER_TIMER for run_sign
 boxes=()
 commit="0123456789abcdef0123456789abcdef01234567" # a made-up source commit
 trap 'rm -rf "${boxes[@]}"' EXIT
@@ -52,21 +53,30 @@ elif [[ "\$1" == "-V" && -f "$box/bad-signature" ]]; then
   exit 1
 fi
 EOF
+  cat > "$box/bin/ssh" <<EOF
+#!/usr/bin/env bash
+echo "ssh \$*" >> "$box/log"
+[[ ! -f "$box/bad-ssh" ]] || exit 255
+cat "$box/timers"
+EOF
+  echo 'Tue 2026-12-22 11:26:45 EST  9min 2s Tue 2026-12-22 11:16:48 EST 1min 4s ago x.timer x.service' > "$box/timers"
   # What the stub "gh attestation verify --jq" prints: the run behind the attestation and
   # its source commit. The stub "gh api" says that run is run number 12.
   printf 'https://github.com/nullposters/ciabot/actions/runs/555/attempts/1\t%s\n' "$commit" > "$box/attested"
   echo 12 > "$box/run-number"
-  chmod +x "$box/bin/gh" "$box/bin/minisign"
+  chmod +x "$box/bin/gh" "$box/bin/minisign" "$box/bin/ssh"
 }
 
 # run_sign <answer> <tag>: runs the script in the sandbox; sets status and out.
 run_sign() {
   set +e
-  out="$(cd "$box" && printf '%s\n' "$1" | HOME="$box/home" PATH="$box/bin:$PATH" MINISIGN_SECRET_KEY='' bash scripts/sign-release "$2" 2>&1)"
+  out="$(cd "$box" && printf '%s\n' "$1" | HOME="$box/home" PATH="$box/bin:$PATH" MINISIGN_SECRET_KEY='' CIABOT_UPDATER_SSH="$host" CIABOT_UPDATER_TIMER="$timer" bash scripts/sign-release "$2" 2>&1)"
   status=$?
   set -e
 }
 
+signed() { [[ $status -eq 0 && -f "$box/uploaded.minisig" && -f "$box/edited" ]]; }
+no_ssh() { ! grep -q "^ssh" "$box/log"; }
 refused() { [[ $status -ne 0 && ! -f "$box/uploaded.minisig" ]]; }
 refused_before_any_call() { [[ $status -ne 0 && ! -f "$box/log" ]]; }
 
@@ -97,6 +107,45 @@ touch "$box/bad-edit"
 run_sign y r12
 check "a failed retitle still leaves the release signed" test -f "$box/uploaded.minisig"
 check "a failed retitle: exit 0, and says so" bash -c "[[ $status -eq 0 ]] && grep -q 'still says unsigned' <<<\"\$0\"" "$out"
+
+setup "binary"
+run_sign y r12
+check "no updater host: signed" signed
+check "no updater host: asks none" no_ssh
+
+host=bot@example
+setup "binary"
+run_sign y r12
+check "says when the host next checks" \
+  grep -qxF "Next updater check on bot@example: Tue 2026-12-22 11:26:45 EST (in 9min 2s)" <<<"$out"
+check "asks for the default timer" grep -q "^ssh .* -- bot@example LC_ALL=C systemctl .* ciabot-updater.timer$" "$box/log"
+
+timer=other.timer
+setup "binary"
+echo '- - Tue 2026-12-22 11:16:48 EST 477ms ago x.timer x.service' > "$box/timers"
+run_sign y r12
+check "says when the updater is running" grep -q "is checking right now" <<<"$out"
+check "asks for the timer that's set" grep -q "^ssh .* other.timer$" "$box/log"
+
+setup "binary"
+: > "$box/timers"
+run_sign y r12
+check "unknown timer: signed" signed
+check "unknown timer: says so" grep -q "has no other.timer" <<<"$out"
+
+timer='x; reboot'
+setup "binary"
+run_sign y r12
+check "bad timer name: signed" signed
+check "bad timer name: never reaches the host" no_ssh
+
+timer=""
+setup "binary"
+touch "$box/bad-ssh"
+run_sign y r12
+check "unreachable host: signed" signed
+check "unreachable host: says so" grep -q "couldn't ask bot@example" <<<"$out"
+host=""
 
 setup "binary"
 echo 11 > "$box/run-number"
