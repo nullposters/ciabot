@@ -146,11 +146,11 @@ func TestCreateTally(t *testing.T) {
 	})
 	t.Run("rejects", func(t *testing.T) {
 		for name, args := range map[string]struct{ name, words, reaction, match, want string }{
-			"existing name":   {"dotnet", "x", bad, "", "There's already a tally called **dotnet**."},
-			"bad name":        {"no spaces", "x", bad, "", "Not saved: tally name \"no spaces\" must be"},
-			"no words":        {"new", " , ", bad, "", "Give at least one word"},
-			"bad reaction":    {"new", "a", "bad", "", "doesn't look like an emoji"},
-			"bad match":       {"new", "a", bad, "regex", "Unknown match mode"},
+			"existing name": {"dotnet", "x", bad, "", "There's already a tally called **dotnet**."},
+			"bad name":      {"no spaces", "x", bad, "", "Not saved: tally name \"no spaces\" must be"},
+			"no words":      {"new", " , ", bad, "", "Give at least one word"},
+			"bad reaction":  {"new", "a", "bad", "", "doesn't look like an emoji"},
+			"bad match":     {"new", "a", bad, "regex", "Unknown match mode"},
 		} {
 			t.Run(name, func(t *testing.T) {
 				_, err := createTally(ctx, st, guild, args.name, args.words, args.reaction, args.match, tallyTopicInput{})

@@ -218,8 +218,9 @@ func TestHandlersAreBoundedInAll(t *testing.T) {
 		}
 		// A turn that comes in time is taken.
 		close(release)
+		synctest.Wait()
 		d.stop()
-		if n := running.Load(); n <= maxHandlers {
+		if n := running.Load(); n != 2*maxHandlers {
 			t.Errorf("%d handlers ran, want the ones waiting to follow", n)
 		}
 	})
@@ -405,6 +406,23 @@ func TestImportButtonsPressedWhileImporting(t *testing.T) {
 	}
 	if s, err := st.Settings(t.Context(), testGuild); err != nil || s.Enabled {
 		t.Errorf("enabled = %t, %v; want the file's", s.Enabled, err)
+	}
+}
+
+// An expired import says so, however often its buttons are pressed.
+func TestExpiredImportSaysSo(t *testing.T) {
+	a := newAdmin(openTestStore(t), slog.New(slog.DiscardHandler), "")
+	id := a.pending.add(pendingImport{userID: 7, expires: time.Now().Add(-time.Second)}, time.Now())
+	r := handler.New()
+	r.Component("/import-confirm/{id}", a.confirmImport)
+	d := newInteractions(r, slog.New(slog.DiscardHandler))
+	var got answers
+	for range 2 {
+		d.OnEvent(interaction(t, nil, &got, typeComponent, testGuild, button("/import-confirm/"+id)))
+	}
+	d.stop()
+	if texts := got.all(); len(texts) != 2 || !strings.Contains(texts[0], "expired") || !strings.Contains(texts[1], "expired") {
+		t.Errorf("answers = %q, want both to say it has expired", texts)
 	}
 }
 

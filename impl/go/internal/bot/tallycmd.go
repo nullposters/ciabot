@@ -537,6 +537,8 @@ func leaderboardHandler(st *store.Store, log *slog.Logger) handler.CommandHandle
 			return err
 		}
 		msg, err := leaderboard(e.Ctx, st, log, *guildID, name, func(ctx context.Context, id snowflake.ID) ([]snowflake.ID, error) {
+			ctx, cancel := context.WithTimeout(ctx, oneLookupTime)
+			defer cancel()
 			member, err := e.Client().Rest.GetMember(*guildID, id, rest.WithCtx(ctx))
 			if rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMember) {
 				return nil, nil
@@ -568,8 +570,12 @@ type roleLookup func(context.Context, snowflake.ID) ([]snowflake.ID, error)
 // leaderboard makes at most leaderboardSize+extraLookups requests (spec section 5.4).
 const extraLookups = 20
 
-// lookupTime bounds all of one leaderboard's lookups together.
-const lookupTime = 10 * time.Second
+// lookupTime bounds all of one leaderboard's lookups together, and oneLookupTime each of them, so one
+// that hangs leaves time for the rest.
+const (
+	lookupTime    = 10 * time.Second
+	oneLookupTime = 3 * time.Second
+)
 
 // leaderboard loads and renders a tally's leaderboard, leaving out users excluded from tallies.
 // lookup may be nil when no role is excluded. Someone whose roles can't be found stays on it.

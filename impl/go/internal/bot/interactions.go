@@ -23,9 +23,9 @@ const (
 	// handlerWait is how long a handler waits for its turn. Discord drops an interaction that isn't
 	// answered within 3 seconds, so running it later would change things behind the user's back.
 	handlerWait = 2 * time.Second
-	// handlerTimeout bounds one handler. The slow ones have shorter limits of their own, which leave
-	// time to say what went wrong.
-	handlerTimeout = time.Minute
+	// handlerTimeout bounds one handler, its replies included. What takes long in one has a shorter
+	// limit of its own, syncCallTimeout at most, which leaves time to say what went wrong.
+	handlerTimeout = syncCallTimeout + time.Minute
 	// handlerStopTime is how long shutdown lets handlers finish before it cancels them. They get the
 	// rest of coverUpTimeout, which the pipeline's messages have too, to return.
 	handlerStopTime = coverUpTimeout - 5*time.Second

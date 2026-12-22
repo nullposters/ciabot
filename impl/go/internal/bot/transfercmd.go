@@ -280,8 +280,12 @@ func (p *pendingImports) take(id string, userID snowflake.ID, now time.Time) (pe
 	if !ok || imp.used || imp.userID != userID {
 		return pendingImport{}, false
 	}
+	if now.After(imp.expires) {
+		delete(p.m, id)
+		return pendingImport{}, false
+	}
 	p.m[id] = pendingImport{userID: imp.userID, expires: imp.expires, used: true}
-	return imp, !now.After(imp.expires)
+	return imp, true
 }
 
 // used reports whether a button of the import with this ID was pressed before.
