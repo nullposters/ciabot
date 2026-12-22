@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -273,5 +274,34 @@ func TestSetRandomMode(t *testing.T) {
 	raw, err := json.Marshal(s)
 	if err != nil || !strings.Contains(string(raw), `"random_mode":"keywords"`) {
 		t.Errorf("stored %s, %v", raw, err)
+	}
+}
+
+// The longest topic fits in the replies that confirm it, and stays whole in the list of tallies.
+func TestLongTopicsStayUnderTheMessageLimit(t *testing.T) {
+	var examples []string
+	for i := range store.MaxTopicExamples {
+		examples = append(examples, fmt.Sprintf("%s%02d", strings.Repeat("_", store.MaxTopicExample-2), i)) // escaping doubles these
+	}
+	topic := strings.Join(examples, ",")
+	short := func(name, msg string) {
+		t.Helper()
+		if n := len([]rune(msg)); n > maxReplyLen || !strings.Contains(msg, "and 19 more") {
+			t.Errorf("%s: %d characters, want at most %d and a summary:\n%s", name, n, maxReplyLen, msg)
+		}
+	}
+	base := store.Tally{Name: "long", Words: []store.Word{{Text: "seed"}}, Reaction: "👀"}
+	changed, msg, err := runTallyChange(base, changeTopic(topic, true, 0, false, "loading"))
+	if err != nil || len(changed.Topic) != store.MaxTopicExamples {
+		t.Fatalf("topic has %d examples, %v", len(changed.Topic), err)
+	}
+	short("changed", msg)
+
+	created := base
+	created.Topic = changed.Topic
+	short("created", tallyCriteria(created))
+
+	if got := topicSummary(changed); strings.Contains(got, "more") {
+		t.Errorf("the list leaves examples out: %s", got)
 	}
 }
