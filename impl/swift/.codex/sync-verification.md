@@ -2,6 +2,12 @@
 
 [Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
+## Startup follow-up · 2026-12-22
+
+Both writers started at `f08a873` in `impl/swift/`. The integration checkout at `/Users/emily/Projects/shitposts/ciabot` on `features/CIA-193-swift-sync` owned `SyncHistory.swift`, `SyncStore.swift`, `SyncDeliveryTests.swift` and this note. The detached checkout at `/private/tmp/ciabot-212-scope-f08a873` owned `GatewayEvents.swift` and `GatewayEventsTests.swift`.
+
+The focused macOS run passed 17 core and 32 adapter tests. It verified that [writes survive a failed channel head lookup](https://github.com/nullposters/ciabot/pull/212#discussion_r5023963945) and that [a disconnect during validation preserves unrelated guild counts](https://github.com/nullposters/ciabot/pull/212#discussion_r5023963976).
+
 ## Nine findings from the [PR #212 review](https://github.com/nullposters/ciabot/pull/212#issuecomment-7966743699) · 2026-12-22
 
 All writers started at `bced303` and worked from `impl/swift/`. The integration checkout took ownership of the combined changes after the parallel assignments finished.

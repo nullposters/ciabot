@@ -103,6 +103,7 @@ actor GatewayEvents {
 
     private struct PendingElection: Sendable {
         let validation: Task<UInt64?, Never>
+        let knownGuild: UInt64?
         let couldAct: Bool
         let session: UInt64
     }
@@ -237,8 +238,9 @@ actor GatewayEvents {
                 }
                 switch checking {
                 case .pending(let task):
-                    if let known = await sync.validatedGuild, known != guild { break }
-                    election = PendingElection(validation: task, couldAct: couldAct(), session: session)
+                    let known = await sync.validatedGuild ?? state.expectedGuild
+                    if let known, known != guild { break }
+                    election = PendingElection(validation: task, knownGuild: known, couldAct: couldAct(), session: session)
                 case .settled(let validated):
                     if validated == guild, !couldAct() { return nil }
                 case nil:
@@ -372,10 +374,10 @@ actor GatewayEvents {
             // Wait for sync to start before applying the original election or making any changes.
             // The read-only dossier snapshot already reserved its place before later commands.
             if let election {
-                let guild = await election.validation.value
-                // Disconnecting during validation must not promote a queued loss.
-                let applies = guild.map { create.original.guild_id == GuildSnowflake($0) } ?? (election.session != sessionVersion)
-                if !election.couldAct, applies {
+                let validated = await election.validation.value
+                // Preserve a queued loss in a known sync guild if a disconnect interrupted validation.
+                let guild = validated ?? (election.session != sessionVersion ? election.knownGuild : nil)
+                if !election.couldAct, let guild, create.original.guild_id == GuildSnowflake(guild) {
                     finish(create)
                     return nil
                 }

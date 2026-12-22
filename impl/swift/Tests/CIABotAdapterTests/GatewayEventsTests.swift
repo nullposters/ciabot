@@ -991,7 +991,7 @@ private actor SyncChannelVisibility {
     func openChannel() { publicChannel = true }
 }
 
-private enum SyncStartup: CaseIterable { case roleOnly, state, disconnect }
+private enum SyncStartup: CaseIterable { case roleOnly, state, disconnect, initialDisconnect }
 
 extension SyncGatewayTests {
     private static func peerStatus(_ status: String) throws -> Gateway.Event.Payload {
@@ -1007,16 +1007,20 @@ extension SyncGatewayTests {
     @Test("Sync startup leaves interactions responsive and keeps the presence at receipt", arguments: SyncStartup.allCases)
     fileprivate func responsivenessDuringStartup(_ startup: SyncStartup) async throws {
         let roleOnly = startup == .roleOnly
+        let initialDisconnect = startup == .initialDisconnect
+        let blockChannelLookup = roleOnly || initialDisconnect
         var env = ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:", "CIABOT_DEV_GUILD_ID": "2",
                    "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_COMMAND_NAME": "fbi"]
         if roleOnly { env["CIABOT_SYNC_ROLE_GUILD"] = "2"; env["CIABOT_SYNC_ROLES"] = "none" }
+        if initialDisconnect { env["CIABOT_SYNC_ACT"] = "false" }
         let settings = try StartupSettings(environment: env)
         let store = try await GuildStore.open(settings: settings)
         let channel = TestSyncChannel()
         let (blocked, release) = AsyncStream<Void>.makeStream()
         let client = RecordingDiscordClient { call in
             switch call.request.endpoint {
-            case .api(.getChannel(let id)) where roleOnly && id == "1", .api(.listMessages(let id)) where !roleOnly && id == "1":
+            case .api(.getChannel(let id)) where blockChannelLookup && id == "1",
+                 .api(.listMessages(let id)) where !blockChannelLookup && id == "1":
                 for await _ in blocked {}
             case .api(.createInteractionResponse): return .init(204)
             case .api(.updateOriginalInteractionResponse): return .init()
@@ -1028,8 +1032,13 @@ extension SyncGatewayTests {
                                download: channel.download, diagnostic: { _ in })
         let commands = DiscordCommands(client: client, settings: settings, store: store)
         let received = ReceivedMessages()
+        let pipeline = initialDisconnect ? GatewayEvents.makePipeline(client: client, replayWrites: client, store: store,
+                                                                       botUserID: 3, diagnostic: { _ in }) : nil
         let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
-                                    sync: sync, state: settings.syncState, diagnostic: { _ in }, messageHandler: received.receive)
+                                    sync: sync, state: settings.syncState, diagnostic: { _ in }) { message, settings, eligibility in
+            await received.receive(message, settings, eligibility)
+            await pipeline?.handle(message, settings: settings, eligibility: eligibility)
+        }
         let interaction = try decode(Interaction.self, [
             "id": "250", "application_id": "100", "guild_id": "4", "type": 2,
             "member": ["roles": [], "user": ["id": "51", "username": "test", "discriminator": "0"]],
@@ -1038,10 +1047,11 @@ extension SyncGatewayTests {
         ])
         let losing = Array((1...100).filter(Self.peerWins).prefix(2))
         try #require(losing.count == 2)
+        let messageGuild = initialDisconnect ? "4" : "2"
         let creates = try losing.map {
-            try decode(Gateway.MessageCreate.self, message(["id": String($0), "guild_id": "2"]))
+            try decode(Gateway.MessageCreate.self, message(["id": String($0), "guild_id": messageGuild]))
         }
-        let details = try decode(Gateway.GuildCreate.self, guild("2", channels: [["id": "50", "type": 0]]))
+        let details = try decode(Gateway.GuildCreate.self, guild(messageGuild, channels: [["id": "50", "type": 0]]))
         let payloads: [Gateway.Event.Payload] = try [
             .guildCreate(details),
             Self.peerStatus("online"), .messageCreate(creates[0]), Self.peerStatus("offline"),
@@ -1055,25 +1065,29 @@ extension SyncGatewayTests {
         #expect(await waitForGatewayCondition {
             await client.calls.contains {
                 switch $0.request.endpoint {
-                case .api(.getChannel(let id)): return roleOnly && id == "1"
-                case .api(.listMessages): return !roleOnly
+                case .api(.getChannel(let id)): return blockChannelLookup && id == "1"
+                case .api(.listMessages): return !blockChannelLookup
                 default: return false
                 }
             }
         })
         for payload in payloads { input.yield(.init(opcode: .dispatch, data: payload)) }
-        if startup == .disconnect { input.yield(.init(opcode: .reconnect)) }
+        if startup == .disconnect || initialDisconnect { input.yield(.init(opcode: .reconnect)) }
         input.yield(.init(opcode: .dispatch, data: .interactionCreate(interaction)))
         #expect(await waitForGatewayCondition {
             await client.calls.contains { if case .api(.createInteractionResponse) = $0.request.endpoint { true } else { false } }
         })
         if roleOnly { #expect(await waitForGatewayCondition { await received.entries.count == 2 }) }
-        else if startup == .state { #expect(await received.entries.isEmpty) }
+        else if startup == .state || initialDisconnect { #expect(await received.entries.isEmpty) }
         release.finish()
-        let expected = roleOnly ? losing.map(UInt64.init) : [UInt64(losing[1])]
+        let expected = roleOnly || initialDisconnect ? losing.map(UInt64.init) : [UInt64(losing[1])]
         #expect(await waitForGatewayCondition { await received.entries.map { $0.0.messageID } == expected })
         input.finish()
         try await running.value
+        if initialDisconnect {
+            #expect(await received.currentIDs.isEmpty)
+            #expect(try await store.leaderboard("js", for: 4).entries.map(\.count) == [2])
+        }
         #expect(await sync.activeGuild == nil)
         await sync.shutdown()
         try await store.close()
