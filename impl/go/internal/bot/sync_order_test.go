@@ -3,7 +3,10 @@ package bot
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -327,6 +330,197 @@ func TestSyncAppliesItsOwnMessageUnread(t *testing.T) {
 		t.Errorf("this bot counts %d, want 1", got)
 	}
 }
+
+// This bot's own message that is gone from the channel still applies: the others may have read it.
+func TestSyncOwnMissingMessageApplies(t *testing.T) {
+	s, st, _, _ := newTestSyncer(t)
+	must(t)(nil, s.start(t.Context()))
+	must(t)(nil, st.CreateTally(t.Context(), syncTestGuild, simTally("mine")))
+	flushed(t, s) // message 9000, which the channel no longer has
+	count := countEvent(syncMessageID)
+	count["tally"] = "mine"
+	applyEvents(t, s, 9001, count)
+	counts, err := st.TallyCounts(t.Context(), syncTestGuild, "mine")
+	must(t)(nil, err)
+	if len(counts) != 1 {
+		t.Error("another bot's count for a tally made in the missing message was skipped")
+	}
+}
+
+// A count whose event found no tally still has another event to come, when its send looked failed but
+// arrived: until then this bot keeps it.
+func TestSyncKeepsAMessageSentTwice(t *testing.T) {
+	s, st, _, _ := newTestSyncer(t)
+	countPet(t, st, 0)
+	count := countEvent(syncMessageID)
+	s.sent = []sentSyncMessage{{id: 9100, events: readEvents(t, s, map[string]any{"type": "settings", "file": settingsText(t, st)}, count)}}
+	s.batch = syncBatch{}
+	applyEvents(t, s, 8000, map[string]any{"type": "settings", "file": "format = 1\n"})
+	// The copy that looked unsent, before the message that makes the tally again.
+	must(t)(nil, s.apply(t.Context(), syncTestSelf, 9000, readEvents(t, s, count), syncTestNow))
+	if got := petsOf(t, st); got != 1 {
+		t.Errorf("after the first of its two events, this bot counts %d, want 1", got)
+	}
+	must(t)(nil, s.apply(t.Context(), syncTestSelf, 9100, s.sent[0].events, syncTestNow))
+	if got := petsOf(t, st); got != 1 || len(s.unread) != 0 {
+		t.Errorf("after both, this bot counts %d with %d unread, want 1 and none", got, len(s.unread))
+	}
+}
+
+func settingsText(t *testing.T, st *store.Store) string {
+	t.Helper()
+	settings, err := st.Settings(t.Context(), syncTestGuild)
+	must(t)(nil, err)
+	tallies, err := st.Tallies(t.Context(), syncTestGuild)
+	must(t)(nil, err)
+	file, err := dumpSettings(settings, tallies, "")
+	must(t)(nil, err)
+	return string(file)
+}
+
+// readEvents are events as the bot reads them from a sync.json.
+func readEvents(t *testing.T, s *syncer, events ...map[string]any) []any {
+	t.Helper()
+	out, ok := s.read(syncFile(t, events...))
+	if !ok {
+		t.Fatal("unreadable")
+	}
+	return out
+}
+
+// applyEvents applies a peer's message.
+func applyEvents(t *testing.T, s *syncer, id snowflake.ID, events ...map[string]any) {
+	t.Helper()
+	must(t)(nil, s.apply(t.Context(), syncTestPeer, id, readEvents(t, s, events...), syncTestNow))
+}
+
+// However often a send fails, the queue holds each change once, and as many messages go out after.
+func TestSyncFailedSendsDontGrowTheQueue(t *testing.T) {
+	s, st, sent, fail := newTestSyncer(t)
+	s.dossiers = true
+	var files []store.EnlistFile
+	for i := range 20 {
+		files = append(files, store.EnlistFile{User: snowflake.ID(1000 + i), Enlisted: syncTestNow,
+			Days: map[int64]store.EnlistTotals{store.EnlistDay(syncTestNow): {Messages: 3}}})
+	}
+	must(t)(st.ImportData(t.Context(), syncTestGuild, store.DataImport{Files: files}))
+	must(t)(st.DeleteEnlistFile(t.Context(), syncTestGuild, 1000))
+	*fail = errors.New("no answer from Discord")
+	for range 50 {
+		s.flush(t.Context(), syncTestNow)
+	}
+	if n := len(s.queued()); n > 2 {
+		t.Errorf("after 50 failed sends, %d batches wait, want at most 2", n)
+	}
+	*fail = nil
+	flushed(t, s)
+	if len(*sent) > 2 {
+		t.Errorf("one import went out as %d messages", len(*sent))
+	}
+	applySent(t, s, *sent)
+	sameData(t, st, receive(t, *sent))
+}
+
+// changeOnUse is a context that tries to make a change each time the database looks at it, so between
+// any two reads while messages are built.
+type changeOnUse struct {
+	context.Context
+	left   atomic.Int32 // database/sql looks from goroutines of its own too
+	change func(n int)
+	wg     sync.WaitGroup
+}
+
+func (c *changeOnUse) Done() <-chan struct{} {
+	if n := int(c.left.Add(-1)); n >= 0 {
+		done := make(chan struct{})
+		c.wg.Go(func() {
+			defer close(done)
+			c.change(n)
+		})
+		select {
+		case <-done:
+		case <-time.After(50 * time.Millisecond): // it has to wait until the messages are built
+		}
+	}
+	return c.Context.Done()
+}
+
+// A count can't land while a message is built: it could be missing from the value and from the queue,
+// or be in both.
+func TestSyncBuildsWhileNothingChanges(t *testing.T) {
+	const counts = 12
+	s, st, sent, _ := newTestSyncer(t)
+	must(t)(nil, st.ResetTally(t.Context(), syncTestGuild, "pets"))
+	must(t)(nil, st.SetRaads(t.Context(), syncTestGuild, 7, 1))
+	ctx := &changeOnUse{Context: t.Context(), change: func(n int) {
+		if _, _, err := st.Increment(t.Context(), syncTestGuild, "pets", 42, syncTestNow, syncMessageID+snowflake.ID(n)); err != nil {
+			t.Error(err)
+		}
+	}}
+	ctx.left.Store(counts)
+	if !s.flush(ctx, syncTestNow) {
+		t.Fatal("not sent")
+	}
+	ctx.left.Store(0)
+	ctx.wg.Wait()
+	flushed(t, s)
+	if want, got := petsOf(t, st), petsOf(t, receive(t, *sent)); got != want {
+		t.Errorf("its peer counts %d, want %d", got, want)
+	}
+}
+
+// A value that can't be saved is the event's own fault: it is skipped at once, and leaves nothing.
+func TestSyncSkipsAValueThatCannotBeSaved(t *testing.T) {
+	s, st, _, _ := newTestSyncer(t)
+	const never = 1e14 // milliseconds, as seconds: past the year 9999
+	applyEvents(t, s, 8000, map[string]any{"type": "pause", "pause": never}, countEvent(syncMessageID))
+	if got := petsOf(t, st); got != 1 {
+		t.Errorf("counts %d, want 1: the rest of the message applies", got)
+	}
+	applyEvents(t, s, 8001, map[string]any{"type": "state", "settings": "format = 1\n",
+		"data": map[string]any{"ciabot_data": 1, "pause": never, "tallies": []any{}, "raads": []any{}}}, countEvent(syncMessageID+1))
+	if got := petsOf(t, st); got != 2 {
+		t.Errorf("counts %d, want 2: the skipped state deleted no tally", got)
+	}
+	settings, err := st.Settings(t.Context(), syncTestGuild)
+	must(t)(nil, err)
+	if settings.Paused(syncTestNow) {
+		t.Error("paused")
+	}
+}
+
+// Pruning keeps what this bot hasn't read back, however old: forgotten, it would count again.
+func TestSyncPruningKeepsWhatIsUnread(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(syncTestNow)) // a bubble begins before Discord IDs do
+		st, err := store.Open(t.Context(), t.TempDir()+"/test.db")
+		must(t)(nil, err)
+		defer st.Close()
+		must(t)(nil, st.CreateTally(t.Context(), syncTestGuild, pets()))
+		s := &syncer{st: st, guild: syncTestGuild, self: syncTestSelf, log: slog.New(slog.DiscardHandler)}
+		must(t)(nil, s.start(t.Context()))
+		st.SetListener(s.changed)
+		message := snowflake.New(time.Now())
+		must(t)(nil, func() error {
+			_, _, err := st.Increment(t.Context(), syncTestGuild, "pets", 42, time.Now(), message)
+			return err
+		}())
+		r := &syncRunner{st: st, now: time.Now, log: s.log}
+		r.sync.Store(s)
+		ctx, cancel := context.WithCancel(t.Context())
+		go r.forgetOld(ctx)
+		time.Sleep(syncRemember + 5*24*time.Hour)
+		synctest.Wait()
+		cancel()
+		must(t)(nil, s.apply(t.Context(), syncTestPeer, snowflake.New(time.Now()), readEvents(t, s, map[string]any{"type": "pause", "pause": nil}), time.Now()))
+		if got := petsOf(t, st); got != 1 {
+			t.Errorf("one message counts %d times", got)
+		}
+	})
+}
+
+// logsTo sends a log to text a test can look at.
+func logsTo(out *strings.Builder) *slog.Logger { return slog.New(slog.NewTextHandler(out, nil)) }
 
 // This bot's own message that is gone from the channel doesn't stay on top of newer ones.
 func TestSyncOwnMessageThatNeverComes(t *testing.T) {

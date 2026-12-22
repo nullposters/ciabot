@@ -41,7 +41,9 @@ import (
 //
 //  1. Its records are always the channel's, as far as it has read, with its own changes that it
 //     hasn't read back on top, sent ones first, in order. So an older event, this bot's own too,
-//     never replaces a newer change, and with everything read back every bot holds the same.
+//     never replaces a newer change, and with everything read back every bot holds the same. One
+//     exception: if two bots record the same message with different totals, each keeps its own,
+//     because an event for a message already recorded does nothing.
 //  2. A message is remembered as counted if the channel's records count it, or if it counts in this
 //     bot's own changes on top. If what holds it is replaced before it in that order, it is
 //     forgotten and added again.
@@ -170,27 +172,48 @@ type syncer struct {
 	unread map[store.SeenMessage]bool
 }
 
-// start notes what the records hold before anything is read. Call it while nothing changes.
+// start notes what the records hold before anything is read. Call it while nothing changes, and
+// before this bot changes anything itself.
 func (s *syncer) start(ctx context.Context) error {
-	known := syncKnown{tallies: map[string]bool{}, files: map[snowflake.ID]bool{}}
-	tallies, err := s.st.Tallies(ctx, s.guild)
+	held, err := s.st.SyncHolders(ctx)
 	if err != nil {
 		return err
 	}
-	for _, t := range tallies {
-		known.tallies[t.Name] = true
+	s.startFrom(held)
+	return nil
+}
+
+func (s *syncer) startFrom(held map[snowflake.ID]store.SyncHolders) {
+	known := syncKnown{tallies: map[string]bool{}, files: map[snowflake.ID]bool{}}
+	maps.Copy(known.tallies, held[s.guild].Tallies)
+	if !held[s.guild].SetUp {
+		// Every bot begins with these, so none of them tells the others.
+		for _, t := range store.DefaultTallies() {
+			known.tallies[t.Name] = true
+		}
 	}
 	if s.dossiers {
-		files, err := s.st.EnlistFiles(ctx, s.guild)
-		if err != nil {
-			return err
-		}
-		for _, f := range files {
-			known.files[f.User] = true
-		}
+		maps.Copy(known.files, held[s.guild].Files)
 	}
 	s.known = &known
-	return nil
+}
+
+// unsettled is how many messages this bot sent and hasn't read back.
+func (s *syncer) unsettled() int {
+	s.turn.Lock()
+	defer s.turn.Unlock()
+	return len(s.sent)
+}
+
+// oldestUnread is the oldest message this bot counted that the channel's records don't count yet,
+// or the given one if that is older.
+func (s *syncer) oldestUnread(before snowflake.ID) snowflake.ID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for m := range s.unread {
+		before = min(before, m.Message)
+	}
+	return before
 }
 
 // syncThing is what a change sets, as remembered with its version (spec section 13.4).
@@ -285,6 +308,7 @@ func (s *syncer) requeue(unsent []syncMessage) {
 	defer s.mu.Unlock()
 	var back []syncBatch
 	var late []syncSet
+	opened := map[snowflake.ID]bool{} // whose dossier back opens already
 	for _, m := range unsent {
 		var b syncBatch
 		for _, c := range m.changes {
@@ -295,11 +319,15 @@ func (s *syncer) requeue(unsent []syncMessage) {
 				// Its value is read again, with the messages counted since in it, so it has to come
 				// after them now.
 				late = append(late, syncSet{Change: c, opened: true})
-				if c.Kind == store.ChangeDossier {
+				if c.Kind == store.ChangeDossier && !opened[c.User] {
+					opened[c.User] = true
 					c.Days = false
 					b.sets = append(b.sets, syncSet{Change: c})
 				}
 			default:
+				if c.Kind == store.ChangeDossier {
+					opened[c.User] = true
+				}
 				b.sets = append(b.sets, syncSet{Change: c})
 			}
 		}

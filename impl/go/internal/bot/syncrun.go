@@ -140,6 +140,9 @@ func syncBackoff(failures int) time.Duration {
 // earlySync keeps the changes made before sync runs, in any server: which one is synced isn't known
 // until its channel is.
 type earlySync struct {
+	// held is what every server had before the first of the changes, nil if that isn't known.
+	held map[snowflake.ID]store.SyncHolders
+
 	mu      sync.Mutex
 	changes []earlyChange
 }
@@ -258,7 +261,17 @@ func (r *syncRunner) run(ctx context.Context) {
 	guildID, ok := r.check(ctx)
 	if !ok {
 		r.st.SetListener(nil)
-		r.early.handOver(func(snowflake.ID, store.Change) {}) // nobody to send them to
+		channelGuild, known := r.info.guildOf(r.channel)
+		unsent := 0
+		r.early.handOver(func(guildID snowflake.ID, _ store.Change) {
+			if !known || guildID == channelGuild {
+				unsent++
+			}
+		})
+		if ctx.Err() != nil && unsent > 0 {
+			r.log.Warn("sync: stopped before syncing began, so the other bots won't hear of the last changes here. Push from this bot to send everything",
+				slog.Int("changes", unsent))
+		}
 		return
 	}
 	s := &syncer{
@@ -325,6 +338,10 @@ func (r *syncRunner) run(ctx context.Context) {
 				r.stuck.next = time.Time{}
 				r.read(last, s)
 			}
+			if n := s.unsettled(); n > 0 {
+				r.log.Warn("sync: stopped before reading back this bot's own last messages, so it may end up different from the other bots. If it does, push from one of them",
+					slog.Int("messages", n))
+			}
 			return
 		case <-send.C:
 			if r.stuck.message != 0 || !placed {
@@ -343,22 +360,42 @@ func (r *syncRunner) run(ctx context.Context) {
 	}
 }
 
+// hearEarly keeps every change from now on for when sync runs.
+func (r *syncRunner) hearEarly(ctx context.Context) {
+	err := r.st.Still(func() (err error) {
+		r.st.SetListener(r.early.changed)
+		r.early.held, err = r.st.SyncHolders(ctx)
+		return err
+	})
+	if err != nil {
+		r.log.Error("sync: note what the servers have, trying again when sync starts", slog.Any("err", err))
+	}
+}
+
 // hearChanges makes s hear every change from now on, after the ones made before sync ran.
 func (r *syncRunner) hearChanges(ctx context.Context, s *syncer) error {
 	return r.st.Still(func() error {
 		r.early.handOver(s.changed)
 		r.st.SetListener(s.changed)
+		if r.early.held != nil {
+			s.startFrom(r.early.held)
+			return nil
+		}
 		return s.start(ctx)
 	})
 }
 
 // forgetOld deletes the remembered messages that are too old to matter, with a day to spare, now and
-// every day until ctx is done.
+// every day until ctx is done. What this bot counted and hasn't read back stays, or it would count
+// again.
 func (r *syncRunner) forgetOld(ctx context.Context) {
 	tick := time.NewTicker(syncForgetEvery)
 	defer tick.Stop()
 	for {
 		before := snowflake.New(r.now().Add(-syncRemember - 24*time.Hour))
+		if s := r.sync.Load(); s != nil {
+			before = s.oldestUnread(before)
+		}
 		if err := r.st.ForgetSeen(ctx, before); err != nil && ctx.Err() == nil {
 			r.log.Error("sync: forget old messages", slog.Any("err", err))
 		}
@@ -615,7 +652,7 @@ func newSyncRunner(cfg config.Config, client *disgobot.Client, st *store.Store, 
 func (r *syncRunner) listen(ctx context.Context, client *disgobot.Client) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	// Messages count, and commands work, before sync runs.
-	r.st.SetListener(r.early.changed)
+	r.hearEarly(ctx)
 	var (
 		mu   sync.Mutex
 		done <-chan struct{}
@@ -673,7 +710,8 @@ func (c clientSyncInfo) syncChannel(ctx context.Context, channelID snowflake.ID)
 	ch, ok := c.caches.Channel(channelID)
 	if !ok {
 		// Its server may be one Discord hasn't sent yet, as in an outage.
-		loading := len(c.caches.UnavailableGuildIDs()) > 0 || c.caches.UnreadyGuildsLen() > 0
+		loading := c.caches.UnreadyGuildsLen() > 0 || slices.ContainsFunc(c.caches.UnavailableGuildIDs(),
+			func(id snowflake.ID) bool { return !c.loaded(id) })
 		return 0, "it isn't a channel this bot can see", loading
 	}
 	text, ok := ch.(discord.GuildTextChannel)
@@ -702,9 +740,11 @@ func (c clientSyncInfo) guildOf(channelID snowflake.ID) (snowflake.ID, bool) {
 }
 
 // loaded reports whether Discord has sent a server and it is up. Otherwise its roles and channels
-// aren't in the cache, which doesn't mean they are gone.
+// aren't in the cache, which doesn't mean they are gone. IsGuildUnavailable can't tell: it stays set
+// for a server that comes back in a new session.
 func (c clientSyncInfo) loaded(guildID snowflake.ID) bool {
-	return !c.caches.IsGuildUnavailable(guildID) && !c.caches.IsGuildUnready(guildID)
+	_, ok := c.caches.Guild(guildID)
+	return ok && !c.caches.IsGuildUnready(guildID)
 }
 
 func (c clientSyncInfo) hasRole(guildID, roleID snowflake.ID) bool {

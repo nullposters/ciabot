@@ -1501,7 +1501,9 @@ online or going offline, the others may for a moment disagree about whether it i
 a message can be acted on twice or not at all. Acted on twice, sync still counts and records it
 once.
 
-While sync isn't running (a check in section 13.1 failed), the bot acts on every message.
+While sync isn't running because a check in section 13.1 failed, the bot acts on every message. While
+sync is still starting, which includes making a failed check again, a bot that knows which server the
+channel is in picks as above.
 
 ## 14. Changing the spec
 

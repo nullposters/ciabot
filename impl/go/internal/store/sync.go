@@ -3,11 +3,14 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/disgoorg/snowflake/v2"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Sync with other bots in a shared server (spec section 13). The store's part is telling a
@@ -197,6 +200,68 @@ func (s *Store) SetSyncCursor(ctx context.Context, guildID, messageID snowflake.
 type SeenMessage struct {
 	Kind, Scope string
 	Message     snowflake.ID
+}
+
+// SyncHolders are what counts and records of a server go in: its tallies, and the people with a
+// dossier file.
+type SyncHolders struct {
+	Tallies map[string]bool
+	Files   map[snowflake.ID]bool
+	// SetUp is whether EnsureGuild ran for the server. If not, it adds DefaultTallies when it does.
+	SetUp bool
+}
+
+// SyncHolders returns every server's holders. A server nothing is kept for isn't in the map.
+func (s *Store) SyncHolders(ctx context.Context) (map[snowflake.ID]SyncHolders, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT guild_id, '', 0 FROM guild_settings
+		UNION ALL SELECT guild_id, name, 0 FROM tallies
+		UNION ALL SELECT guild_id, '', user_id FROM enlist_files`)
+	if err != nil {
+		return nil, fmt.Errorf("list tallies and files: %w", err)
+	}
+	defer rows.Close()
+	out := map[snowflake.ID]SyncHolders{}
+	for rows.Next() {
+		var guild, user int64
+		var tally string
+		if err := rows.Scan(&guild, &tally, &user); err != nil {
+			return nil, fmt.Errorf("list tallies and files: %w", err)
+		}
+		h, ok := out[snowflake.ID(guild)]
+		if !ok {
+			h = SyncHolders{Tallies: map[string]bool{}, Files: map[snowflake.ID]bool{}}
+		}
+		switch {
+		case user != 0:
+			h.Files[snowflake.ID(user)] = true
+		case tally != "":
+			h.Tallies[tally] = true
+		default:
+			h.SetUp = true
+		}
+		out[snowflake.ID(guild)] = h
+	}
+	return out, rows.Err()
+}
+
+// BadValue reports whether a change failed because of a value that can't be stored, which no other
+// try will change, rather than because of the database.
+func BadValue(err error) bool {
+	var marshal *json.MarshalerError
+	var unsupported *json.UnsupportedValueError
+	if errors.As(err, &marshal) || errors.As(err, &unsupported) {
+		return true
+	}
+	var db *sqlite.Error
+	if !errors.As(err, &db) {
+		return false
+	}
+	switch db.Code() & 0xff { // the rest says which constraint
+	case sqlite3.SQLITE_CONSTRAINT, sqlite3.SQLITE_MISMATCH, sqlite3.SQLITE_TOOBIG, sqlite3.SQLITE_RANGE:
+		return true
+	}
+	return false
 }
 
 // ApplySync runs fn in one transaction: a sync message applies whole, with this bot's own unread

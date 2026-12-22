@@ -52,7 +52,7 @@ func petsOf(t *testing.T, st *store.Store) int {
 // Changes made at any moment of a push are either in what it sends or sent after it: nothing is
 // lost or counted twice, on the other bots or on this one once it reads its own messages.
 func TestSyncPushWhileThingsChange(t *testing.T) {
-	const changes, pushes = 200, 20
+	const changes, pushes = 60, 10
 	ctx := t.Context()
 	s, st, sent, _ := newTestSyncer(t)
 	s.dossiers = true

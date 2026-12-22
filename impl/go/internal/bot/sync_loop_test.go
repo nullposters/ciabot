@@ -4,15 +4,21 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/disgoorg/disgo"
 	disgobot "github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/cache"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/gateway"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
@@ -203,19 +209,148 @@ func TestSyncListensFromTheStart(t *testing.T) {
 	})
 }
 
-// While a server is down its roles and channels aren't known, which doesn't mean they are gone.
-func TestSyncInfoWhileAServerIsDown(t *testing.T) {
-	c := testCaches(t)
-	c.AddChannel(textChannel(t, testChannel, ""))
-	info := clientSyncInfo{caches: c}
-	if !info.hasChannel(testGuild, testChannel) || !info.hasRole(testGuild, modRole) {
-		t.Error("a channel or role the server has is missing")
+// A tally made before sync starts isn't one the channel has: a count the other bots skip is skipped
+// here too.
+func TestSyncEarlyTallyIsNotTheChannels(t *testing.T) {
+	inLoop(t, func(t *testing.T, r *syncRunner, st *store.Store, api *echoAPI) {
+		api.err = errors.New("outage")
+		client := &disgobot.Client{}
+		client.EventManager = disgobot.NewEventManager(client)
+		stop := r.listen(t.Context(), client)
+		must(t)(nil, st.CreateTally(t.Context(), syncTestGuild, simTally("early")))
+		must(t)(nil, st.SetSyncCursor(t.Context(), syncTestGuild, 8999))
+		count := countEvent(syncMessageID)
+		count["tally"] = "early"
+		api.with(func() { api.add(syncChannelMessage(api.next(), syncTestPeer, syncFileName), syncFile(t, count)) })
+		client.EventManager.DispatchEvent(&events.GuildsReady{GenericEvent: events.NewGenericEvent(client, 0, 0)})
+		api.with(func() { api.err = nil })
+		wait(2 * syncRereadEvery)
+		counts, err := st.TallyCounts(t.Context(), syncTestGuild, "early")
+		must(t)(nil, err)
+		if len(counts) != 0 {
+			t.Error("counted a message the channel's records don't have")
+		}
+		stop()
+	})
+}
+
+// The tallies a server starts with are on every bot, so counts for them apply from the first start.
+func TestSyncKnowsTheDefaultTallies(t *testing.T) {
+	st := openTestStore(t)
+	r := &syncRunner{st: st, log: slog.New(slog.DiscardHandler)}
+	r.hearEarly(t.Context())
+	must(t)(st.EnsureGuild(t.Context(), syncTestGuild))
+	s := &syncer{st: st, guild: syncTestGuild, self: syncTestSelf, log: r.log}
+	must(t)(nil, r.hearChanges(t.Context(), s))
+	name := store.DefaultTallies()[0].Name
+	count := countEvent(syncMessageID)
+	count["tally"] = name
+	applyEvents(t, s, 9000, count)
+	counts, err := st.TallyCounts(t.Context(), syncTestGuild, name)
+	must(t)(nil, err)
+	if len(counts) != 1 {
+		t.Errorf("%s has %d counts, want 1", name, len(counts))
 	}
-	if info.hasChannel(testGuild, 5) || info.hasRole(testGuild, 5) || info.hasChannel(testGuild+1, testChannel) {
-		t.Error("the server has a channel or role it doesn't have")
+}
+
+// A stop that leaves this bot different from the others says so.
+func TestSyncLoopSaysWhatAStopLoses(t *testing.T) {
+	t.Run("its own message can't be read back", func(t *testing.T) {
+		inLoop(t, func(t *testing.T, r *syncRunner, st *store.Store, api *echoAPI) {
+			var out strings.Builder
+			ctx, cancel := context.WithCancel(t.Context())
+			r.log = logsTo(&out)
+			done := r.start(ctx)
+			wait(time.Second)
+			r.fetch = func(context.Context, string, int) ([]byte, error) { return nil, errors.New("outage") }
+			countPet(t, st, 0)
+			cancel()
+			<-done
+			if !strings.Contains(out.String(), "stopped before reading back") {
+				t.Errorf("no word of it in the log:\n%s", out.String())
+			}
+		})
+	})
+	t.Run("it never started", func(t *testing.T) {
+		inLoop(t, func(t *testing.T, r *syncRunner, st *store.Store, api *echoAPI) {
+			var out strings.Builder
+			failures := &atomic.Int32{}
+			failures.Store(1000)
+			r.info = fakeSyncInfo{guild: syncTestGuild, failures: failures}
+			r.log = logsTo(&out)
+			r.hearEarly(t.Context())
+			countPet(t, st, 0)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := r.start(ctx)
+			wait(time.Second)
+			cancel()
+			<-done
+			if !strings.Contains(out.String(), "stopped before syncing began") || !strings.Contains(out.String(), "changes=1") {
+				t.Errorf("no word of it in the log:\n%s", out.String())
+			}
+		})
+	})
+}
+
+// A message of its own that it can't fetch and doesn't know it sent may be a push the others have.
+func TestSyncSaysWhenAPushMayBeMissing(t *testing.T) {
+	var out strings.Builder
+	s, _, _, _ := newTestSyncer(t)
+	s.log = logsTo(&out)
+	must(t)(nil, s.applyUnread(t.Context(), 9000, syncTestNow))
+	if !strings.Contains(out.String(), "push again") {
+		t.Errorf("no word of it in the log:\n%s", out.String())
 	}
-	c.SetGuildUnavailable(testGuild, true)
-	if !info.hasChannel(testGuild, 5) || !info.hasRole(testGuild, 5) {
-		t.Error("a channel or role counts as gone while the server is down")
+}
+
+// While a server is down its roles and channels aren't known, which doesn't mean they are gone. Once
+// it is back they are, in a new session too. The events go through disgo's own handlers.
+func TestSyncInfoThroughAnOutage(t *testing.T) {
+	for name, newSession := range map[string]bool{"same session": false, "new session": true} {
+		t.Run(name, func(t *testing.T) {
+			client, err := disgo.New("MTIz.x.y", disgobot.WithDefaultGateway(), disgobot.WithCacheConfigOpts(cache.WithCaches(cache.FlagsAll)))
+			must(t)(nil, err)
+			seq := 0
+			send := func(kind gateway.EventType, e gateway.EventData) {
+				seq++
+				client.EventManager.HandleGatewayEvent(client.Gateway, kind, seq, e)
+			}
+			ready := gateway.EventReady{Guilds: []discord.UnavailableGuild{{ID: testGuild, Unavailable: true}}}
+			create := gateway.EventGuildCreate{GatewayGuild: discord.GatewayGuild{
+				CacheGuild: discord.CacheGuild{Guild: discord.Guild{ID: testGuild}},
+				Roles:      []discord.Role{{ID: testGuild}, {ID: modRole}},
+				Channels:   []discord.GuildChannel{textChannel(t, testChannel, "")},
+			}}
+			info := clientSyncInfo{caches: client.Caches}
+			check := func(when string, up bool) {
+				t.Helper()
+				if !info.hasChannel(testGuild, testChannel) || !info.hasRole(testGuild, modRole) {
+					t.Errorf("%s: a channel or role the server has is missing", when)
+				}
+				if info.hasChannel(testGuild, 5) == up || info.hasRole(testGuild, 5) == up {
+					t.Errorf("%s: a channel or role it lacks counts as there: %t", when, up)
+				}
+				if _, problem, again := info.syncChannel(t.Context(), 5); problem == "" || again == up {
+					t.Errorf("%s: a missing sync channel is looked for again: %t", when, again)
+				}
+			}
+			send(gateway.EventTypeReady, ready)
+			check("connecting", false)
+			send(gateway.EventTypeGuildCreate, create)
+			check("connected", true)
+			send(gateway.EventTypeGuildDelete, gateway.EventGuildDelete{UnavailableGuild: discord.UnavailableGuild{ID: testGuild, Unavailable: true}})
+			check("in the outage", false)
+			if newSession {
+				send(gateway.EventTypeReady, ready)
+				check("in the outage, connected again", false)
+			}
+			send(gateway.EventTypeGuildCreate, create)
+			check("after the outage", true)
+
+			client.Caches.RemoveRole(testGuild, testGuild)
+			if _, problem, again := info.syncChannel(t.Context(), testChannel); problem == "" || !again {
+				t.Errorf("roles that aren't known yet: problem %q, looked for again %t", problem, again)
+			}
+		})
 	}
 }

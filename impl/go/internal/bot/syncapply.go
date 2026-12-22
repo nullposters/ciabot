@@ -150,12 +150,15 @@ func (s *syncer) applyNext(ctx context.Context, author, messageID snowflake.ID, 
 }
 
 // applyUnread applies one of this bot's own messages that can't be read back, from what it sent. One
-// that isn't there looked unsent, so its changes went out again in another.
+// that isn't there looked unsent. Its changes went out again in another, which is enough unless it was
+// a push, or something replaced them between the two.
 func (s *syncer) applyUnread(ctx context.Context, messageID snowflake.ID, now time.Time) error {
 	s.turn.Lock()
 	defer s.turn.Unlock()
 	i := slices.IndexFunc(s.sent, func(m sentSyncMessage) bool { return m.id == messageID })
 	if i < 0 {
+		s.log.Warn("sync: gave up on a message of this bot's own that looked unsent. The other bots may have it, so this one may end up different from them. If it does, push again",
+			slog.String("message_id", messageID.String()))
 		return nil
 	}
 	return s.applyNext(ctx, s.self, messageID, s.sent[i].events, now)
@@ -317,6 +320,9 @@ func (a *syncApplier) run(tx *store.SyncTx) error {
 		}
 		a.at = i
 		err := a.step(a.steps[i])
+		if store.BadValue(err) {
+			err = skipf("it has a value that can't be saved: %v", err)
+		}
 		var skip syncSkip
 		switch {
 		case errors.As(err, &skip):
@@ -360,6 +366,8 @@ func (a *syncApplier) step(step syncStep) error {
 	switch {
 	case step.bad != nil:
 		return step.bad
+	case step.add != nil && a.reading():
+		return a.tx.Try(func() error { return a.add(step.add) })
 	case step.add != nil:
 		return a.add(step.add)
 	}
@@ -695,21 +703,21 @@ func (a *syncApplier) state(event map[string]any) error {
 		return skipf("`data`: %v", err)
 	}
 	return a.set(store.SyncFloor, func() error {
-		known := a.known.clone()
+		before := a.known.clone()
 		if err := a.settings(event["settings"], "settings"); err != nil {
 			return err
 		}
-		clear(known.files)
+		a.known.files = map[snowflake.ID]bool{}
 		for _, f := range data.files {
 			f.DropOldDays(a.now)
-			known.files[f.User] = true
+			a.known.files[f.User] = true
 		}
-		a.known.files = known.files
 		err := a.tx.ImportData(store.DataImport{
 			Pause: data.pause, Counts: data.counts, Raads: data.raads, Files: data.files,
 			Exact: true, ExactFiles: a.s.dossiers,
 		})
 		if err != nil {
+			a.known = before
 			return err
 		}
 		return a.replaced(func(*syncAdd) bool { return true })
