@@ -62,6 +62,11 @@ func TestLoad(t *testing.T) {
 			want: Config{Token: testToken, DBPath: "./ciabot.db", Dossiers: DossiersRoster},
 		},
 		{
+			name: "command name",
+			vars: map[string]string{EnvToken: testToken, EnvCommandName: " My_Agency-2 "},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", CommandName: "my_agency-2"},
+		},
+		{
 			name: "enlist dossiers",
 			vars: map[string]string{EnvToken: testToken, EnvDossiers: "ENLIST"},
 			want: Config{Token: testToken, DBPath: "./ciabot.db", Dossiers: DossiersEnlist},
@@ -107,6 +112,9 @@ func TestLoad(t *testing.T) {
 			if tt.vars[EnvSyncAct] == "" {
 				tt.want.SyncAct = true // the default
 			}
+			if tt.want.CommandName == "" {
+				tt.want.CommandName = "cia" // the default
+			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("Load() = %#v, want %#v (token equal: %t)", got, tt.want, got.Token == tt.want.Token)
 			}
@@ -144,6 +152,21 @@ func TestLoadErrors(t *testing.T) {
 			name:    "announce channel not a number",
 			vars:    map[string]string{EnvToken: testToken, EnvAnnounceChannelID: "#bot-updates"},
 			wantErr: []string{"CIABOT_ANNOUNCE_CHANNEL_ID must be a Discord channel ID"},
+		},
+		{
+			name:    "command name too long",
+			vars:    map[string]string{EnvToken: testToken, EnvCommandName: strings.Repeat("a", 27)},
+			wantErr: []string{"CIABOT_COMMAND_NAME must be 1 to 26"},
+		},
+		{
+			name:    "command name with a space",
+			vars:    map[string]string{EnvToken: testToken, EnvCommandName: "the cia"},
+			wantErr: []string{"CIABOT_COMMAND_NAME must be 1 to 26"},
+		},
+		{
+			name:    "command name kept for tallies",
+			vars:    map[string]string{EnvToken: testToken, EnvCommandName: "Tally"},
+			wantErr: []string{"CIABOT_COMMAND_NAME can't be tally or leaderboard"},
 		},
 		{
 			name:    "unknown dossiers mode",

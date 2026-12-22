@@ -29,7 +29,7 @@ func (d *dossierCommands) view(e *handler.CommandEvent) error {
 	defer cancel()
 	message, err := d.readView(ctx, e, *guild)
 	if err != nil {
-		message = failureReply(d.log, "/cia dossier view", guild.String(), err).Content
+		message = failureReply(d.log, userCmd+" dossier view", guild.String(), err).Content
 	}
 	return updateDossierResponse(e, message)
 }

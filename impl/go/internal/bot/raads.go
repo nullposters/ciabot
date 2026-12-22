@@ -67,7 +67,7 @@ func (c raadsCommands) routes(r handler.Router) {
 func (c raadsCommands) answer(ctx context.Context, guildID, userID snowflake.ID, command string, score json.RawMessage) discord.MessageCreate {
 	text, err := c.run(ctx, guildID, userID, command, score)
 	if err != nil {
-		return failureReply(c.log, "/cia raads "+command, guildID.String(), err)
+		return failureReply(c.log, userCmd+" raads "+command, guildID.String(), err)
 	}
 	return reply(text)
 }
@@ -83,7 +83,7 @@ func (c raadsCommands) run(ctx context.Context, guildID, userID snowflake.ID, co
 		if err := c.st.SetRaads(ctx, guildID, userID, n); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Saved your RAADS-R score: %d. Anyone in this server can see it with `/cia raads leaderboard`.", n), nil
+		return fmt.Sprintf("Saved your RAADS-R score: %d. Anyone in this server can see it with `"+userCmd+" raads leaderboard`.", n), nil
 	case "view":
 		n, err := c.st.Raads(ctx, guildID, userID)
 		if errors.Is(err, store.ErrNotFound) {
@@ -100,7 +100,7 @@ func (c raadsCommands) run(ctx context.Context, guildID, userID snowflake.ID, co
 		if c.link == "" {
 			return "This bot has no RAADS-R link set up.", nil
 		}
-		return fmt.Sprintf("Take the RAADS-R at <%s>, then save your total with `/cia raads set`.", c.link), nil
+		return fmt.Sprintf("Take the RAADS-R at <%s>, then save your total with `"+userCmd+" raads set`.", c.link), nil
 	case "leaderboard":
 		board, err := c.st.RaadsLeaderboard(ctx, guildID, raadsBoardSize)
 		if err != nil {

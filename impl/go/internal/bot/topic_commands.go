@@ -54,7 +54,7 @@ func changeTopic(examples string, provided bool, threshold int, set bool, state 
 			case len(t.Topic) == 0:
 				return "", userErrorf("**%s** has no topic.", name)
 			case len(t.Words) == 0:
-				return "", userErrorf("**%s** has no words, so it needs its topic. To get rid of it, use `/cia-admin tally delete`.", name)
+				return "", userErrorf("**%s** has no words, so it needs its topic. To get rid of it, use `"+adminCmd+" tally delete`.", name)
 			}
 			t.Topic = nil
 			return fmt.Sprintf("Removed the topic of **%s**. It counts by its words.", name), nil
@@ -140,7 +140,7 @@ func testTopicHandler(st *store.Store, log *slog.Logger, model *topicModel) hand
 		}
 		tallies, err := st.Tallies(e.Ctx, *guild)
 		if err != nil {
-			return respond(failureReply(log, "/cia-admin tally test", guild.String(), err))
+			return respond(failureReply(log, adminCmd+" tally test", guild.String(), err))
 		}
 		text := e.SlashCommandInteractionData().String("text")
 		spans, plain := textForTopics(text)

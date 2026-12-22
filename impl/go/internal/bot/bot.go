@@ -43,6 +43,7 @@ const closeTimeout = 10 * time.Second
 // The caller owns st and closes it after Run returns. build is the running binary, for the
 // new-build announcement (cfg.AnnounceChannelID).
 func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logger, build Build) error {
+	setCommandName(cfg.CommandName)
 	// Sync needs to see which other bots are online, which takes the privileged Presence Intent
 	// (spec section 13.6). If Discord refuses it, go on without: syncing still works.
 	err := run(ctx, cfg, st, log, build, cfg.SyncChannelID != 0)

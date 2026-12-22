@@ -451,7 +451,7 @@ func syncPushReply(ctx context.Context, s *syncer, log *slog.Logger) discord.Mes
 	ctx, cancel := context.WithTimeout(ctx, syncCallTimeout)
 	defer cancel()
 	if err := s.push(ctx, time.Now()); err != nil {
-		return failureReply(log, "/cia-admin sync push", s.guild.String(), err)
+		return failureReply(log, adminCmd+" sync push", s.guild.String(), err)
 	}
 	return reply(syncPushedReply)
 }
