@@ -120,7 +120,7 @@ func (a admin) embedsSticker(e *handler.CommandEvent) error {
 		var err error
 		// Without a sticker to look up, the list only gives the reply a name.
 		if stickers, err = guildStickers(e.Ctx, e.Client().Rest, *guildID); err != nil && o.Sticker != nil {
-			return e.CreateMessage(failureReply(a.log, "/cia-admin "+what, guildID.String(), safeErr(err)))
+			return e.CreateMessage(failureReply(a.log, adminCmd+" "+what, guildID.String(), safeErr(err)))
 		}
 	}
 	return a.change(e, what, *guildID, changeSticker(o, stickers))
