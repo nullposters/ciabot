@@ -38,6 +38,7 @@ struct SyncSession {
     let now: @Sendable () -> Date
     var prepared = ArraySlice<SyncBatch>()
     var deltas = ArraySlice<SyncChange>()
+    var enlistmentStarts: [UInt64: Int] = [:]
     var replacements: [String: SyncChange] = [:]
     // A POST receipt can arrive before an earlier peer event is read.
     var sentReplacements: [String: UInt64] = [:]
@@ -69,6 +70,10 @@ struct SyncSession {
         case let .dossier(user, _) where replacements[change.key] != nil:
             // A forget followed by re-enlistment must also clear the old days on peers.
             replacements[change.key] = .dossier(user, includeDays: true)
+        case let .dossier(user, false):
+            // A peer may have deleted the file while its old records were still queued.
+            enlistmentStarts[user] = deltas.endIndex
+            replacements[change.key] = change
         default: replacements[change.key] = change
         }
     }
@@ -124,6 +129,7 @@ extension GuildStore {
             if let frozen {
                 syncSession?.prepared = frozen[...]
                 syncSession?.deltas = []
+                syncSession?.enlistmentStarts.removeAll()
                 syncSession?.replacements.removeAll()
             }
         }) {
@@ -161,21 +167,14 @@ extension GuildStore {
 
         let deltaKeys = Set(current.deltas.map(\.key))
         let declaresTally = deltaKeys.contains { $0.hasPrefix("counts:") }
-        var beforeSettings = [SyncChange]()
-        var afterDeclarations = current.deltas
+        var activeTallies: Set<String>?
         var declarations = [SyncChange](), remaining = [SyncChange]()
         for change in current.replacements.values.sorted(by: { $0.key < $1.key }) {
             switch change {
             case .settings where declaresTally:
                 // One settings file can delete a tally and introduce another. Peers must
                 // see the old sources before deletion and the new definition before credit.
-                let names = Set(try await storedTallies(for: guild).all.map(\.name))
-                afterDeclarations = []
-                for delta in current.deltas {
-                    if case let .delta(.count(name, _, _, _)) = delta, !names.contains(name) {
-                        beforeSettings.append(delta)
-                    } else { afterDeclarations.append(delta) }
-                }
+                activeTallies = Set(try await storedTallies(for: guild).all.map(\.name))
                 declarations.append(change)
             case .settings: remaining.insert(change, at: 0)
             case let .dossier(user, includeDays) where deltaKeys.contains(change.key):
@@ -185,9 +184,22 @@ extension GuildStore {
             default: remaining.append(change)
             }
         }
-        let ordered = beforeSettings + declarations + afterDeclarations + remaining
+        // Publish records from the deleted file while the channel still has no file.
+        // Records accepted after re-enlistment need the declaration first.
+        var beforeDeclarations = [SyncChange](), afterDeclarations = [SyncChange]()
+        for index in current.deltas.indices {
+            let delta = current.deltas[index]
+            switch delta {
+            case let .delta(.count(name, _, _, _)) where activeTallies?.contains(name) == false:
+                beforeDeclarations.append(delta)
+            case let .delta(.record(user, _, _, _)) where index < (current.enlistmentStarts[user] ?? 0):
+                beforeDeclarations.append(delta)
+            default: afterDeclarations.append(delta)
+            }
+        }
+        let ordered = beforeDeclarations + declarations + afterDeclarations + remaining
         for (index, change) in ordered.enumerated() {
-            if index == beforeSettings.count + declarations.count { try finish() }
+            if index == beforeDeclarations.count + declarations.count { try finish() }
             try Task.checkCancellation()
             let event: SyncEvent
             do {

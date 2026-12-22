@@ -2,6 +2,21 @@
 
 [Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
+## PR #212 receipt recovery and dossiers · 2026-12-22
+
+Four writers started at `846e3e2` and worked under `impl/swift/`. The integration checkout took ownership of combined changes after the parallel assignments finished.
+
+| Checkout | Assigned files |
+| --- | --- |
+| `features/CIA-193-swift-sync` in `/Users/emily/Projects/shitposts/ciabot` | `DossierStore.swift`, `StoreSession.swift`, `SyncChangesTests.swift`, this note and event ordering in `SyncChanges.swift` after integration |
+| Detached at `/private/tmp/ciabot-212-receipts-846e3e2` | `DiscordSync.swift`, `SyncHistory.swift`, `SyncDeliveryTests.swift`, `SyncHistoryTests.swift` |
+| Detached at `/private/tmp/ciabot-212-consent-846e3e2` | `ActivityDataStore.swift`, `SyncStore.swift`, `SyncStoreTests.swift` |
+| Detached at `/private/tmp/ciabot-212-days-846e3e2` | `SyncChanges.swift`, `StoreContract.swift` |
+
+All four regressions failed on the base revision. The [receipt tests](https://github.com/nullposters/ciabot/pull/212#discussion_r5024853455) interrupt two pages of a lookup and verify both a late receipt and a safe resend. The [forget test](https://github.com/nullposters/ciabot/pull/212#discussion_r5024996999) checks both bots, a duplicate record and a push after re-enlistment. The [consent test](https://github.com/nullposters/ciabot/pull/212#discussion_r5024997007) finishes a queued message across a self snapshot. The [import test](https://github.com/nullposters/ciabot/pull/212#discussion_r5024997014) checks both bots after UTC midnight and verifies the export window.
+
+The integrated `swift test --force-resolved-versions` run with Swift 6.4.2 passed all 463 tests on macOS arm64. On Linux arm64 with two CPUs, 462 passed and only `realEmbeddings` was skipped. All 44 store scenarios passed on SQLite and PostgreSQL 16 on each platform. Both executables reported `1.0.0-beta.1`. Discord was simulated.
+
 ## PR #212 omitted random mode · 2026-12-22
 
 One writer worked from `2dbf3bf` on `features/CIA-193-swift-sync` in `/Users/emily/Projects/shitposts/ciabot/impl/swift`, editing `SyncStore.swift`, `StoreContract.swift` and this note. The [Python export case](https://github.com/nullposters/ciabot/pull/212#discussion_r5024752160) failed on both SQLite and PostgreSQL before the fix. Both `settings` and `state` kept `keywords` when the peer omitted `random_mode`.

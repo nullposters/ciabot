@@ -489,6 +489,12 @@ struct StoreSession: Sendable {
         _ = try await database.query("DELETE FROM dossier_days WHERE day < $1", [.integer(oldest)])
     }
 
+    func retireDossierCredits(guild: UInt64, user: UInt64) async throws {
+        _ = try await database.query("""
+            UPDATE sync_seen SET pending_item = NULL, displaced = 0 WHERE guild = $1 AND pending_item = $2
+            """, [.id(guild), .text("dossier:\(user)")])
+    }
+
     func displaceLocalCredits(guild: UInt64, item: String) async throws {
         _ = try await database.query("UPDATE sync_seen SET displaced = 1 WHERE guild = $1 AND pending_item = $2",
                                      [.id(guild), .text(item)])

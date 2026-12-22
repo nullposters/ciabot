@@ -120,7 +120,11 @@ extension GuildStore {
             let settings = try await requireSettings(for: guild)
             guard settings.dossiersEnabled && eligible(settings) else { return false }
             let added = try await session.insertPerson(.fresh(guild: guild, user: user, at: now))
-            if added { stage(.dossier(user, includeDays: false), guild: guild) }
+            if added, syncSession?.guild == guild {
+                // Keep the old sources for deduplication, but never restore their credit in a new file.
+                try await session.retireDossierCredits(guild: guild, user: user)
+                stage(.dossier(user, includeDays: false), guild: guild)
+            }
             return added
         }
     }

@@ -199,6 +199,60 @@ struct SyncChangesTests {
         }
     }
 
+    @Test("A peer forget separates queued records from a fresh enlistment", arguments: [false, true])
+    func reEnlistAfterPeerForget(recordAgain: Bool) async throws {
+        try await withSync { sender in
+            try await withSync { peer in
+                let person = SyncEvent.dossier(user: 8, enlisted: now, days: nil)
+                let forget = SyncEvent.dossier(user: 8, enlisted: nil, days: nil)
+                for store in [sender, peer] {
+                    try await store.applySync(.init(events: [person]), guild: 1, channel: 2, message: 1, now: now)
+                }
+                let old = try #require(try await sender.enlistment(for: 1, user: 8))
+                try #require(try await sender.recordDossier(old, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                                           scored: false, interest: nil, messageID: source) { _ in true })
+                for store in [sender, peer] {
+                    try await store.applySync(.init(events: [forget]), guild: 1, channel: 2, message: 2, now: now)
+                }
+                // Even two enlistments with the same timestamp have distinct consent.
+                try #require(try await sender.enlist(for: 1, user: 8, at: now) { _ in true })
+                let fresh = try #require(try await sender.enlistment(for: 1, user: 8))
+                if recordAgain {
+                    try #require(try await sender.recordDossier(fresh, at: now, channel: 9, replyAuthor: nil, redacted: false,
+                                                              scored: false, interest: nil, messageID: source + 1) { _ in true })
+                }
+                let expected = try #require(try await sender.dossier(for: 1, user: 8, now: now))
+                let delivery = try await sender.prepareSyncDelivery(guild: 1, now: now, push: true)
+                var sent = [SyncEvent]()
+                for (offset, batch) in delivery.batches.enumerated() {
+                    let message = UInt64(offset + 3)
+                    let envelope = try #require(SyncEnvelope.decode(batch.data, guild: 1))
+                    sent += envelope.events
+                    await sender.acknowledgeSync(batch, message: message)
+                    try await sender.applySync(envelope, guild: 1, channel: 2, message: message, now: now, isSelf: true)
+                    try await peer.applySync(envelope, guild: 1, channel: 2, message: message, now: now)
+                }
+                try #require(sent.count == (recordAgain ? 3 : 2))
+                guard case .record(8, source, _, _) = sent[0], case .dossier(8, now, nil) = sent[1] else {
+                    Issue.record("The old source must precede the new enlistment")
+                    return
+                }
+                // A duplicate arriving after the declaration cannot reclaim the old local credit.
+                try await sender.applySync(.init(events: [sent[0]]), guild: 1, channel: 2, message: 5, now: now)
+                for store in [sender, peer] {
+                    #expect(try await store.dossier(for: 1, user: 8, now: now) == expected)
+                }
+                let bytes = try #require(delivery.snapshot)
+                let snapshot = try #require(SyncEnvelope.decode(bytes, guild: 1))
+                guard case .state(_, let data) = snapshot.events.first else {
+                    Issue.record("Missing push snapshot")
+                    return
+                }
+                #expect(data.dossiers?[8] == expected)
+            }
+        }
+    }
+
     @Test("Rollback releases both the outbound change and the original credit marker")
     func localRollback() async throws {
         let db = try TemporaryGuildDatabase()
