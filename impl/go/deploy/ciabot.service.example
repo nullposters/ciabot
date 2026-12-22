@@ -41,8 +41,10 @@ UMask=0077
 # RestartPreventExitStatus=: a Go program that crashes exits with 2 as well.
 Restart=on-failure
 RestartSec=30s
-# Shutdown stops a running video tool, posts what was in flight and closes the gateway.
-TimeoutStopSec=45s
+# Shutdown first finishes the messages in flight, then closes the gateway. That normally takes
+# a few seconds, but up to 2 minutes when Discord doesn't answer. Killed in between, the bot
+# could leave a message in the channel twice.
+TimeoutStopSec=150s
 
 # Memory and tasks, for the bot and the video tools it runs (yt-dlp, ffmpeg) together. What
 # they write to the private /tmp counts too where /tmp is a tmpfs. The README's "Video uploads"
