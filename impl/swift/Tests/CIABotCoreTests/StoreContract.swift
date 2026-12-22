@@ -134,7 +134,14 @@ struct StoreContract {
             try await store.recordDossier(consent, at: now, channel: 7, replyAuthor: nil, redacted: false,
                                           scored: false, interest: nil, messageID: source + 1) { _ in true }
             try await store.forgetRaadsScore(for: guild, user: user)
-            try await store.applySync(snapshot, guild: guild, channel: channel, message: 13, now: now, isSelf: true)
+            // The snapshot must undo an intervening peer's credits. Our own queued deltas
+            // follow the snapshot, while the pending score deletion must survive it.
+            try await store.applySync(.init(events: [
+                .count(tally: "js", user: user, message: source + 2, at: now),
+                .record(user: user, message: source + 2, day: today, totals: .init(messages: 1, redactions: 1))
+            ]), guild: guild, channel: channel, message: 13, now: now)
+            try await store.applySync(snapshot, guild: guild, channel: channel, message: 14, now: now, isSelf: true)
+            #expect(try await store.raadsScore(for: guild, user: user) == nil)
             let later = try #require(try await store.nextSyncBatch(guild: guild, now: now))
             let changes = try #require(SyncEnvelope.decode(later.data, guild: guild))
             #expect(changes.events.count == 3)

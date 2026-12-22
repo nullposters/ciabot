@@ -32,10 +32,6 @@ struct SyncSession {
     var deltas = ArraySlice<SyncChange>()
     var replacements: [String: SyncChange] = [:]
 
-    var pendingKeys: Set<String> {
-        Set(replacements.keys).union(deltas.map(\.key))
-    }
-
     mutating func append(_ change: SyncChange) {
         switch change {
         case .delta: deltas.append(change)

@@ -187,10 +187,14 @@ extension GuildStore {
     package func applySync(_ envelope: SyncEnvelope, guild: UInt64, channel: UInt64, message: UInt64,
                            now: Date, inventory: GuildInventory? = nil, isSelf: Bool = false) async throws -> [Int] {
         try await transaction {
-            guard syncSession?.guild == guild, syncSession?.channel == channel else { throw StoreError.unknownGuild(guild) }
+            guard let syncSession, syncSession.guild == guild, syncSession.channel == channel else {
+                throw StoreError.unknownGuild(guild)
+            }
             guard try await session.remember(guild: guild, kind: "post", message: message, now: now) else { return [] }
             var invalid = [Int]()
-            let pending = isSelf ? syncSession?.pendingKeys ?? [] : []
+            // Only a newer local replacement supersedes our own post. Apply its base even
+            // with queued deltas, which regain displaced credit once they reach history.
+            let pending = isSelf ? Set(syncSession.replacements.keys) : []
             for (index, event) in envelope.events.enumerated() {
                 do {
                     try await applyEvent(event, guild: guild, version: .init(id: message, position: index),
@@ -233,8 +237,6 @@ extension GuildStore {
         case .state: key = "state"
         }
         guard try await session.newer(version, than: key, guild: guild) else { return }
-        // The snapshot can take time to reach Discord. Edits queued after it was serialized
-        // must survive the sender reading its own earlier replacement.
         if !pending.contains(key) {
             switch event {
             case let .settings(text):

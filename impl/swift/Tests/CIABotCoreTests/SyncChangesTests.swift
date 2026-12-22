@@ -169,6 +169,38 @@ struct SyncChangesTests {
         }
     }
 
+    @Test("A reset supersedes a peer count but keeps the sender's next credit exactly once")
+    func resetWithQueuedCount() async throws {
+        try await withSync { sender in
+            try await withSync { peer in
+                try await sender.resetTally("js", for: 1)
+                let batch = try #require(try await sender.nextSyncBatch(guild: 1, now: now))
+                let reset = try #require(SyncEnvelope.decode(batch.data, guild: 1))
+
+                // During upload, both bots credit distinct messages. The peer's post wins
+                // the race to the channel, so only the sender's credit follows the reset.
+                try await sender.recordMatch("js", for: 1, originalAuthorID: 8, at: now - 10, messageID: source)
+                try await peer.recordMatch("js", for: 1, originalAuthorID: 8, at: now, messageID: source + 1)
+                let first = SyncEnvelope(events: try await take(peer))
+                await sender.acknowledgeSync(batch)
+                for store in [sender, peer] {
+                    try await store.applySync(first, guild: 1, channel: 2, message: 1, now: now, isSelf: store === peer)
+                    try await store.applySync(reset, guild: 1, channel: 2, message: 2, now: now, isSelf: store === sender)
+                }
+
+                let last = SyncEnvelope(events: try await take(sender))
+                for store in [sender, peer] {
+                    for id: UInt64 in [3, 4] {
+                        try await store.applySync(last, guild: 1, channel: 2, message: id, now: now, isSelf: store === sender)
+                    }
+                    let saved = try await store.activityData(for: 1, includeDossiers: false, now: now)
+                    #expect(saved.tallies?["js"] == [8: .init(total: 1, lastCountedAt: now - 10)])
+                    #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+                }
+            }
+        }
+    }
+
     @Test("An earlier peer replacement cannot swallow a local credit awaiting its channel receipt", arguments: [true, false])
     func crossedReplacement(fullState: Bool) async throws {
         try await withSync { store in
