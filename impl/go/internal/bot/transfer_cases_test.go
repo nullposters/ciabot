@@ -28,17 +28,10 @@ const (
 // issues. A settings file's key for one is ignored here, so a case whose file sets one is
 // skipped, and their values in a case's want aren't checked. Remove a key when it's built.
 var plannedSettings = map[string]string{
-	"random_chance":             "#119",
-	"random_word_chance":        "#119",
-	"channels_cover":            "#119",
-	"tallies_enabled":           "#119",
-	"reactions_enabled":         "#119",
 	"embeds_mode":               "#110",
 	"tracking_sticker":          "#114",
 	"tracking_sticker_chance":   "#123",
 	"tracking_sticker_cooldown": "#123",
-	"reactions":                 "#99",
-	"exclusions":                "#135",
 	"dossiers_enabled":          "#146",
 	"dossier_interests":         "#146",
 	"random_mode":               "#156",

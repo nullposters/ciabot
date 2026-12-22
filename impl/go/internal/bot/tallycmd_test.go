@@ -350,7 +350,7 @@ func TestLeaderboard(t *testing.T) {
 		}
 	}
 
-	m, err := leaderboard(ctx, st, guild, "js")
+	m, err := leaderboard(ctx, st, guild, "js", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +359,7 @@ func TestLeaderboard(t *testing.T) {
 		t.Errorf("leaderboard =\n%s", m.Content)
 	}
 
-	_, err = leaderboard(ctx, st, guild, "nope")
+	_, err = leaderboard(ctx, st, guild, "nope", nil)
 	wantUserError(t, err, "There's no tally called **nope**.")
 }
 

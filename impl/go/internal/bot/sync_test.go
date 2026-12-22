@@ -252,6 +252,17 @@ func TestSyncStateFromAnotherBot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	const dossierUser, dossierChannel snowflake.ID = 101, 102
+	if _, err := st.ActivateDossiers(ctx, syncTestGuild, store.DossierSettings{
+		Channels: []snowflake.ID{dossierChannel}, ShareChannel: dossierChannel,
+	}, []snowflake.ID{dossierUser}, syncTestNow.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordDossierActivity(ctx, store.DossierActivity{
+		Guild: syncTestGuild, User: dossierUser, Channel: dossierChannel, Message: snowflake.New(syncTestNow), Sent: syncTestNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	// The sender's state has dossiers and scores this bot doesn't keep, a tally counted by topic,
 	// and no "old" tally.
 	state := map[string]any{
@@ -269,6 +280,10 @@ func TestSyncStateFromAnotherBot(t *testing.T) {
 	events, _ := s.read(syncFile(t, state))
 	if err := s.apply(ctx, 9000, events, syncTestNow); err != nil {
 		t.Fatal(err)
+	}
+	dossier, err := st.ReadDossier(ctx, syncTestGuild, dossierUser, []snowflake.ID{dossierChannel}, syncTestNow)
+	if err != nil || dossier.Messages != 1 {
+		t.Fatalf("peer push changed the native dossier: %+v (%v)", dossier, err)
 	}
 	settings, _ := st.Settings(ctx, syncTestGuild)
 	if settings.BaseChance != 33 || !settings.PausedForever {

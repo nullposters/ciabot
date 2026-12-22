@@ -134,8 +134,7 @@ type reactionAPI interface {
 }
 
 // tallyCounter counts messages for the server's tallies and reacts on them. Its hook runs in
-// the message pipeline after the cover-up, so it sees every message from a person, whatever the
-// redaction settings (bypass prefix, pause, enabled, channel lists).
+// the message pipeline after the cover-up. The tally switch and exclusions gate counting and reactions.
 type tallyCounter struct {
 	tallies tallyStore
 	api     reactionAPI
@@ -149,6 +148,9 @@ type tallyCounter struct {
 // the cooldown kept the message from counting. Problems are logged, never shown.
 func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 	m := in.Message
+	if in.settings != nil && (!in.settings.TalliesEnabled || excluded(in.settings, m, store.FeatureTallies)) {
+		return
+	}
 	log := c.log.With(
 		slog.String("guild_id", in.GuildID.String()),
 		slog.String("channel_id", m.ChannelID.String()),
@@ -164,9 +166,12 @@ func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 		return
 	}
 
-	target := m.ID
+	channel, target := m.ChannelID, m.ID
 	if out.Replay != nil {
 		target = out.Replay.ID
+		if out.Replay.ChannelID != 0 {
+			channel = out.Replay.ChannelID
+		}
 	}
 	at := m.CreatedAt
 	if at.IsZero() {
@@ -185,8 +190,10 @@ func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 			log.Warn("tallies: stored reaction is not valid", slog.String("tally", t.Name), slog.Any("err", err))
 			continue
 		}
+		// Every matching tally reacts; a spelled word only keeps reactions to people from adding another.
+		claimSpelled(in, reactions)
 		for _, r := range reactions {
-			if err := c.api.AddReaction(m.ChannelID, target, apiEmoji(r), rest.WithCtx(ctx)); err != nil {
+			if err := c.api.AddReaction(channel, target, apiEmoji(r), rest.WithCtx(ctx)); err != nil {
 				// One letter failing means the word can't be spelled: stop this tally's reactions.
 				log.Warn("tallies: react failed",
 					slog.String("tally", t.Name),

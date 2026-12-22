@@ -56,8 +56,10 @@ type settingsSource interface {
 
 // incoming is one new server message, as the pipeline sees it.
 type incoming struct {
-	GuildID snowflake.ID
-	Message discord.Message
+	GuildID  snowflake.ID
+	Message  discord.Message
+	settings *store.Settings
+	spelled  *bool
 }
 
 // outcome is what the cover-up did with a message. Hooks get it so they can act on whichever
@@ -70,9 +72,8 @@ type outcome struct {
 	ThreadID snowflake.ID
 }
 
-// messageHook runs after the cover-up for every message that passes considered: from a person,
-// a regular message or reply, in a server. Hooks see every such message, whatever the redaction
-// settings (bypass prefix, pause, enabled, channel lists): those only stop the cover-up.
+// messageHook runs after the cover-up on messages admitted by sync ownership, the bypass prefix
+// and any channel list covering everything. Hooks use their own feature settings.
 //
 // Tallies plug in here (tallyCounter.hook): they count from in.Message (author and original
 // content), and react on out.Replay when it is set (the original is gone then), else on the
@@ -128,6 +129,22 @@ func (p *pipeline) handle(ctx context.Context, in incoming) {
 	if p.acts != nil && !p.acts(in) {
 		return
 	}
+	settings, err := p.settings.Settings(ctx, in.GuildID)
+	if err != nil {
+		p.log.Error("message: load settings", slog.String("guild_id", in.GuildID.String()), slog.Any("err", err))
+		return
+	}
+	in.settings = &settings
+	if bypassed(settings, in.Message) {
+		return
+	}
+	if settings.ChannelsCover == "everything" {
+		ch, err := p.channels.channel(ctx, in.GuildID, in.Message.ChannelID)
+		if err != nil || !channelAllowed(settings, ch) {
+			return
+		}
+	}
+	in.spelled = new(bool)
 	out := p.coverUp(ctx, in)
 	for _, h := range p.hooks {
 		p.runHook(ctx, h, in, out)
@@ -160,11 +177,17 @@ func considered(m discord.Message) bool {
 	return true
 }
 
+// bypassed reports whether the message starts with the bypass prefix: the bot leaves it alone
+// entirely (spec section 4.1, item 3).
+func bypassed(s store.Settings, m discord.Message) bool {
+	return s.BypassPrefix != "" && strings.HasPrefix(m.Content, s.BypassPrefix)
+}
+
 // skipReason says why the cover-up leaves a message alone, before looking for trigger words
 // (spec section 4.1). Empty means go on.
 func skipReason(s store.Settings, m discord.Message, ch channelInfo, now time.Time) string {
 	switch {
-	case s.BypassPrefix != "" && strings.HasPrefix(m.Content, s.BypassPrefix):
+	case bypassed(s, m):
 		return "bypass prefix"
 	case len(m.Attachments) > 0 || len(m.StickerItems) > 0 || m.Poll != nil:
 		return "attachments, stickers or poll"
@@ -212,12 +235,16 @@ func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
 		slog.String("message_id", m.ID.String()),
 	)
 
-	settings, err := p.settings.Settings(ctx, in.GuildID)
-	if err != nil {
-		log.Error("cover-up: load settings", slog.Any("err", err))
-		return outcome{}
+	settings := in.settings
+	if settings == nil {
+		loaded, err := p.settings.Settings(ctx, in.GuildID)
+		if err != nil {
+			log.Error("cover-up: load settings", slog.Any("err", err))
+			return outcome{}
+		}
+		settings = &loaded
 	}
-	if len(settings.Words) == 0 {
+	if excluded(settings, m, store.FeatureRedaction) || (len(settings.Words) == 0 && settings.RandomChance == 0) {
 		return outcome{}
 	}
 
@@ -226,16 +253,14 @@ func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
 		log.Error("cover-up: look up channel", slog.Any("err", err))
 		return outcome{}
 	}
-	if reason := skipReason(settings, m, ch, p.now()); reason != "" {
+	if reason := skipReason(*settings, m, ch, p.now()); reason != "" {
 		log.Debug("cover-up: skipped", slog.String("reason", reason))
 		return outcome{}
 	}
 
-	res := redact.RedactWith(m.Content, match.New(terms(settings.Words)), redact.Chances{
-		Base:       settings.BaseChance,
-		Escalation: settings.Escalation,
-		Max:        settings.MaxChance,
-	}, settings.Styles, p.rng)
+	res := redact.WithRandom(m.Content, match.New(terms(settings.Words)), redact.Chances{
+		Base: settings.BaseChance, Escalation: settings.Escalation, Max: settings.MaxChance,
+	}, settings.RandomChance, settings.RandomWordChance, settings.Styles, p.rng)
 	if !res.Changed {
 		return outcome{}
 	}
@@ -341,7 +366,7 @@ func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store
 			return defaultUploadLimit
 		},
 	}
-	p.hooks = append(p.hooks, tallies.hook)
+	p.hooks = append(p.hooks, tallies.hook, personalReactions(client.Rest, p.rng, p.log))
 	dossierCtx, cancelDossiers := context.WithCancel(ctx)
 	dossiers := &dossierCollector{store: st, api: client.Rest, channels: p.channels, guilds: cfg.DossierGuilds, log: p.log}
 	var dossierWG sync.WaitGroup

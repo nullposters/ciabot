@@ -82,6 +82,7 @@ type importer struct {
 	content []byte
 	// hasChannel reports whether the server has a channel.
 	hasChannel func(snowflake.ID) bool
+	hasRole    func(snowflake.ID) bool
 }
 
 // what the file holds, for the replies.
@@ -129,6 +130,11 @@ func (im importer) load(raw map[string]any, s store.Settings, tallies []store.Ta
 		return loadedSettings{}, nil, err
 	}
 	var notes []string
+	if _, ok := raw["exclusions"]; ok {
+		if removed := filterExclusionRoles(&loaded.settings, im.guildID, im.hasRole); removed > 0 {
+			notes = append(notes, fmt.Sprintf("Omitted %s for roles this server can't exclude.", pluralCount(removed, "entry")))
+		}
+	}
 	if len(loaded.ignored) > 0 {
 		notes = append(notes, ignoredNote(loaded.ignored))
 	}
@@ -325,6 +331,10 @@ func (a admin) importFile(e *handler.CommandEvent) error {
 		guildID: *guildID,
 		name:    escapeMarkdown(file.Filename),
 		content: content,
+		hasRole: func(id snowflake.ID) bool {
+			_, ok := e.Client().Caches.Role(*guildID, id)
+			return ok
+		},
 		hasChannel: func(id snowflake.ID) bool {
 			c, ok := e.Client().Caches.Channel(id)
 			return ok && c.GuildID() == *guildID

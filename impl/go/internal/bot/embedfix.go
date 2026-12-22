@@ -82,16 +82,23 @@ type embedFixer struct {
 // message (the original is gone then), else to the message itself. Problems are logged, never
 // shown in the channel.
 func (f *embedFixer) hook(ctx context.Context, in incoming, out outcome) {
+	if excluded(in.settings, in.Message, store.FeatureEmbeds) {
+		return
+	}
 	m := in.Message
 	log := f.log.With(
 		slog.String("guild_id", in.GuildID.String()),
 		slog.String("channel_id", m.ChannelID.String()),
 		slog.String("message_id", m.ID.String()),
 	)
-	settings, err := f.settings.Settings(ctx, in.GuildID)
-	if err != nil {
-		log.Error("embed fixes: load settings", slog.Any("err", err))
-		return
+	settings := in.settings
+	if settings == nil {
+		loaded, err := f.settings.Settings(ctx, in.GuildID)
+		if err != nil {
+			log.Error("embed fixes: load settings", slog.Any("err", err))
+			return
+		}
+		settings = &loaded
 	}
 	if !settings.EmbedsEnabled || len(settings.EmbedFixes) == 0 {
 		return

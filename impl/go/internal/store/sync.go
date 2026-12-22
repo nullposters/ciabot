@@ -203,7 +203,11 @@ func (s *Store) SyncVersionOf(ctx context.Context, guildID snowflake.ID, thing s
 
 // SetSyncVersion records the version of the newest event applied for a thing.
 func (s *Store) SetSyncVersion(ctx context.Context, guildID snowflake.ID, thing string, v SyncVersion) error {
-	_, err := s.db.ExecContext(ctx, `
+	return setSyncVersion(ctx, s.db, guildID, thing, v)
+}
+
+func setSyncVersion(ctx context.Context, db execer, guildID snowflake.ID, thing string, v SyncVersion) error {
+	_, err := db.ExecContext(ctx, `
 		INSERT INTO sync_versions (guild_id, thing, message_id, position) VALUES (?, ?, ?, ?)
 		ON CONFLICT (guild_id, thing) DO UPDATE SET message_id = excluded.message_id, position = excluded.position`,
 		int64(guildID), thing, int64(v.Message), v.Position)
@@ -236,4 +240,19 @@ func (s *Store) SetSyncCursor(ctx context.Context, guildID, messageID snowflake.
 		return fmt.Errorf("set sync cursor: %w", err)
 	}
 	return nil
+}
+
+// ApplySyncState applies a peer snapshot's supported records and its version together.
+// It does not notify the sender queue or touch native Go dossier tables.
+func (s *Store) ApplySyncState(ctx context.Context, guildID snowflake.ID, v SyncVersion, settings func(*Settings, *[]Tally) error, data DataImport) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		var pauseChanged bool
+		if err := importSettings(ctx, tx, guildID, settings, &pauseChanged); err != nil {
+			return err
+		}
+		if _, _, err := importData(ctx, tx, guildID, data); err != nil {
+			return err
+		}
+		return setSyncVersion(ctx, tx, guildID, SyncFloor, v)
+	})
 }

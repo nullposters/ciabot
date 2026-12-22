@@ -175,6 +175,13 @@ func (r *syncRunner) run(ctx context.Context) {
 	}
 	s := &syncer{
 		st: r.st, guild: guildID, self: r.self(), peers: r.peers, log: r.log,
+		hasRole: func(id snowflake.ID) bool {
+			if info, ok := r.info.(clientSyncInfo); ok {
+				_, found := info.caches.Role(guildID, id)
+				return found
+			}
+			return true
+		},
 		send: func(ctx context.Context, text string, body []byte) error {
 			_, err := r.api.CreateMessage(r.channel, discord.MessageCreate{
 				Content:         text,

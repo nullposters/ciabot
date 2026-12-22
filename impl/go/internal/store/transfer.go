@@ -71,52 +71,7 @@ func tallyCounts(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, tally st
 func (s *Store) ImportSettings(ctx context.Context, guildID snowflake.ID, fn func(st *Settings, tallies *[]Tally) error) error {
 	pauseChanged := false
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		st, err := loadSettings(ctx, tx, guildID)
-		if err != nil {
-			return err
-		}
-		tallies, err := listTallies(ctx, tx, guildID)
-		if err != nil {
-			return err
-		}
-		old := make(map[string]bool, len(tallies))
-		for _, t := range tallies {
-			old[t.Name] = true
-		}
-		before := cloneSettings(st)
-		if err := fn(&st, &tallies); err != nil {
-			return err
-		}
-		pauseChanged = before.PausedForever != st.PausedForever || !before.PausedUntil.Equal(st.PausedUntil)
-		if len(tallies) > MaxTallies {
-			return ErrTooManyTallies
-		}
-		if err := saveSettings(ctx, tx, guildID, st, time.Now()); err != nil {
-			return err
-		}
-		keep := make(map[string]bool, len(tallies))
-		for _, t := range tallies {
-			if keep[t.Name] {
-				return fmt.Errorf("tally %q: %w", t.Name, ErrExists)
-			}
-			keep[t.Name] = true
-			if old[t.Name] {
-				err = updateTally(ctx, tx, guildID, t)
-			} else {
-				err = insertTally(ctx, tx, guildID, t)
-			}
-			if err != nil {
-				return fmt.Errorf("tally %q: %w", t.Name, err)
-			}
-		}
-		for name := range old {
-			if !keep[name] {
-				if _, err := tx.ExecContext(ctx, "DELETE FROM tallies WHERE guild_id = ? AND name = ?", int64(guildID), name); err != nil {
-					return fmt.Errorf("delete tally %q: %w", name, err)
-				}
-			}
-		}
-		return nil
+		return importSettings(ctx, tx, guildID, fn, &pauseChanged)
 	})
 	if err != nil {
 		return err
@@ -124,6 +79,55 @@ func (s *Store) ImportSettings(ctx context.Context, guildID snowflake.ID, fn fun
 	s.notify(ctx, guildID, Change{Kind: ChangeSettings})
 	if pauseChanged {
 		s.notify(ctx, guildID, Change{Kind: ChangePause})
+	}
+	return nil
+}
+
+func importSettings(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, fn func(*Settings, *[]Tally) error, pauseChanged *bool) error {
+	st, err := loadSettings(ctx, tx, guildID)
+	if err != nil {
+		return err
+	}
+	tallies, err := listTallies(ctx, tx, guildID)
+	if err != nil {
+		return err
+	}
+	old := make(map[string]bool, len(tallies))
+	for _, t := range tallies {
+		old[t.Name] = true
+	}
+	before := st
+	if err := fn(&st, &tallies); err != nil {
+		return err
+	}
+	*pauseChanged = before.PausedForever != st.PausedForever || !before.PausedUntil.Equal(st.PausedUntil)
+	if len(tallies) > MaxTallies {
+		return ErrTooManyTallies
+	}
+	if err := saveSettings(ctx, tx, guildID, st, time.Now()); err != nil {
+		return err
+	}
+	keep := make(map[string]bool, len(tallies))
+	for _, t := range tallies {
+		if keep[t.Name] {
+			return fmt.Errorf("tally %q: %w", t.Name, ErrExists)
+		}
+		keep[t.Name] = true
+		if old[t.Name] {
+			err = updateTally(ctx, tx, guildID, t)
+		} else {
+			err = insertTally(ctx, tx, guildID, t)
+		}
+		if err != nil {
+			return fmt.Errorf("tally %q: %w", t.Name, err)
+		}
+	}
+	for name := range old {
+		if !keep[name] {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM tallies WHERE guild_id = ? AND name = ?", int64(guildID), name); err != nil {
+				return fmt.Errorf("delete tally %q: %w", name, err)
+			}
+		}
 	}
 	return nil
 }
@@ -150,60 +154,66 @@ type DataImport struct {
 func (s *Store) ImportData(ctx context.Context, guildID snowflake.ID, d DataImport) (skipped []string, err error) {
 	var changes []Change
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
-		skipped, changes = nil, nil
-		if d.Pause != nil {
-			changes = append(changes, Change{Kind: ChangePause})
-			st, err := loadSettings(ctx, tx, guildID)
-			if err != nil {
-				return err
-			}
-			st.PausedUntil, st.PausedForever = d.Pause.Until, d.Pause.Forever
-			if err := saveSettings(ctx, tx, guildID, st, time.Now()); err != nil {
-				return err
-			}
-		}
-		if d.Exact {
-			tallies, err := listTallies(ctx, tx, guildID)
-			if err != nil {
-				return err
-			}
-			for _, t := range tallies {
-				if _, listed := d.Counts[t.Name]; listed {
-					continue
-				}
-				if _, err := tx.ExecContext(ctx, "DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", int64(guildID), t.Name); err != nil {
-					return err
-				}
-				changes = append(changes, Change{Kind: ChangeCounts, Tally: t.Name})
-			}
-		}
-		for _, name := range slices.Sorted(maps.Keys(d.Counts)) {
-			counts := d.Counts[name]
-			switch err := tallyExists(ctx, tx, guildID, name); {
-			case errors.Is(err, ErrNotFound):
-				skipped = append(skipped, name)
-				continue
-			case err != nil:
-				return err
-			}
-			changes = append(changes, Change{Kind: ChangeCounts, Tally: name})
-			if _, err := tx.ExecContext(ctx, "DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", int64(guildID), name); err != nil {
-				return err
-			}
-			for _, c := range counts {
-				_, err := tx.ExecContext(ctx, `
-					INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, ?, ?)`,
-					int64(guildID), name, int64(c.UserID), c.Count, c.Last.Unix())
-				if err != nil {
-					return fmt.Errorf("tally %q: %w", name, err)
-				}
-			}
-		}
-		return nil
+		var applyErr error
+		skipped, changes, applyErr = importData(ctx, tx, guildID, d)
+		return applyErr
 	})
 	if err != nil {
 		return nil, fmt.Errorf("import data for guild %s: %w", guildID, err)
 	}
 	s.notify(ctx, guildID, changes...)
 	return skipped, nil
+}
+
+func importData(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, d DataImport) (skipped []string, changes []Change, err error) {
+
+	if d.Pause != nil {
+		changes = append(changes, Change{Kind: ChangePause})
+		st, err := loadSettings(ctx, tx, guildID)
+		if err != nil {
+			return nil, nil, err
+		}
+		st.PausedUntil, st.PausedForever = d.Pause.Until, d.Pause.Forever
+		if err := saveSettings(ctx, tx, guildID, st, time.Now()); err != nil {
+			return nil, nil, err
+		}
+	}
+	if d.Exact {
+		tallies, err := listTallies(ctx, tx, guildID)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, t := range tallies {
+			if _, listed := d.Counts[t.Name]; listed {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", int64(guildID), t.Name); err != nil {
+				return nil, nil, err
+			}
+			changes = append(changes, Change{Kind: ChangeCounts, Tally: t.Name})
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(d.Counts)) {
+		counts := d.Counts[name]
+		switch err := tallyExists(ctx, tx, guildID, name); {
+		case errors.Is(err, ErrNotFound):
+			skipped = append(skipped, name)
+			continue
+		case err != nil:
+			return nil, nil, err
+		}
+		changes = append(changes, Change{Kind: ChangeCounts, Tally: name})
+		if _, err := tx.ExecContext(ctx, "DELETE FROM tally_counts WHERE guild_id = ? AND tally = ?", int64(guildID), name); err != nil {
+			return nil, nil, err
+		}
+		for _, c := range counts {
+			_, err := tx.ExecContext(ctx, `
+					INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, ?, ?)`,
+				int64(guildID), name, int64(c.UserID), c.Count, c.Last.Unix())
+			if err != nil {
+				return nil, nil, fmt.Errorf("tally %q: %w", name, err)
+			}
+		}
+	}
+	return skipped, changes, nil
 }

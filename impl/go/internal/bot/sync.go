@@ -79,10 +79,11 @@ type syncMessage struct {
 
 // syncer keeps one server in step with the other bots.
 type syncer struct {
-	st    *store.Store
-	guild snowflake.ID
-	self  snowflake.ID
-	peers []snowflake.ID
+	st      *store.Store
+	guild   snowflake.ID
+	self    snowflake.ID
+	peers   []snowflake.ID
+	hasRole func(snowflake.ID) bool
 	// send posts one sync message.
 	send func(ctx context.Context, text string, body []byte) error
 	log  *slog.Logger
@@ -499,10 +500,17 @@ func (s *syncer) settingsFile(ctx context.Context, v any, key string) (map[strin
 // importSettings imports a settings file as /cia-admin import would, except that the server's
 // tallies become exactly the file's: a file without tallies leaves none (spec section 13.4).
 func (s *syncer) importSettings(ctx context.Context, raw map[string]any) error {
-	err := s.st.ImportSettings(ctx, s.guild, func(cur *store.Settings, tallies *[]store.Tally) error {
+	return syncSettingsError(s.st.ImportSettings(ctx, s.guild, s.settingsChange(raw)))
+}
+
+func (s *syncer) settingsChange(raw map[string]any) func(*store.Settings, *[]store.Tally) error {
+	return func(cur *store.Settings, tallies *[]store.Tally) error {
 		loaded, err := loadSettingsFile(raw, *cur, *tallies)
 		if err != nil {
 			return err
+		}
+		if _, ok := raw["exclusions"]; ok {
+			filterExclusionRoles(&loaded.settings, s.guild, s.hasRole)
 		}
 		*cur = loaded.settings
 		*tallies = nil
@@ -510,7 +518,10 @@ func (s *syncer) importSettings(ctx context.Context, raw map[string]any) error {
 			*tallies = loaded.tallies
 		}
 		return nil
-	})
+	}
+}
+
+func syncSettingsError(err error) error {
 	var problems fileProblems
 	if errors.As(err, &problems) || errors.Is(err, store.ErrTooManyTallies) || errors.Is(err, store.ErrExists) {
 		return skipf("settings file: %v", err)
@@ -541,13 +552,8 @@ func (s *syncer) applyState(ctx context.Context, event map[string]any, v store.S
 	if err != nil {
 		return skipf("`data`: %v", err)
 	}
-	if err := s.importSettings(ctx, file); err != nil {
-		return err
-	}
-	if _, err := s.st.ImportData(ctx, s.guild, store.DataImport{Pause: data.pause, Counts: data.counts, Exact: true}); err != nil {
-		return err
-	}
-	return s.st.SetSyncVersion(ctx, s.guild, store.SyncFloor, v)
+	return syncSettingsError(s.st.ApplySyncState(ctx, s.guild, v, s.settingsChange(file),
+		store.DataImport{Pause: data.pause, Counts: data.counts, Exact: true}))
 }
 
 // syncID is a Discord ID written as a decimal string: not zero, and small enough to store.

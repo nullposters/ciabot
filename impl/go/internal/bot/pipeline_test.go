@@ -621,13 +621,13 @@ func TestCoverUpNothingToDo(t *testing.T) {
 		{"no trigger word", nil, "hello"},
 		{"rolled no redaction", func(s *store.Settings) { s.BaseChance, s.MaxChance = 0, 0 }, "a bomb"},
 		{"no trigger words configured", func(s *store.Settings) { s.Words = nil }, "a bomb"},
-		{"bypass prefix", nil, ">> a bomb"},
 		{"paused", func(s *store.Settings) { s.PausedForever = true }, "a bomb"},
 		{"trigger word in code", nil, "a `bomb`"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t, allPerms())
+			h.settings.s.RandomChance = 0
 			if tt.settings != nil {
 				tt.settings(&h.settings.s)
 			}
@@ -823,5 +823,31 @@ func TestHookPanicIsContained(t *testing.T) {
 
 	if !ran || !strings.Contains(h.logs.String(), "message hook panicked") {
 		t.Errorf("later hook ran = %v, log:\n%s", ran, h.logs)
+	}
+}
+func TestSharedMessageGatesKeepDossierBehindSync(t *testing.T) {
+	for _, tc := range []struct {
+		name, content, covers string
+		act                   bool
+		wantHooks             int
+	}{
+		{"non-owner", "a message", "redaction", false, 0},
+		{"bypass", " >> a message", "redaction", true, 0},
+		{"outside all features", "a message", "everything", true, 0},
+		{"outside redaction only", "a message", "redaction", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, allPerms())
+			s := &h.settings.s
+			s.RandomChance = 0
+			s.ChannelMode = store.ChannelsAllow
+			s.Channels = []snowflake.ID{99999}
+			s.ChannelsCover = tc.covers
+			h.p.acts = func(incoming) bool { return tc.act }
+			h.run(message(strings.TrimSpace(tc.content)))
+			if len(h.outcomes) != tc.wantHooks || len(h.api.calls) != 0 {
+				t.Fatalf("hooks %v, REST %v, want %d hooks and no REST", h.outcomes, h.api.calls, tc.wantHooks)
+			}
+		})
 	}
 }
