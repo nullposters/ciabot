@@ -1,7 +1,7 @@
 import Foundation
 
 extension SyncEnvelope {
-    /// Resolve inventory outside the transaction, once per post. Invalid TOML will be skipped at its own index.
+    /// Share lookups across events. The store checks each result after validating the settings it belongs to.
     package var requestedChannels: Set<UInt64>? {
         var channels = Set<UInt64>()
         var needed = false
@@ -16,6 +16,29 @@ extension SyncEnvelope {
             }
         }
         return needed ? channels : nil
+    }
+}
+
+package struct SyncInventory: Sendable {
+    package enum Failure: Error { case refused, unavailable }
+
+    let current: GuildInventory?
+    private let guildFailure: Failure?
+    private let channelFailures: [UInt64: Failure]
+
+    package init(_ current: GuildInventory?, guildFailure: Failure? = nil, channelFailures: [UInt64: Failure] = [:]) {
+        self.current = current
+        self.guildFailure = guildFailure
+        self.channelFailures = channelFailures
+    }
+
+    func verify(_ file: SettingsImport) throws {
+        if let guildFailure { throw guildFailure }
+        guard !channelFailures.isEmpty else { return }
+        let failures = file.requestedChannels.compactMap { channelFailures[$0] }
+        // A refused event can be skipped even if another of its lookups could be retried.
+        if failures.contains(.refused) { throw Failure.refused }
+        if let failure = failures.first { throw failure }
     }
 }
 
@@ -182,10 +205,17 @@ extension GuildStore {
     }
 
     /// The caller supplies ordered history. An older unseen post can still contain a new delta.
-    /// Only schema errors are local to an event. A failed write rolls back even the seen marker.
+    /// A failed write or unresolved inventory rolls back even the seen marker.
     @discardableResult
     package func applySync(_ envelope: SyncEnvelope, guild: UInt64, channel: UInt64, message: UInt64,
                            now: Date, inventory: GuildInventory? = nil, isSelf: Bool = false) async throws -> [Int] {
+        try await applySync(envelope, guild: guild, channel: channel, message: message, now: now,
+                            inventory: SyncInventory(inventory), isSelf: isSelf)
+    }
+
+    @discardableResult
+    package func applySync(_ envelope: SyncEnvelope, guild: UInt64, channel: UInt64, message: UInt64,
+                           now: Date, inventory: SyncInventory, isSelf: Bool = false) async throws -> [Int] {
         try await transaction {
             guard let syncSession, syncSession.guild == guild, syncSession.channel == channel else {
                 throw StoreError.unknownGuild(guild)
@@ -203,6 +233,8 @@ extension GuildStore {
                     invalid.append(index)
                 } catch is TransferError {
                     invalid.append(index)
+                } catch SyncInventory.Failure.refused {
+                    invalid.append(index)
                 }
             }
             try await session.advanceCursor(guild, channel, message)
@@ -211,7 +243,7 @@ extension GuildStore {
     }
 
     private func applyEvent(_ event: SyncEvent, guild: UInt64, version: SyncVersion, now: Date,
-                            inventory: GuildInventory?, pending: Set<String>) async throws {
+                            inventory: SyncInventory, pending: Set<String>) async throws {
         let key: String
         switch event {
         case .invalid: throw InvalidSyncEvent.invalid
@@ -293,14 +325,15 @@ extension GuildStore {
         try await session.finishCredit(guild: guild, tally: name, message: message, now: now)
     }
 
-    private func applySettings(_ text: String, guild: UInt64, inventory: GuildInventory?, write: Bool = true) async throws {
+    private func applySettings(_ text: String, guild: UInt64, inventory: SyncInventory, write: Bool = true) async throws {
         let file = try SettingsImport(Data(text.utf8))
         let previous = try await requireSettings(for: guild)
         let oldTallies = try await storedTallies(for: guild)
         var settings = previous
         // Unlike a selective settings import, absence of the list deletes all tallies.
         var tallies = try TallyDefinitions([])
-        _ = try file.project(guild: guild, inventory: inventory, settings: &settings, tallies: &tallies)
+        _ = try file.project(guild: guild, inventory: inventory.current, settings: &settings, tallies: &tallies)
+        try inventory.verify(file)
         if write {
             try await saveConfiguration(settings, tallies, previous: previous, oldTallies: oldTallies,
                                         guildID: guild, local: false)
@@ -308,7 +341,7 @@ extension GuildStore {
     }
 
     private func applyState(_ text: String, data: ActivityDataFile, guild: UInt64, version: SyncVersion,
-                            now: Date, inventory: GuildInventory?, pending: Set<String>) async throws {
+                            now: Date, inventory: SyncInventory, pending: Set<String>) async throws {
         // A late snapshot must preserve individual replacements we have already seen from its future.
         let keep = try await pending.union(session.newerKeys(than: version, guild: guild))
         try await applySettings(text, guild: guild, inventory: inventory, write: !keep.contains("settings"))

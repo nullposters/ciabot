@@ -258,6 +258,21 @@ actor SettingsTransfer {
     }
 
     static func inventory(client: any DiscordClient, guild: UInt64, requestedChannels: Set<UInt64>) async throws -> GuildInventory {
+        try await collectInventory(client: client, guild: guild, requestedChannels: requestedChannels, forSync: false).0
+    }
+
+    static func syncInventory(client: any DiscordClient, guild: UInt64, requestedChannels: Set<UInt64>) async throws -> SyncInventory {
+        do {
+            let (current, failures) = try await collectInventory(client: client, guild: guild, requestedChannels: requestedChannels,
+                                                                 forSync: true)
+            return SyncInventory(current, channelFailures: failures)
+        } catch {
+            return SyncInventory(nil, guildFailure: try inventoryFailure(error))
+        }
+    }
+
+    private static func collectInventory(client: any DiscordClient, guild: UInt64, requestedChannels: Set<UInt64>, forSync: Bool)
+        async throws -> (GuildInventory, [UInt64: SyncInventory.Failure]) {
         let id = GuildSnowflake(String(guild))
         let channels = try await client.listGuildChannels(guildId: id).decode()
         let roles = try await client.listGuildRoles(id: id).decode()
@@ -267,6 +282,7 @@ actor SettingsTransfer {
             return id
         }
         var known = try Set(channels.map { try parse($0.id.rawValue) })
+        var failures: [UInt64: SyncInventory.Failure] = [:]
         // Guild channel listings omit threads, including archived ones. Never clear an
         // allowlist just because the bot could not verify a missing entry.
         for requested in requestedChannels.subtracting(known).sorted() {
@@ -281,12 +297,24 @@ actor SettingsTransfer {
                 }
                 if owner == id { known.insert(requested) }
             } catch {
-                throw TransferError("Could not verify channel \(requested). Nothing was saved.")
+                guard forSync else { throw TransferError("Could not verify channel \(requested). Nothing was saved.") }
+                failures[requested] = try inventoryFailure(error)
             }
         }
-        return try GuildInventory(channels: known,
-                                  roles: Set(roles.map { try parse($0.id.rawValue) }),
-                                  stickers: Set(stickers.map { try parse($0.id.rawValue) }))
+        let current = try GuildInventory(channels: known,
+                                         roles: Set(roles.map { try parse($0.id.rawValue) }),
+                                         stickers: Set(stickers.map { try parse($0.id.rawValue) }))
+        return (current, failures)
+    }
+
+    private static func inventoryFailure(_ error: any Error) throws -> SyncInventory.Failure {
+        try Task.checkCancellation()
+        if error is CancellationError { throw error }
+        if error is TransferError { return .refused }
+        if case DiscordHTTPError.badStatusCode(let response) = error, [400, 403, 404].contains(response.status.code) {
+            return .refused
+        }
+        return .unavailable
     }
 
     private func process(_ bytes: Data, guild: UInt64, authorize: (@Sendable () async throws -> Void)? = nil) async throws -> Reply {

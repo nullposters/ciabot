@@ -2,6 +2,17 @@
 
 [Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
+## PR #212 follow-up · 2026-12-22
+
+Both fixes started at `635d7e1`. The integration checkout owns the final files under `impl/swift/`.
+
+| Writer and worktree | Scope and regression |
+| --- | --- |
+| Integration on `features/CIA-193-swift-sync` in `/Users/emily/Projects/shitposts/ciabot` | [Reset ordering](https://github.com/nullposters/ciabot/pull/212#discussion_r5023313001) in `SyncChanges.swift` and the pending replacement check in `SyncStore.swift`. `SyncChangesTests.swift` reproduces a two-bot reset race with duplicate delivery. `StoreContract.swift` checks intervening peer counts and dossier activity during a snapshot on both databases. |
+| Inventory at detached `635d7e1` in `/private/tmp/ciabot-212-inventory-635d7e1` | [Inventory refusal](https://github.com/nullposters/ciabot/pull/212#discussion_r5023313016) in `SettingsTransfer.swift`, `SyncHistory.swift` and the inventory handling in `SyncStore.swift`. `SyncHistoryTests.swift` and `DiscordSyncTests.swift` exercise refused settings and snapshots, valid sibling events, transient retries and the next outbound upload. |
+
+Before the fixes, the reset left the sender at two and its peer at one. Snapshot tests also retained an extra count and dossier message on both databases. A simulated Discord 403 blocked a valid sibling event and the next upload. After integration, `swift test --force-resolved-versions` with Swift 6.4.2 passed all 315 core and 121 adapter tests on both macOS and Linux arm64, including PostgreSQL 16, SQLite and `realEmbeddings`. The simulated 429 and 503 responses left the post eligible for retry. Both binaries reported `1.0.0-beta.1`.
+
 ## Refresh for 1.0.0-beta.1 · 2026-12-22
 
 Codex was the sole writer on `swift/211-sync-refresh` in `/Users/emily/Projects/shitposts/ciabot`. The branch starts at `origin/main` (`482386609f869c627c499362495da1eb4e3b77c3`) after Go PRs #218–225. It adapts [#212](https://github.com/nullposters/ciabot/pull/212) at `74af9bca1532fd158c005eab2b2b8a3516e22c6a` to the current database and startup code. Changes are confined to `impl/swift/` under `Sources/`, `Tests/`, `.codex/`, the Swift package files, `.env-example` and `README.md`. All package versions and revisions stayed pinned.

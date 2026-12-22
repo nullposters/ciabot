@@ -13,20 +13,24 @@ import Testing
 /// to the next 'after' request, including when its response is lost.
 actor TestSyncChannel {
     let publicChannel: Bool
+    private let peerPost: Int?
     private var loseFirstUpload: Bool
     private(set) var uploads: [Data] = []
     private(set) var reads = 0
     private var files: [Int: Data] = [:]
 
-    init(publicChannel: Bool = false, loseFirstUpload: Bool = false) {
+    init(publicChannel: Bool = false, loseFirstUpload: Bool = false, peerPost: (id: Int, data: Data)? = nil) {
         self.publicChannel = publicChannel
         self.loseFirstUpload = loseFirstUpload
+        self.peerPost = peerPost?.id
+        if let peerPost { files[peerPost.id] = peerPost.data }
     }
 
     func respond(_ call: RecordingDiscordClient.Call) async throws -> RecordingDiscordClient.Reply {
         let json: String
         switch call.request.endpoint {
-        case .api(.getChannel):
+        case .api(.getChannel(let id)):
+            guard id.rawValue == "1" else { return .init(403) }
             let grant = StringBitField<Permission>([.viewChannel, .sendMessages, .attachFiles, .readMessageHistory])
             json = SyncChannelTests.channel(denyEveryone: !publicChannel, grant: UInt64(grant.rawValue))
         case .api(.getGuild): json = SyncChannelTests.guild
@@ -36,7 +40,7 @@ actor TestSyncChannel {
             let after = call.request.queries.first { $0.0 == "after" }?.1.flatMap(Int.init)
             let ids = files.keys.sorted()
             let page = after.map { start in Array(ids.filter { $0 > start }.prefix(100).reversed()) } ?? Array(ids.suffix(1))
-            json = "[" + page.map { historyMessage($0, author: 3) }.joined(separator: ",") + "]"
+            json = "[" + page.map { historyMessage($0, author: $0 == peerPost ? 9 : 3) }.joined(separator: ",") + "]"
         case .api(.createMessage):
             let id = (files.keys.max() ?? 100) + 1
             #expect(call.files.count == 1)
@@ -69,6 +73,37 @@ actor TestSyncChannel {
 }
 
 @Suite struct DiscordSyncTests {
+    @Test func flushesLocalChangesAfterARefusedPeerEvent() async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_SYNC_ACT": "false"])
+        let store = try await GuildStore.open(settings: settings)
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 99)
+        try await store.setRaadsScore(12, for: 2, user: 50)
+        let data = Data(#"""
+            {"ciabot_sync":1,"server":"2","events":[
+                {"type":"settings","file":"format=1\nchannel_mode='allow'\nchannels=[81]"},
+                {"type":"raads","user":"51","score":34}
+            ]}
+            """#.utf8)
+        let channel = TestSyncChannel(peerPost: (100, data))
+        let client = RecordingDiscordClient(responder: channel.respond)
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3, download: channel.download,
+                               diagnostic: { #expect($0 == "Sync skipped invalid event 0 in message 100.") })
+        #expect(await sync.ready() == 2)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while try await store.syncCursor(guild: 2, channel: 1) != 101, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 101)
+        #expect(try await store.raadsScore(for: 2, user: 51) == 34)
+        let expected = Data(#"{"ciabot_sync":1,"events":[{"score":12,"type":"raads","user":"50"}],"server":"2"}"#.utf8)
+        #expect(await channel.uploads == [expected])
+        #expect(try await store.nextSyncBatch(guild: 2, now: Date()) == nil)
+        await sync.shutdown()
+        try await store.close()
+    }
+
     @Test func retryKeepsBatchAndLaterChangesBeforePassivePush() async throws {
         let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
             "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_SYNC_ACT": "false"])

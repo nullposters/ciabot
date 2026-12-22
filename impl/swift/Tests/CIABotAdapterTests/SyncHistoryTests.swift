@@ -93,6 +93,108 @@ func historyMessage(_ id: Int, author: Int = 9, bot: Bool = true, filename: Stri
 }
 
 extension SyncHistoryTests {
+    @Test func refusesOnlySettingsEventsThatNeedAnInaccessibleChannel() async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let state = try #require(config.syncState)
+        let client = RecordingDiscordClient([
+            .init(json: "[]"),
+            .init(json: "[\(historyMessage(1))]"),
+            .init(json: "[]"), .init(json: "[]"), .init(json: "[]"),
+            .init(403, json: #"{"code":50001,"message":"Missing Access"}"#),
+            .init(404, json: #"{"code":10003,"message":"Unknown Channel"}"#),
+            .init(json: #"{"id":"83","type":12,"guild_id":"2"}"#),
+            .init(503),
+            .init(json: "[]")
+        ])
+        let data = Data(#"""
+            {"ciabot_sync":1,"server":"2","events":[
+                {"type":"raads","user":"11","score":120},
+                {"type":"settings","file":"format=1\nchannel_mode='allow'\nchannels=[81]\nenabled=false"},
+                {"type":"state","settings":"format=1\ndossier_channels=[81]","data":{"ciabot_data":1}},
+                {"type":"settings","file":"format=1\nchannel_mode='allow'\nchannels=[82,83]\nbase_chance=0"},
+                {"type":"settings","file":"format=1\nchannel_mode='allow'\nchannels=[84]\nbase_chance=-1"},
+                {"type":"settings","file":"format=1\nmax_chance=0"}
+            ]}
+            """#.utf8)
+        let (diagnostics, report) = AsyncStream<String>.makeStream()
+        let history = SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3,
+                                  download: { _, _ in data }, now: Date.init, diagnostic: { report.yield($0) })
+        try await history.start()
+        #expect(try await history.read() == 1)
+        #expect(try await history.read() == 1)
+        report.finish()
+        var messages: [String] = []
+        for await message in diagnostics { messages.append(message) }
+        #expect(messages == [1, 2, 4].map { "Sync skipped invalid event \($0) in message 1." })
+        let applied = try await store.settings(for: 2)
+        #expect(applied.enabled)
+        #expect(applied.channelMode == .allow && applied.channels == [83])
+        #expect(applied.baseChance == 0 && applied.maxChance == 0)
+        #expect(try await store.raadsScore(for: 2, user: 11) == 120)
+        #expect(await client.calls.compactMap {
+            if case .api(.getChannel(let id)) = $0.request.endpoint { return id.rawValue }
+            return nil
+        } == ["81", "82", "83", "84"])
+        try await store.close()
+    }
+
+    @Test func permanentGuildInventoryFailureSkipsSettingsWithoutBlockingActivity() async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let state = try #require(config.syncState)
+        let client = RecordingDiscordClient([
+            .init(json: "[]"), .init(json: "[\(historyMessage(1))]"), .init(403),
+            .init(json: "[]")
+        ])
+        let data = Data(#"""
+            {"ciabot_sync":1,"server":"2","events":[
+                {"type":"settings","file":"format=1\nenabled=false"},
+                {"type":"raads","user":"11","score":90}
+            ]}
+            """#.utf8)
+        let history = SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3,
+                                  download: { _, _ in data }, now: Date.init,
+                                  diagnostic: { #expect($0 == "Sync skipped invalid event 0 in message 1.") })
+        try await history.start()
+        #expect(try await history.read() == 1)
+        #expect(try await history.read() == 1)
+        #expect(try await store.settings(for: 2).enabled)
+        #expect(try await store.raadsScore(for: 2, user: 11) == 90)
+        try await store.close()
+    }
+
+    @Test(arguments: [429, 503])
+    func transientChannelFailureRetriesTheWholePost(status: Int) async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let state = try #require(config.syncState)
+        let page: RecordingDiscordClient.Reply = .init(json: "[\(historyMessage(1))]")
+        let listings: [RecordingDiscordClient.Reply] = Array(repeating: .init(json: "[]"), count: 3)
+        let thread: RecordingDiscordClient.Reply = .init(json: #"{"id":"81","type":12,"guild_id":"2"}"#)
+        let client = RecordingDiscordClient([.init(json: "[]"), page] + listings + [.init(status), page] + listings + [thread])
+        let data = Data(#"""
+            {"ciabot_sync":1,"server":"2","events":[
+                {"type":"raads","user":"11","score":90},
+                {"type":"settings","file":"format=1\nchannel_mode='allow'\nchannels=[81]"}
+            ]}
+            """#.utf8)
+        let history = SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3,
+                                  download: { _, _ in data }, now: Date.init, diagnostic: { Issue.record("\($0)") })
+        try await history.start()
+        await #expect(throws: (any Error).self) { try await history.read() }
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 0)
+        #expect(try await store.raadsScore(for: 2, user: 11) == nil)
+        #expect(try await history.read() == 1)
+        let applied = try await store.settings(for: 2)
+        #expect(applied.channelMode == .allow && applied.channels == [81])
+        #expect(try await store.raadsScore(for: 2, user: 11) == 90)
+        try await store.close()
+    }
+
     @Test func paginatesAfterAnEmptyBaseline() async throws {
         let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
                                                        "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])

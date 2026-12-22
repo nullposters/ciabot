@@ -269,7 +269,9 @@ On first activation each bot starts at the channel head and skips older state po
 
 Use each bot’s moderator export with `data:true dossiers:true` to compare settings, counts, enlistments, activity totals and scores. With Swift passive, have the active peer handle a matching message and check that both tallies advance once. Stop Swift, make a change on a peer, then restart Swift and confirm its next export reflects the change.
 
-With the same SQLite or PostgreSQL database, Swift resumes after the saved channel message and reads newer posts oldest first. A failed download or database write leaves that post eligible for retry. Failed ordinary sends retry in memory while the process runs. After a shutdown with unsent edits or an unconfirmed database commit, compare each bot’s export before choosing a source for another push. Once the exports agree and restart catch-up works, set `CIABOT_SYNC_ACT=true` and restart Swift to join the election. An empty role claim can remain in place.
+With the same SQLite or PostgreSQL database, Swift resumes after the saved channel message and reads newer posts oldest first. If Discord denies access to a referenced channel, Swift logs and skips each affected settings or state event. Other events in the same post still apply. A temporary lookup failure for a valid event, a failed download or a database write failure leaves the post eligible for retry.
+
+Failed ordinary sends retry in memory while the process runs. After a shutdown with unsent edits or an unconfirmed database commit, compare each bot’s export before choosing a source for another push. Once the exports agree and restart catch-up works, set `CIABOT_SYNC_ACT=true` and restart Swift to join the election. An empty role claim can remain in place.
 
 ### Storage and rollback
 

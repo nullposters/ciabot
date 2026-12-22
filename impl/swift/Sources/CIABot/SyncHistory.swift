@@ -67,10 +67,10 @@ struct SyncHistory: Sendable {
             try await store.advanceSyncCursor(guild: guild, channel: settings.channel, message: id)
             return
         }
-        let inventory: GuildInventory?
+        let inventory: SyncInventory
         if let channels = envelope.requestedChannels {
-            inventory = try await SettingsTransfer.inventory(client: client, guild: guild, requestedChannels: channels)
-        } else { inventory = nil }
+            inventory = try await SettingsTransfer.syncInventory(client: client, guild: guild, requestedChannels: channels)
+        } else { inventory = SyncInventory(nil) }
         let invalid = try await store.applySync(envelope, guild: guild, channel: settings.channel, message: id,
                                                 now: now(), inventory: inventory, isSelf: author == bot)
         for index in invalid { diagnostic("Sync skipped invalid event \(index) in message \(id).") }
