@@ -19,18 +19,49 @@ enum SyncChange: Sendable {
 }
 
 package struct SyncBatch: Sendable {
-    fileprivate let id = UUID()
+    package let id = UUID()
     package let data: Data
+    fileprivate let replacements: Set<String>
+    fileprivate let resets: Set<String>
 }
 
-/// Confined to the store's connection lock. A failed send retains the exact bytes
-/// while later edits accumulate separately, even for a key in the in-flight batch.
+/// One finite pass over the queue. The snapshot, if requested, shares its cutoff.
+package struct SyncDelivery: Sendable {
+    package let batches: [SyncBatch]
+    package let snapshot: Data?
+}
+
+/// Confined to the store's connection lock. Frozen batches retain their exact bytes
+/// while later edits accumulate separately, even for a key in an earlier batch.
 struct SyncSession {
     let guild, channel: UInt64
     let now: @Sendable () -> Date
-    var inFlight: SyncBatch?
+    var prepared = ArraySlice<SyncBatch>()
     var deltas = ArraySlice<SyncChange>()
     var replacements: [String: SyncChange] = [:]
+    // A POST receipt can arrive before an earlier peer event is read.
+    var sentReplacements: [String: UInt64] = [:]
+    var sentResets: [String: UInt64] = [:]
+
+    func pendingReplacementKeys(after message: UInt64) -> Set<String> {
+        var keys = Set(replacements.keys)
+        for batch in prepared { keys.formUnion(batch.replacements) }
+        for (key, id) in sentReplacements where id > message { keys.insert(key) }
+        return keys
+    }
+
+    func pendingResetKeys(after message: UInt64) -> Set<String> {
+        var keys = Set<String>()
+        for (key, change) in replacements {
+            switch change {
+            case .counts, .dossier(_, true): keys.insert(key)
+            default: break
+            }
+        }
+        for batch in prepared { keys.formUnion(batch.resets) }
+        for (key, id) in sentResets where id > message { keys.insert(key) }
+        return keys
+    }
 
     mutating func append(_ change: SyncChange) {
         switch change {
@@ -80,76 +111,180 @@ extension GuildStore {
         }
     }
 
-    package func nextSyncBatch(guild: UInt64, now: Date) async throws -> SyncBatch? {
-        try await transaction(writing: false) {
-            guard let session = syncSession, session.guild == guild else { return nil }
-            if let batch = session.inFlight { return batch }
-
-            // A newly created tally or enlistment must reach the peer before the first
-            // delta that depends on it. Put those declarations in a separate earlier post.
-            let deltaKeys = Set(session.deltas.map(\.key))
-            let declaresTally = deltaKeys.contains { $0.hasPrefix("counts:") }
-            let declarations = session.replacements.values.filter { change in
-                switch change {
-                case .settings: return declaresTally
-                case .dossier(_, false): return deltaKeys.contains(change.key)
-                default: return false
-                }
+    /// Serialize a finite set of changes. A later edit always belongs to a later pass,
+    /// including an edit to a key we are about to send. Only commit the queue handoff
+    /// after the database read transaction has succeeded.
+    package func prepareSyncDelivery(guild: UInt64, now: Date, push: Bool = false,
+                                     diagnostic: @Sendable (String) -> Void = { _ in }) async throws -> SyncDelivery {
+        var frozen: [SyncBatch]?
+        return try await transaction(writing: false, afterCommit: {
+            if let frozen {
+                syncSession?.prepared = frozen[...]
+                syncSession?.deltas = []
+                syncSession?.replacements.removeAll()
             }
-            let changes: [SyncChange]
-            if declarations.isEmpty {
-                changes = Array(session.deltas.prefix(1_000)) + session.replacements.values.sorted {
-                    if case .settings = $1 { return false }
-                    if case .settings = $0 { return true }
-                    return $0.key < $1.key
-                }
-            } else {
-                changes = declarations.sorted { $0.key < $1.key }
+        }) {
+            guard let current = syncSession, current.guild == guild else { throw StoreError.unknownGuild(guild) }
+            if !current.prepared.isEmpty {
+                guard !push else { throw TransferError("A previous sync upload is still pending.") }
+                return SyncDelivery(batches: Array(current.prepared), snapshot: nil)
             }
-            var events = [SyncEvent]()
-            var bytes = try SyncEnvelope.encode(guild: guild, events: []).count
-            var deltaCount = 0
-            var consumed = [String]()
-            for change in changes {
-                if events.count == 1_000 { break }
-                if let event = try await outgoing(change, guild: guild, now: now) {
-                    let size = try SyncEnvelope.encodeEvent(event).count + (events.isEmpty ? 0 : 1)
-                    guard size <= ActivityDataFile.maxBytes - bytes else {
-                        if events.isEmpty { throw TransferError("A sync event exceeds the 8 MiB attachment limit.") }
-                        break
-                    }
-                    bytes += size
-                    events.append(event)
-                }
-                if case .delta = change { deltaCount += 1 }
-                else { consumed.append(change.key) }
-            }
-            let batch = events.isEmpty ? nil : try SyncBatch(data: SyncEnvelope.encode(guild: guild, events: events))
-            if deltaCount == session.deltas.count { syncSession?.deltas = [] }
-            else { syncSession?.deltas.removeFirst(deltaCount) }
-            for key in consumed { syncSession?.replacements[key] = nil }
-            syncSession?.inFlight = batch
-            return batch
+            let batches = try await encodeChanges(current, now: now, diagnostic: diagnostic)
+            let snapshot = push ? try await snapshotData(current, now: now) : nil
+            frozen = batches
+            return SyncDelivery(batches: batches, snapshot: snapshot)
         }
     }
 
-    package func acknowledgeSync(_ batch: SyncBatch) async {
-        await acquireConnection()
-        defer { releaseConnection() }
-        if syncSession?.inFlight?.id == batch.id { syncSession?.inFlight = nil }
+    private func encodeChanges(_ current: SyncSession, now: Date,
+                               diagnostic: @Sendable (String) -> Void) async throws -> [SyncBatch] {
+        guard !current.deltas.isEmpty || !current.replacements.isEmpty else { return [] }
+        let guild = current.guild
+        let overhead = try SyncEnvelope.encode(guild: guild, events: []).count
+        var bytes = overhead
+        var events = [SyncEvent]()
+        var replacements = Set<String>(), resets = Set<String>()
+        var batches = [SyncBatch]()
+
+        func finish() throws {
+            guard !events.isEmpty else { return }
+            batches.append(try SyncBatch(data: SyncEnvelope.encode(guild: guild, events: events),
+                                         replacements: replacements, resets: resets))
+            events.removeAll(keepingCapacity: true)
+            replacements.removeAll()
+            resets.removeAll()
+            bytes = overhead
+        }
+
+        // Definitions and consent must reach peers before the first dependent delta.
+        // Other replacements go after the deltas they already include.
+        let deltaKeys = Set(current.deltas.map(\.key))
+        let declaresTally = deltaKeys.contains { $0.hasPrefix("counts:") }
+        var declarations = [SyncChange](), remaining = [SyncChange]()
+        for change in current.replacements.values.sorted(by: { $0.key < $1.key }) {
+            switch change {
+            case .settings where declaresTally: declarations.append(change)
+            case .settings: remaining.insert(change, at: 0)
+            case .dossier(_, false) where deltaKeys.contains(change.key): declarations.append(change)
+            default: remaining.append(change)
+            }
+        }
+        let ordered = declarations + current.deltas + remaining
+        for (index, change) in ordered.enumerated() {
+            if index == declarations.count { try finish() }
+            try Task.checkCancellation()
+            let event: SyncEvent
+            do {
+                guard let value = try await outgoing(change, guild: guild, now: now) else { continue }
+                event = value
+            } catch let error as TransferError {
+                guard case .settings = change else { throw error }
+                diagnostic("Sync skipped settings. \(error.description) Reduce the settings export and run sync push.")
+                continue
+            }
+            let size = try SyncEnvelope.encodeEvent(event).count
+            guard size <= ActivityDataFile.maxBytes - overhead else {
+                let kind = change.key.prefix { $0 != ":" }
+                diagnostic("Sync skipped a \(kind) event over 8 MiB. Reduce the activity data and run sync push.")
+                continue
+            }
+            if events.count == 1_000 || bytes + size + (events.isEmpty ? 0 : 1) > ActivityDataFile.maxBytes {
+                try finish()
+            }
+            bytes += size + (events.isEmpty ? 0 : 1)
+            events.append(event)
+            switch event {
+            case .count, .record: continue
+            case .counts, .dossier(_, nil, _), .dossier(_, _, .some): resets.insert(change.key)
+            default: break
+            }
+            replacements.insert(change.key)
+        }
+
+        try finish()
+        return batches
     }
 
-    /// A nil result asks the serialized sender to finish ordinary sends first.
+    package func nextSyncBatch(guild: UInt64, now: Date) async throws -> SyncBatch? {
+        guard syncSession?.guild == guild else { return nil }
+        return try await prepareSyncDelivery(guild: guild, now: now).batches.first
+    }
+
+    package func acknowledgeSync(_ batch: SyncBatch, message: UInt64? = nil) async {
+        await acquireConnection()
+        defer { releaseConnection() }
+        guard syncSession?.prepared.first?.id == batch.id else { return }
+        syncSession?.prepared.removeFirst()
+        if syncSession?.prepared.isEmpty == true { syncSession?.prepared = [] }
+        if let message {
+            for key in batch.replacements { syncSession?.sentReplacements[key] = message }
+            for key in batch.resets { syncSession?.sentResets[key] = message }
+        }
+    }
+
+    package func finishSyncRead(through cursor: UInt64) async {
+        await acquireConnection()
+        defer { releaseConnection() }
+        guard var current = syncSession else { return }
+        current.sentReplacements = current.sentReplacements.filter { $0.value > cursor }
+        current.sentResets = current.sentResets.filter { $0.value > cursor }
+        syncSession = current
+    }
+
+    /// A standalone snapshot is available once all ordinary sends have drained.
     package func syncPushData(guild: UInt64, now: Date) async throws -> Data? {
         try await transaction(writing: false) {
-            guard let session = syncSession, session.guild == guild else { throw StoreError.unknownGuild(guild) }
-            guard session.inFlight == nil, session.deltas.isEmpty, session.replacements.isEmpty else { return nil }
-            let snapshot = try await storedActivity(for: guild, includeDossiers: true, now: now)
-            let document = try SettingsFile.encode(snapshot.settings, snapshot.tallies)
-            _ = try snapshot.data.encode() // Same refusal as a data export, before checking the entire attachment.
-            return try SyncEnvelope.encode(guild: guild, events: [
-                .state(settings: String(decoding: document, as: UTF8.self), data: snapshot.data)
-            ])
+            guard let current = syncSession, current.guild == guild else { throw StoreError.unknownGuild(guild) }
+            guard current.prepared.isEmpty, current.deltas.isEmpty, current.replacements.isEmpty else { return nil }
+            return try await snapshotData(current, now: now)
+        }
+    }
+
+    private func snapshotData(_ current: SyncSession, now: Date) async throws -> Data {
+        var snapshot = try await storedActivity(for: current.guild, includeDossiers: true, now: now)
+        if !current.deltas.isEmpty {
+            try await includeDisplacedCredits(current, in: &snapshot.data, now: now)
+        }
+        let document = try SettingsFile.encode(snapshot.settings, snapshot.tallies)
+        _ = try snapshot.data.encode()
+        return try SyncEnvelope.encode(guild: current.guild, events: [
+            .state(settings: String(decoding: document, as: UTF8.self), data: snapshot.data)
+        ])
+    }
+
+    /// An earlier peer reset may already have removed a queued local credit. Its
+    /// ordinary post precedes this state, so the state must include it exactly once.
+    private func includeDisplacedCredits(_ current: SyncSession, in data: inout ActivityDataFile, now: Date) async throws {
+        let rows = try await session.database.query("""
+            SELECT pending_item, message FROM sync_seen
+            WHERE guild = $1 AND pending_item IS NOT NULL AND displaced = 1
+            """, [.id(current.guild)])
+        guard !rows.isEmpty else { return }
+        let resets = current.pendingResetKeys(after: .max)
+        var displaced: [String: Set<UInt64>] = [:]
+        for row in rows {
+            guard let key = row.column("pending_item")?.string, !resets.contains(key),
+                  let id = row.column("message")?.string.flatMap(UInt64.init),
+                  SyncRoleProtocol.timestamp(of: id) >= now - 14 * 86_400 else { continue }
+            displaced[key, default: []].insert(id)
+        }
+        let today = try Self.day(at: now)
+        for change in current.deltas {
+            switch change {
+            case let .delta(.count(name, user, message, at)):
+                guard displaced[change.key]?.remove(message) != nil, data.tallies?[name] != nil else { continue }
+                let previous = data.tallies?[name]?[user]
+                let count = previous?.total ?? 0
+                guard count < .max else { throw StoreError.invalidStoredValue }
+                data.tallies?[name]?[user] = .init(total: count + 1, lastCountedAt: max(previous?.lastCountedAt ?? at, at))
+            case let .delta(.record(user, message, day, totals)):
+                guard displaced[change.key]?.remove(message) != nil, (today - 89...today).contains(day),
+                      let person = data.dossiers?[user] else { continue }
+                var days = person.days
+                try days[day, default: .init()].add(totals)
+                data.dossiers?[user] = .init(enlistedAt: person.enlistedAt, days: days)
+            default: break
+            }
         }
     }
 }

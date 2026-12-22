@@ -347,5 +347,17 @@ actor PostgreSQLDatabase: StoreDatabase {
             message text COLLATE "C" NOT NULL, position integer NOT NULL,
             PRIMARY KEY (guild, item))
         """,
+    ], [
+        """
+        CREATE TABLE sync_channel_items (
+            guild_id text COLLATE "C" NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+            item text COLLATE "C" NOT NULL, PRIMARY KEY (guild_id, item))
+        """,
+        """
+        INSERT INTO sync_channel_items (guild_id, item)
+        SELECT guild_id, 'dossier:' || user_id FROM dossier_people WHERE guild_id IN (SELECT guild FROM sync_cursor)
+        UNION ALL
+        SELECT guild_id, 'counts:' || name FROM tallies WHERE guild_id IN (SELECT guild FROM sync_cursor)
+        """,
     ]]
 }

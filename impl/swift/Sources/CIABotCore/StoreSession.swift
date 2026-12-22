@@ -252,6 +252,39 @@ struct StoreSession: Sendable {
             .map { try ($0.id("user_id"), $0.enlistedAt()) }
     }
 
+    // A local edit can change the visible definitions before its declaration reaches the channel.
+    func channelHas(_ key: String, guild: UInt64) async throws -> Bool {
+        try await !database.query("""
+            SELECT 1 FROM sync_channel_items WHERE guild_id = $1 AND item = $2
+            """, [.id(guild), .text(key)]).isEmpty
+    }
+
+    func saveChannelItems(_ keys: [String], present: Bool, guild: UInt64) async throws {
+        for batch in Self.importBatches(keys) {
+            if present {
+                try await insertBatch(batch, into: "sync_channel_items (guild_id,item)", sharing: [.id(guild)],
+                                      onConflict: "ON CONFLICT DO NOTHING") { [.text($0)] }
+            } else {
+                let placeholders = (2...batch.count + 1).map { "$\($0)" }.joined(separator: ", ")
+                _ = try await database.query("""
+                    DELETE FROM sync_channel_items WHERE guild_id = $1 AND item IN (\(placeholders))
+                    """, [.id(guild)] + batch.map(StoreValue.text))
+            }
+        }
+    }
+
+    func replaceChannelItems(_ prefix: String, keys: Set<String>, guild: UInt64, newer: Set<String> = []) async throws {
+        let rows = try await database.query("""
+            SELECT item FROM sync_channel_items WHERE guild_id = $1 AND item LIKE $2
+            """, [.id(guild), .text(prefix + "%")])
+        let previous = Set(rows.compactMap { $0.column("item")?.string })
+        let current = Set(keys.map { prefix + $0 })
+        let added = current.subtracting(previous).subtracting(newer)
+        let removed = previous.subtracting(current).subtracting(newer)
+        try await saveChannelItems(Array(added), present: true, guild: guild)
+        try await saveChannelItems(Array(removed), present: false, guild: guild)
+    }
+
     func dossierSummaries(for users: [UInt64], guild: UInt64) async throws
         -> [UInt64: (enlistedAt: Date, dayCount: Int)] {
         let (placeholders, bindings) = Self.userBatch(users, guild: guild)
@@ -371,9 +404,24 @@ struct StoreSession: Sendable {
             let person = try DossierEnlistment.fresh(guild: guild, user: user, at: snapshot.enlistedAt)
             return [.id(user), .float(person.enlistedAt.timeIntervalSince1970), .text(person.generation)]
         }
+        try await insertDossierDays(dossiers.map { ($0.user, $0.snapshot.days) }, for: guild)
+    }
+
+    /// A newer local enlistment keeps its generation while the older channel event sets its activity.
+    func replaceDossierDays(_ dossiers: [(user: UInt64, days: [Int: DossierTotals])], for guild: UInt64) async throws {
+        for batch in Self.importBatches(dossiers) {
+            let (placeholders, bindings) = Self.userBatch(batch.map(\.user), guild: guild)
+            _ = try await database.query("""
+                DELETE FROM dossier_days WHERE guild_id = $1 AND user_id IN (\(placeholders))
+                """, bindings)
+        }
+        try await insertDossierDays(dossiers, for: guild)
+    }
+
+    private func insertDossierDays(_ dossiers: [(user: UInt64, days: [Int: DossierTotals])], for guild: UInt64) async throws {
         var days = [(user: UInt64, day: Int, totals: DossierTotals)]()
-        for (user, snapshot) in dossiers {
-            for (day, totals) in snapshot.days.sorted(by: { $0.key < $1.key }) {
+        for (user, recorded) in dossiers {
+            for (day, totals) in recorded.sorted(by: { $0.key < $1.key }) {
                 days.append((user, day, totals))
                 if days.count == Self.importBatchSize {
                     try await insertDossierDayBatch(days, for: guild)

@@ -34,6 +34,11 @@ struct StoreContract {
             Scenario("multi-batch dossier and score import preserves omitted records") { try await $0.batchedDossierAndScoreImport() },
             Scenario("sync retry, displaced credits and snapshot edits across restart") { try await $0.syncRestart() },
             Scenario("sync applies a replacement across batches without losing a later credit") { try await $0.syncReplacement() },
+            Scenario("queued and sent replacements survive earlier peer data") { try await $0.pendingReplacements() },
+            Scenario("dossier records follow channel consent through restart") { try await $0.syncDossierConsent() },
+            Scenario("a pending enlistment preserves metadata over earlier dossier history") { try await $0.pendingEnlistment() },
+            Scenario("a masked tally deletion clears counts and preserves a later reset") { try await $0.maskedTallyDeletion() },
+            Scenario("masked credits cannot reappear after a reset") { try await $0.maskedCredit() },
         ]
         return try storeScenarios + imports.map(activityImport) + scores.map(scoreImport)
     }
@@ -159,6 +164,228 @@ struct StoreContract {
             #expect(data.raads?.isEmpty == true)
             #expect(try await store.nextSyncBatch(guild: guild, now: now) == nil)
             try await store.pruneDossiers(now: now)
+        }
+    }
+
+    private func pendingReplacements() async throws {
+        try await withStore { store in
+            let channel: UInt64 = 3, user: UInt64 = 9
+            let day = try GuildStore.day(at: now)
+            let source = SyncRoleProtocol.firstID(at: now)
+            let person = DossierSnapshot(enlistedAt: now, days: [day: .init(messages: 1)])
+            let counts: [UInt64: TallyCount] = [user: .init(total: 10, lastCountedAt: now)]
+            let baseline = ActivityDataFile(tallies: ["js": counts], dossiers: [user: person], raads: [user: 77])
+            try await store.observe(guild)
+            _ = try await store.importActivity(baseline, for: guild, now: now, apply: true)
+            let settings = try await SettingsFile.export(store: store, guild: guild)
+            let document = String(decoding: settings, as: UTF8.self)
+            try await store.startSync(guild: guild, channel: channel, startingAfter: 0, now: { now })
+            try await store.forget(for: guild, user: user)
+            try await store.forgetRaadsScore(for: guild, user: user)
+            try await store.resetTally("js", for: guild)
+            try await store.updateSettings(for: guild) { $0.enabled = false }
+
+            let credit = SyncEvent.count(tally: "js", user: user, message: source, at: now)
+            try await store.applySync(.init(events: [
+                .settings(document), .dossier(user: user, enlisted: now, days: person.days),
+                .raads(user: user, score: 78), .counts(tally: "js", counts: counts), credit,
+                .raads(user: 10, score: 42)
+            ]), guild: guild, channel: channel, message: 1, now: now)
+            #expect(try await store.raadsScore(for: guild, user: 10) == 42)
+            #expect(try await store.dossier(for: guild, user: user, now: now) == nil)
+            #expect(try await store.leaderboard("js", for: guild).entries.isEmpty)
+            let batch = try #require(try await store.nextSyncBatch(guild: guild, now: now))
+            let sent = try #require(SyncEnvelope.decode(batch.data, guild: guild))
+            #expect(sent.events.contains { if case .dossier(user, nil, nil) = $0 { true } else { false } })
+            #expect(sent.events.contains { if case .raads(user, nil) = $0 { true } else { false } })
+            #expect(sent.events.contains { if case .counts("js", let counts) = $0 { counts.isEmpty } else { false } })
+            await store.acknowledgeSync(batch, message: 3)
+
+            try await store.applySync(.init(events: [.state(settings: document, data: baseline)]),
+                                      guild: guild, channel: channel, message: 2, now: now)
+            #expect(try await store.settings(for: guild).enabled == false)
+            #expect(try await store.dossier(for: guild, user: user, now: now) == nil)
+            #expect(try await store.raadsScore(for: guild, user: user) == nil)
+            #expect(try await store.leaderboard("js", for: guild).entries.isEmpty)
+            #expect(try await store.raadsScore(for: guild, user: 10) == nil)
+
+            try await store.applySync(sent, guild: guild, channel: channel, message: 3, now: now, isSelf: true)
+            try await store.applySync(.init(events: [credit, .raads(user: user, score: 99)]),
+                                      guild: guild, channel: channel, message: 4, now: now)
+            #expect(try await store.raadsScore(for: guild, user: user) == 99)
+            #expect(try await store.leaderboard("js", for: guild).entries.isEmpty)
+            #expect(try await store.settings(for: guild).enabled == false)
+            #expect(try await store.nextSyncBatch(guild: guild, now: now) == nil)
+        }
+    }
+
+    private func syncDossierConsent() async throws {
+        let channel: UInt64 = 3, reEnlisted: UInt64 = 9, initial: UInt64 = 10, imported: UInt64 = 11
+        let day = try GuildStore.day(at: now)
+        let source = SyncRoleProtocol.firstID(at: now)
+        let users = [reEnlisted, initial, imported]
+        let records = users.map { SyncEvent.record(user: $0, message: source + $0, day: day, totals: .init(messages: 1)) }
+        let sent = try await withStore { store in
+            try await store.observe(guild)
+            try await store.updateSettings(for: guild) { $0.dossiersEnabled = true }
+            try await store.enlist(for: guild, user: reEnlisted, at: now) { _ in true }
+            try await store.startSync(guild: guild, channel: channel, startingAfter: 0, now: { now })
+            try await store.applySync(.init(events: [.dossier(user: reEnlisted, enlisted: nil, days: nil)]),
+                                      guild: guild, channel: channel, message: 1, now: now)
+            try await store.enlist(for: guild, user: reEnlisted, at: now) { _ in true }
+            try await store.enlist(for: guild, user: initial, at: now) { _ in true }
+            _ = try await store.importActivity(.init(dossiers: [imported: .init(enlistedAt: now, days: [:])]),
+                                               for: guild, now: now, apply: true)
+            // The earlier record reaches us while these enrollments are still queued locally.
+            try await store.applySync(.init(events: records), guild: guild, channel: channel, message: 2, now: now)
+            for user in users {
+                #expect(try await store.dossier(for: guild, user: user, now: now)?.days.isEmpty == true)
+            }
+            let batch = try #require(try await store.nextSyncBatch(guild: guild, now: now))
+            // Losing the upload response and reopening the store must preserve the distinction.
+            return try #require(SyncEnvelope.decode(batch.data, guild: guild))
+        }
+        try await withStore { store in
+            #expect(try await store.startSync(guild: guild, channel: channel, startingAfter: 0, now: { now }) == 2)
+            try await store.applySync(.init(events: records), guild: guild, channel: channel, message: 3, now: now)
+            for user in users {
+                #expect(try await store.dossier(for: guild, user: user, now: now)?.days.isEmpty == true)
+            }
+            try await store.applySync(sent, guild: guild, channel: channel, message: 4, now: now, isSelf: true)
+            for id: UInt64 in [5, 6] {
+                try await store.applySync(.init(events: records), guild: guild, channel: channel, message: id, now: now)
+            }
+            for user in users {
+                #expect(try await store.dossier(for: guild, user: user, now: now)?.days[day]?.messages == 1)
+            }
+        }
+    }
+
+    private func pendingEnlistment() async throws {
+        try await withStore { store in
+            let channel: UInt64 = 3, primary: UInt64 = 9, omitted: UInt64 = 10, imported: UInt64 = 11, deleted: UInt64 = 12
+            let day = try GuildStore.day(at: now)
+            let source = SyncRoleProtocol.firstID(at: now)
+            try await store.observe(guild)
+            try await store.updateSettings(for: guild) { $0.dossiersEnabled = true }
+            try await store.enlist(for: guild, user: deleted, at: now) { _ in true }
+            let settings = try await SettingsFile.export(store: store, guild: guild)
+            try await store.startSync(guild: guild, channel: channel, startingAfter: 0, now: { now })
+            try await store.enlist(for: guild, user: primary, at: now) { _ in true }
+            try await store.enlist(for: guild, user: omitted, at: now) { _ in true }
+            try await store.forget(for: guild, user: deleted)
+            let replacement = DossierSnapshot(enlistedAt: now, days: [day: .init(messages: 20)])
+            _ = try await store.importActivity(.init(dossiers: [imported: replacement]), for: guild, now: now, apply: true)
+            let token = try #require(try await store.enlistment(for: guild, user: primary))
+            try await store.recordDossier(token, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                          scored: false, interest: nil, messageID: source) { _ in true }
+
+            let earlier = now - 10
+            let oldDays: [Int: DossierTotals] = [day: .init(messages: 5)]
+            try await store.applySync(.init(events: [
+                .dossier(user: primary, enlisted: earlier, days: oldDays),
+                .dossier(user: omitted, enlisted: earlier, days: oldDays)
+            ]), guild: guild, channel: channel, message: 1, now: now)
+            #expect(try await store.enlistment(for: guild, user: primary) == token)
+            #expect(try await store.dossier(for: guild, user: primary, now: now)?.days == oldDays)
+            #expect(try await store.dossier(for: guild, user: omitted, now: now)?.days == oldDays)
+
+            let person = DossierSnapshot(enlistedAt: earlier, days: [day: .init(messages: 8)])
+            let data = ActivityDataFile(dossiers: [primary: person, imported: person, deleted: person])
+            try await store.applySync(.init(events: [.state(settings: String(decoding: settings, as: UTF8.self), data: data)]),
+                                      guild: guild, channel: channel, message: 2, now: now)
+            #expect(try await store.enlistment(for: guild, user: primary) == token)
+            #expect(try await store.dossier(for: guild, user: primary, now: now)?.days == person.days)
+            #expect(try await store.dossier(for: guild, user: omitted, now: now)?.days == [:])
+            #expect(try await store.dossier(for: guild, user: imported, now: now) == replacement)
+            #expect(try await store.dossier(for: guild, user: deleted, now: now) == nil)
+
+            var message: UInt64 = 3
+            while let batch = try await store.nextSyncBatch(guild: guild, now: now) {
+                let envelope = try #require(SyncEnvelope.decode(batch.data, guild: guild))
+                await store.acknowledgeSync(batch, message: message)
+                try await store.applySync(envelope, guild: guild, channel: channel, message: message, now: now, isSelf: true)
+                message += 1
+            }
+            #expect(try await store.dossier(for: guild, user: primary, now: now)?.days[day]?.messages == 9)
+        }
+    }
+
+    private func maskedTallyDeletion() async throws {
+        try await withStore { store in
+            let channel: UInt64 = 3, user: UInt64 = 9
+            let source = SyncRoleProtocol.firstID(at: now)
+            let tally = try self.tally("other")
+            let counts: [UInt64: TallyCount] = [user: .init(total: 5, lastCountedAt: now)]
+            try await store.observe(guild)
+            try await store.createTally(tally, for: guild)
+            try await store.startSync(guild: guild, channel: channel, startingAfter: 0, now: { now })
+            try await store.recordMatch("js", for: guild, originalAuthorID: user, at: now)
+            try await store.recordMatch("js", for: guild, originalAuthorID: user, at: now, messageID: source)
+            try await store.updateSettings(for: guild) { $0.enabled = false }
+            _ = try await store.importActivity(.init(tallies: ["other": counts]), for: guild, now: now, apply: true)
+
+            let deletedTallies = "format = 1\ntallies = []"
+            try await store.applySync(.init(events: [.settings(deletedTallies)]),
+                                      guild: guild, channel: channel, message: 1, now: now)
+            #expect(try await store.tallies(for: guild).all.map(\.name) == ["js", "other"])
+            #expect(try await store.leaderboard("js", for: guild).entries.isEmpty)
+            #expect(try await store.leaderboard("other", for: guild).entries.first?.count == 5)
+
+            // The state cannot import counts for a tally absent from its settings.
+            let snapshot = ActivityDataFile(tallies: ["js": counts, "other": [:]])
+            try await store.applySync(.init(events: [.state(settings: deletedTallies, data: snapshot)]),
+                                      guild: guild, channel: channel, message: 2, now: now)
+            let invalid = try await store.applySync(.init(events: [
+                .count(tally: "js", user: user, message: source + 1, at: now), .counts(tally: "js", counts: counts)
+            ]), guild: guild, channel: channel, message: 3, now: now)
+            #expect(invalid == [0, 1])
+            #expect(try await store.leaderboard("js", for: guild).entries.isEmpty)
+            #expect(try await store.leaderboard("other", for: guild).entries.first?.count == 5)
+
+            var message: UInt64 = 4
+            while let batch = try await store.nextSyncBatch(guild: guild, now: now) {
+                let envelope = try #require(SyncEnvelope.decode(batch.data, guild: guild))
+                await store.acknowledgeSync(batch, message: message)
+                try await store.applySync(envelope, guild: guild, channel: channel, message: message, now: now, isSelf: true)
+                message += 1
+            }
+            #expect(try await store.settings(for: guild).enabled == false)
+            #expect(try await store.leaderboard("js", for: guild).entries.first?.count == 1)
+            #expect(try await store.leaderboard("other", for: guild).entries.first?.count == 5)
+        }
+    }
+
+    private func maskedCredit() async throws {
+        try await withStore { store in
+            let channel: UInt64 = 3, user: UInt64 = 9
+            let day = try GuildStore.day(at: now)
+            let source = SyncRoleProtocol.firstID(at: now)
+            try await store.observe(guild)
+            try await store.updateSettings(for: guild) { $0.dossiersEnabled = true }
+            try await store.enlist(for: guild, user: user, at: now) { _ in true }
+            try await store.startSync(guild: guild, channel: channel, startingAfter: 0, now: { now })
+            try await store.resetTally("js", for: guild)
+            _ = try await store.importActivity(.init(dossiers: [user: .init(enlistedAt: now, days: [:])]),
+                                               for: guild, now: now, apply: true)
+            let first = try #require(try await store.nextSyncBatch(guild: guild, now: now))
+            let reset = try #require(SyncEnvelope.decode(first.data, guild: guild))
+            let token = try #require(try await store.enlistment(for: guild, user: user))
+            try await store.recordMatch("js", for: guild, originalAuthorID: user, at: now, messageID: source)
+            try await store.recordDossier(token, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                          scored: false, interest: nil, messageID: source) { _ in true }
+            try await store.applySync(.init(events: [
+                .count(tally: "js", user: user, message: source, at: now),
+                .record(user: user, message: source, day: day, totals: .init(messages: 1))
+            ]), guild: guild, channel: channel, message: 1, now: now)
+            await store.acknowledgeSync(first, message: 2)
+            try await store.applySync(reset, guild: guild, channel: channel, message: 2, now: now, isSelf: true)
+            let second = try #require(try await store.nextSyncBatch(guild: guild, now: now))
+            let credits = try #require(SyncEnvelope.decode(second.data, guild: guild))
+            await store.acknowledgeSync(second, message: 3)
+            try await store.applySync(credits, guild: guild, channel: channel, message: 3, now: now, isSelf: true)
+            #expect(try await store.leaderboard("js", for: guild).entries.isEmpty)
+            #expect(try await store.dossier(for: guild, user: user, now: now)?.days == [:])
         }
     }
 

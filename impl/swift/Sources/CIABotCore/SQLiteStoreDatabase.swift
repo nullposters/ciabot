@@ -236,6 +236,20 @@ final class SQLiteStoreDatabase: StoreDatabase {
                 PRIMARY KEY (guild, item)
             )
             """)
+        let previous = try await database.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_channel_items'")
+        if previous.isEmpty {
+            _ = try await database.query("""
+                CREATE TABLE sync_channel_items (
+                    guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+                    item TEXT NOT NULL, PRIMARY KEY (guild_id, item))
+                """)
+            _ = try await database.query("""
+                INSERT INTO sync_channel_items (guild_id, item)
+                SELECT guild_id, 'dossier:' || user_id FROM dossier_people WHERE guild_id IN (SELECT guild FROM sync_cursor)
+                UNION ALL
+                SELECT guild_id, 'counts:' || name FROM tallies WHERE guild_id IN (SELECT guild FROM sync_cursor)
+                """)
+        }
     }
 
     private func createDossierTables() async throws {

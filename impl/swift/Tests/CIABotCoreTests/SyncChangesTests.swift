@@ -93,6 +93,7 @@ struct SyncChangesTests {
             guard case .dossier(8, now, nil) = declarations[0], case .settings = declarations[1] else {
                 Issue.record("New definitions must precede dependent deltas"); return
             }
+            try await store.applySync(.init(events: declarations), guild: 1, channel: 2, message: 9, now: now, isSelf: true)
             let deltas = try await take(store)
             try #require(deltas.count == 5)
             guard case .count("js", 8, source, now) = deltas[0], case .count("slow", 8, source, now) = deltas[1],
@@ -115,6 +116,48 @@ struct SyncChangesTests {
             #expect(saved.tallies?["slow"]?[8]?.total == 1)
             #expect(saved.dossiers?[8]?.days.values.first?.messages == 3)
             #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+        }
+    }
+
+    @Test("A push includes queued credits displaced by an earlier peer reset")
+    func displacedSnapshot() async throws {
+        try await withSync { store in
+            let day = try GuildStore.day(at: now)
+            let person = SyncEvent.dossier(user: 8, enlisted: now, days: [:])
+            try await store.applySync(.init(events: [person]), guild: 1, channel: 2, message: 1, now: now)
+            let token = try #require(try await store.enlistment(for: 1, user: 8))
+            _ = try await store.recordMatch("js", for: 1, originalAuthorID: 8, at: now, messageID: source)
+            try await store.recordDossier(token, at: now, channel: 11, replyAuthor: nil, redacted: false,
+                                          scored: false, interest: nil, messageID: source) { _ in true }
+            try await store.applySync(.init(events: [.counts(tally: "js", counts: [:]), person]),
+                                      guild: 1, channel: 2, message: 2, now: now)
+            let delivery = try await store.prepareSyncDelivery(guild: 1, now: now, push: true)
+            let batch = try #require(delivery.batches.first)
+            let events = try #require(SyncEnvelope.decode(batch.data, guild: 1))
+            let data = try #require(delivery.snapshot)
+            let snapshot = try #require(SyncEnvelope.decode(data, guild: 1))
+            await store.acknowledgeSync(batch, message: 3)
+            try await store.applySync(events, guild: 1, channel: 2, message: 3, now: now, isSelf: true)
+            try await store.applySync(snapshot, guild: 1, channel: 2, message: 4, now: now, isSelf: true)
+            let saved = try await store.activityData(for: 1, includeDossiers: true, now: now)
+            #expect(saved.tallies?["js"]?[8]?.total == 1)
+            #expect(saved.dossiers?[8]?.days[day]?.messages == 1)
+        }
+    }
+
+    @Test("An earlier record consumed during a pending deletion stays forgotten on replay")
+    func pendingForget() async throws {
+        try await withSync { store in
+            let day = try GuildStore.day(at: now)
+            let person = SyncEvent.dossier(user: 8, enlisted: now, days: nil)
+            let record = SyncEvent.record(user: 8, message: source, day: day, totals: .init(messages: 1))
+            try await store.applySync(.init(events: [person]), guild: 1, channel: 2, message: 1, now: now)
+            try await store.forget(for: 1, user: 8)
+            try await store.applySync(.init(events: [record]), guild: 1, channel: 2, message: 2, now: now)
+            let deletion = try await take(store)
+            try await store.applySync(.init(events: deletion), guild: 1, channel: 2, message: 3, now: now, isSelf: true)
+            try await store.applySync(.init(events: [person, record]), guild: 1, channel: 2, message: 4, now: now)
+            #expect(try await store.dossier(for: 1, user: 8, now: now)?.days.isEmpty == true)
         }
     }
 

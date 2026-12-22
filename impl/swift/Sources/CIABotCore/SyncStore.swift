@@ -186,6 +186,14 @@ extension GuildStore {
         }) {
             _ = try await requireSettings(for: guild)
             if let current = try await session.storedCursor(guild, channel) { return current }
+            // A new channel starts at its head with this bot's existing files as its baseline.
+            _ = try await session.database.query("DELETE FROM sync_channel_items WHERE guild_id = $1", [.id(guild)])
+            _ = try await session.database.query("""
+                INSERT INTO sync_channel_items (guild_id,item)
+                SELECT guild_id, 'dossier:' || user_id FROM dossier_people WHERE guild_id = $1
+                UNION ALL
+                SELECT guild_id, 'counts:' || name FROM tallies WHERE guild_id = $1
+                """, [.id(guild)])
             try await session.advanceCursor(guild, channel, startingAfter)
             return startingAfter
         }
@@ -222,13 +230,14 @@ extension GuildStore {
             }
             guard try await session.remember(guild: guild, kind: "post", message: message, now: now) else { return [] }
             var invalid = [Int]()
-            // Only a newer local replacement supersedes our own post. Apply its base even
-            // with queued deltas, which regain displaced credit once they reach history.
-            let pending = isSelf ? Set(syncSession.replacements.keys) : []
+            // The live store already includes local replacements that appear later in history.
+            // Deltas alone never protect a base: displaced ones regain credit at their occurrence.
+            let pending = syncSession.pendingReplacementKeys(after: message)
+            let pendingResets = syncSession.pendingResetKeys(after: message)
             for (index, event) in envelope.events.enumerated() {
                 do {
                     try await applyEvent(event, guild: guild, version: .init(id: message, position: index),
-                                         now: now, inventory: inventory, pending: pending)
+                                         now: now, inventory: inventory, pending: pending, pendingResets: pendingResets)
                 } catch is InvalidSyncEvent {
                     invalid.append(index)
                 } catch is TransferError {
@@ -243,19 +252,25 @@ extension GuildStore {
     }
 
     private func applyEvent(_ event: SyncEvent, guild: UInt64, version: SyncVersion, now: Date,
-                            inventory: SyncInventory, pending: Set<String>) async throws {
+                            inventory: SyncInventory, pending: Set<String>, pendingResets: Set<String>) async throws {
         let key: String
         switch event {
         case .invalid: throw InvalidSyncEvent.invalid
         case .unknown: return
         case let .count(tally, user, message, at):
-            try await addPeerCount(guild: guild, name: tally, user: user, message: message, at: at, now: now)
+            try await addPeerCount(guild: guild, name: tally, user: user, message: message, at: at, now: now,
+                                   masked: pendingResets.contains("counts:" + tally))
             return
         case let .record(user, message, day, totals):
             let today = try Self.day(at: now)
             guard day >= today - 89, day <= today, fresh(message, now: now),
-                  try await storedPerson(guild: guild, user: user) != nil,
-                  try await session.needsCredit(guild: guild, tally: nil, message: message, now: now) else { return }
+                  try await session.channelHas("dossier:\(user)", guild: guild) else { return }
+            let person = try await storedPerson(guild: guild, user: user)
+            if pendingResets.contains("dossier:\(user)") || person == nil {
+                try await session.finishCredit(guild: guild, tally: nil, message: message, now: now)
+                return
+            }
+            guard try await session.needsCredit(guild: guild, tally: nil, message: message, now: now) else { return }
             var sum = try await days(guild: guild, user: user, from: day, through: day)[day] ?? .init()
             do { try sum.add(totals) } catch { throw InvalidSyncEvent.invalid }
             try await session.saveDay(guild: guild, user: user, day: day, totals: sum)
@@ -269,10 +284,14 @@ extension GuildStore {
         case .state: key = "state"
         }
         guard try await session.newer(version, than: key, guild: guild) else { return }
-        if !pending.contains(key) {
+        if case let .settings(text) = event {
+            _ = try await applySettings(text, guild: guild, inventory: inventory, write: !pending.contains(key),
+                                        keepingCounts: pendingResets)
+        } else if case let .dossier(user, enlisted, days) = event {
+            try await applyDossier(user, enlisted: enlisted, days: days, guild: guild, now: now,
+                                   keepEnlistment: pending.contains(key), keepDays: pendingResets.contains(key))
+        } else if !pending.contains(key) {
             switch event {
-            case let .settings(text):
-                try await applySettings(text, guild: guild, inventory: inventory)
             case let .pause(pause):
                 var file = ActivityDataFile()
                 file.pause = pause
@@ -281,27 +300,44 @@ extension GuildStore {
                 try await checkTally(name, guild: guild)
                 try await session.replaceCounts(counts, for: name, guild: guild)
                 try await session.displaceLocalCredits(guild: guild, item: key)
-            case let .dossier(user, enlisted, days):
-                if days != nil || enlisted == nil { try await session.displaceLocalCredits(guild: guild, item: key) }
-                if let enlisted {
-                    if let days {
-                        var file = ActivityDataFile()
-                        file.dossiers = [user: .init(enlistedAt: enlisted, days: days)]
-                        try await applyActivity(file, for: guild, now: now, apply: true, local: false)
-                    } else {
-                        try await session.syncEnlistment(.fresh(guild: guild, user: user, at: enlisted))
-                    }
-                } else { try await deletePerson(guild: guild, user: user) }
             case let .raads(user, score):
                 if let score { try await session.saveRaadsScore(score, for: guild, user: user) }
                 else { _ = try await session.deleteRaadsScore(for: guild, user: user) }
             case let .state(text, file):
                 try await applyState(text, data: file, guild: guild, version: version, now: now,
-                                     inventory: inventory, pending: pending)
+                                     inventory: inventory, pending: pending, pendingResets: pendingResets)
             default: break
             }
         }
         try await session.saveVersion(version, key: key, guild: guild)
+    }
+
+    private func applyDossier(_ user: UInt64, enlisted: Date?, days: [Int: DossierTotals]?, guild: UInt64,
+                              now: Date, keepEnlistment: Bool, keepDays: Bool) async throws {
+        if !keepDays {
+            if keepEnlistment {
+                if (days != nil || enlisted == nil), try await storedPerson(guild: guild, user: user) != nil {
+                    let oldest = try Self.day(at: now) - 89
+                    let replacement = days?.filter { $0.key >= oldest } ?? [:]
+                    try await session.replaceDossierDays([(user, replacement)], for: guild)
+                    try await session.displaceLocalCredits(guild: guild, item: "dossier:\(user)")
+                }
+            } else {
+                if days != nil || enlisted == nil {
+                    try await session.displaceLocalCredits(guild: guild, item: "dossier:\(user)")
+                }
+                if let enlisted, let days {
+                    let file = ActivityDataFile(dossiers: [user: .init(enlistedAt: enlisted, days: days)])
+                    try await applyActivity(file, for: guild, now: now, apply: true, local: false)
+                } else if let enlisted {
+                    try await session.syncEnlistment(.fresh(guild: guild, user: user, at: enlisted))
+                } else {
+                    try await deletePerson(guild: guild, user: user)
+                }
+            }
+        }
+        // Local commands can change consent before the corresponding declaration reaches history.
+        try await session.saveChannelItems(["dossier:\(user)"], present: enlisted != nil, guild: guild)
     }
 
     private func fresh(_ message: UInt64, now: Date) -> Bool {
@@ -309,14 +345,20 @@ extension GuildStore {
     }
 
     private func checkTally(_ name: String, guild: UInt64) async throws {
+        guard try await session.channelHas("counts:" + name, guild: guild) else { throw InvalidSyncEvent.invalid }
         do { _ = try await requireTally(name, for: guild) }
         catch StoreError.unknownTally { throw InvalidSyncEvent.invalid }
     }
 
-    private func addPeerCount(guild: UInt64, name: String, user: UInt64, message: UInt64, at: Date, now: Date) async throws {
+    private func addPeerCount(guild: UInt64, name: String, user: UInt64, message: UInt64, at: Date, now: Date,
+                              masked: Bool) async throws {
         try await checkTally(name, guild: guild)
-        guard fresh(message, now: now),
-              try await session.needsCredit(guild: guild, tally: name, message: message, now: now) else { return }
+        guard fresh(message, now: now) else { return }
+        if masked {
+            try await session.finishCredit(guild: guild, tally: name, message: message, now: now)
+            return
+        }
+        guard try await session.needsCredit(guild: guild, tally: name, message: message, now: now) else { return }
         let key = TallyCount.Key(guildID: guild, tallyName: name, originalAuthorID: user)
         let previous = try await session.count(for: key)
         let total = previous?.total ?? 0
@@ -325,7 +367,8 @@ extension GuildStore {
         try await session.finishCredit(guild: guild, tally: name, message: message, now: now)
     }
 
-    private func applySettings(_ text: String, guild: UInt64, inventory: SyncInventory, write: Bool = true) async throws {
+    private func applySettings(_ text: String, guild: UInt64, inventory: SyncInventory, write: Bool,
+                               keepingCounts: Set<String>, newerSettings: Bool = false) async throws -> Set<String> {
         let file = try SettingsImport(Data(text.utf8))
         let previous = try await requireSettings(for: guild)
         let oldTallies = try await storedTallies(for: guild)
@@ -334,25 +377,51 @@ extension GuildStore {
         var tallies = try TallyDefinitions([])
         _ = try file.project(guild: guild, inventory: inventory.current, settings: &settings, tallies: &tallies)
         try inventory.verify(file)
+        let names = Set(tallies.all.map(\.name))
+        if !newerSettings { try await session.replaceChannelItems("counts:", keys: names, guild: guild) }
         if write {
             try await saveConfiguration(settings, tallies, previous: previous, oldTallies: oldTallies,
                                         guildID: guild, local: false)
+        } else {
+            // The newer settings can restore a definition deleted in history. Its old credits still expire.
+            for tally in oldTallies.all where !names.contains(tally.name) {
+                let key = "counts:" + tally.name
+                guard !keepingCounts.contains(key) else { continue }
+                try await session.resetTally(tally.name, for: guild)
+                try await session.displaceLocalCredits(guild: guild, item: key)
+            }
         }
+        return names
     }
 
     private func applyState(_ text: String, data: ActivityDataFile, guild: UInt64, version: SyncVersion,
-                            now: Date, inventory: SyncInventory, pending: Set<String>) async throws {
+                            now: Date, inventory: SyncInventory, pending: Set<String>, pendingResets: Set<String>) async throws {
         // A late snapshot must preserve individual replacements we have already seen from its future.
-        let keep = try await pending.union(session.newerKeys(than: version, guild: guild))
-        try await applySettings(text, guild: guild, inventory: inventory, write: !keep.contains("settings"))
-        try await session.displaceLocalCredits(guild: guild, keeping: keep)
+        let newer = try await session.newerKeys(than: version, guild: guild)
+        let keep = pending.union(newer)
+        let keepActivity = newer.union(pendingResets)
+        let channelTallies = try await applySettings(text, guild: guild, inventory: inventory,
+                                                    write: !keep.contains("settings"), keepingCounts: keepActivity,
+                                                    newerSettings: newer.contains("settings"))
+        try await session.displaceLocalCredits(guild: guild, keeping: keepActivity)
         var replacement = data
         if keep.contains("pause") { replacement.pause = nil }
         for tally in try await storedTallies(for: guild).all {
-            if keep.contains("counts:" + tally.name) { replacement.tallies?[tally.name] = nil }
-            else if replacement.tallies?[tally.name] == nil {
+            if keepActivity.contains("counts:" + tally.name) || !channelTallies.contains(tally.name) {
+                replacement.tallies?[tally.name] = nil
+            } else if replacement.tallies?[tally.name] == nil {
                 try await session.resetTally(tally.name, for: guild)
             }
+        }
+        let pendingEnlistments = pending.subtracting(keepActivity).filter { $0.hasPrefix("dossier:") }
+        if !pendingEnlistments.isEmpty {
+            let oldest = try Self.day(at: now) - 89
+            let people = try await session.people(for: guild)
+            let updatedDays = people.compactMap { user, _ -> (UInt64, [Int: DossierTotals])? in
+                guard pendingEnlistments.contains("dossier:\(user)") else { return nil }
+                return (user, data.dossiers?[user]?.days.filter { $0.key >= oldest } ?? [:])
+            }
+            try await session.replaceDossierDays(updatedDays, for: guild)
         }
         // Track absence, too. A newer deletion must not be resurrected by this snapshot.
         for user in data.dossiers?.keys ?? [:].keys where keep.contains("dossier:\(user)") {
@@ -366,5 +435,7 @@ extension GuildStore {
             keepingScore: { data.raads?[$0] != nil || keep.contains("raads:\($0)") }
         )
         try await applyActivity(replacement, for: guild, now: now, apply: true, local: false)
+        let enlisted = Set((data.dossiers?.keys ?? [:].keys).map(String.init))
+        try await session.replaceChannelItems("dossier:", keys: enlisted, guild: guild, newer: newer)
     }
 }

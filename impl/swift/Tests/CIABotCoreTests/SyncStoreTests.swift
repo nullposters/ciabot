@@ -7,6 +7,28 @@ import Testing
 struct SyncStoreTests {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    @Test func upgradingSQLitePreservesExistingDossierConsent() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.updateSettings(for: 1) { $0.dossiersEnabled = true }
+            try await store.enlist(for: 1, user: 5, at: now) { _ in true }
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
+        }
+        try await db.withSQL { sql in
+            _ = try await sql.query("DROP TABLE sync_channel_items")
+        }
+        try await db.withStore { store in
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
+            let day = try GuildStore.day(at: now)
+            try await store.applySync(.init(events: [
+                .record(user: 5, message: SyncRoleProtocol.firstID(at: now), day: day, totals: .init(messages: 1))
+            ]), guild: 1, channel: 2, message: 1, now: now)
+            #expect(try await store.dossier(for: 1, user: 5, now: now)?.days[day]?.messages == 1)
+        }
+    }
+
     @Test("A failed cursor write rolls back every event, its version and both levels of deduplication")
     func rollbackAndReopen() async throws {
         let db = try TemporaryGuildDatabase()
