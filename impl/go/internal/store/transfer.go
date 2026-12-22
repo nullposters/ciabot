@@ -57,7 +57,7 @@ func tallyCounts(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, tally st
 		if err := rows.Scan(&id, &c.Count, &last); err != nil {
 			return nil, err
 		}
-		c.UserID, c.Last = snowflake.ID(id), time.Unix(last, 0)
+		c.UserID, c.Last = snowflake.ID(id), time.UnixMilli(last).Truncate(time.Second)
 		out = append(out, c)
 	}
 	return out, rows.Err()
@@ -219,7 +219,7 @@ func importData(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, d DataImp
 		for _, c := range counts {
 			_, err := tx.ExecContext(ctx, `
 					INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, ?, ?)`,
-				int64(guildID), name, int64(c.UserID), c.Count, c.Last.Unix())
+				int64(guildID), name, int64(c.UserID), c.Count, c.Last.UnixMilli())
 			if err != nil {
 				return nil, nil, fmt.Errorf("tally %q: %w", name, err)
 			}

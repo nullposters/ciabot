@@ -398,7 +398,7 @@ func (s *Store) Increment(ctx context.Context, guildID snowflake.ID, tally strin
 			count = 0
 		case err != nil:
 			return err
-		case cooldown > 0 && at.Unix()-lastAt < cooldown:
+		case cooldown > 0 && at.UnixMilli()-lastAt < cooldown*1000:
 			return nil
 		}
 		if messageID != 0 {
@@ -410,9 +410,9 @@ func (s *Store) Increment(ctx context.Context, guildID snowflake.ID, tally strin
 
 		err = tx.QueryRowContext(ctx, `
 			INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?)
-			ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, last_at = excluded.last_at
+			ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, last_at = MAX(last_at, excluded.last_at)
 			RETURNING count`,
-			int64(guildID), tally, int64(userID), at.Unix()).Scan(&count)
+			int64(guildID), tally, int64(userID), at.UnixMilli()).Scan(&count)
 		if err != nil {
 			return err
 		}

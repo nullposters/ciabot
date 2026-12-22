@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
@@ -47,7 +48,7 @@ func (f *fakeAnalyzer) Analyze(ctx context.Context, _ string, topics []dossierto
 }
 
 func fakeModel(f *fakeAnalyzer) *topicModel {
-	return &topicModel{client: f, slot: make(chan struct{}, 1)}
+	return &topicModel{client: f, slot: make(chan struct{}, 1), log: slog.New(slog.DiscardHandler)}
 }
 
 type topicCaseTally struct {

@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -515,4 +517,109 @@ func TestModifyTally(t *testing.T) {
 			t.Errorf("err = %v, want ErrNotFound", err)
 		}
 	})
+}
+
+func TestIncrementCooldownCountsFractions(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	tl := dotnet()
+	tl.Cooldown = 2 * time.Second
+	if err := s.CreateTally(ctx, guild, tl); err != nil {
+		t.Fatal(err)
+	}
+	first := t0.Add(900 * time.Millisecond)
+	for _, st := range []struct {
+		after time.Duration
+		want  bool
+	}{{0, true}, {1100 * time.Millisecond, false}, {1999 * time.Millisecond, false}, {2 * time.Second, true}} {
+		_, counted, err := s.Increment(ctx, guild, "dotnet", 42, first.Add(st.after), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if counted != st.want {
+			t.Errorf("%v after the first: counted = %v, want %v", st.after, counted, st.want)
+		}
+	}
+}
+
+// A count from another bot sets the time the cooldown runs from, fractions included.
+func TestCooldownAfterAnotherBotsCount(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	tl := dotnet()
+	tl.Cooldown = 2 * time.Second
+	if err := s.CreateTally(ctx, guild, tl); err != nil {
+		t.Fatal(err)
+	}
+	at := t0.Add(900 * time.Millisecond)
+	if _, err := s.AddCount(ctx, guild, "dotnet", 42, at, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, counted, err := s.Increment(ctx, guild, "dotnet", 42, at.Add(1500*time.Millisecond), 2); err != nil || counted {
+		t.Errorf("1.5s later: counted = %v (%v)", counted, err)
+	}
+	if _, counted, err := s.Increment(ctx, guild, "dotnet", 42, at.Add(2*time.Second), 3); err != nil || !counted {
+		t.Errorf("2s later: counted = %v (%v)", counted, err)
+	}
+}
+
+// An older message handled late doesn't move the last counted time back.
+func TestIncrementKeepsTheLatestTime(t *testing.T) {
+	s := openTemp(t)
+	ctx := context.Background()
+	if err := s.CreateTally(ctx, guild, dotnet()); err != nil {
+		t.Fatal(err)
+	}
+	for _, at := range []time.Time{t0.Add(time.Hour), t0} {
+		if _, _, err := s.Increment(ctx, guild, "dotnet", 42, at, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.TallyCounts(ctx, guild, "dotnet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Count != 2 || !got[0].Last.Equal(t0.Add(time.Hour)) {
+		t.Errorf("counts = %+v, want 2 at %v", got, t0.Add(time.Hour))
+	}
+}
+
+// Times stored in seconds become milliseconds, and cached webhooks are looked up again.
+func TestMillisMigrationOnExistingDatabase(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "test.db")
+	ms, err := migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range ms[:5] {
+		if _, err := db.ExecContext(ctx, m.sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 5;
+		INSERT INTO tallies (guild_id, name, words, reaction) VALUES (1, 'cats', '[{"text":"cat"}]', '🐈');
+		INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (1, 'cats', 7, 3, 1700000000);
+		INSERT INTO webhooks (channel_id, webhook_id, token) VALUES (2, 3, 'token');`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got, err := s.TallyCounts(ctx, 1, "cats"); err != nil || len(got) != 1 || got[0].Count != 3 || got[0].Last.Unix() != 1700000000 {
+		t.Errorf("counts after migrating = %+v, %v", got, err)
+	}
+	if w, err := s.Webhook(ctx, 2); !errors.Is(err, ErrNotFound) {
+		t.Errorf("cached webhook after migrating = %v, %v; want none", w, err)
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
@@ -46,9 +47,12 @@ const (
 	// other request gets: a file made to fit the limit doesn't go up a slow line in that. In a
 	// minute, 20 MiB need about 2.8 Mbit/s and 50 MiB about 7.
 	postTimeout = time.Minute
-	// replyTimeout bounds the fixed-link reply and hiding previews after video replies, with a
-	// deadline of their own so slow videos never cost the links.
+	// replyTimeout bounds the fixed-link reply and hiding previews, with a deadline of their own so
+	// slow reactions or videos never cost the links.
 	replyTimeout = 30 * time.Second
+	// maxUploads is how many videos are fetched and posted at once, at most one per server, so a
+	// server's slow links leave a slot for the others. Each is held in memory.
+	maxUploads = 2
 	// typingEvery re-sends the typing indicator, which Discord shows for about 10 seconds.
 	typingEvery = 8 * time.Second
 )
@@ -65,9 +69,12 @@ type embedFixer struct {
 	api      embedAPI
 	// videos fetches videos to upload; nil switches uploads off (no yt-dlp on this host).
 	videos videoFetcher
-	// slot lets one video at a time be fetched and posted, so at most one is in memory; nil
-	// doesn't limit them.
+	// slot holds a place for each video being fetched and posted (maxUploads), which bounds how many
+	// are in memory; nil doesn't limit them.
 	slot chan struct{}
+	// guildSlots holds a chan struct{} of one per server: its videos wait here for each other, before
+	// they take a slot.
+	guildSlots sync.Map // snowflake.ID -> chan struct{}
 	// stopping is done when the bot shuts down: video fetches and replies stop, and the links
 	// still go out. nil never stops them.
 	stopping context.Context
@@ -96,9 +103,12 @@ type stickerKey struct{ guild, user snowflake.ID }
 // message (the original is gone then), else to the message itself, and then sends the tracking
 // sticker if one is due. Problems are logged, never shown in the channel.
 func (f *embedFixer) hook(ctx context.Context, in incoming, out outcome) {
-	if excluded(in.settings, in.Message, store.FeatureEmbeds) {
+	if excluded(in.settings, in.Message, store.FeatureEmbeds) || out.MaybeFixed {
 		return
 	}
+	// The hooks before this one may have used up the pipeline's deadline.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), replyTimeout)
+	defer cancel()
 	m := in.Message
 	log := f.log.With(
 		slog.String("guild_id", in.GuildID.String()),
@@ -158,16 +168,29 @@ func (f *embedFixer) reply(ctx context.Context, log *slog.Logger, in incoming, o
 	// With replace, nothing is uploaded, also when it falls back to replying (spec section 8.8).
 	if len(fixes.Uploads) > 0 && f.videos != nil && settings.EmbedsMode == store.EmbedsReply {
 		uploaded = f.upload(log, in.GuildID, m.ChannelID, ch, ref, fixes)
-		// The pipeline's deadline may have passed while the videos went out.
+		// The deadline may have passed while the videos went out.
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), replyTimeout)
 		defer cancel()
 	}
 	var links []string
+	videos, length := 0, 0
 	for i, l := range fixes.Links {
-		if !uploaded[i] {
-			links = append(links, l)
+		if uploaded[i] {
+			videos++
+			continue
 		}
+		n := utf8.RuneCountInString(l) + 1 // and its line feed
+		if length+n > maxReplyLen+1 {
+			log.Info("embed fixes: a link doesn't fit in the reply, left out", slog.Int("length", n-1))
+			fixes.HidePreviews = false // this link still needs its own
+			continue
+		}
+		length += n
+		links = append(links, l)
+	}
+	if len(links) == 0 && videos == 0 {
+		return false
 	}
 	if len(links) > 0 {
 		if _, err := f.api.CreateMessage(m.ChannelID, discord.MessageCreate{
@@ -178,10 +201,10 @@ func (f *embedFixer) reply(ctx context.Context, log *slog.Logger, in incoming, o
 			log.Error("embed fixes: reply failed",
 				slog.String("missing", permissionHint(err, "Send Messages or Embed Links")),
 				slog.Any("err", safeErr(err)))
-			return len(links) < len(fixes.Links) // a video may be out
+			return videos > 0
 		}
 	}
-	log.Info("embed fixes: replied", slog.Int("links", len(links)), slog.Int("videos", len(fixes.Links)-len(links)),
+	log.Info("embed fixes: replied", slog.Int("links", len(links)), slog.Int("videos", videos),
 		slog.Bool("hide_previews", fixes.HidePreviews))
 
 	if !fixes.HidePreviews {
@@ -217,7 +240,7 @@ func (f *embedFixer) sticker(ctx context.Context, log *slog.Logger, in incoming,
 	if !due {
 		return
 	}
-	// The pipeline's deadline may have passed while videos went out.
+	// The deadline may have passed while videos went out.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), replyTimeout)
 	defer cancel()
 	if _, err := f.api.CreateMessage(in.Message.ChannelID, discord.MessageCreate{
@@ -297,17 +320,36 @@ func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, c
 	defer stopTyping()
 
 	for _, u := range fixes.Uploads {
+		release, ok := f.takeTurn(ctx, guildID)
+		if !ok {
+			log.Info("embed fixes: no time left for the server's videos, posting links", slog.Any("err", ctx.Err()))
+			return uploaded
+		}
 		if f.uploadOne(ctx, base, log.With(slog.String("source", u.Source)), channelID, ref, u.Source, limit) {
 			uploaded[u.Index] = true
 		}
+		release()
 	}
 	return uploaded
+}
+
+// takeTurn waits until no other video of the server is being fetched or posted. ok is false when ctx
+// ended first; else release lets the server's next one go.
+func (f *embedFixer) takeTurn(ctx context.Context, guildID snowflake.ID) (release func(), ok bool) {
+	v, _ := f.guildSlots.LoadOrStore(guildID, make(chan struct{}, 1))
+	turn := v.(chan struct{})
+	select {
+	case turn <- struct{}{}:
+		return func() { <-turn }, true
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 // uploadOne fetches and posts one video while holding the upload slot, and reports whether it went
 // out. ctx is the message's time for its videos. When the fetch offers to re-encode the video, that
 // runs past ctx, on a budget of its own under base, which only ends when the bot shuts down; the
-// slot is held throughout, so one video at a time is fetched, encoded and in memory.
+// slot is held throughout, so no more than maxUploads videos are fetched, encoded and in memory.
 func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, channelID snowflake.ID, ref *discord.MessageReference, source string, limit int64) bool {
 	if ctx.Err() != nil {
 		// An earlier link's video took what time the message had, or the bot is shutting down.

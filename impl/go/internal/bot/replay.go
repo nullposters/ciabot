@@ -5,7 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"regexp"
+	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
@@ -24,6 +28,17 @@ const maxReplayLen = 2000
 
 // maxWebhookUsername is Discord's limit on a webhook message's username, in characters.
 const maxWebhookUsername = 80
+
+// refusedNames are the words Discord refuses in a webhook message's username, in any case. (?i)
+// folds case as Unicode does, except for the dotted and dotless i.
+var refusedNames = regexp.MustCompile(`(?i)d[iİı]scord|clyde`)
+
+// fallbackUsername is who a replay is from when nothing is left of the author's name.
+const fallbackUsername = "Citizen"
+
+// errReplayLost marks a replay that may or may not be in the channel: it was sent, or may have
+// been, and Discord's answer never came. Posting it again could put it there twice.
+var errReplayLost = errors.New("no answer from Discord, the replay may be out")
 
 // replyRef points at the message a reply answered.
 type replyRef struct {
@@ -82,7 +97,22 @@ func replayIdentity(guildID snowflake.ID, m discord.Message) (name, avatarURL st
 	} else {
 		name, avatarURL = m.Author.EffectiveName(), m.Author.EffectiveAvatarURL()
 	}
-	return truncateRunes(name, maxWebhookUsername), avatarURL
+	return webhookUsername(name), avatarURL
+}
+
+// webhookUsername makes a name one that Discord takes for a webhook message (spec section 4.5): the
+// words it refuses are removed, over and over since removing one can form another, and the rest is
+// cut to its limit.
+func webhookUsername(name string) string {
+	for refusedNames.MatchString(name) {
+		name = refusedNames.ReplaceAllString(name, "")
+	}
+	name = strings.TrimSpace(truncateRunes(strings.TrimSpace(name), maxWebhookUsername))
+	visible := func(r rune) bool { return unicode.IsGraphic(r) && !unicode.IsSpace(r) }
+	if !strings.ContainsFunc(name, visible) {
+		return fallbackUsername
+	}
+	return name
 }
 
 func truncateRunes(s string, n int) string {
@@ -92,30 +122,77 @@ func truncateRunes(s string, n int) string {
 	return string([]rune(s)[:n])
 }
 
-// replay posts msg through the channel's webhook, into the thread when the message was in one.
-// A cached webhook that Discord no longer knows is forgotten, replaced and tried once more.
-func (p *pipeline) replay(ctx context.Context, ch channelInfo, msg discord.WebhookMessageCreate) (*discord.Message, store.Webhook, error) {
-	hook, err := p.webhook(ctx, ch.WebhookChannelID, 0)
-	if err != nil {
-		return nil, store.Webhook{}, err
-	}
+// replay posts msg through the channel's webhook, into the thread when the message was in one. A
+// webhook that Discord no longer knows, or that was moved to another channel, is forgotten,
+// replaced and tried once more. The error is errReplayLost when the replay may be out anyway.
+func (p *pipeline) replay(ctx context.Context, log *slog.Logger, ch channelInfo, msg discord.WebhookMessageCreate) (*discord.Message, store.Webhook, error) {
 	params := rest.CreateWebhookMessageParams{Wait: true, ThreadID: ch.ThreadID}
-	sent, err := p.api.CreateWebhookMessage(hook.ID, hook.Token, msg, params, rest.WithCtx(ctx))
-	if rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownWebhook, rest.JSONErrorCodeInvalidWebhookToken) {
-		p.log.Info("cached webhook is gone, replacing it",
-			slog.String("channel_id", ch.WebhookChannelID.String()), slog.String("webhook_id", hook.ID.String()))
-		if hook, err = p.webhook(ctx, ch.WebhookChannelID, hook.ID); err != nil {
+	var stale snowflake.ID
+	for {
+		hook, err := p.webhook(ctx, ch.WebhookChannelID, stale)
+		if err != nil {
 			return nil, store.Webhook{}, err
 		}
-		sent, err = p.api.CreateWebhookMessage(hook.ID, hook.Token, msg, params, rest.WithCtx(ctx))
+		sent, err := p.api.CreateWebhookMessage(hook.ID, hook.Token, msg, params, rest.WithCtx(ctx))
+		switch {
+		case err == nil && sent == nil:
+			return nil, store.Webhook{}, fmt.Errorf("execute webhook: no message returned: %w", errReplayLost)
+		case err == nil && !wrongChannel(ch, sent):
+			return sent, hook, nil
+		case err == nil:
+			log.Warn("webhook was moved to another channel, taking the replay back and replacing the webhook",
+				slog.String("webhook_id", hook.ID.String()), slog.String("moved_to", sent.ChannelID.String()))
+			p.takeBack(ctx, log, hook, sent.ID, 0)
+			err = errors.New("the webhook is in another channel")
+		case rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownWebhook, rest.JSONErrorCodeInvalidWebhookToken):
+			log.Info("cached webhook is gone, replacing it", slog.String("webhook_id", hook.ID.String()))
+		case !refused(err):
+			return nil, store.Webhook{}, fmt.Errorf("execute webhook: %w: %w", errReplayLost, err)
+		default:
+			if ch.ThreadID != 0 && rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownChannel) {
+				// A moved webhook doesn't know this channel's threads. Look for one again next time.
+				if err := p.webhooks.DeleteWebhook(ctx, ch.WebhookChannelID); err != nil {
+					log.Error("forget webhook", slog.Any("err", err))
+				}
+			}
+			return nil, store.Webhook{}, fmt.Errorf("execute webhook: %w", err)
+		}
+		if stale != 0 {
+			return nil, store.Webhook{}, fmt.Errorf("execute webhook: %w", err)
+		}
+		stale = hook.ID
 	}
-	if err != nil {
-		return nil, store.Webhook{}, fmt.Errorf("execute webhook: %w", err)
+}
+
+// wrongChannel reports whether a replay came out in another channel than ch, because the webhook
+// was moved there. A thread names its channel in the request, so Discord refuses that one instead.
+func wrongChannel(ch channelInfo, sent *discord.Message) bool {
+	return ch.ThreadID == 0 && sent.ChannelID != 0 && sent.ChannelID != ch.WebhookChannelID
+}
+
+// refused reports whether err is Discord's own answer that it didn't do what was asked. With any
+// other error (a timeout, a lost connection, a server error) it may have done it.
+func refused(err error) bool {
+	var re *rest.Error
+	if !errors.As(err, &re) {
+		return false
 	}
-	if sent == nil {
-		return nil, store.Webhook{}, errors.New("execute webhook: no message returned")
+	if re.Response == nil {
+		return re.Code != 0
 	}
-	return sent, hook, nil
+	return re.Response.StatusCode >= http.StatusBadRequest && re.Response.StatusCode < http.StatusInternalServerError
+}
+
+// takeBack deletes a replay, in a time of its own, and reports whether it's gone.
+func (p *pipeline) takeBack(ctx context.Context, log *slog.Logger, hook store.Webhook, messageID, threadID snowflake.ID) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	err := p.api.DeleteWebhookMessage(hook.ID, hook.Token, messageID, threadID, rest.WithCtx(ctx))
+	if err == nil || rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMessage) {
+		return true
+	}
+	log.Error("cover-up: take back replay", slog.String("replay_id", messageID.String()), slog.Any("err", safeErr(err)))
+	return false
 }
 
 // webhook returns the channel's replay webhook: the cached one, else an existing webhook of
@@ -143,7 +220,7 @@ func (p *pipeline) webhook(ctx context.Context, channelID, stale snowflake.ID) (
 		return store.Webhook{}, fmt.Errorf("list webhooks: %w", err)
 	}
 	for _, h := range existing {
-		if w, ok := ownWebhook(h); ok && w.ID != stale {
+		if w, ok := ownWebhook(h, p.appID); ok && w.ID != stale {
 			w.ChannelID = channelID
 			return w, p.webhooks.PutWebhook(ctx, w)
 		}
@@ -162,8 +239,10 @@ func (p *pipeline) webhook(ctx context.Context, channelID, stale snowflake.ID) (
 }
 
 // ownWebhook reports whether a listed webhook is a replay webhook the bot can use: an incoming
-// webhook named CIABot that comes with its token (without one the bot can't post through it).
-func ownWebhook(h discord.Webhook) (store.Webhook, bool) {
+// webhook named CIABot that the bot's own application appID made, and that comes with its token
+// (without one the bot can't post through it). Whoever made someone else's has its token too, and
+// could edit or delete the replays.
+func ownWebhook(h discord.Webhook, appID snowflake.ID) (store.Webhook, bool) {
 	var iw discord.IncomingWebhook
 	switch v := h.(type) {
 	case discord.IncomingWebhook:
@@ -176,7 +255,7 @@ func ownWebhook(h discord.Webhook) (store.Webhook, bool) {
 	default:
 		return store.Webhook{}, false
 	}
-	if iw.Name() != webhookName || iw.Token == "" {
+	if iw.Name() != webhookName || iw.Token == "" || appID == 0 || iw.ApplicationID != appID {
 		return store.Webhook{}, false
 	}
 	return store.Webhook{ID: iw.ID(), Token: iw.Token}, true

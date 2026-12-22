@@ -162,3 +162,18 @@ func TestFindFakesAfterDroppingRepeats(t *testing.T) {
 		t.Errorf("FixText = %q, want %q", fixed, want)
 	}
 }
+
+// A link ends at any whitespace (spec section 3.1), so what the user wrote after it stays as it is.
+func TestFixTextKeepsTheWordsAfterUnicodeSpaces(t *testing.T) {
+	rules := []Rule{{Site: "x.com", Host: "fxtwitter.com"}}
+	fake := func(string) string { return "?FAKE" }
+	for text, want := range map[string]string{
+		"https://x.com/a/status/1#f\u3000secret words":            "https://fxtwitter.com/a/status/1\u3000secret words",
+		"https://x.com/a/status/1?s=20\u3000hello=world bye":      "https://fxtwitter.com/a/status/1?FAKE\u3000hello=world bye",
+		"https://x.com/a/status/1?s=20\u00a0hello=world\u2028bye": "https://fxtwitter.com/a/status/1?FAKE\u00a0hello=world\u2028bye",
+	} {
+		if got, ok := FixText(text, rules, fake); !ok || got != want {
+			t.Errorf("FixText(%q) = %q, want %q", text, got, want)
+		}
+	}
+}

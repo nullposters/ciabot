@@ -76,7 +76,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 		gatewayOpts = append(gatewayOpts, gateway.WithPresenceOpts(gateway.WithOnlineStatus(discord.OnlineStatusIdle)))
 	}
 	synced := &syncedGuild{}
-	model := newTopicModel(cfg.TopicSocket)
+	model := newTopicModel(cfg.TopicSocket, log)
 	var client *disgobot.Client
 	client, err := disgo.New(cfg.Token,
 		// disgo logs REST endpoint URLs, which hold webhook tokens: redact them.
