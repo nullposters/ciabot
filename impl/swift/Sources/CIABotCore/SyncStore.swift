@@ -247,7 +247,8 @@ extension GuildStore {
             for (index, event) in envelope.events.enumerated() {
                 do {
                     try await applyEvent(event, guild: guild, version: .init(id: message, position: index),
-                                         now: now, inventory: inventory, pending: pending, pendingResets: pendingResets)
+                                         now: now, inventory: inventory, pending: pending, pendingResets: pendingResets,
+                                         isSelf: isSelf)
                 } catch is InvalidSyncEvent {
                     invalid.append(index)
                 } catch is TransferError {
@@ -262,7 +263,8 @@ extension GuildStore {
     }
 
     private func applyEvent(_ event: SyncEvent, guild: UInt64, version: SyncVersion, now: Date,
-                            inventory: SyncInventory, pending: Set<String>, pendingResets: Set<String>) async throws {
+                            inventory: SyncInventory, pending: Set<String>, pendingResets: Set<String>,
+                            isSelf: Bool) async throws {
         let key: String
         switch event {
         case .invalid: throw InvalidSyncEvent.invalid
@@ -316,7 +318,7 @@ extension GuildStore {
                 else { _ = try await session.deleteRaadsScore(for: guild, user: user) }
             case let .state(text, file):
                 try await applyState(text, data: file, guild: guild, version: version, now: now,
-                                     inventory: inventory, pending: pending, pendingResets: pendingResets)
+                                     inventory: inventory, pending: pending, pendingResets: pendingResets, isSelf: isSelf)
             default: break
             }
         }
@@ -407,7 +409,8 @@ extension GuildStore {
     }
 
     private func applyState(_ text: String, data: ActivityDataFile, guild: UInt64, version: SyncVersion,
-                            now: Date, inventory: SyncInventory, pending: Set<String>, pendingResets: Set<String>) async throws {
+                            now: Date, inventory: SyncInventory, pending: Set<String>, pendingResets: Set<String>,
+                            isSelf: Bool) async throws {
         // A late snapshot must preserve individual replacements we have already seen from its future.
         let newer = try await session.newerKeys(than: version, guild: guild)
         let keep = pending.union(newer)
@@ -446,7 +449,8 @@ extension GuildStore {
             for: guild, keepingDossier: { data.dossiers?[$0] != nil || keep.contains("dossier:\($0)") },
             keepingScore: { data.raads?[$0] != nil || keep.contains("raads:\($0)") }
         )
-        try await applyActivity(replacement, for: guild, now: now, apply: true, local: false)
+        try await applyActivity(replacement, for: guild, now: now, apply: true, local: false,
+                                preserveDossierEnlistments: isSelf)
         let enlisted = Set((data.dossiers?.keys ?? [:].keys).map(String.init))
         try await session.replaceChannelItems("dossier:", keys: enlisted, guild: guild, newer: newer)
     }

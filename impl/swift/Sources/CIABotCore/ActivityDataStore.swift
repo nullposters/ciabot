@@ -54,7 +54,8 @@ extension GuildStore {
 
     /// The caller owns the transaction. Only a confirmed local import goes back out to peers.
     @discardableResult
-    func applyActivity(_ file: ActivityDataFile, for guild: UInt64, now: Date, apply: Bool, local: Bool) async throws -> ActivityImportResult {
+    func applyActivity(_ file: ActivityDataFile, for guild: UInt64, now: Date, apply: Bool, local: Bool,
+                       preserveDossierEnlistments: Bool = false) async throws -> ActivityImportResult {
         var settings = try await requireSettings(for: guild)
         var result = ActivityImportResult(ignored: file.ignored)
         if let pause = file.pause {
@@ -96,7 +97,8 @@ extension GuildStore {
         }
         if let files = file.dossiers {
             let today = try Self.day(at: now)
-            result.changes += try await importDossiers(files, for: guild, oldestDay: today - 89, apply: apply)
+            result.changes += try await importDossiers(files, for: guild, oldestDay: today - 89, apply: apply,
+                                                       preserveEnlistments: preserveDossierEnlistments)
         }
         if let scores = file.raads, let change = try await importScores(scores, for: guild, apply: apply) {
             result.changes.append(change)
@@ -109,7 +111,7 @@ extension GuildStore {
     }
 
     private func importDossiers(_ dossiers: [UInt64: DossierSnapshot], for guild: UInt64, oldestDay: Int,
-                                apply: Bool) async throws -> [String] {
+                                apply: Bool, preserveEnlistments: Bool) async throws -> [String] {
         var changes = [String]()
         for batch in StoreSession.importBatches(dossiers.sorted { $0.key < $1.key }) {
             let stored = try await session.dossierSummaries(for: batch.map(\.key), guild: guild)
@@ -121,12 +123,22 @@ extension GuildStore {
                 stored[user]?.enlistedAt == person.enlistedAt && stored[user]?.dayCount == person.days.count
             }
             let unchanged = try await session.dossiersWithMatchingDays(Dictionary(uniqueKeysWithValues: candidates), for: guild)
-            let replacements = incoming.filter { !unchanged.contains($0.user) }
-            for (user, person) in replacements {
+            var replacedPeople = [(user: UInt64, snapshot: DossierSnapshot)]()
+            var replacedDays = [(user: UInt64, days: [Int: DossierTotals])]()
+            for (user, person) in incoming where !unchanged.contains(user) {
                 let previousDayCount = stored[user]?.dayCount ?? 0
                 changes.append("Replace the dossier for user \(user) (\(previousDayCount) stored days) with the supplied enlistment and \(person.days.count) days.")
+                // Messages from this enlistment may still be processing when our snapshot arrives.
+                if preserveEnlistments && stored[user]?.enlistedAt == person.enlistedAt {
+                    replacedDays.append((user, person.days))
+                } else {
+                    replacedPeople.append((user, person))
+                }
             }
-            if apply { try await session.replaceDossierBatch(replacements, for: guild) }
+            if apply {
+                try await session.replaceDossierBatch(replacedPeople, for: guild)
+                try await session.replaceDossierDays(replacedDays, for: guild)
+            }
         }
         return changes
     }

@@ -136,6 +136,43 @@ struct SyncStoreTests {
         }
     }
 
+    @Test("Only a self snapshot preserves queued consent when replacing days for the same enlistment",
+          arguments: [true, false])
+    func snapshotDossierConsent(isSelf: Bool) async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let day = try GuildStore.day(at: now)
+        let source = SyncRoleProtocol.firstID(at: now)
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.updateSettings(for: 1) { $0.dossiersEnabled = true }
+            try await store.enlist(for: 1, user: 8, at: now) { _ in true }
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+
+            let delivery = try await store.prepareSyncDelivery(guild: 1, now: now, push: true)
+            let bytes = try #require(delivery.snapshot)
+            let snapshot = try #require(SyncEnvelope.decode(bytes, guild: 1))
+            let first = await store.queueDossierIntake(guild: 1, user: 8, roles: [], timestamp: now, content: "hello")
+            let second = await store.queueDossierIntake(guild: 1, user: 8, roles: [], timestamp: now, content: "hello again")
+            let completed = try #require(try await first.value)
+            let inFlight = try #require(try await second.value)
+            try #require(try await store.recordDossier(completed.enlistment, at: now, channel: 7, replyAuthor: nil,
+                                                      redacted: false, scored: false, interest: nil, messageID: source) { _ in true })
+
+            try await store.applySync(snapshot, guild: 1, channel: 2, message: 1, now: now, isSelf: isSelf)
+            #expect(try await store.dossier(for: 1, user: 8, now: now)?.days.isEmpty == true)
+            let recorded = try await store.recordDossier(inFlight.enlistment, at: now, channel: 7, replyAuthor: nil,
+                                                        redacted: false, scored: false, interest: nil, messageID: source + 1) { _ in true }
+            #expect(recorded == isSelf)
+
+            let batch = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+            let records = try #require(SyncEnvelope.decode(batch.data, guild: 1))
+            await store.acknowledgeSync(batch, message: 2)
+            try await store.applySync(records, guild: 1, channel: 2, message: 2, now: now, isSelf: true)
+            #expect(try await store.dossier(for: 1, user: 8, now: now)?.days[day]?.messages == (isSelf ? 2 : 1))
+        }
+    }
+
     @Test("A peer count received during local tally deletion stays deduplicated after recreation", arguments: [false, true])
     func pendingTallyDeletion(prepared: Bool) async throws {
         let db = try TemporaryGuildDatabase()
