@@ -12,15 +12,15 @@ get censored, and what the censored message looks like).
 | [`match.json`](match.json) | The matcher: given terms and a message, which parts of the message match. |
 | [`url.json`](url.json) | URL detection for tallies: whether a message contains a URL. |
 | [`redact.json`](redact.json) | The redaction engine, driven by scripted random draws, plus the chance curve. |
-| [`random_redact.json`](random_redact.json) | Random redaction of messages without trigger words, driven by scripted random draws. **planned (#119)**: Go runs it once section 4.6 is built. |
+| [`random_redact.json`](random_redact.json) | Random redaction of messages without trigger words, driven by scripted random draws. |
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 | [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
 | [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. |
 | [`embed_replace.json`](embed_replace.json) | Embed fixes that replace the message: the text with its links fixed, and which links have tracking junk. **planned (#110, #114)**: Go runs it once sections 8.5 and 8.6 are built. |
 | [`fake_query.json`](fake_query.json) | Fake tracking tokens: which characters of a query are swapped for random ones. **planned (#116)**: Go runs it once section 8.7 is built. |
-| [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. **planned (#99)**: Go runs it once section 9 is built. |
-| [`bulk_words.json`](bulk_words.json) | Adding trigger words in bulk: what is added, skipped and cut off. **planned (#103)**: Go runs it once `words add-bulk` is built. |
-| [`exclusions.json`](exclusions.json) | Exclusions: which features a message's author is left out of, and which lists are refused. **planned (#135)**: Go runs it once section 2.4 is built. |
+| [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. |
+| [`bulk_words.json`](bulk_words.json) | Adding trigger words in bulk: what is added, skipped and cut off. |
+| [`exclusions.json`](exclusions.json) | Exclusions: which features a message's author is left out of, and which lists are refused. |
 | [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. Go skips the cases that set a setting it hasn't built yet (section 2.2 marks them planned). |
 | [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, which server interests are refused, and the examples, reactions and channels of settings files. **planned (#146)**: Go runs it once section 10 is built. |
 | [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
@@ -182,7 +182,7 @@ These are what the expected `want.text` values encode:
 }
 ```
 
-Tests SPEC.md section 4.6 (**planned (#119)**): the whole cover-up decision for one message, trigger
+Tests SPEC.md section 4.6: the whole cover-up decision for one message, trigger
 words first and random redaction when there are none.
 
 - `default_chances`: `random_chance` and `random_word_chance` for a new server, in hundredths of a
