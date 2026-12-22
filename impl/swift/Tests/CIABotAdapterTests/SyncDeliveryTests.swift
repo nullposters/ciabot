@@ -9,6 +9,50 @@ import Testing
 @testable import CIABot
 
 @Suite struct SyncDeliveryTests {
+    @Test("A failed initial head lookup keeps elected credits and command edits until delivery")
+    func capturesChangesBeforeFirstCursor() async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let clock = DeliveryClock()
+        let now = clock.now()
+        let source = SyncRoleProtocol.firstID(at: now)
+        try await store.observe(2)
+        try await store.updateSettings(for: 2) { $0.dossiersEnabled = true }
+        try await store.enlist(for: 2, user: 8, at: now) { _ in true }
+        let token = try #require(try await store.enlistment(for: 2, user: 8))
+        let channel = TestSyncChannel()
+        let client = RecordingDiscordClient { call in
+            if case .api(.listMessages) = call.request.endpoint, clock.now() == now { return .init(503) }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3, download: channel.download,
+                               now: clock.now, sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { _ in })
+        #expect(await sync.ready() == 2)
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == nil)
+        try await store.recordMatch("js", for: 2, originalAuthorID: 8, at: now, messageID: source)
+        try await store.recordDossier(token, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                      scored: false, interest: nil, messageID: source) { _ in true }
+        try await store.setRaadsScore(80, for: 2, user: 8)
+        #expect(try await sync.push(guild: 2) == false)
+        #expect(await channel.uploads.isEmpty)
+
+        clock.advance(by: 5)
+        await sync.notify()
+        let delivered = try await eventually { try await store.syncCursor(guild: 2, channel: 1) == 101 }
+        #expect(delivered)
+        let uploads = await channel.uploads
+        #expect(uploads.count == 1)
+        let data = try #require(uploads.first)
+        let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let events = try #require(json["events"] as? [[String: Any]])
+        #expect(events.compactMap { $0["type"] as? String } == ["count", "record", "raads"])
+        #expect(try await store.leaderboard("js", for: 2).entries.first?.count == 1)
+        #expect(try await store.dossier(for: 2, user: 8, now: now)?.days.values.first?.messages == 1)
+        await sync.shutdown()
+        try await store.close()
+    }
+
     @Test(arguments: [404, 410])
     func missingSnapshotFailsPushAfterSavingTheCursor(status: Int) async throws {
         let config = try settings()

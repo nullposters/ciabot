@@ -27,6 +27,7 @@ struct SyncHistory: Sendable {
     private var channel: ChannelSnowflake { ChannelSnowflake(settings.channel) }
 
     func start() async throws {
+        await store.beginSyncCapture(guild: guild, channel: settings.channel, now: now)
         try await store.observe(guild)
         var head = try await store.syncCursor(guild: guild, channel: settings.channel)
         if head == nil {

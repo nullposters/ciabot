@@ -175,14 +175,24 @@ extension GuildStore {
         try await transaction(writing: false) { try await session.storedCursor(guild, channel) }
     }
 
+    /// Capture writes after validation even when Discord cannot supply the first cursor yet.
+    package func beginSyncCapture(guild: UInt64, channel: UInt64, now: @escaping @Sendable () -> Date) async {
+        await acquireConnection()
+        defer { releaseConnection() }
+        ensureSyncSession(guild: guild, channel: channel, now: now)
+    }
+
+    private func ensureSyncSession(guild: UInt64, channel: UInt64, now: @escaping @Sendable () -> Date) {
+        guard syncSession?.guild != guild || syncSession?.channel != channel else { return }
+        syncSession = SyncSession(guild: guild, channel: channel, now: now)
+    }
+
     @discardableResult
     package func startSync(guild: UInt64, channel: UInt64, startingAfter: UInt64,
                            now: @escaping @Sendable () -> Date = Date.init) async throws -> UInt64 {
         // Publish the session before releasing the connection to the next local writer.
         try await transaction(afterCommit: {
-            if syncSession?.guild != guild || syncSession?.channel != channel {
-                syncSession = SyncSession(guild: guild, channel: channel, now: now)
-            }
+            ensureSyncSession(guild: guild, channel: channel, now: now)
         }) {
             _ = try await requireSettings(for: guild)
             if let current = try await session.storedCursor(guild, channel) { return current }
