@@ -13,6 +13,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/dossiertopics"
 	"github.com/nullposters/ciabot/impl/go/internal/match"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
@@ -140,6 +141,7 @@ type tallyCounter struct {
 	api     reactionAPI
 	now     func() time.Time
 	log     *slog.Logger
+	model   *topicModel
 }
 
 // hook is the tally counter's messageHook. For each tally the message matches, it adds one to
@@ -161,7 +163,7 @@ func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 		log.Error("tallies: load", slog.Any("err", err))
 		return
 	}
-	matched := matchingTallies(tallies, m.Content)
+	matched := matchWithTopics(ctx, c.model, tallies, m.Content)
 	if len(matched) == 0 {
 		return
 	}
@@ -203,4 +205,43 @@ func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 			}
 		}
 	}
+}
+
+// matchWithTopics is matchingTallies plus the tallies whose topic the message is about (spec
+// section 5.3). Only tallies that need it are scored, all in one request.
+func matchWithTopics(ctx context.Context, m *topicModel, tallies []store.Tally, text string) []store.Tally {
+	if m == nil {
+		return matchingTallies(tallies, text)
+	}
+	hasURL := match.HasURL(text)
+	counts := make([]bool, len(tallies))
+	var topics []dossiertopics.Topic
+	var indices []int
+	for i, t := range tallies {
+		if t.SkipURLs && hasURL {
+			continue
+		}
+		counts[i] = match.New(terms(t.Words)).Any(text)
+		if !counts[i] && len(t.Topic) > 0 {
+			topics = append(topics, dossiertopics.Topic{Name: t.Name, Examples: t.Topic})
+			indices = append(indices, i)
+		}
+	}
+	if len(topics) > 0 {
+		spans, plain := textForTopics(text)
+		if len(spans) >= 2 {
+			if result, ok := m.analyze(ctx, plain, topics, nil); ok {
+				for j, i := range indices {
+					counts[i] = topicCounts(result.Scores[j], tallies[i])
+				}
+			}
+		}
+	}
+	var out []store.Tally
+	for i, t := range tallies {
+		if counts[i] {
+			out = append(out, t)
+		}
+	}
+	return out
 }

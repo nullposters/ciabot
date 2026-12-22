@@ -45,20 +45,27 @@ const (
 	syncCallTimeout = 2 * time.Minute
 )
 
-// syncedGuild is the server sync is running in, for the commands. Zero means none.
-type syncedGuild struct{ id atomic.Uint64 }
+// syncedGuild is the running sync, for the commands. Empty means none.
+type syncedGuild struct{ sync atomic.Pointer[syncer] }
 
-func (g *syncedGuild) set(id snowflake.ID) { g.id.Store(uint64(id)) }
+func (g *syncedGuild) set(s *syncer) { g.sync.Store(s) }
 
-// is reports whether sync is running in that server.
-func (g *syncedGuild) is(id snowflake.ID) bool {
-	return g != nil && id != 0 && g.id.Load() == uint64(id)
+// in is the sync running in that server, or nil.
+func (g *syncedGuild) in(id snowflake.ID) *syncer {
+	if g == nil {
+		return nil
+	}
+	if s := g.sync.Load(); s != nil && s.guild == id {
+		return s
+	}
+	return nil
 }
 
 // syncAPI is the part of Discord's REST API sync uses. *rest.Rest implements it.
 type syncAPI interface {
 	GetMessages(channelID snowflake.ID, around snowflake.ID, before snowflake.ID, after snowflake.ID, limit int, opts ...rest.RequestOpt) ([]discord.Message, error)
 	CreateMessage(channelID snowflake.ID, messageCreate discord.MessageCreate, opts ...rest.RequestOpt) (*discord.Message, error)
+	stickerAPI
 }
 
 // syncGuildInfo is what sync needs to know about the sync channel's server.
@@ -84,14 +91,16 @@ type syncRunner struct {
 	// presences is whether the bot can see the other bots' status. Without it every peer counts
 	// as offline.
 	presences bool
-	self      func() snowflake.ID
-	st        *store.Store
-	api       syncAPI
-	info      syncGuildInfo
-	fetch     func(ctx context.Context, url string, max int) ([]byte, error)
-	now       func() time.Time
-	log       *slog.Logger
-	synced    *syncedGuild
+	// dossiers is whether this deployment keeps the spec's opt-in dossiers.
+	dossiers bool
+	self     func() snowflake.ID
+	st       *store.Store
+	api      syncAPI
+	info     syncGuildInfo
+	fetch    func(ctx context.Context, url string, max int) ([]byte, error)
+	now      func() time.Time
+	log      *slog.Logger
+	synced   *syncedGuild
 
 	// sync is nil until the sync channel checks out.
 	sync atomic.Pointer[syncer]
@@ -174,13 +183,21 @@ func (r *syncRunner) run(ctx context.Context) {
 		return
 	}
 	s := &syncer{
-		st: r.st, guild: guildID, self: r.self(), peers: r.peers, log: r.log,
+		st: r.st, guild: guildID, self: r.self(), peers: r.peers, dossiers: r.dossiers, log: r.log,
 		hasRole: func(id snowflake.ID) bool {
 			if info, ok := r.info.(clientSyncInfo); ok {
 				_, found := info.caches.Role(guildID, id)
 				return found
 			}
 			return true
+		},
+		hasSticker: func(ctx context.Context, id snowflake.ID) bool {
+			has, err := stickerCheck(ctx, r.api, guildID)
+			if err != nil {
+				r.log.Warn("sync: list the server's stickers, keeping the event's", slog.Any("err", safeErr(err)))
+				return true
+			}
+			return has(id)
 		},
 		send: func(ctx context.Context, text string, body []byte) error {
 			_, err := r.api.CreateMessage(r.channel, discord.MessageCreate{
@@ -195,8 +212,8 @@ func (r *syncRunner) run(ctx context.Context) {
 	defer r.st.SetListener(nil)
 	r.sync.Store(s)
 	r.decided.Store(true)
-	r.synced.set(guildID)
-	defer r.synced.set(0)
+	r.synced.set(s)
+	defer r.synced.set(nil)
 	defer r.sync.Store(nil)
 
 	stopRoles := r.startRoles(ctx, guildID, s.self)
@@ -394,21 +411,49 @@ var errPresenceRefused = fmt.Errorf("discord refused the Presence Intent")
 
 // Replies of /cia-admin sync push (spec section 13.5).
 const (
-	syncOffReply = "Sync isn't set up for this server."
-	// This bot's data file has no dossiers and no RAADS-R scores, and a state event deletes what
-	// its data leaves out: a push from here would delete them on every other bot.
-	syncPushRefusedReply = "This bot can't push: it keeps no dossiers or RAADS-R scores, so the other bots would delete theirs to match it. " +
+	syncOffReply    = "Sync isn't set up for this server."
+	syncPushedReply = "Sent this bot's settings and data to the other bots. Every bot will match this one once it reads them."
+	// A state event deletes what its data leaves out: a push without dossiers would delete them
+	// everywhere.
+	syncPushRefusedReply = "This bot can't push: it doesn't keep the dossiers the other bots do, so they would delete theirs to match it. " +
 		"Push from one of the other bots instead. This bot applies their pushes."
 )
 
-// syncPushHandler answers /cia-admin sync push. This bot never sends a state event.
-func syncPushHandler(synced *syncedGuild) handler.CommandHandler {
+// syncPushHandler answers /cia-admin sync push.
+func syncPushHandler(synced *syncedGuild, log *slog.Logger) handler.CommandHandler {
 	return func(e *handler.CommandEvent) error {
-		if guildID := e.GuildID(); guildID == nil || !synced.is(*guildID) {
+		guildID := e.GuildID()
+		if guildID == nil {
 			return e.CreateMessage(reply(syncOffReply))
 		}
-		return e.CreateMessage(reply(syncPushRefusedReply))
+		s := synced.in(*guildID)
+		if s == nil || !s.dossiers {
+			return e.CreateMessage(syncPushReply(e.Ctx, s, log))
+		}
+		// Sending can take longer than Discord waits for a reply.
+		if err := e.DeferCreateMessage(true); err != nil {
+			return err
+		}
+		m := syncPushReply(e.Ctx, s, log)
+		_, err := e.UpdateInteractionResponse(discord.MessageUpdate{Content: &m.Content, AllowedMentions: noMentions()})
+		return err
 	}
+}
+
+// syncPushReply pushes from the running sync, nil for none, and returns the reply.
+func syncPushReply(ctx context.Context, s *syncer, log *slog.Logger) discord.MessageCreate {
+	switch {
+	case s == nil:
+		return reply(syncOffReply)
+	case !s.dossiers:
+		return reply(syncPushRefusedReply)
+	}
+	ctx, cancel := context.WithTimeout(ctx, syncCallTimeout)
+	defer cancel()
+	if err := s.push(ctx, time.Now()); err != nil {
+		return failureReply(log, adminCmd+" sync push", s.guild.String(), err)
+	}
+	return reply(syncPushedReply)
 }
 
 // syncReadyDelay is how long after connecting sync starts even if Discord never says every
@@ -424,6 +469,7 @@ func newSyncRunner(cfg config.Config, client *disgobot.Client, st *store.Store, 
 		peers:     cfg.SyncPeers,
 		act:       cfg.SyncAct,
 		presences: presences,
+		dossiers:  cfg.Dossiers == config.DossiersEnlist,
 		self:      client.ID,
 		st:        st,
 		api:       client.Rest,

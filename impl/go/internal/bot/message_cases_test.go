@@ -2,14 +2,18 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/match"
+	"github.com/nullposters/ciabot/impl/go/internal/redact"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -218,4 +222,103 @@ func TestSharedBulkWordCases(t *testing.T) {
 			t.Fatalf("words %v, reply %q, error %v", s.Words, msg, err)
 		}
 	})
+}
+
+func TestSharedTopicTextAndKeywordCases(t *testing.T) {
+	var file struct {
+		Version          int
+		Stopwords        []string
+		DefaultThreshold int `json:"default_threshold"`
+		Plain            []struct {
+			Name, Text, Want string
+			Scored           bool
+		} `json:"plain_text"`
+		Candidates []struct {
+			Name, Text string
+			Want       []struct {
+				Key   string
+				Spans []string
+			}
+		}
+		KeywordRedact []struct {
+			Name, Text      string
+			Styles, Ranking []string
+			Draws           []int
+			Chances         *struct {
+				Random int
+				Word   int `json:"random_word"`
+			}
+			Want *string
+		} `json:"keyword_redact"`
+	}
+	// Decode just the sections exercised here.
+	readTopicCases(t, &file)
+	if file.DefaultThreshold != store.DefaultTopicThreshold {
+		t.Errorf("default threshold is %d, want %d", store.DefaultTopicThreshold, file.DefaultThreshold)
+	}
+	for _, c := range file.Plain {
+		t.Run(c.Name, func(t *testing.T) {
+			spans, plain := textForTopics(c.Text)
+			if plain != c.Want || (len(spans) >= 2) != c.Scored {
+				t.Errorf("%q, %d spans; want %q, scored %t", plain, len(spans), c.Want, c.Scored)
+			}
+		})
+	}
+	for _, c := range file.Candidates {
+		t.Run(c.Name, func(t *testing.T) {
+			spans, _ := textForTopics(c.Text)
+			got := keywords(c.Text, spans)
+			if len(got) != len(c.Want) {
+				t.Fatalf("%v; want %v", got, c.Want)
+			}
+			for i, k := range got {
+				var textSpans []string
+				for _, s := range k.spans {
+					textSpans = append(textSpans, c.Text[s.Start:s.End])
+				}
+				if k.key != c.Want[i].Key || !slices.Equal(textSpans, c.Want[i].Spans) {
+					t.Errorf("%q %q; want %v", k.key, textSpans, c.Want[i])
+				}
+			}
+		})
+	}
+	for _, c := range file.KeywordRedact {
+		t.Run(c.Name, func(t *testing.T) {
+			spans, _ := textForTopics(c.Text)
+			candidates := keywords(c.Text, spans)
+			var ranked [][]match.Match
+			for _, key := range c.Ranking {
+				for _, k := range candidates {
+					if k.key == key {
+						ranked = append(ranked, k.spans)
+						break
+					}
+				}
+			}
+			s := store.DefaultSettings()
+			if c.Chances != nil {
+				s.RandomChance, s.RandomWordChance = c.Chances.Random, c.Chances.Word
+			}
+			rng := &fixtureDraws{t: t, draws: c.Draws}
+			result := redact.Random(c.Text, s.RandomChance, s.RandomWordChance, c.Styles, rng, func() [][]match.Match { return ranked })
+			want := c.Text
+			if c.Want != nil {
+				want = *c.Want
+			}
+			if result.Text != want || len(rng.draws) != 0 {
+				t.Errorf("%q want %q; %d draws left", result.Text, want, len(rng.draws))
+			}
+		})
+	}
+}
+
+func readTopicCases(t *testing.T, file any) {
+	t.Helper()
+	data, err := os.ReadFile("../../../../spec/cases/topics.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, file); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -171,11 +171,11 @@ func (a admin) messageRuleRoutes(r handler.Router) {
 			who, _ := d.OptMentionable("who")
 			target, err := exclusionFor(who, *guild)
 			if err != nil {
-				return e.CreateMessage(failureReply(a.log, "/cia-admin exclude "+action, guild.String(), err))
+				return e.CreateMessage(failureReply(a.log, adminCmd+" exclude "+action, guild.String(), err))
 			}
 			msg, err := applyChange(e.Ctx, a.st, *guild, changeExclusion(target, action == "add", d.String("features")))
 			if err != nil {
-				return e.CreateMessage(failureReply(a.log, "/cia-admin exclude "+action, guild.String(), err))
+				return e.CreateMessage(failureReply(a.log, adminCmd+" exclude "+action, guild.String(), err))
 			}
 			return e.CreateMessage(reply(msg))
 		})

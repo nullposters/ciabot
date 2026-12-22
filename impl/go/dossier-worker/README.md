@@ -90,3 +90,15 @@ PY
 ```
 
 Run the isolated scoring tests with `python3 -B -m unittest -v` from this directory.
+
+## Topic tallies and keyword redaction
+
+Use a second worker process with a separate socket for `CIABOT_TOPIC_SOCKET`. It can read the
+same provisioned model directory. The dossier process continues serving `CIABOT_DOSSIER_SOCKET`.
+Each process loads its own model.
+
+The same version-1 envelope accepts `"operation":"status"` to check readiness, and
+`"operation":"analyze"` to return one best similarity per supplied topic and the indices of
+candidate keywords in descending similarity order. Requests without an operation retain the
+original dossier scoring behavior. Candidate keyword and message vectors are discarded after
+every request.

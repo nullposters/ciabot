@@ -43,6 +43,7 @@ const closeTimeout = 10 * time.Second
 // The caller owns st and closes it after Run returns. build is the running binary, for the
 // new-build announcement (cfg.AnnounceChannelID).
 func Run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logger, build Build) error {
+	setCommandName(cfg.CommandName)
 	// Sync needs to see which other bots are online, which takes the privileged Presence Intent
 	// (spec section 13.6). If Discord refuses it, go on without: syncing still works.
 	err := run(ctx, cfg, st, log, build, cfg.SyncChannelID != 0)
@@ -75,6 +76,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 		gatewayOpts = append(gatewayOpts, gateway.WithPresenceOpts(gateway.WithOnlineStatus(discord.OnlineStatusIdle)))
 	}
 	synced := &syncedGuild{}
+	model := newTopicModel(cfg.TopicSocket)
 	var client *disgobot.Client
 	client, err := disgo.New(cfg.Token,
 		// disgo logs REST endpoint URLs, which hold webhook tokens: redact them.
@@ -104,7 +106,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 				return slices.Contains(cfg.SyncPeers, p.PresenceUser.ID)
 			}),
 		),
-		disgobot.WithEventListeners(routerFor(st, log, cfg.DossierGuilds, synced)),
+		disgobot.WithEventListeners(router(st, log, cfg.Dossiers, synced, model, cfg.RaadsURL)),
 		// Set up new servers (default settings and tallies) as the bot sees them.
 		disgobot.WithEventListenerFunc(func(e *events.GuildReady) { ensureGuild(ctx, st, e.GuildID, log) }),
 		disgobot.WithEventListenerFunc(func(e *events.GuildJoin) { ensureGuild(ctx, st, e.GuildID, log) }),
@@ -165,7 +167,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 			}
 		}()
 	}
-	stopPipeline := startPipeline(ctx, client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log, cfg, acts)
+	stopPipeline := startPipeline(ctx, client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log, cfg, acts, model)
 	defer func() {
 		// The pipeline first: what its last messages count still goes out to the other bots.
 		stopPipeline()
@@ -176,7 +178,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 		log.Info("gateway closed")
 	}()
 
-	if err := syncCommands(ctx, client, cfg.DevGuildID, log); err != nil {
+	if err := syncCommands(ctx, client, cfg.DevGuildID, cfg.Dossiers, log); err != nil {
 		return stoppedEarly(ctx, err)
 	}
 
@@ -207,14 +209,14 @@ func stoppedEarly(ctx context.Context, err error) error {
 	return err
 }
 
-func syncCommands(ctx context.Context, client *disgobot.Client, devGuildID snowflake.ID, log *slog.Logger) error {
+func syncCommands(ctx context.Context, client *disgobot.Client, devGuildID snowflake.ID, dossiers string, log *slog.Logger) error {
 	var guilds []snowflake.ID
 	scope := "global"
 	if devGuildID != 0 {
 		guilds = []snowflake.ID{devGuildID}
 		scope = "dev guild " + devGuildID.String()
 	}
-	if err := handler.SyncCommands(client, Commands(), guilds, rest.WithCtx(ctx)); err != nil {
+	if err := handler.SyncCommands(client, Commands(dossiers), guilds, rest.WithCtx(ctx)); err != nil {
 		return fmt.Errorf("register slash commands (%s): %w", scope, err)
 	}
 	log.Info("slash commands registered", slog.String("scope", scope))

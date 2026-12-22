@@ -20,7 +20,7 @@ const (
 	protocolVersion = 1
 	scoreTimeout    = 2 * time.Second
 	maxRequestBytes = 512 * 1024
-	maxReplyBytes   = 4096
+	maxReplyBytes   = 16 * 1024
 )
 
 type State string
@@ -78,34 +78,11 @@ func (c *Client) Score(ctx context.Context, text string, topics []Topic, thresho
 		return Result{State: Unavailable}, errors.New("dossier topic threshold must be between zero and one")
 	}
 	req := request{Version: protocolVersion, Text: strings.Join(words, " "), Topics: topics, Threshold: threshold}
-	data, err := json.Marshal(req)
-	if err != nil || len(data) >= maxRequestBytes {
-		return Result{State: Unavailable}, errors.New("dossier score request is too large")
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, scoreTimeout)
-	defer cancel()
-	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", c.socketPath)
-	if err != nil {
-		return Result{State: Unavailable}, fmt.Errorf("connect to dossier scorer: %w", err)
-	}
-	defer conn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	if _, err := conn.Write(append(data, '\n')); err != nil {
-		return Result{State: Unavailable}, fmt.Errorf("send dossier score request: %w", err)
-	}
-
-	reply := bufio.NewScanner(conn)
-	reply.Buffer(make([]byte, maxReplyBytes), maxReplyBytes)
-	if !reply.Scan() {
-		if err := ctx.Err(); err != nil {
-			return Result{State: Unavailable}, err
-		}
-		return Result{State: Unavailable}, errors.New("missing or unreadable dossier scorer reply")
-	}
 	var res response
-	if err := json.Unmarshal(reply.Bytes(), &res); err != nil || res.Version != protocolVersion {
+	if err := c.exchange(ctx, req, &res); err != nil {
+		return Result{State: Unavailable}, err
+	}
+	if res.Version != protocolVersion {
 		return Result{State: Unavailable}, errors.New("invalid dossier scorer reply")
 	}
 	switch res.State {
@@ -125,4 +102,34 @@ func (c *Client) Score(ctx context.Context, text string, topics []Topic, thresho
 		return Result{State: Unavailable}, errors.New("dossier scorer could not score the request")
 	}
 	return Result{State: Unavailable}, errors.New("unexpected dossier scorer result")
+}
+
+func (c *Client) exchange(ctx context.Context, req any, result any) error {
+	data, err := json.Marshal(req)
+	if err != nil || len(data) >= maxRequestBytes {
+		return errors.New("dossier score request is too large")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, scoreTimeout)
+	defer cancel()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", c.socketPath)
+	if err != nil {
+		return fmt.Errorf("connect to dossier scorer: %w", err)
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if _, err := conn.Write(append(data, '\n')); err != nil {
+		return fmt.Errorf("send dossier score request: %w", err)
+	}
+
+	reply := bufio.NewScanner(conn)
+	reply.Buffer(make([]byte, maxReplyBytes), maxReplyBytes)
+	if !reply.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errors.New("missing or unreadable dossier scorer reply")
+	}
+	return json.Unmarshal(reply.Bytes(), result)
 }

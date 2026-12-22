@@ -16,23 +16,24 @@ get censored, and what the censored message looks like).
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 | [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
 | [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. |
-| [`embed_replace.json`](embed_replace.json) | Embed fixes that replace the message: the text with its links fixed, and which links have tracking junk. **planned (#110, #114)**: Go runs it once sections 8.5 and 8.6 are built. |
-| [`fake_query.json`](fake_query.json) | Fake tracking tokens: which characters of a query are swapped for random ones. **planned (#116)**: Go runs it once section 8.7 is built. |
+| [`embed_replace.json`](embed_replace.json) | Embed fixes that replace the message: the text with its links fixed, and which links have tracking junk. |
+| [`fake_query.json`](fake_query.json) | Fake tracking tokens: which characters of a query are swapped for random ones. |
 | [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. |
 | [`bulk_words.json`](bulk_words.json) | Adding trigger words in bulk: what is added, skipped and cut off. |
 | [`exclusions.json`](exclusions.json) | Exclusions: which features a message's author is left out of, and which lists are refused. |
 | [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. Go skips the cases that set a setting it hasn't built yet (section 2.2 marks them planned). |
-| [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, which server interests are refused, and the examples, reactions and channels of settings files. **planned (#146)**: Go runs it once section 10 is built. |
-| [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
-| [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. **planned (#156)**: Go runs it once section 11 is built. |
-| [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. **planned (#181)** for section 12. |
-| [`sync.json`](sync.json) | Sync with other bots: which sync messages a bot applies, what each event does to the server (`cases`), and which bot acts on a message (`acting`). **planned (#193)** for section 13. |
+| [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, which server interests are refused, and the examples, reactions and channels of settings files. |
+| [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. |
+| [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. |
+| [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. |
+| [`sync.json`](sync.json) | Sync with other bots: which sync messages a bot applies, what each event does to the server (`cases`), and which bot acts on a message (`acting`). |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
 `impl/go/internal/match/url_cases_test.go`, `impl/go/internal/redact/cases_test.go`,
 `impl/go/internal/bot/cases_test.go` (replay), `impl/go/internal/bot/tally_cases_test.go`,
-`impl/go/internal/bot/transfer_cases_test.go` (settings and data files) and
+`impl/go/internal/bot/transfer_cases_test.go` (settings and data files),
+`impl/go/internal/bot/raads_cases_test.go`, `impl/go/internal/bot/enlist_test.go` (dossiers) and
 `impl/go/internal/embed/cases_test.go`; use them as a reference.
 
 **Add a case here when you change matching or redaction behavior.** Language-specific tests (seeded
@@ -345,7 +346,7 @@ Tests SPEC.md section 8.5, step 1:
   fixes).
 
 The `tracking` section tests SPEC.md section 8.6: `rules` and `text` as above, and `want` is whether
-a link in `text` has tracking junk (**planned (#114)**).
+a link in `text` has tracking junk.
 
 In both sections, fixed links are written as section 8.2 makes them, before a query that the rule
 doesn't keep is swapped for a fake one (section 8.7), which is what `fake_query.json` tests.
@@ -365,7 +366,7 @@ doesn't keep is swapped for a fake one (section 8.7), which is what `fake_query.
 }
 ```
 
-Tests SPEC.md section 8.7 (**planned (#116)**). The fake is random, so a case says what it must
+Tests SPEC.md section 8.7. The fake is random, so a case says what it must
 look like rather than what it is:
 
 - `query`: a link's query, with its `?`.
@@ -590,7 +591,7 @@ Tests data files (SPEC.md section 2.5). `now` is the time of the import in Unix 
 - `invalid`: the file MUST be refused. It is given as JSON in `file`, or as raw text in `text`
   when it isn't valid JSON. Today is 1765000000 divided by 86400, as above.
 
-Until it has dossiers (section 10), an implementation ignores the `dossiers` key, so it skips the `imports` cases with `dossiers` in
+Without dossiers (section 10), an implementation ignores the `dossiers` key, so it skips the `imports` cases with `dossiers` in
 `before` or `file`, and the `invalid` cases with `dossiers` in `file`.
 
 ## topics.json
@@ -623,8 +624,7 @@ Until it has dossiers (section 10), an implementation ignores the `dossiers` key
 }
 ```
 
-Tests SPEC.md section 11 and the parts of sections 2.3, 4.6 and 5 that use it (**planned
-(#156)**). The model itself isn't tested: its scores differ a little between runtimes, so a case
+Tests SPEC.md section 11 and the parts of sections 2.3, 4.6 and 5 that use it. The model itself isn't tested: its scores differ a little between runtimes, so a case
 gives the scores or the ranking the model would produce, and tests everything around them.
 
 - `stopwords` is section 11.3's list. An implementation's stopwords must be exactly these.
@@ -671,15 +671,15 @@ without one, the variable is unset.
 `links` checks reading `CIABOT_RAADS_URL`: each entry's raw `value` either gives the link `want`
 (`""` for no link) or, with `"invalid": true`, stops the bot at startup.
 
-A `leaderboard` step (section 12.1, **planned (#187)**) passes no options. Its replies are
+A `leaderboard` step (section 12.1) passes no options. Its replies are
 ephemeral like the others, and their mentions MUST NOT ping anyone.
 
 `data_files` checks the `raads` key of a data file (section 2.5). The server starts with the
 scores in `before`, a map from user ID to score (none when left out), in server `1`. Then `file` is
 imported, and the server MUST end up with exactly the scores in `want`, which an export MUST also
 write as `raads` (in any order). `ignored` lists the ignored key paths (none when left out). With
-`"invalid": true` the file MUST be refused and no score changes. Go's data file runner
-(`data_file.json`) doesn't know `raads` yet, which is why these cases live here.
+`"invalid": true` the file MUST be refused and no score changes. They're here, not in
+`data_file.json`, so that an implementation without RAADS-R scores can still run all of that file.
 
 ## `sync.json`
 

@@ -97,3 +97,36 @@ func serveOne(t *testing.T, listener net.Listener, serve func(net.Conn)) {
 		<-done
 	})
 }
+
+func TestAnalyzeAndLegacyWorkerFallback(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "new worker"
+		if legacy {
+			name = "legacy worker"
+		}
+		t.Run(name, func(t *testing.T) {
+			listener := listen(t)
+			serveOne(t, listener, func(conn net.Conn) {
+				var wire struct{ Operation, Text string }
+				if err := json.NewDecoder(conn).Decode(&wire); err != nil {
+					return
+				}
+				if legacy {
+					_ = json.NewEncoder(conn).Encode(response{Version: 1, Result: Result{State: Unavailable}})
+					return
+				}
+				if wire.Operation == "analyze" && wire.Text == "two words" {
+					_ = json.NewEncoder(conn).Encode(Analysis{Version: 1, State: "ready", Scores: []float64{.5}, Rank: []int{0}})
+				}
+			})
+			result, err := NewClient(listener.Addr().String()).Analyze(t.Context(), "two words", []Topic{{Name: "vibes", Examples: []string{"good vibes"}}}, []string{"words"})
+			if legacy {
+				if err == nil {
+					t.Error("legacy worker appeared to support topic analysis")
+				}
+			} else if err != nil || len(result.Scores) != 1 || result.Scores[0] != .5 || len(result.Rank) != 1 || result.Rank[0] != 0 {
+				t.Fatalf("analysis=%+v, err=%v", result, err)
+			}
+		})
+	}
+}

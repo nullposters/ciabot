@@ -149,6 +149,7 @@ func DefaultStyles() []string {
 type Settings struct {
 	RandomChance     int            `json:"random_chance"`
 	RandomWordChance int            `json:"random_word_chance"`
+	RandomMode       string         `json:"random_mode"`
 	ChannelsCover    string         `json:"channels_cover"`
 	TalliesEnabled   bool           `json:"tallies_enabled"`
 	ReactionsEnabled bool           `json:"reactions_enabled"`
@@ -183,7 +184,29 @@ type Settings struct {
 	// EmbedFixes are the embed-fix rules, in order. A server stored before they existed gets
 	// the defaults (decodeSettings decodes over them).
 	EmbedFixes []EmbedFix `json:"embed_fixes"`
+	// EmbedsMode is how embed fixes go out: EmbedsReply or EmbedsReplace.
+	EmbedsMode string `json:"embeds_mode"`
+	// TrackingSticker is sent when a fixed link had tracking junk (spec section 8.6); zero turns
+	// that off. TrackingStickerChance is in percent, TrackingStickerCooldown in seconds.
+	TrackingSticker         snowflake.ID `json:"tracking_sticker,omitempty"`
+	TrackingStickerChance   int          `json:"tracking_sticker_chance"`
+	TrackingStickerCooldown int          `json:"tracking_sticker_cooldown"`
+
+	// The spec's opt-in dossiers (enlist_settings.go), kept in every CIABOT_DOSSIERS mode.
+	DossiersEnabled  bool               `json:"dossiers_enabled"`
+	DossierInterests []string           `json:"dossier_interests,omitempty"`
+	DossierExamples  []InterestExamples `json:"dossier_examples,omitempty"`
+	DossierReactions []InterestReaction `json:"dossier_reactions,omitempty"`
+	DossierChannels  []snowflake.ID     `json:"dossier_channels,omitempty"`
 }
+
+// Values of Settings.EmbedsMode.
+const (
+	// EmbedsReply replies with the fixed links (spec section 8.3).
+	EmbedsReply = "reply"
+	// EmbedsReplace replays the message with its links fixed (spec section 8.5).
+	EmbedsReplace = "replace"
+)
 
 // DefaultSettings returns the settings of a server that hasn't changed anything.
 // There are no default trigger words: mods add their own.
@@ -192,6 +215,7 @@ func DefaultSettings() Settings {
 		Enabled:          true,
 		RandomChance:     50,
 		RandomWordChance: 800,
+		RandomMode:       "words",
 		ChannelsCover:    "redaction",
 		TalliesEnabled:   true,
 		ReactionsEnabled: true,
@@ -204,6 +228,9 @@ func DefaultSettings() Settings {
 		// Embed fixes are independent of redaction and on by default.
 		EmbedsEnabled: true,
 		EmbedFixes:    DefaultEmbedFixes(),
+		EmbedsMode:    EmbedsReplace,
+
+		TrackingStickerChance: 100,
 	}
 }
 
@@ -214,7 +241,7 @@ func (s Settings) Paused(now time.Time) bool {
 
 // Validate reports every problem with s, joined.
 func (s Settings) Validate() error {
-	errs := s.validateMessageSettings()
+	errs := append(s.validateMessageSettings(), s.validateDossierSettings()...)
 	percent := func(name string, v int) {
 		if v < 0 || v > 100 {
 			errs = append(errs, fmt.Errorf("%s must be between 0 and 100, got %d", name, v))
@@ -274,6 +301,15 @@ func (s Settings) Validate() error {
 		seenCh[id] = true
 	}
 	errs = append(errs, embed.Problems(EmbedRules(s.EmbedFixes))...)
+	if s.EmbedsMode != EmbedsReply && s.EmbedsMode != EmbedsReplace {
+		errs = append(errs, errors.New("embeds_mode must be reply or replace"))
+	}
+	if s.TrackingStickerChance < 1 || s.TrackingStickerChance > 100 {
+		errs = append(errs, fmt.Errorf("sticker chance must be between 1 and 100, got %d", s.TrackingStickerChance))
+	}
+	if maxSecs := int(MaxTallyCooldown.Seconds()); s.TrackingStickerCooldown < 0 || s.TrackingStickerCooldown > maxSecs {
+		errs = append(errs, fmt.Errorf("sticker cooldown must be 0 to %d seconds", maxSecs))
+	}
 	return errors.Join(errs...)
 }
 
@@ -325,6 +361,8 @@ func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 	// Stored Go settings from before random redaction preserve trigger-only behavior.
 	// New servers save their explicit default through EnsureGuild.
 	st.RandomChance = 0
+	// Those from before embeds_mode keep getting replies (spec section 2.2).
+	st.EmbedsMode = EmbedsReply
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
 		return Settings{}, fmt.Errorf("decode settings for guild %s: %w", guildID, err)
 	}
@@ -342,6 +380,7 @@ func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 // can't overwrite each other. If fn returns an error nothing is saved and that
 // error is returned. It returns the saved settings.
 func (s *Store) UpdateSettings(ctx context.Context, guildID snowflake.ID, fn func(*Settings) error) (Settings, error) {
+	defer s.changing(ctx)()
 	var st, before Settings
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -376,6 +415,7 @@ func loadSettings(ctx context.Context, tx *sql.Tx, guildID snowflake.ID) (Settin
 
 // SaveSettings validates st and stores it as the server's settings.
 func (s *Store) SaveSettings(ctx context.Context, guildID snowflake.ID, st Settings) error {
+	defer s.changing(ctx)()
 	var before Settings
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -402,6 +442,10 @@ func cloneSettings(st Settings) Settings {
 	for i := range st.Exclusions {
 		st.Exclusions[i].Features = slices.Clone(st.Exclusions[i].Features)
 	}
+	st.DossierInterests = slices.Clone(st.DossierInterests)
+	st.DossierExamples = slices.Clone(st.DossierExamples)
+	st.DossierReactions = slices.Clone(st.DossierReactions)
+	st.DossierChannels = slices.Clone(st.DossierChannels)
 	return st
 }
 

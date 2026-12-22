@@ -31,11 +31,10 @@ const (
 )
 
 type dossierCommands struct {
-	st      *store.Store
-	log     *slog.Logger
-	allowed []snowflake.ID
+	st  *store.Store
+	log *slog.Logger
 
-	// Serialize admin operations across the pilot. Activation has Discord side
+	// Serialize admin operations across servers. Activation has Discord side
 	// effects before writing the roster, and topic changes read before editing.
 	adminMu sync.Mutex
 }
@@ -119,7 +118,7 @@ func (d *dossierCommands) adminRoutes(r handler.Router) {
 func (d *dossierCommands) admin(name string, run func(context.Context, *handler.CommandEvent, snowflake.ID) (string, error)) handler.CommandHandler {
 	return func(e *handler.CommandEvent) error {
 		guild := e.GuildID()
-		if guild == nil || !slices.Contains(d.allowed, *guild) {
+		if guild == nil {
 			return e.CreateMessage(reply("Dossiers are unavailable in this server."))
 		}
 		member := e.Member()
@@ -135,7 +134,7 @@ func (d *dossierCommands) admin(name string, run func(context.Context, *handler.
 		message, err := run(ctx, e, *guild)
 		d.adminMu.Unlock()
 		if err != nil {
-			message = failureReply(d.log, "/cia-admin dossier "+name, guild.String(), err).Content
+			message = failureReply(d.log, adminCmd+" dossier "+name, guild.String(), err).Content
 		}
 		return updateDossierResponse(e, message)
 	}
@@ -225,7 +224,7 @@ func (d *dossierCommands) activate(ctx context.Context, e *handler.CommandEvent,
 			return "", userErrorf("No eligible server members were returned. Dossiers are still off.")
 		}
 	}
-	notice := "Dossier notice: an admin is setting up joke files in this channel. Once active, CIABot keeps 90 days of activity totals, including message counts, hours, replies, redactions and topic matches. Message text is processed locally for topics. Use /cia dossier view to open a file or contact a server admin to be removed. Activity from age-restricted channels can only be viewed from that channel."
+	notice := "Dossier notice: an admin is setting up joke files in this channel. Once active, CIABot keeps 90 days of activity totals, including message counts, hours, replies, redactions and topic matches. Message text is processed locally for topics. Use " + userCmd + " dossier view to open a file or contact a server admin to be removed. Activity from age-restricted channels can only be viewed from that channel."
 	if settings.Initialized {
 		notice += " Previously enrolled members keep their enrollment."
 	} else {
@@ -246,7 +245,7 @@ func (d *dossierCommands) activate(ctx context.Context, e *handler.CommandEvent,
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("Dossiers are active for %s in %s. New members must be added with `/cia-admin dossier add-user`.",
+	return fmt.Sprintf("Dossiers are active for %s in %s. New members must be added with `"+adminCmd+" dossier add-user`.",
 		pluralCount(count, "member"), pluralCount(len(channels), "channel")), nil
 }
 
@@ -389,7 +388,7 @@ func (d *dossierCommands) topics(ctx context.Context, _ *handler.CommandEvent, g
 		return "", err
 	}
 	if len(settings.Topics) == 0 {
-		return "This server has no dossier topics. Add one with `/cia-admin dossier set-topic`.", nil
+		return "This server has no dossier topics. Add one with `" + adminCmd + " dossier set-topic`.", nil
 	}
 	var detail, compact strings.Builder
 	detail.WriteString("**Dossier topics**\n")

@@ -28,7 +28,8 @@ func customServer(t *testing.T, st *store.Store, guild snowflake.ID) {
 		s.Words = []store.Word{{Text: "nuke"}, {Text: "dirty bomb"}, {Text: "js", Mode: store.MatchSubstring}}
 		s.Styles = []string{"[GONE]", "█"}
 		s.ChannelMode, s.Channels = store.ChannelsDeny, []snowflake.ID{30, 10}
-		s.EmbedsEnabled = false
+		s.EmbedsEnabled, s.EmbedsMode = false, store.EmbedsReply
+		s.TrackingSticker, s.TrackingStickerChance, s.TrackingStickerCooldown = 70, 25, 3600
 		s.EmbedFixes = []store.EmbedFix{{Site: "x.com", Host: "fixupx.com", KeepQuery: true, Upload: true}}
 		*ts = []store.Tally{
 			{Name: "food", Words: []store.Word{{Text: "pizza"}}, Reaction: "🍕", Header: "Hungry", Cooldown: time.Hour},
@@ -222,7 +223,7 @@ word = ["nuke"]
 		"Styles: 15 → 1 (1 added, 15 removed)",
 		"Channel list: every channel → only 2 channels",
 		"Embed fix for `x.com`: `fxtwitter.com` → `fixupx.com`",
-		"New embed fix `example.com` → `fixexample.com` (drops the query)",
+		"New embed fix `example.com` → `fixexample.com` (fakes the query)",
 		"No more embed fix for `instagram.com`",
 	}
 	if len(changes) < len(want) || !slices.Equal(changes[:len(want)], want) {
@@ -318,6 +319,14 @@ func TestDataFileRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for user, score := range map[snowflake.ID]int{300: 240, 100: 0} {
+		if err := st.SetRaads(ctx, 1, user, score); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SetRaads(ctx, 2, 100, 50); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.UpdateSettings(ctx, 1, func(s *store.Settings) error {
 		s.PausedForever = true
 		return nil
@@ -332,6 +341,10 @@ func TestDataFileRoundTrip(t *testing.T) {
   "tallies": [
     {"name":"food","counts":[]},
     {"name":"js","counts":[{"user":"100","count":1,"last":1796126400},{"user":"300","count":1,"last":1796126400}]}
+  ],
+  "raads": [
+    {"user":"100","score":0},
+    {"user":"300","score":240}
   ]
 }
 `
@@ -347,7 +360,7 @@ func TestDataFileRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantChanges := []string{"Pause: none → until resumed", "Tally `js`: counts for 2 people replace the counts for 0 people"}
+	wantChanges := []string{"Pause: none → until resumed", "Tally `js`: counts for 2 people replace the counts for 0 people", "RAADS-R scores: 1 added, 1 replaced"}
 	if !slices.Equal(changes, wantChanges) || len(notes) != 0 {
 		t.Errorf("preview = %q, %q; want %q", changes, notes, wantChanges)
 	}
@@ -383,7 +396,7 @@ func TestExportWithDataSays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(m.Content, "import the settings file there first, then the data file") {
+	if !strings.Contains(m.Content, "import the settings file there first, then the data file") || !strings.Contains(m.Content, "activity and scores") {
 		t.Errorf("content = %q", m.Content)
 	}
 	var raw map[string]any
@@ -433,5 +446,36 @@ func mapKeys[V any](m map[string]V) func(func(string) bool) {
 				return
 			}
 		}
+	}
+}
+
+func TestSettingsImportDropsMissingSticker(t *testing.T) {
+	st := openTestStore(t)
+	file := []byte("format = 1\ntracking_sticker = 70\ntracking_sticker_chance = 50\n")
+	const note = "Left out the tracking sticker: it isn't one of this server's stickers."
+	for _, tt := range []struct {
+		has  func(snowflake.ID) bool
+		want snowflake.ID
+	}{
+		{func(snowflake.ID) bool { return false }, 0},
+		{func(id snowflake.ID) bool { return id == 70 }, 70},
+		{nil, 70}, // not known
+	} {
+		im := importer{st: st, guildID: 1, content: file, hasSticker: tt.has}
+		_, notes, err := im.apply(context.Background(), transferNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := serverState(t, st, 1); s.TrackingSticker != tt.want || s.TrackingStickerChance != 50 || slices.Contains(notes, note) != (tt.want == 0) {
+			t.Errorf("sticker %d, chance %d, notes %q; want sticker %d", s.TrackingSticker, s.TrackingStickerChance, notes, tt.want)
+		}
+	}
+	// A file without the key leaves the server's sticker alone, whatever the server has.
+	im := importer{st: st, guildID: 1, content: []byte("format = 1\nenabled = false\n"), hasSticker: func(snowflake.ID) bool { return false }}
+	if _, notes, err := im.apply(context.Background(), transferNow); err != nil || len(notes) != 0 {
+		t.Errorf("notes %q, %v; want none", notes, err)
+	}
+	if s, _ := serverState(t, st, 1); s.TrackingSticker != 70 {
+		t.Errorf("sticker = %d, want 70 kept", s.TrackingSticker)
 	}
 }

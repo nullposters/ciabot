@@ -16,6 +16,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -36,74 +37,70 @@ func runTallyChange(tally store.Tally, change tallyChange) (store.Tally, string,
 	return tally, msg, err
 }
 
-func TestTallyCommandCreate(t *testing.T) {
-	c := tallyCommandCreate()
-	if c.Name != "tally" || !slices.Equal(c.Contexts, guildOnly) {
-		t.Errorf("Name = %q, Contexts = %v", c.Name, c.Contexts)
+// adminTallyGroup is /cia-admin tally as it's registered.
+func adminTallyGroup(t *testing.T) discord.ApplicationCommandOptionSubCommandGroup {
+	t.Helper()
+	for _, c := range Commands(config.DossiersRoster) {
+		if c.CommandName() != "cia-admin" {
+			continue
+		}
+		for _, o := range c.(discord.SlashCommandCreate).Options {
+			if g, ok := o.(discord.ApplicationCommandOptionSubCommandGroup); ok && g.Name == "tally" {
+				return g
+			}
+		}
 	}
-	perms := c.DefaultMemberPermissions.Value
-	if perms == nil || *perms != discord.PermissionManageMessages {
-		t.Errorf("DefaultMemberPermissions = %v, want Manage Messages", perms)
-	}
+	t.Fatal("/cia-admin has no tally group")
+	return discord.ApplicationCommandOptionSubCommandGroup{}
+}
 
+func TestTallyCommands(t *testing.T) {
 	var subs []string
-	for _, opt := range c.Options {
-		sub := opt.(discord.ApplicationCommandOptionSubCommand)
+	for _, sub := range adminTallyGroup(t).Options {
 		subs = append(subs, sub.Name)
 		for _, o := range sub.Options {
 			if s, ok := o.(discord.ApplicationCommandOptionString); ok && s.Name == "tally" {
 				if !s.Autocomplete || !s.Required {
-					t.Errorf("/tally %s: tally option must be required and autocompleted", sub.Name)
+					t.Errorf("tally %s: tally option must be required and autocompleted", sub.Name)
 				}
 				if !slices.Contains(tallySubcommands, sub.Name) {
-					t.Errorf("/tally %s has a tally option but no autocomplete route", sub.Name)
+					t.Errorf("tally %s has a tally option but no autocomplete route", sub.Name)
 				}
 			}
 		}
 	}
-	want := []string{"create", "delete", "reset", "list", "words-add", "words-remove", "reaction", "header", "cooldown", "skip-urls"}
+	slices.Sort(subs)
+	want := []string{"cooldown", "create", "delete", "header", "list", "reaction", "reset", "skip-urls", "test", "topic", "words-add", "words-remove"}
 	if !slices.Equal(subs, want) {
 		t.Errorf("subcommands = %v, want %v", subs, want)
 	}
 }
 
-func TestLeaderboardCommandIsForEveryone(t *testing.T) {
-	c := leaderboardCommand(nil, nil).create
-	if c.Name != "leaderboard" || !slices.Equal(c.Contexts, guildOnly) {
-		t.Errorf("Name = %q, Contexts = %v", c.Name, c.Contexts)
-	}
-	if !c.DefaultMemberPermissions.IsZero() {
-		t.Errorf("DefaultMemberPermissions = %v, want unset", c.DefaultMemberPermissions)
-	}
-	if len(c.Options) != 1 {
-		t.Fatalf("options = %v, want just tally", c.Options)
-	}
-	if o, ok := c.Options[0].(discord.ApplicationCommandOptionString); !ok || o.Name != "tally" || !o.Autocomplete || !o.Required {
-		t.Errorf("option = %+v, want a required, autocompleted tally", c.Options[0])
-	}
-}
-
 func TestRouterHandlesTallyCommands(t *testing.T) {
-	r := router(nil, slog.New(slog.DiscardHandler))
+	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil, "")
 	slash := int(discord.ApplicationCommandTypeSlash)
-	for _, p := range []string{
-		"/tally/create", "/tally/delete", "/tally/reset", "/tally/list", "/tally/words-add", "/tally/words-remove",
-		"/tally/reaction", "/tally/header", "/tally/cooldown", "/tally/skip-urls", "/leaderboard",
-	} {
+	paths := []string{"/cia/leaderboard"}
+	for _, sub := range adminTallyGroup(t).Options {
+		paths = append(paths, "/cia-admin/tally/"+sub.Name)
+	}
+	for _, p := range paths {
 		if !r.Match(p, discord.InteractionTypeApplicationCommand, slash) {
 			t.Errorf("router has no command handler for %s", p)
 		}
 	}
+	complete := []string{"/cia/leaderboard"}
 	for _, sub := range tallySubcommands {
-		if !r.Match("/tally/"+sub, discord.InteractionTypeAutocomplete, 0) {
-			t.Errorf("router has no autocomplete handler for /tally/%s", sub)
+		complete = append(complete, "/cia-admin/tally/"+sub)
+	}
+	for _, p := range complete {
+		if !r.Match(p, discord.InteractionTypeAutocomplete, 0) {
+			t.Errorf("router has no autocomplete handler for %s", p)
 		}
 	}
-	if !r.Match("/leaderboard", discord.InteractionTypeAutocomplete, 0) {
-		t.Error("router has no autocomplete handler for /leaderboard")
-	}
-	if r.Match("/tally/nope", discord.InteractionTypeApplicationCommand, slash) {
-		t.Error("router matched an unknown subcommand")
+	for _, p := range []string{"/cia-admin/tally/nope", "/tally/list", "/leaderboard"} {
+		if r.Match(p, discord.InteractionTypeApplicationCommand, slash) {
+			t.Errorf("router matched %s", p)
+		}
 	}
 }
 
@@ -113,11 +110,11 @@ func TestCreateTally(t *testing.T) {
 	const guild = snowflake.ID(42)
 
 	t.Run("creates with normalized name and words", func(t *testing.T) {
-		msg, err := createTally(ctx, st, guild, " DotNet ", " .net ,  dot   net,,", " <:dotnet:77> ", "")
+		msg, err := createTally(ctx, st, guild, " DotNet ", " .net ,  dot   net,,", " <:dotnet:77> ", "", tallyTopicInput{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := "Created tally **dotnet**: messages with **.net**, **dot net** get <:dotnet:77>. `/leaderboard tally:dotnet` shows the counts."
+		want := "Created tally **dotnet**: messages with **.net**, **dot net** get <:dotnet:77>. `/cia leaderboard tally:dotnet` shows the counts."
 		if msg != want {
 			t.Errorf("msg = %q\nwant  %q", msg, want)
 		}
@@ -130,7 +127,7 @@ func TestCreateTally(t *testing.T) {
 		}
 	})
 	t.Run("substring mode", func(t *testing.T) {
-		if _, err := createTally(ctx, st, guild, "py", "py", bad, "substring"); err != nil {
+		if _, err := createTally(ctx, st, guild, "py", "py", bad, "substring", tallyTopicInput{}); err != nil {
 			t.Fatal(err)
 		}
 		got, _ := st.Tally(ctx, guild, "py")
@@ -148,7 +145,7 @@ func TestCreateTally(t *testing.T) {
 			"bad match":       {"new", "a", bad, "regex", "Unknown match mode"},
 		} {
 			t.Run(name, func(t *testing.T) {
-				_, err := createTally(ctx, st, guild, args.name, args.words, args.reaction, args.match)
+				_, err := createTally(ctx, st, guild, args.name, args.words, args.reaction, args.match, tallyTopicInput{})
 				wantUserError(t, err, args.want)
 			})
 		}
@@ -159,11 +156,11 @@ func TestCreateTally(t *testing.T) {
 	t.Run("tally limit", func(t *testing.T) {
 		const full = snowflake.ID(43)
 		for i := range store.MaxTallies {
-			if _, err := createTally(ctx, st, full, fmt.Sprintf("t%d", i), "x", bad, ""); err != nil {
+			if _, err := createTally(ctx, st, full, fmt.Sprintf("t%d", i), "x", bad, "", tallyTopicInput{}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		_, err := createTally(ctx, st, full, "one-more", "x", bad, "")
+		_, err := createTally(ctx, st, full, "one-more", "x", bad, "", tallyTopicInput{})
 		wantUserError(t, err, "already has 25 tallies")
 	})
 }
@@ -172,7 +169,7 @@ func TestApplyTallyChange(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	const guild = snowflake.ID(42)
-	if _, err := createTally(ctx, st, guild, "js", "js", bad, "substring"); err != nil {
+	if _, err := createTally(ctx, st, guild, "js", "js", bad, "substring", tallyTopicInput{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -223,9 +220,27 @@ func TestTallyWordChanges(t *testing.T) {
 			t.Errorf("msg = %q", msg)
 		}
 	})
-	t.Run("add refuses a listed word", func(t *testing.T) {
-		_, _, err := runTallyChange(base, addTallyWords("new, DOTNET", ""))
+	t.Run("add skips and names listed words", func(t *testing.T) {
+		got, msg, err := runTallyChange(base, addTallyWords("new, DOTNET, dotnet", ""))
+		if err != nil || len(got.Words) != 3 || got.Words[2].Text != "new" {
+			t.Fatalf("words = %v, %v", got.Words, err)
+		}
+		if msg != "Added **new** to **dotnet**. It has 3 words. Already there: **dotnet**." {
+			t.Errorf("msg = %q", msg)
+		}
+	})
+	t.Run("add refuses when every word is listed", func(t *testing.T) {
+		_, _, err := runTallyChange(base, addTallyWords("DOTNET", ""))
 		wantUserError(t, err, "**dotnet** is already a word of **dotnet**.")
+		_, _, err = runTallyChange(base, addTallyWords("DOTNET, .net", ""))
+		wantUserError(t, err, "**dotnet** already has all of those words.")
+	})
+	t.Run("a tally with a topic can lose its last word", func(t *testing.T) {
+		b := base
+		b.Topic = []string{"code"}
+		if got, _, err := runTallyChange(b, removeTallyWords("dotnet, .net")); err != nil || len(got.Words) != 0 {
+			t.Errorf("words = %v, %v", got.Words, err)
+		}
 	})
 	t.Run("remove", func(t *testing.T) {
 		got, msg, err := runTallyChange(base, removeTallyWords(" .NET "))
@@ -295,7 +310,7 @@ func TestTallySettingChanges(t *testing.T) {
 }
 
 func TestTalliesList(t *testing.T) {
-	if got := talliesList(nil).Content; got != "No tallies yet. Create one with `/tally create`." {
+	if got := talliesList(nil).Content; got != "No tallies yet. Create one with `/cia-admin tally create`." {
 		t.Errorf("empty = %q", got)
 	}
 	d := dotnetTally()
