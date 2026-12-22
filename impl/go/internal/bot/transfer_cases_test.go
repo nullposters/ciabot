@@ -28,8 +28,7 @@ const (
 // plannedSettings are the settings of spec section 2.2 this bot hasn't built yet, with their
 // issues. A settings file's key for one is ignored here, so a case whose file sets one is
 // skipped, and their values in a case's want aren't checked. Remove a key when it's built.
-var plannedSettings = map[string]string{
-}
+var plannedSettings = map[string]string{}
 
 func readCases(t *testing.T, path string, v any) {
 	t.Helper()

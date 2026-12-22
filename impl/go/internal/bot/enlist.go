@@ -70,7 +70,7 @@ func (c *enlistRecorder) hook(ctx context.Context, in incoming, out outcome) {
 	}
 	totals := store.EnlistTotals{Messages: 1, Channels: map[snowflake.ID]int{channel: 1}}
 	totals.Hours[sent.UTC().Hour()] = 1
-	if out.Replay != nil {
+	if out.Redacted {
 		totals.Redactions = 1
 	}
 	if reply := replyTo(in.GuildID, m); reply != nil && reply.AuthorID != 0 && reply.AuthorID != m.Author.ID {
