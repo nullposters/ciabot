@@ -31,6 +31,7 @@ actor DiscordSync {
     private var worker: Task<Void, Never>?
     private var timer: Task<Void, Never>?
     private var wake: AsyncStream<Void>.Continuation?
+    private var flushTicks: AsyncStream<Void>.Continuation?
     private var pushes: [CheckedContinuation<Bool, any Error>] = []
     private var receipt: UInt64?
     private(set) var activeGuild: UInt64?
@@ -177,6 +178,7 @@ actor DiscordSync {
         timer = Task { [sleep] in
             while !Task.isCancelled {
                 do { try await sleep() } catch { return }
+                flushTicks?.yield(())
                 wake.yield(())
             }
         }
@@ -214,14 +216,7 @@ actor DiscordSync {
             if let previous = attempt { try await retry(previous, history: history) }
             // A gap keeps the inbound cursor in place. Ordinary uploads still have
             // their own retry schedule. A full replacement needs an up-to-date view.
-            var caughtUp = false
-            do {
-                try await read(history)
-                caughtUp = true
-            } catch {
-                try checkDelivery(history)
-                diagnostic("Sync history is incomplete. Retrying from the saved position.")
-            }
+            let caughtUp = try await read(history, allowGap: true)
             try await flush(history)
             // Edits after a failed batch belong to the next pass. Do one such pass
             // on recovery without chasing the live queue indefinitely.
@@ -229,7 +224,9 @@ actor DiscordSync {
             if caughtUp, receipt != nil { try await read(history) }
             for request in requested {
                 try checkDelivery(history)
-                guard caughtUp else { throw TransferError("Sync history is incomplete. Retry the push after catch-up.") }
+                guard caughtUp, receipt == nil else {
+                    throw TransferError("Sync history is incomplete. Retry the push after catch-up.")
+                }
                 let boundary = try await store.prepareSyncDelivery(guild: history.guild, now: now(), push: true,
                                                                     diagnostic: diagnostic)
                 try await send(boundary.batches, history: history)
@@ -282,19 +279,41 @@ actor DiscordSync {
             }
             try await upload(pending, history: history)
         } catch {
-            try? await boundedRead { try await self.read(history) }
+            _ = try? await boundedRead { try await self.read(history) }
             throw error
         }
     }
 
-    private func read(_ history: SyncHistory, requiring snapshot: UInt64? = nil) async throws {
+    @discardableResult
+    private func read(_ history: SyncHistory, requiring snapshot: UInt64? = nil, allowGap: Bool = false) async throws -> Bool {
         try checkDelivery(history)
-        let cursor = try await history.read(requiring: snapshot) { id, nonce in await self.accept(id: id, nonce: nonce) }
-        await store.finishSyncRead(through: cursor)
-        if let receipt, cursor < receipt {
-            throw TransferError("The sync message has not appeared in channel history yet.")
+        let expected = receipt
+        // Keep one ordered reader alive through slow downloads. The worker remains
+        // the only sender, and never starts a new POST during retry reconciliation.
+        let (ticks, tick) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        if attempt == nil { flushTicks = tick }
+        defer { flushTicks = nil }
+        async let progress: UInt64 = {
+            defer { tick.finish() }
+            return try await history.read(requiring: snapshot) { id, nonce in await self.accept(id: id, nonce: nonce) }
+        }()
+        // An upload failure must reach the retry path, even when history gaps are allowed.
+        for await _ in ticks { try await flush(history) }
+        do {
+            let cursor = try await progress
+            await store.finishSyncRead(through: cursor)
+            if let expected, cursor < expected {
+                throw TransferError("The sync message has not appeared in channel history yet.")
+            }
+            // A tick may have sent another batch after the final page was fetched.
+            if let receipt, cursor >= receipt { self.receipt = nil }
+            return true
+        } catch {
+            try checkDelivery(history)
+            guard allowGap else { throw error }
+            diagnostic("Sync history is incomplete. Retrying from the saved position.")
+            return false
         }
-        receipt = nil
     }
 
     private func accept(id: UInt64, nonce: String) async {

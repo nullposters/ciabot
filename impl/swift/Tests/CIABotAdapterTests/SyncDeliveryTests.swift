@@ -9,6 +9,60 @@ import Testing
 @testable import CIABot
 
 @Suite struct SyncDeliveryTests {
+    @Test("Timer ticks send local changes during a slow download, but a push waits for ordered history",
+          arguments: [2, 100])
+    func flushesWhileCatchingUp(backlog: Int) async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100)
+        let channel = TestSyncChannel()
+        // A full page picks up the new receipts during this read. A short page needs another read.
+        let empty = Data(#"{"ciabot_sync":1,"server":"2","events":[]}"#.utf8)
+        for _ in 1..<backlog { await channel.appendPeerPost(empty) }
+        let last = Data(#"{"ciabot_sync":1,"server":"2","events":[{"type":"raads","user":"11","score":90}]}"#.utf8)
+        let head = await channel.appendPeerPost(last)
+        let (paused, resume) = AsyncStream<Void>.makeStream()
+        let (ticks, clock) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient(responder: channel.respond)
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
+                               download: { address, limit in
+                                   let data = try await channel.download(address, limit: limit)
+                                   if address.hasSuffix("/102") { for await _ in paused {} }
+                                   try Task.checkCancellation()
+                                   return data
+                               }, sleep: {
+                                   for await _ in ticks { return }
+                                   throw CancellationError()
+                               }, diagnostic: { Issue.record("\($0)") })
+        #expect(await sync.ready() == 2)
+        let stalled = try await eventually { await channel.reads == 2 }
+        #expect(stalled)
+        let push = Task { try await sync.push(guild: 2) }
+        for score in 1...2 {
+            try await store.setRaadsScore(score, for: 2, user: 50)
+            clock.yield(())
+            let sent = try await eventually { await channel.uploads.count == score }
+            #expect(sent)
+            if !sent { break }
+        }
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 101)
+        let early = await channel.uploads
+        #expect(try early.map { try firstEvent(in: $0)["score"] as? Int } == [1, 2])
+
+        resume.finish()
+        #expect(try await push.value)
+        let uploads = await channel.uploads
+        #expect(try uploads.map { try firstEvent(in: $0)["type"] as? String } == ["raads", "raads", "state"])
+        #expect(try await store.raadsScore(for: 2, user: 11) == 90)
+        #expect(try await store.raadsScore(for: 2, user: 50) == 2)
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == head + 3)
+        #expect(await channel.reads == backlog + 3)
+        clock.finish()
+        await sync.shutdown()
+        try await store.close()
+    }
+
     @Test("A failed initial head lookup keeps elected credits and command edits until delivery")
     func capturesChangesBeforeFirstCursor() async throws {
         let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",

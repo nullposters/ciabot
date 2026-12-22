@@ -2,6 +2,15 @@
 
 [Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
+## PR #212 catch-up and PostgreSQL contention · 2026-12-22
+
+One writer worked from `9276bd5` on `features/CIA-193-swift-sync` in `/Users/emily/Projects/shitposts/ciabot/impl/swift`. The local patch covers `DiscordSync.swift`, `SyncDeliveryTests.swift`, `PostgresMigrationTests.swift` and this note.
+
+- [Swift checks](https://github.com/nullposters/ciabot/actions/runs/51177672669/job/158063651653) reported four schema initialization failures. PostgreSQL logged five-second timeouts on `pg_advisory_xact_lock`. Migration and integration tests now share the serialized suite because their schemas share the writer lock. The concurrent startup and timeout tests still exercise competing connections.
+- The [catch-up regression](https://github.com/nullposters/ciabot/pull/212#discussion_r5024367159) reproduced a stalled upload before the fix. With backlogs of 2 and 100 messages, two timer ticks now deliver two local edits while the second download waits. The cursor stays at the first message until the download completes. The subsequent moderator push includes the peer's last edit.
+
+`swift test --force-resolved-versions` with Swift 6.4.2 and PostgreSQL 16.16 passed all 323 core and 138 adapter tests on macOS arm64 with the explicit TestingMacros path. Linux arm64 passed 460 tests on two CPU cores and skipped only `realEmbeddings`, which passed on macOS. Both executables reported `1.0.0-beta.1`. Discord was simulated.
+
 ## Replay after deletion or import · 2026-12-22
 
 Both writers started at `d59c1dd` in `impl/swift/`. The detached checkout at `/private/tmp/ciabot-212-tally-d59c1dd` owned `SyncStore.swift` and `SyncStoreTests.swift`. The integration checkout at `/Users/emily/Projects/shitposts/ciabot` on `features/CIA-193-swift-sync` owned `SyncChanges.swift`, `SyncChangesTests.swift` and this note.
