@@ -223,9 +223,10 @@ are examples; if you change them, change them in the unit too.
 Things to know:
 
 - **When it exits.** After an error or a crash, or when Discord can't be reached at startup, it is
-  started again 2 minutes later, for as long as it takes. So a mistake in the settings doesn't show as
+  started again 5 minutes later, for as long as it takes. So a mistake in the settings doesn't show as
   `failed`: check the logs. After fixing one, `sudo systemctl restart ciabot` skips the wait. Don't
-  shorten it much: Discord resets the token of a bot that logs in more than 1,000 times a day.
+  shorten it: Discord resets the token of a bot that logs in more than 1,000 times a day, and with
+  sync one start can log in twice.
 - **Memory.** `MemoryMax` covers the bot and the video tools it runs. When they reach it, the kernel
   kills the biggest process, normally the tool, and `OOMPolicy=continue` keeps the bot running; that
   video goes out as a link. In a unit of your own, set `OOMPolicy=continue` too: systemd's default

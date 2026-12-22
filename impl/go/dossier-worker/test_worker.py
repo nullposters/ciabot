@@ -127,6 +127,13 @@ class ScorerTests(unittest.TestCase):
             self.assertEqual(self.cached(embedded, [first, third]), [])
             self.assertEqual(self.cached(embedded, [second]), [["b 0", "b 1"]])
 
+    def test_failed_request_leaves_nothing_in_the_cache(self):
+        for bad in ([[1.0, 0.0], [0.0, 0.0]], [[1.0, 0.0]]):
+            self.scorer.embed = lambda _, bad=bad: bad
+            with self.assertRaises(ValueError):
+                self.scorer.examples(self.profile("a", 2))
+            self.assertEqual(len(self.scorer.example_vectors), 0)
+
     def test_only_new_examples_are_embedded(self):
         embedded = []
         self.scorer.embed = lambda texts: embedded.append(texts) or [[1.0, 0.0] for _ in texts]

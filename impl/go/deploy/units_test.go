@@ -40,6 +40,9 @@ func TestBotUnitHasItsLimits(t *testing.T) {
 		"OOMPolicy": "continue",
 		// With a limit, an outage at startup leaves the bot down for good.
 		"StartLimitIntervalSec": "0",
+		// Shorter, and a bot that can't start may log in to Discord over 1,000 times a day, twice per
+		// start with sync. Discord then resets its token.
+		"RestartSec": "5min",
 	} {
 		if v := directives(t, "ciabot.service.example", key); !slices.Equal(v, []string{want}) {
 			t.Errorf("%s = %q, want %q", key, v, want)

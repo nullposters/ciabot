@@ -185,6 +185,7 @@ The example unit retries for good, so its bot moves to a new release at its next
 gave up (`systemctl status ciabot` says `failed`) is started again by the next release that is
 installed. To keep it down instead, disable it, or run `sudo systemctl reset-failed ciabot`, after
 which it counts as stopped. `systemctl stop` alone doesn't change that it failed.
+A unit that was started but never enabled counts as disabled, so enable every bot you want back.
 
 The updater never installs a release older than the current one or than the one in `highest`, even if
 `current` is lost, and needs no root. It reads GitHub's release list until past the installed release,

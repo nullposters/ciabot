@@ -69,8 +69,9 @@ class Scorer:
         phrases = dict.fromkeys(phrase for group in groups for phrase in group)
         missing = [phrase for phrase in phrases if phrase not in self.example_vectors]
         if missing:
-            for phrase, vector in zip(missing, self.embed(missing), strict=True):
-                self.example_vectors[phrase] = unit(vector)
+            # All of them before any is kept: a bad vector would skip the limit below.
+            new = {phrase: unit(vector) for phrase, vector in zip(missing, self.embed(missing), strict=True)}
+            self.example_vectors.update(new)
         for phrase in phrases:
             self.example_vectors.move_to_end(phrase)
         vectors = {phrase: self.example_vectors[phrase] for phrase in phrases}

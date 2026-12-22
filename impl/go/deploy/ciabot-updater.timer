@@ -1,5 +1,5 @@
 # Runs ciabot-updater.service a couple of minutes after boot and then every 10 minutes.
-# GitHub allows 60 unauthenticated API requests an hour per address; this uses 6.
+# GitHub allows 60 unauthenticated API requests an hour per address; this normally uses 12.
 
 [Unit]
 Description=Check for a signed CIABot release

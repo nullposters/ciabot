@@ -36,10 +36,11 @@ UMask=0077
 # reached at startup. With a start limit, an outage or a slow router after a power cut would
 # leave it down for good. The wait keeps a bot that can't start (a wrong token, an intent
 # switched off) under the 1000 logins a day Discord allows; past those it resets the token.
+# With sync set up, one start can log in twice, so that is up to 576 a day.
 # Don't exempt exit code 2 (bad configuration) with RestartPreventExitStatus=: a Go program
 # that crashes exits with 2 as well.
 Restart=on-failure
-RestartSec=2min
+RestartSec=5min
 # Shutdown first finishes the messages in flight, then closes the gateway. That normally takes
 # a few seconds, but up to 2 minutes when Discord doesn't answer. Killed in between, the bot
 # could leave a message in the channel twice.
