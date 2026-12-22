@@ -23,7 +23,7 @@ import (
 const syncCasesPath = "../../../../spec/cases/sync.json"
 
 // syncKept are the events this bot applies. It keeps no dossiers as spec section 10 describes
-// them and no RAADS-R scores, so record, dossier and raads events do nothing here.
+// them and doesn't sync RAADS-R scores yet, so record, dossier and raads events do nothing here.
 var syncKept = []string{"count", "counts", "pause", "settings", "state"}
 
 type syncCaseMessage struct {
@@ -92,7 +92,7 @@ func TestSharedSyncCases(t *testing.T) {
 		t.Run(c.Name, func(t *testing.T) {
 			types := eventTypes(c.Messages)
 			if len(types) > 0 && !slices.ContainsFunc(types, func(k string) bool { return slices.Contains(syncKept, k) }) {
-				t.Skip("only dossier and RAADS-R events, which this bot doesn't keep")
+				t.Skip("only dossier and RAADS-R events, which this bot doesn't sync")
 			}
 			ran++
 			st := openTestStore(t)

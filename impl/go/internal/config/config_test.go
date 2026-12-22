@@ -146,6 +146,11 @@ func TestLoadErrors(t *testing.T) {
 			wantErr: []string{`CIABOT_DOSSIERS must be off or roster, got "enlist"`},
 		},
 		{
+			name:    "raads link without https",
+			vars:    map[string]string{EnvToken: testToken, EnvRaadsURL: "http://raads.example"},
+			wantErr: []string{"CIABOT_RAADS_URL must be a link starting with https://"},
+		},
+		{
 			name:    "all errors reported together",
 			vars:    map[string]string{EnvDevGuildID: "nope"},
 			wantErr: []string{"DISCORD_TOKEN is required", "CIABOT_DEV_GUILD_ID must be a Discord server ID"},

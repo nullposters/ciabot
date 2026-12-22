@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/nullposters/ciabot/impl/go/internal/syncroles"
@@ -42,6 +44,8 @@ const (
 	EnvSyncRoleGuild = "CIABOT_SYNC_ROLE_GUILD"
 	EnvSyncRoles     = "CIABOT_SYNC_ROLES"
 	EnvSyncRolePeers = "CIABOT_SYNC_ROLE_PEERS"
+	// EnvRaadsURL is a page where people can take the RAADS-R (spec section 12).
+	EnvRaadsURL = "CIABOT_RAADS_URL"
 )
 
 // The values of CIABOT_DOSSIERS. The spec's opt-in dossiers (section 10) will be another one.
@@ -53,6 +57,9 @@ const (
 
 // MaxSyncPeers is the most bots CIABOT_SYNC_PEERS can list.
 const MaxSyncPeers = 25
+
+// MaxRaadsURL is the longest CIABOT_RAADS_URL, in characters.
+const MaxRaadsURL = 500
 
 // DefaultDBName is the database file name used when CIABOT_DB is not set.
 const DefaultDBName = "ciabot.db"
@@ -92,6 +99,8 @@ type Config struct {
 	SyncRoleGuild snowflake.ID
 	SyncRolePeers []snowflake.ID
 	SyncRoles     []string
+	// RaadsURL is what /cia raads take links to, or empty for no link.
+	RaadsURL string
 }
 
 // Load builds a Config from getenv (os.Getenv in production).
@@ -154,6 +163,11 @@ func Load(getenv func(string) string) (Config, error) {
 			cfg.DossierThreshold = &threshold
 		}
 	}
+	raadsURL, err := readRaadsURL(getenv(EnvRaadsURL))
+	if err != nil {
+		errs = append(errs, err)
+	}
+	cfg.RaadsURL = raadsURL
 	errs = append(errs, cfg.loadSync(getenv)...)
 	errs = append(errs, cfg.loadSyncRoles(getenv)...)
 	if len(errs) > 0 {
@@ -239,6 +253,24 @@ func (c *Config) loadSyncRoles(getenv func(string) string) []error {
 	return nil
 }
 
+// readRaadsURL reads CIABOT_RAADS_URL (spec section 2.1): empty, or an https link that can go in
+// angle brackets.
+func readRaadsURL(raw string) (string, error) {
+	const scheme = "https://"
+	link := strings.TrimSpace(raw)
+	switch {
+	case link == "":
+		return "", nil
+	case len(link) <= len(scheme) || !strings.EqualFold(link[:len(scheme)], scheme):
+		return "", fmt.Errorf("%s must be a link starting with %s", EnvRaadsURL, scheme)
+	case strings.ContainsAny(link, "<>") || strings.ContainsFunc(link, unicode.IsSpace):
+		return "", fmt.Errorf("%s can't have spaces, < or > in it", EnvRaadsURL)
+	case utf8.RuneCountInString(link) > MaxRaadsURL:
+		return "", fmt.Errorf("%s can be at most %d characters", EnvRaadsURL, MaxRaadsURL)
+	}
+	return link, nil
+}
+
 // parseID reads a Discord ID: decimal digits, not zero, and small enough to store.
 func parseID(raw string) (snowflake.ID, bool) {
 	if raw == "" || strings.TrimLeft(raw, "0123456789") != "" {
@@ -274,6 +306,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("sync_channel_id", idString(c.SyncChannelID)),
 		slog.Int("sync_peers", len(c.SyncPeers)),
 		slog.Bool("sync_act", c.SyncAct),
+		slog.String("raads_url", c.RaadsURL),
 	)
 }
 

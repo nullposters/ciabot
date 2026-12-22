@@ -36,9 +36,11 @@ func (c slashCommand) with(option discord.ApplicationCommandOption, routes func(
 
 // commandSet is every command the bot serves. A new feature adds its commands
 // here. st and log may be nil when only the definitions are needed.
-// synced is the server sync is running in, if any; nil when sync isn't set up.
-func commandSet(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel) []slashCommand {
-	cia := ciaCommand(st, log, model)
+// synced is the server sync is running in, if any; nil when sync isn't set up. raadsURL is
+// config.Config.RaadsURL.
+func commandSet(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel, raadsURL string) []slashCommand {
+	raads := raadsCommands{st: st, log: log, link: raadsURL}
+	cia := ciaCommand(st, log, model).with(raadsOptions(), func(r handler.Router) { r.Route("/raads", raads.routes) })
 	admin := adminCommand(st, log, synced, model)
 	if dossiers == config.DossiersRoster {
 		d := &dossierCommands{st: st, log: log}
@@ -51,7 +53,7 @@ func commandSet(st *store.Store, log *slog.Logger, dossiers string, synced *sync
 // Commands is every application command the bot registers, with the commands of its kind of
 // dossiers (config.Config.Dossiers).
 func Commands(dossiers string) []discord.ApplicationCommandCreate {
-	set := commandSet(nil, nil, dossiers, nil, nil)
+	set := commandSet(nil, nil, dossiers, nil, nil, "")
 	cmds := make([]discord.ApplicationCommandCreate, len(set))
 	for i, c := range set {
 		cmds[i] = c.create
@@ -60,9 +62,9 @@ func Commands(dossiers string) []discord.ApplicationCommandCreate {
 }
 
 // router maps slash command paths to their handlers.
-func router(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel) *handler.Mux {
+func router(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel, raadsURL string) *handler.Mux {
 	r := handler.New()
-	for _, c := range commandSet(st, log, dossiers, synced, model) {
+	for _, c := range commandSet(st, log, dossiers, synced, model, raadsURL) {
 		r.Route("/"+c.create.Name, c.routes)
 	}
 	return r

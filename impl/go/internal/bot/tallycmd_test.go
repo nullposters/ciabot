@@ -77,7 +77,7 @@ func TestTallyCommands(t *testing.T) {
 }
 
 func TestRouterHandlesTallyCommands(t *testing.T) {
-	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil)
+	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil, "")
 	slash := int(discord.ApplicationCommandTypeSlash)
 	paths := []string{"/cia/leaderboard"}
 	for _, sub := range adminTallyGroup(t).Options {

@@ -142,7 +142,7 @@ func adminCommandCreate() discord.SlashCommandCreate {
 			reactionOptions(),
 			exclusionOptions(),
 			sub("export", "Send this server's settings and tallies as a file to edit or import",
-				discord.ApplicationCommandOptionBool{Name: "data", Description: "Also send the pause and tally counts, to move the server to another bot account"}),
+				discord.ApplicationCommandOptionBool{Name: "data", Description: "Also send the pause, tally counts and RAADS-R scores, to move the server to another bot account"}),
 			sub("import", "Load settings and tallies, or data, after showing what changes",
 				discord.ApplicationCommandOptionAttachment{Name: "file", Description: "A settings (.toml) or data (.json) file from /cia-admin export", Required: true}),
 			sub("pause", "Pause redaction for a while, or forever",

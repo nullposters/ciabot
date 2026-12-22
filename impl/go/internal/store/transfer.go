@@ -145,6 +145,9 @@ type DataImport struct {
 	// Counts replace the counts of each tally named, if the server has it. A tally it doesn't
 	// have is skipped.
 	Counts map[string][]TallyCount
+	// Raads replace the RAADS-R score of each person in it. Everyone else keeps theirs, even with
+	// Exact.
+	Raads []RaadsScore
 	// Exact also clears the counts of every tally not in Counts (spec section 13.5).
 	Exact bool
 }
@@ -214,6 +217,9 @@ func importData(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, d DataImp
 				return nil, nil, fmt.Errorf("tally %q: %w", name, err)
 			}
 		}
+	}
+	if err := putRaads(ctx, tx, guildID, d.Raads); err != nil {
+		return nil, nil, err
 	}
 	return skipped, changes, nil
 }

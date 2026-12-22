@@ -38,6 +38,7 @@ runs (`.env` is gitignored).
 | `CIABOT_SYNC_CHANNEL` | no | The ID of a private text channel in a server this bot shares with other CIABots. Set it together with `CIABOT_SYNC_PEERS`, or neither. See [Sync](#sync). |
 | `CIABOT_SYNC_PEERS` | no | The user IDs of the other bots to sync with, comma-separated, at most 25. |
 | `CIABOT_SYNC_ACT` | no | `true` (the default) or `false`. With `false` the bot keeps syncing but acts on no message in the synced server, and shows as Idle. |
+| `CIABOT_RAADS_URL` | no | An `https://` page where people can take the RAADS-R, which `/cia raads take` links to. At most 500 characters. A bad link stops the bot at startup. |
 
 Per-server settings (trigger words, chances, tallies, pause) live in the database and are changed with
 slash commands, not env vars.
@@ -145,6 +146,7 @@ if the token ever leaks.
 |---|---|---|
 | `/cia status` | anyone | What the agency is up to in this server. |
 | `/cia leaderboard tally:` | anyone | A tally's top 10, under its header. Visible to the channel. |
+| `/cia raads set\|view\|forget\|take\|leaderboard` | anyone | Save, see or delete your own RAADS-R total (0 to 240) in this server, get a link to take it, or see the server's top 10. Only you see the replies, but every saved score counts for the leaderboard, which anyone in the server can open. |
 | `/cia-admin pause\|resume\|words\|styles\|set\|channels` | mods | Redaction settings, and switches for tallies and reactions to people. |
 | `/cia-admin reactions add\|remove\|list` | mods | React to a person's messages some of the time. |
 | `/cia-admin exclude add\|remove\|list` | mods | Leave users or roles out of features. |
@@ -152,13 +154,13 @@ if the token ever leaks.
 | `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | Reply with one of the server's stickers when a link had tracking junk. No options turns it off. Cooldowns are kept in memory, so a restart ends them. |
 | `/cia-admin tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
 | `/cia-admin tally topic\|test` | mods | Count messages by what they're about, see [Topics](#topics). |
-| `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause and tally counts, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
+| `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause, tally counts and RAADS-R scores, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
 | `/cia-admin sync push` | mods | Refused by this bot, see [Sync](#sync). |
 
 Mods are members with Manage Messages; server admins can change who may use `/cia-admin` in
 Server Settings > Integrations. Permissions set there for the old `/tally` don't carry over to it.
 Every server starts with the `js` tally. Exact
-behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6, 8 and 11.
+behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6, 8, 11 and 12.
 
 ## Message rules
 
@@ -211,10 +213,10 @@ What this bot syncs: settings and tallies, the pause, and tally counts. Where it
 spec:
 
 - It applies no `record`, `dossier` or `raads` events. Its dossiers are a different feature from
-  the spec's, and it has no RAADS-R scores.
+  the spec's, and its RAADS-R scores aren't synced yet: they stay on the bot they were saved on.
 - `/cia-admin sync push` is refused. A push makes the other bots exactly like the sender, and
-  this bot's data has no dossiers or scores, so they would delete theirs. It does apply a push
-  from another bot.
+  this bot's data lacks their dossiers and scores, so they would delete theirs. It does apply a push
+  from another bot, and keeps its own scores.
 - Without a topic worker, a tally's topic is kept and sent on, but this bot counts by words only.
 - A server this bot already had keeps `random_chance` 0 and `embeds_mode` `reply`, and has no reaction rules or exclusions
   until they are set, and its settings events carry those values. When joining bots that already use

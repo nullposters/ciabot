@@ -27,7 +27,7 @@ func TestIntents(t *testing.T) {
 func TestDossierCommandsFollowMode(t *testing.T) {
 	slash := int(discord.ApplicationCommandTypeSlash)
 	for mode, want := range map[string]bool{config.DossiersRoster: true, "": false} {
-		r := router(nil, slog.New(slog.DiscardHandler), mode, nil, nil)
+		r := router(nil, slog.New(slog.DiscardHandler), mode, nil, nil, "")
 		for _, path := range []string{"/cia/dossier/view", "/cia-admin/dossier/activate"} {
 			if got := r.Match(path, discord.InteractionTypeApplicationCommand, slash); got != want {
 				t.Errorf("dossiers %q: %s handled = %t, want %t", mode, path, got, want)
@@ -80,8 +80,8 @@ func TestCommands(t *testing.T) {
 			t.Fatalf("option %v is %T, want a subcommand or group", opt, opt)
 		}
 	}
-	if !slices.Equal(subs, []string{"status", "leaderboard", "dossier/view"}) {
-		t.Errorf("subcommands = %v, want [status leaderboard dossier/view]", subs)
+	if !slices.Equal(subs, []string{"status", "leaderboard", "raads/set", "raads/view", "raads/forget", "raads/take", "raads/leaderboard", "dossier/view"}) {
+		t.Errorf("subcommands = %v", subs)
 	}
 	// /cia is for everyone: no default_member_permissions.
 	if !cia.DefaultMemberPermissions.IsZero() {
@@ -161,7 +161,7 @@ func TestErrorMessageIsEphemeral(t *testing.T) {
 }
 
 func TestRouterHandlesStatus(t *testing.T) {
-	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil)
+	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil, "")
 	slash := int(discord.ApplicationCommandTypeSlash)
 	if !r.Match("/cia/status", discord.InteractionTypeApplicationCommand, slash) {
 		t.Error("router has no handler for /cia/status")
