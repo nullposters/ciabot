@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/disgoorg/disgo"
+	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/rest"
 )
 
@@ -16,8 +18,18 @@ import (
 // waited for a rate limit. Discord hasn't done it.
 var errNotSent = errors.New("not sent, rate limited")
 
+// newClient makes the Discord client with the bot's REST setup (restClientOpts). Every client has to come
+// from here: without the bot's rate limiter, a replay that was never sent counts as maybe posted. log
+// should redact secrets, since disgo logs URLs with webhook tokens.
+func newClient(token string, log *slog.Logger, opts ...disgobot.ConfigOpt) (*disgobot.Client, error) {
+	return disgo.New(token, append([]disgobot.ConfigOpt{
+		disgobot.WithLogger(log),
+		disgobot.WithRestClientConfigOpts(restClientOpts(log)...),
+	}, opts...)...)
+}
+
 // restClientOpts sets up disgo's REST client: the bot's HTTP client, and a rate limiter that says so
-// when a request wasn't sent. log should redact secrets, since disgo logs URLs.
+// when a request wasn't sent.
 func restClientOpts(log *slog.Logger) []rest.ClientConfigOpt {
 	return []rest.ClientConfigOpt{
 		rest.WithHTTPClient(restHTTPClient()),

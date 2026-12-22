@@ -445,13 +445,13 @@ replay fails, the original is left alone. If deleting the original fails, the bo
 replay again, so the channel ends up as it was.
 
 When Discord's answer never comes (a timeout, a lost connection, a server error), the request may
-have worked all the same. A replay without an answer MUST NOT be posted again, with this text or
-another, unless the original is gone. After a delete without an answer, the bot MUST NOT delete the
-replay unless it has looked and found the original still there. Discord may carry out such a delete
-later on, so once it has deleted the replay the bot MUST wait a few seconds and look again, and post the
-replay again if the original is gone or can't be looked up. When in doubt, the channel ends up with
-both messages, never with neither. A request that was never sent, for example because of a rate limit,
-counts as refused.
+have worked all the same, or may still be carried out a little later. A replay without an answer
+SHOULD NOT be posted again, with this text or another. After a delete without an answer, the bot SHOULD
+keep the replay, or delete it only once it has waited some seconds and then found the original still
+there. When it can't tell, both messages should stay: a message shown twice is better than one that's lost.
+Waiting makes a loss unlikely, not impossible, since a delete can land after that look; only keeping the
+replay rules it out. A request that was never sent, for example because of a rate limit, counts as
+refused.
 
 **Webhook name.** Discord refuses a webhook message whose username contains `discord` or `clyde` in
 any case, so both words are removed from the author's name, whatever their case, again and again until
@@ -983,7 +983,7 @@ When the message can't be replaced, the bot falls back to steps 2 to 4 of sectio
 the cover-up's replay if there is one. That happens when the message has attachments, stickers or a
 poll, or opens a forum or media post (section 4.1, items 4 and 7); when the bot lacks Manage
 Messages or Manage Webhooks; when the fixed replay text is over 2000 characters; or when posting the
-replay fails. When it isn't known whether the replay was posted (section 4.5), the bot doesn't fall
+replay fails. When it isn't known whether the replay was posted (section 4.5), the bot SHOULD NOT fall
 back, since the fixed links may be in the channel already. If the cover-up redacted the message, it
 is then replayed with the censored text
 alone (section 4.5).

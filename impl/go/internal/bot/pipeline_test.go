@@ -97,7 +97,6 @@ type fakeAPI struct {
 	onDelete    func(ctx context.Context, try int) error // instead of deleteErr; try counts from 1
 	takeBackErr error
 	getMsgErr   error                         // the answer when looking up the original
-	onGetMsg    func(id snowflake.ID) error   // instead of getMsgErr
 	postsIn     map[snowflake.ID]snowflake.ID // webhooks that post in another channel
 	nextHook    snowflake.ID
 
@@ -172,11 +171,6 @@ func (f *fakeAPI) GetMessage(ch, msg snowflake.ID, opts ...rest.RequestOpt) (*di
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("GetMessage")
-	if f.onGetMsg != nil {
-		if err := f.onGetMsg(msg); err != nil {
-			return nil, err
-		}
-	}
 	if err := cmp.Or(requestCtx(opts).Err(), f.getMsgErr); err != nil {
 		return nil, err
 	}

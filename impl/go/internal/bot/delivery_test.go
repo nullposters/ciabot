@@ -17,7 +17,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/disgoorg/disgo"
 	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
@@ -107,7 +106,7 @@ func TestDeleteWithoutAnAnswer(t *testing.T) {
 		{
 			name:      "never works: the replay is taken back",
 			onDelete:  func(ctx context.Context, _ int) error { return lost(ctx) },
-			wantCalls: []string{"DeleteMessage", "DeleteMessage", "GetMessage", "DeleteReplay", "GetMessage"},
+			wantCalls: []string{"DeleteMessage", "DeleteMessage", "GetMessage", "GetMessage", "DeleteReplay"},
 		},
 		{
 			name: "second try works",
@@ -139,7 +138,7 @@ func TestDeleteWithoutAnAnswer(t *testing.T) {
 				}
 				return forbidden
 			},
-			wantCalls: []string{"DeleteMessage", "DeleteMessage", "GetMessage", "DeleteReplay", "GetMessage"},
+			wantCalls: []string{"DeleteMessage", "DeleteMessage", "GetMessage", "GetMessage", "DeleteReplay"},
 		},
 		{
 			name: "second try is refused, but the first had worked",
@@ -383,7 +382,7 @@ func TestStartedPipelineReusesItsWebhook(t *testing.T) {
 	}
 	log := slog.New(slog.DiscardHandler)
 	token := base64.RawStdEncoding.EncodeToString([]byte(botID)) + ".a.b"
-	client, err := disgo.New(token, disgobot.WithLogger(log), disgobot.WithRestClientConfigOpts(rest.WithURL(srv.URL)))
+	client, err := newClient(token, log, disgobot.WithRestClientConfigOpts(rest.WithURL(srv.URL)))
 	if err != nil {
 		t.Fatal(err)
 	}

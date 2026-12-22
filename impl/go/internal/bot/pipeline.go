@@ -38,8 +38,8 @@ const (
 	// retryWait is the time Discord gets to finish a delete it didn't answer, before the bot tries
 	// again or looks whether the message is gone.
 	retryWait = 2 * time.Second
-	// settleTime is how long after taking a replay back the bot looks again whether an unanswered
-	// delete of the original still went through.
+	// settleTime is how long an unanswered delete gets to land late, before the bot looks again and
+	// takes the replay back. Both messages show meanwhile.
 	settleTime = 10 * time.Second
 )
 
@@ -382,13 +382,12 @@ func (p *pipeline) replace(ctx context.Context, log *slog.Logger, in incoming, c
 	}
 
 	name, avatar := replayIdentity(in.GuildID, m)
-	msg := discord.WebhookMessageCreate{
+	replay, hook, err := p.replay(ctx, log, ch, discord.WebhookMessageCreate{
 		Content:         content,
 		Username:        name,
 		AvatarURL:       avatar,
 		AllowedMentions: noMentions(),
-	}
-	replay, hook, err := p.replay(ctx, log, ch, msg)
+	})
 	if err != nil {
 		log.Error("cover-up: replay failed, message left alone",
 			slog.String("webhook_channel_id", ch.WebhookChannelID.String()),
@@ -403,12 +402,11 @@ func (p *pipeline) replace(ctx context.Context, log *slog.Logger, in incoming, c
 
 	// The replay is out: finish the job (delete, or take the replay back) even if ctx ran out
 	// meanwhile, so the channel isn't left with both messages.
-	del := p.deleteOriginal(ctx, m)
-	err = del.err
-	switch {
-	case del.original == gone:
+	original, err := p.deleteOriginal(ctx, m)
+	switch original {
+	case gone:
 		return replay, asItWas
-	case del.original == unknown:
+	case unknown:
 		// Taking the replay back could lose the message for good.
 		log.Error("cover-up: can't tell whether the original was deleted, replay kept",
 			slog.String("replay_id", replay.ID.String()), slog.Any("err", safeErr(err)))
@@ -417,71 +415,10 @@ func (p *pipeline) replace(ctx context.Context, log *slog.Logger, in incoming, c
 	log.Error("cover-up: delete original failed, taking the replay back",
 		slog.String("missing", permissionHint(err, "Manage Messages")),
 		slog.Any("err", safeErr(err)))
-	back := p.takeBack(ctx, log, hook, replay.ID, ch.ThreadID)
-	if del.pending {
-		return p.settle(ctx, log, m, ch, msg, replay, back)
-	}
-	if !back {
+	if !p.takeBack(ctx, log, hook, replay.ID, ch.ThreadID) {
 		return nil, maybePosted
 	}
 	return nil, asItWas
-}
-
-// settle ends a replacement whose replay was taken back while a delete of the original had no
-// answer: Discord may carry that delete out late, and then neither would be left. So it looks again
-// after settleTime, and posts the replay again unless the original is still there. In doubt the
-// channel ends up with both. back is whether the replay is known to be gone.
-func (p *pipeline) settle(ctx context.Context, log *slog.Logger, m discord.Message, ch channelInfo, msg discord.WebhookMessageCreate, replay *discord.Message, back bool) (*discord.Message, leftAlone) {
-	time.Sleep(settleTime)
-	original, err := p.lookUp(ctx, m.ChannelID, m.ID)
-	if original == there {
-		if back {
-			return nil, asItWas
-		}
-		return nil, maybePosted
-	}
-	if !back {
-		// The take-back had no answer or was refused, so the replay may still be there.
-		channel := ch.WebhookChannelID
-		if ch.ThreadID != 0 {
-			channel = ch.ThreadID
-		}
-		if state, _ := p.lookUp(ctx, channel, replay.ID); state == there {
-			if original == gone {
-				return replay, asItWas
-			}
-			return nil, maybePosted
-		}
-	}
-	log.Warn("cover-up: the original may be gone after all, posting the replay again",
-		slog.Bool("gone", original == gone), slog.Any("err", safeErr(err)))
-	for try := range 2 {
-		if try > 0 {
-			time.Sleep(retryWait)
-		}
-		again, err := p.replayAgain(ctx, log, ch, msg)
-		if err == nil {
-			if original == gone {
-				return again, asItWas
-			}
-			return nil, maybePosted
-		}
-		lost := errors.Is(err, errReplayLost)
-		log.Error("cover-up: posting the replay again failed",
-			slog.Bool("original_gone", original == gone), slog.Bool("may_be_out", lost), slog.Any("err", safeErr(err)))
-		if lost && original != gone {
-			break // either may be there, so a third copy isn't worth it
-		}
-	}
-	return nil, maybePosted
-}
-
-// replayAgain is replay in a time of its own.
-func (p *pipeline) replayAgain(ctx context.Context, log *slog.Logger, ch channelInfo, msg discord.WebhookMessageCreate) (*discord.Message, error) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-	defer cancel()
-	sent, _, err := p.replay(ctx, log, ch, msg)
-	return sent, err
 }
 
 // presence is what's known about a message being in its channel.
@@ -493,50 +430,42 @@ const (
 	gone
 )
 
-// deletion is how deleting the original went.
-type deletion struct {
-	original presence
-	// pending: a delete had no answer, so Discord may still carry it out, even when the original was
-	// there a moment ago.
-	pending bool
-	err     error // why the last delete failed
-}
-
-// deleteOriginal deletes a replaced message. A delete whose answer never came may still have worked,
-// so it is tried once more and then looked up, with a little time in between for a slow one to land.
-func (p *pipeline) deleteOriginal(ctx context.Context, m discord.Message) deletion {
-	var d deletion
+// deleteOriginal deletes a replaced message and returns whether it's there, and why the last delete
+// failed. A delete without an answer may have worked, or still work later, so it is tried once more and
+// then looked up: right away, which is often enough, and if it's there, again after settleTime. The
+// replay stays up all that time, so the text is in the channel whatever happens, a killed bot included.
+func (p *pipeline) deleteOriginal(ctx context.Context, m discord.Message) (presence, error) {
+	var err error
 	for try := range 2 {
-		d.err = timed(ctx, func(opt rest.RequestOpt) error { return p.api.DeleteMessage(m.ChannelID, m.ID, opt) })
+		err = timed(ctx, func(opt rest.RequestOpt) error { return p.api.DeleteMessage(m.ChannelID, m.ID, opt) })
 		switch {
-		case d.err == nil, try > 0 && rest.IsJSONErrorCode(d.err, rest.JSONErrorCodeUnknownMessage): // the first try worked after all
-			d.original = gone
-			return d
-		case try == 0 && refused(d.err):
-			d.original = there
-			return d // once an answer is lost, a refusal doesn't say what the first try did
+		case err == nil, try > 0 && rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMessage): // the first try worked after all
+			return gone, nil
+		case try == 0 && refused(err):
+			return there, err // once an answer is lost, a refusal doesn't say what the first try did
 		}
-		d.pending = true
 		time.Sleep(retryWait)
 	}
-	d.original, _ = p.lookUp(ctx, m.ChannelID, m.ID)
-	return d
+	if state := p.lookUp(ctx, m); state != there {
+		return state, err
+	}
+	time.Sleep(settleTime)
+	return p.lookUp(ctx, m), err
 }
 
-// lookUp asks Discord whether a message is there. err is why it's unknown, or Discord's answer that
-// it's gone.
-func (p *pipeline) lookUp(ctx context.Context, channelID, messageID snowflake.ID) (presence, error) {
+// lookUp asks Discord whether a message is there.
+func (p *pipeline) lookUp(ctx context.Context, m discord.Message) presence {
 	err := timed(ctx, func(opt rest.RequestOpt) error {
-		_, err := p.api.GetMessage(channelID, messageID, opt)
+		_, err := p.api.GetMessage(m.ChannelID, m.ID, opt)
 		return err
 	})
 	switch {
 	case err == nil:
-		return there, nil
+		return there
 	case rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMessage):
-		return gone, err
+		return gone
 	}
-	return unknown, err
+	return unknown
 }
 
 // timed makes a request that gets cleanupTimeout, whatever is left of ctx.

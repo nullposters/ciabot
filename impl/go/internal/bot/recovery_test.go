@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -21,8 +22,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/disgoorg/disgo"
 	disgobot "github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/cache"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
@@ -34,101 +35,174 @@ import (
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
-// --- a delete that lands late ---
+// --- the original's delete, in every order of answers ---
 
-func gatewayTimeout(context.Context) error {
-	return &rest.Error{Response: &http.Response{StatusCode: http.StatusGatewayTimeout}}
+// fate is how a request goes: answered (the zero value), refused, or without an answer, and then it may
+// still be carried out later.
+type fate struct {
+	refused, silent bool
+	fast            bool          // silent: a server error at once instead of a timeout
+	lands           time.Duration // silent: when it's carried out; -1 is never
 }
 
-func TestLateDeleteNeverLosesTheMessage(t *testing.T) {
-	unknownMessage := discordErr(rest.JSONErrorCodeUnknownMessage)
-	unclear := errors.New("connection reset")
-	tests := []struct {
-		name        string
-		answer      func(context.Context) error // to each delete
-		lands       time.Duration               // when the first delete is carried out; 0 is never
-		lookupFails bool                        // once the replay was taken back
-		takeBackErr error
-		replayGone  bool    // the unanswered take-back worked
-		executeErrs []error // for the replays after the first
-		wantReplays int     // replays posted in all
-		wantReplay  snowflake.ID
-		wantMaybe   bool
-	}{
-		{name: "server error, 1 s late", answer: gatewayTimeout, lands: time.Second, wantReplays: 1, wantReplay: 9001},
-		{name: "server error, 6 s late", answer: gatewayTimeout, lands: 6 * time.Second, wantReplays: 2, wantReplay: 9002},
-		{name: "timeout, 25 s late", answer: lost, lands: 25 * time.Second, wantReplays: 2, wantReplay: 9002},
-		{name: "never lands", answer: lost, wantReplays: 1},
-		{name: "second look fails: both", answer: lost, lookupFails: true, wantReplays: 2, wantMaybe: true},
-		{name: "take-back unanswered but done", answer: lost, lands: 25 * time.Second, takeBackErr: unclear, replayGone: true, wantReplays: 2, wantReplay: 9002},
-		{name: "take-back failed, the replay is still there", answer: lost, lands: 25 * time.Second, takeBackErr: unclear, wantReplays: 1, wantReplay: 9001},
-		{name: "take-back failed, both still there", answer: lost, takeBackErr: unclear, wantReplays: 1, wantMaybe: true},
-		{name: "second replay refused once", answer: lost, lands: 25 * time.Second, executeErrs: []error{discordErr(1)}, wantReplays: 3, wantReplay: 9003},
-		{name: "second replay unanswered, original gone", answer: lost, lands: 25 * time.Second, executeErrs: []error{unclear}, wantReplays: 3, wantReplay: 9003},
-		{name: "second replay unanswered, original unclear", answer: lost, lookupFails: true, executeErrs: []error{unclear}, wantReplays: 2, wantMaybe: true},
+// fates are all ways a delete can go.
+func fates() []fate {
+	all := []fate{{}, {refused: true}}
+	for _, fast := range []bool{true, false} {
+		for _, lands := range []time.Duration{-1, 0, 3 * time.Second, 8 * time.Second, 15 * time.Second, 30 * time.Second, time.Minute} {
+			all = append(all, fate{silent: true, fast: fast, lands: lands})
+		}
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h := newHarness(t, allPerms())
-				start := time.Now()
-				landed := func() bool { return tt.lands > 0 && time.Since(start) >= tt.lands }
-				h.api.onDelete = func(ctx context.Context, _ int) error { return tt.answer(ctx) }
-				h.api.executeErrs = append([]error{nil}, tt.executeErrs...)
-				h.api.takeBackErr = tt.takeBackErr
-				lookups := 0
-				h.api.onGetMsg = func(id snowflake.ID) error {
-					if id != testMessage {
-						if tt.replayGone {
-							return unknownMessage
-						}
-						return nil
-					}
-					if lookups++; lookups > 1 && tt.lookupFails {
-						return unclear
-					}
-					if landed() {
-						return unknownMessage
-					}
-					return nil
-				}
+	return all
+}
 
-				out := h.run(message("a bomb"))
+// fatefulAPI is a Discord whose deletes and lookups go as told, and which knows when the original and
+// the replay disappear.
+type fatefulAPI struct {
+	*fakeAPI
+	t                 *testing.T
+	deletes, looks    []fate // the first is next
+	back              fate
+	originalEnd       time.Time // zero while it stays
+	replayEnd         time.Time
+	secondLook, taken time.Time
+	lookCount         int
+	lastDelete        time.Time
+}
 
-				if len(h.api.executes) != tt.wantReplays {
-					t.Errorf("replays = %d, want %d (%v)", len(h.api.executes), tt.wantReplays, h.api.calls)
+func passed(end time.Time) bool { return !end.IsZero() && !time.Now().Before(end) }
+
+// request plays out one request against the message that ends at end; end is nil for a lookup.
+func (f *fatefulAPI) request(how fate, end *time.Time, isGone bool, opts []rest.RequestOpt) error {
+	ctx := requestCtx(opts)
+	if by, ok := ctx.Deadline(); !ok || ctx.Err() != nil || time.Until(by) != cleanupTimeout {
+		f.t.Errorf("a cleanup request doesn't have its own %v: err %v, left %v", cleanupTimeout, ctx.Err(), time.Until(by))
+	}
+	switch {
+	case how.refused:
+		return discordErr(rest.JSONErrorCodeLackPermissionsToPerformAction)
+	case !how.silent && isGone:
+		return discordErr(rest.JSONErrorCodeUnknownMessage)
+	case !how.silent:
+		if end != nil {
+			*end = time.Now()
+		}
+		return nil
+	}
+	if end != nil && how.lands >= 0 {
+		if at := time.Now().Add(how.lands); end.IsZero() || at.Before(*end) {
+			*end = at
+		}
+	}
+	if how.fast {
+		return &rest.Error{Response: &http.Response{StatusCode: http.StatusGatewayTimeout}}
+	}
+	return lost(ctx)
+}
+
+func (f *fatefulAPI) DeleteMessage(_, _ snowflake.ID, opts ...rest.RequestOpt) error {
+	how := f.deletes[0]
+	f.deletes = f.deletes[1:]
+	f.lastDelete = time.Now()
+	return f.request(how, &f.originalEnd, passed(f.originalEnd), opts)
+}
+
+func (f *fatefulAPI) GetMessage(ch, id snowflake.ID, opts ...rest.RequestOpt) (*discord.Message, error) {
+	how := f.looks[f.lookCount]
+	if f.lookCount++; f.lookCount == 2 {
+		f.secondLook = time.Now()
+	}
+	if err := f.request(how, nil, passed(f.originalEnd), opts); err != nil {
+		return nil, err
+	}
+	return &discord.Message{ID: id, ChannelID: ch}, nil
+}
+
+func (f *fatefulAPI) DeleteWebhookMessage(_ snowflake.ID, _ string, _, _ snowflake.ID, opts ...rest.RequestOpt) error {
+	f.taken = time.Now()
+	return f.request(f.back, &f.replayEnd, passed(f.replayEnd), opts)
+}
+
+// The text is never posted twice, and never lost but to a delete that lands after the second look. The
+// replay isn't touched before that look, so a bot killed at any time leaves the text there too.
+func TestEveryOrderOfDeletesKeepsTheText(t *testing.T) {
+	looks := []fate{{}, {silent: true, fast: true, lands: -1}, {silent: true, lands: -1}}
+	orders, lateLosses := 0, 0
+	check := func(first, second, look1, look2, back fate, shutdown bool) {
+		orders++
+		name := fmt.Sprintf("deletes %+v %+v, looks %+v %+v, take-back %+v, shutdown %v", first, second, look1, look2, back, shutdown)
+		synctest.Test(t, func(t *testing.T) {
+			h, links := newReplaceHarness(t)
+			f := &fatefulAPI{fakeAPI: h.api, t: t, deletes: []fate{first, second}, looks: []fate{look1, look2}, back: back}
+			h.p.api = f
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if shutdown {
+				h.p.webhooks = cancelOnPut{h.webhooks, cancel} // the message's time is up right after
+			}
+			h.p.handle(ctx, incoming{GuildID: testGuild, Message: message("https://x.com/a/status/1")})
+			out := h.outcomes[0]
+			time.Sleep(5 * time.Minute)
+
+			original, replay := f.originalEnd.IsZero(), f.replayEnd.IsZero()
+			if len(h.api.executes) != 1 {
+				t.Errorf("%s: posted %d times", name, len(h.api.executes))
+			}
+			if !original && !replay {
+				lateLosses++
+				if !f.originalEnd.After(f.secondLook) || f.originalEnd.Sub(f.lastDelete) < settleTime {
+					t.Errorf("%s: lost the text", name)
 				}
-				var got snowflake.ID
-				if out.Replay != nil {
-					got = out.Replay.ID
-				}
-				if got != tt.wantReplay {
-					t.Errorf("outcome's replay = %v, want %v", got, tt.wantReplay)
-				}
-			})
-			// What the link reply goes by.
-			synctest.Test(t, func(t *testing.T) {
-				h, api := newReplaceHarness(t)
-				h.api.onDelete = func(ctx context.Context, _ int) error { return tt.answer(ctx) }
-				if !tt.wantMaybe {
-					return
-				}
-				h.api.executeErrs = append([]error{nil}, tt.executeErrs...)
-				h.api.takeBackErr = tt.takeBackErr
-				lookups := 0
-				h.api.onGetMsg = func(snowflake.ID) error {
-					if lookups++; lookups > 1 && tt.lookupFails {
-						return unclear
-					}
-					return nil
-				}
-				h.run(message("https://x.com/a/status/1"))
-				if len(api.replies) != 0 {
-					t.Errorf("the links went out again, next to a replay that has them")
-				}
-			})
+			}
+			if first.silent && !f.taken.IsZero() && (f.lookCount != 2 || f.taken.Before(f.lastDelete.Add(settleTime))) {
+				t.Errorf("%s: took the replay back too soon", name)
+			}
+			if out.Replay != nil && (original || !replay) {
+				t.Errorf("%s: reported as replaced, original there %v, replay there %v", name, original, replay)
+			}
+			if original && replay && !out.MaybeFixed {
+				t.Errorf("%s: both are there, and the links would go out again", name)
+			}
+			if original && replay && !look1.silent && !look2.silent && !back.silent && !back.refused {
+				t.Errorf("%s: both stay although Discord answered in the end", name)
+			}
+			if out.MaybeFixed && len(links.replies) != 0 {
+				t.Errorf("%s: the links went out next to the replay", name)
+			}
 		})
 	}
+	for _, shutdown := range []bool{false, true} {
+		for _, first := range fates() {
+			if !first.silent {
+				for _, back := range fates() {
+					check(first, fate{}, fate{}, fate{}, back, shutdown)
+				}
+				continue
+			}
+			for _, second := range fates() {
+				for _, look1 := range looks[1:] { // no answer, so nothing comes after it
+					check(first, second, look1, fate{}, fate{}, shutdown)
+				}
+				for _, look2 := range looks {
+					for _, back := range fates() {
+						check(first, second, fate{}, look2, back, shutdown)
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d orders, %d lose the text to a delete that lands after the second look", orders, lateLosses)
+}
+
+// cancelOnPut ends the message's context when the webhook is stored, right before the replay goes out.
+type cancelOnPut struct {
+	webhookCache
+	cancel context.CancelFunc
+}
+
+func (c cancelOnPut) PutWebhook(ctx context.Context, w store.Webhook) error {
+	defer c.cancel()
+	return c.webhookCache.PutWebhook(ctx, w)
 }
 
 // --- a replay that was never sent ---
@@ -177,6 +251,101 @@ func TestOnlyUnsentRequestsCountAsRefused(t *testing.T) {
 	if refused(context.DeadlineExceeded) {
 		t.Error("a request without an answer counts as refused")
 	}
+}
+
+func TestClientsUseTheBotsRESTSetup(t *testing.T) {
+	client, err := newClient(base64.RawStdEncoding.EncodeToString([]byte("5000"))+".a.b", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l, ok := client.Rest.RateLimiter().(sendLimiter); !ok {
+		t.Errorf("rate limiter is %T", l)
+	}
+	if tr, ok := client.Rest.HTTPClient().Transport.(restTransport); !ok {
+		t.Errorf("HTTP transport is %T", tr)
+	}
+
+	// The bot itself can't be started here, so make sure that it gets its client from newClient too.
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name != "resthttp.go" && !strings.HasSuffix(name, "_test.go") && strings.Contains(string(src), "disgo.New(") {
+			t.Errorf("%s makes a client without newClient", name)
+		}
+	}
+}
+
+// Stopping the bot waits for a cleanup that's looking whether a delete landed.
+func TestStopWaitsForTheCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "test.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if err := st.SaveSettings(t.Context(), testGuild, testSettings()); err != nil {
+			t.Fatal(err)
+		}
+		f := &fatefulAPI{fakeAPI: &fakeAPI{nextHook: 500}, t: t, looks: []fate{{}, {}},
+			deletes: []fate{{silent: true, fast: true, lands: -1}, {silent: true, fast: true, lands: -1}}}
+		client := &disgobot.Client{ApplicationID: testApp, Rest: stubRest{api: f}, Caches: cache.New()}
+		client.EventManager = disgobot.NewEventManager(client)
+		ctx, cancel := context.WithCancel(t.Context())
+		stop := startPipeline(ctx, client, st, nil, slog.New(slog.DiscardHandler), config.Config{}, nil, nil)
+		client.EventManager.DispatchEvent(&events.GuildMessageCreate{GenericGuildMessage: &events.GenericGuildMessage{
+			GenericEvent: events.NewGenericEvent(client, 0, 0), GuildID: testGuild, Message: message("a bomb"),
+		}})
+		time.Sleep(2*retryWait + settleTime/2) // in the wait before the second look
+		stopped := time.Now()
+		cancel()
+		stop()
+		if !f.lastDelete.Before(stopped) || !f.secondLook.After(stopped) || !f.taken.After(stopped) {
+			t.Errorf("stopped at %v: last delete %v, second look %v, taken back %v; want the cleanup to go on and finish",
+				stopped, f.lastDelete, f.secondLook, f.taken)
+		}
+	})
+}
+
+// stubRest answers the pipeline's requests from api, and has no other.
+type stubRest struct {
+	rest.Rest
+	api *fatefulAPI
+}
+
+func (s stubRest) GetChannel(id snowflake.ID, _ ...rest.RequestOpt) (discord.Channel, error) {
+	var ch discord.UnmarshalChannel
+	err := json.Unmarshal(fmt.Appendf(nil, `{"id":%q,"type":0,"guild_id":%q,"name":"general"}`, id, testGuild), &ch)
+	return ch.Channel, err
+}
+
+func (s stubRest) GetWebhooks(ch snowflake.ID, opts ...rest.RequestOpt) ([]discord.Webhook, error) {
+	return s.api.GetWebhooks(ch, opts...)
+}
+
+func (s stubRest) CreateWebhook(ch snowflake.ID, c discord.WebhookCreate, opts ...rest.RequestOpt) (*discord.IncomingWebhook, error) {
+	return s.api.CreateWebhook(ch, c, opts...)
+}
+
+func (s stubRest) CreateWebhookMessage(id snowflake.ID, token string, m discord.WebhookMessageCreate, params rest.CreateWebhookMessageParams, opts ...rest.RequestOpt) (*discord.Message, error) {
+	return s.api.CreateWebhookMessage(id, token, m, params, opts...)
+}
+
+func (s stubRest) DeleteWebhookMessage(id snowflake.ID, token string, m, thread snowflake.ID, opts ...rest.RequestOpt) error {
+	return s.api.DeleteWebhookMessage(id, token, m, thread, opts...)
+}
+
+func (s stubRest) DeleteMessage(ch, m snowflake.ID, opts ...rest.RequestOpt) error {
+	return s.api.DeleteMessage(ch, m, opts...)
+}
+
+func (s stubRest) GetMessage(ch, m snowflake.ID, opts ...rest.RequestOpt) (*discord.Message, error) {
+	return s.api.GetMessage(ch, m, opts...)
 }
 
 // --- a webhook moved to a forum ---
@@ -449,7 +618,7 @@ func TestStartedPipelineUploadLimits(t *testing.T) {
 	}
 	token := base64.RawStdEncoding.EncodeToString([]byte("5000")) + ".a.b"
 	log := slog.New(slog.DiscardHandler)
-	client, err := disgo.New(token, disgobot.WithLogger(log), disgobot.WithRestClientConfigOpts(rest.WithURL(srv.URL)))
+	client, err := newClient(token, log, disgobot.WithRestClientConfigOpts(rest.WithURL(srv.URL)))
 	if err != nil {
 		t.Fatal(err)
 	}
