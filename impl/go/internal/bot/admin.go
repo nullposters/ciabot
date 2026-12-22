@@ -104,7 +104,9 @@ func adminCommand(st *store.Store, log *slog.Logger, synced *syncedGuild, model 
 				return removeEmbedFix(d.String("site"))
 			}))
 			r.Command("/embeds/list", a.view("embeds list", embedFixesList))
+			r.Command("/embeds/sticker", a.embedsSticker)
 			r.Autocomplete("/embeds/remove", embedSiteAutocomplete(st, log))
+			r.Autocomplete("/embeds/sticker", stickerAutocomplete(log))
 			r.Command("/export", a.export)
 			r.Command("/import", a.importFile)
 			r.Component("/import-confirm/{id}", a.confirmImport)
@@ -196,7 +198,8 @@ func adminCommandCreate() discord.SlashCommandCreate {
 				percent("max_chance", "Highest chance (%) for any one word"),
 				str("bypass_prefix", "Messages starting with this are never redacted; off turns it off", false, store.MaxBypassPrefix),
 				discord.ApplicationCommandOptionBool{Name: "enabled", Description: "Switch redaction on or off"},
-				discord.ApplicationCommandOptionBool{Name: "embeds", Description: "Switch embed fixes on or off (the sites are kept)"}),
+				discord.ApplicationCommandOptionBool{Name: "embeds", Description: "Switch embed fixes on or off (the sites are kept)"},
+				choice("embeds_mode", "Fix links by replying, or by replacing the message", store.EmbedsReply, store.EmbedsReplace)),
 			discord.ApplicationCommandOptionSubCommandGroup{
 				Name:        "channels",
 				Description: "Where the agency works",
@@ -213,12 +216,12 @@ func adminCommandCreate() discord.SlashCommandCreate {
 			},
 			discord.ApplicationCommandOptionSubCommandGroup{
 				Name:        "embeds",
-				Description: "Embed fixes: replies with links that preview properly",
+				Description: "Embed fixes: links that preview properly",
 				Options: []discord.ApplicationCommandOptionSubCommand{
 					sub("add", "Fix a site's links with an embed fixer, or change its fixer",
 						str("site", "The site whose links to fix, like instagram.com (a pasted link works too)", true, maxDomainInput),
 						str("host", "The embed fixer, like kkinstagram.com", true, maxDomainInput),
-						discord.ApplicationCommandOptionBool{Name: "keep_query", Description: "Keep what comes after ? in links (default: no, it's usually tracking)"},
+						discord.ApplicationCommandOptionBool{Name: "keep_query", Description: "Keep what comes after ? in links (default: no, it's usually tracking, so it's faked)"},
 						discord.ApplicationCommandOptionBool{Name: "upload", Description: "Post the video itself when it can, the link if not (default: keep as is; off for a new site)"}),
 					sub("remove", "Stop fixing a site's links",
 						discord.ApplicationCommandOptionString{
@@ -226,6 +229,12 @@ func adminCommandCreate() discord.SlashCommandCreate {
 							MaxLength: ptr(maxDomainInput),
 						}),
 					sub("list", "List the embed fixes"),
+					sub("sticker", "Pick a sticker for links with tracking junk; no options turns it off",
+						discord.ApplicationCommandOptionString{
+							Name: "sticker", Description: "One of this server's stickers", Autocomplete: true, MaxLength: ptr(100),
+						},
+						discord.ApplicationCommandOptionInt{Name: "chance", Description: "How often it's sent, in percent", MinValue: ptr(1), MaxValue: ptr(100)},
+						str("cooldown", "Before the same person gets it again: 30m, 1d, or off", false, 50)),
 				},
 			},
 		},
@@ -287,17 +296,22 @@ func (a admin) mutate(what string, mk func(discord.SlashCommandInteractionData, 
 		if guildID == nil {
 			return e.CreateMessage(errorMessage())
 		}
-		msg, err := applyChange(e.Ctx, a.st, *guildID, mk(e.SlashCommandInteractionData(), a.now()))
-		if err != nil {
-			return e.CreateMessage(failureReply(a.log, "/cia-admin "+what, guildID.String(), err))
-		}
-		a.log.Info("settings changed",
-			slog.String("command", what),
-			slog.String("guild_id", guildID.String()),
-			slog.String("user_id", e.User().ID.String()),
-		)
-		return e.CreateMessage(reply(msg))
+		return a.change(e, what, *guildID, mk(e.SlashCommandInteractionData(), a.now()))
 	}
+}
+
+// change applies a settings change and replies with what it did.
+func (a admin) change(e *handler.CommandEvent, what string, guildID snowflake.ID, change settingsChange) error {
+	msg, err := applyChange(e.Ctx, a.st, guildID, change)
+	if err != nil {
+		return e.CreateMessage(failureReply(a.log, "/cia-admin "+what, guildID.String(), err))
+	}
+	a.log.Info("settings changed",
+		slog.String("command", what),
+		slog.String("guild_id", guildID.String()),
+		slog.String("user_id", e.User().ID.String()),
+	)
+	return e.CreateMessage(reply(msg))
 }
 
 // view handles a read-only subcommand.
@@ -435,7 +449,7 @@ type setOptions struct {
 	Enabled, Embeds                   *bool
 	Tallies, Reactions                *bool
 	RandomChance, RandomWordChance    *float64
-	RandomMode                        *string
+	RandomMode, EmbedsMode            *string
 	// ModelState is the topic model's state, read when RandomMode is keywords.
 	ModelState string
 }
@@ -475,6 +489,9 @@ func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
 	if v, ok := d.OptString("random_mode"); ok {
 		o.RandomMode = &v
 	}
+	if v, ok := d.OptString("embeds_mode"); ok {
+		o.EmbedsMode = &v
+	}
 	return o
 }
 
@@ -507,6 +524,10 @@ func setChange(o setOptions) settingsChange {
 		if o.Embeds != nil {
 			lines = append(lines, fmt.Sprintf("Embed fixes: %s → %s", onOffText(s.EmbedsEnabled), onOffText(*o.Embeds)))
 			s.EmbedsEnabled = *o.Embeds
+		}
+		if o.EmbedsMode != nil {
+			lines = append(lines, fmt.Sprintf("Embeds mode: %s → %s", s.EmbedsMode, *o.EmbedsMode))
+			s.EmbedsMode = *o.EmbedsMode
 		}
 		for _, opt := range []struct {
 			name  string

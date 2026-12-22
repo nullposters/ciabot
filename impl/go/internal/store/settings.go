@@ -184,7 +184,22 @@ type Settings struct {
 	// EmbedFixes are the embed-fix rules, in order. A server stored before they existed gets
 	// the defaults (decodeSettings decodes over them).
 	EmbedFixes []EmbedFix `json:"embed_fixes"`
+	// EmbedsMode is how embed fixes go out: EmbedsReply or EmbedsReplace.
+	EmbedsMode string `json:"embeds_mode"`
+	// TrackingSticker is sent when a fixed link had tracking junk (spec section 8.6); zero turns
+	// that off. TrackingStickerChance is in percent, TrackingStickerCooldown in seconds.
+	TrackingSticker         snowflake.ID `json:"tracking_sticker,omitempty"`
+	TrackingStickerChance   int          `json:"tracking_sticker_chance"`
+	TrackingStickerCooldown int          `json:"tracking_sticker_cooldown"`
 }
+
+// Values of Settings.EmbedsMode.
+const (
+	// EmbedsReply replies with the fixed links (spec section 8.3).
+	EmbedsReply = "reply"
+	// EmbedsReplace replays the message with its links fixed (spec section 8.5).
+	EmbedsReplace = "replace"
+)
 
 // DefaultSettings returns the settings of a server that hasn't changed anything.
 // There are no default trigger words: mods add their own.
@@ -206,6 +221,9 @@ func DefaultSettings() Settings {
 		// Embed fixes are independent of redaction and on by default.
 		EmbedsEnabled: true,
 		EmbedFixes:    DefaultEmbedFixes(),
+		EmbedsMode:    EmbedsReplace,
+
+		TrackingStickerChance: 100,
 	}
 }
 
@@ -276,6 +294,15 @@ func (s Settings) Validate() error {
 		seenCh[id] = true
 	}
 	errs = append(errs, embed.Problems(EmbedRules(s.EmbedFixes))...)
+	if s.EmbedsMode != EmbedsReply && s.EmbedsMode != EmbedsReplace {
+		errs = append(errs, errors.New("embeds_mode must be reply or replace"))
+	}
+	if s.TrackingStickerChance < 1 || s.TrackingStickerChance > 100 {
+		errs = append(errs, fmt.Errorf("sticker chance must be between 1 and 100, got %d", s.TrackingStickerChance))
+	}
+	if maxSecs := int(MaxTallyCooldown.Seconds()); s.TrackingStickerCooldown < 0 || s.TrackingStickerCooldown > maxSecs {
+		errs = append(errs, fmt.Errorf("sticker cooldown must be 0 to %d seconds", maxSecs))
+	}
 	return errors.Join(errs...)
 }
 
@@ -327,6 +354,8 @@ func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 	// Stored Go settings from before random redaction preserve trigger-only behavior.
 	// New servers save their explicit default through EnsureGuild.
 	st.RandomChance = 0
+	// Those from before embeds_mode keep getting replies (spec section 2.2).
+	st.EmbedsMode = EmbedsReply
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
 		return Settings{}, fmt.Errorf("decode settings for guild %s: %w", guildID, err)
 	}

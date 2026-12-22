@@ -86,10 +86,10 @@ is re-seeded, so a deleted default tally stays deleted.
 | `paused_forever` | bool | `false` | Redaction paused until resumed. |
 | `tallies_enabled` | bool | `true` | Off: tallies don't count and don't react (section 5.3); tallies and counts are kept. Independent of `enabled`. |
 | `embeds_enabled` | bool | `true` | Off: no embed fixes (section 8); the rules are kept. Independent of `enabled`. |
-| `embeds_mode` | `reply` / `replace` | `replace` | **planned (#110)**. How embed fixes are delivered: a reply with the fixed links (section 8.3), or a replay of the message with its links fixed (section 8.5). A server whose settings were stored before this setting existed gets `reply`. |
-| `tracking_sticker` | sticker ID | none | **planned (#114)**. One of the server's stickers, sent when a fixed link had tracking junk (section 8.6). None turns that off. |
-| `tracking_sticker_chance` | int % | `100` | **planned (#123)**. 1–100. The chance that a message with tracking junk gets the sticker (section 8.6). |
-| `tracking_sticker_cooldown` | whole seconds | `0` | **planned (#123)**. 0 (off) to 7 days. How long after getting the sticker a person can't get it again (section 8.6). |
+| `embeds_mode` | `reply` / `replace` | `replace` | How embed fixes are delivered: a reply with the fixed links (section 8.3), or a replay of the message with its links fixed (section 8.5). A server whose settings were stored before this setting existed gets `reply`. |
+| `tracking_sticker` | sticker ID | none | One of the server's stickers, sent when a fixed link had tracking junk (section 8.6). None turns that off. |
+| `tracking_sticker_chance` | int % | `100` | 1–100. The chance that a message with tracking junk gets the sticker (section 8.6). |
+| `tracking_sticker_cooldown` | whole seconds | `0` | 0 (off) to 7 days. How long after getting the sticker a person can't get it again (section 8.6). |
 | `embed_fixes` | list of rules | the default rules (section 8.1) | The embed-fix rules of section 8.1: at most 20, no two for the same site. A server whose settings were stored before this setting existed gets the default. |
 | `reactions` | list of rules | empty | The reaction rules of section 9.1: at most 25, no two with the same user and reaction. |
 | `reactions_enabled` | bool | `true` | Off: no reactions to people (section 9); the rules are kept. Independent of `enabled`. |
@@ -634,11 +634,11 @@ short friendly message (details go to the log, never to the user).
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
 | `/cia-admin words add-bulk words: [match:]` | mods | built | Add many trigger words at once, comma-separated. |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
-| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110), the random chances, tallies and reactions, dossiers (planned, #146) and the random mode. |
+| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode, the random chances, tallies and reactions, dossiers (planned, #146) and the random mode. |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
 | `/cia-admin channels scope covers:` | mods | built | Choose whether the channel list covers redaction only or everything. |
 | `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
-| `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | planned (#114, #123) | Pick the sticker for links with tracking junk (section 8.6), how often it's sent, or turn it off. |
+| `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | built | Pick the sticker for links with tracking junk (section 8.6), how often it's sent, or turn it off. |
 | `/cia-admin reactions add\|remove\|list` | mods | built | Edit the reaction rules (section 9). |
 | `/cia-admin exclude add\|remove\|list` | mods | built | Leave users and roles out of features (section 2.4). |
 | `/cia-admin dossiers add-interest\|remove-interest\|examples\|reaction\|interests` | mods | planned (#146) | Edit the server's own dossier interests and their examples (section 10.3), and interests' reactions (section 10.5); `interests` lists them all. |
@@ -693,8 +693,8 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
 - **`styles add text:` / `styles remove text:`** trim the text; styles compare exactly. Removing the
   last style is refused.
 - **`set`** takes any of `base_chance`, `escalation`, `max_chance` (0–100), `bypass_prefix`,
-  `enabled`, `embeds` (sets `embeds_enabled`) and `embeds_mode` (`reply` or `replace`; planned,
-  #110), and `random_chance` and `random_word_chance` (percentages from 0 to 100
+  `enabled`, `embeds` (sets `embeds_enabled`) and `embeds_mode` (`reply` or
+  `replace`), and `random_chance` and `random_word_chance` (percentages from 0 to 100
   with up to two decimals, like `0.5`, stored in hundredths of a percent), `tallies` (sets
   `tallies_enabled`) and `reactions` (sets `reactions_enabled`), and `random_mode` (`words` or
   `keywords`); at least one is required. Setting `random_mode` to `keywords` while the
@@ -720,7 +720,7 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   that reaction, or all of the user's rules when no reaction is given; a user without such a rule
   is refused. **`reactions list`** shows the rules in order. Users are shown as mentions, never
   pinged.
-- **`embeds sticker [sticker:] [chance:] [cooldown:]`** (planned, #114 and #123) sets
+- **`embeds sticker [sticker:] [chance:] [cooldown:]`** sets
   `tracking_sticker` to one of the server's stickers, given by ID or by name (case-insensitive), and
   offers them as autocomplete. A sticker the server doesn't have is refused. `chance` (1–100) sets
   `tracking_sticker_chance`; `cooldown` sets `tracking_sticker_cooldown`, read like a tally's
@@ -901,7 +901,7 @@ Each remaining link is fixed like this:
 5. **Path.** A path that is empty or just `/` (the site's front page) is not fixed.
 6. The fixed link is `https://` + the rule's `host` + the path, exactly as written, + the query if
    the rule keeps it. The fragment is always dropped. When the bot posts a fixed link, a query the
-   rule doesn't keep is swapped for a fake one (section 8.7, planned #116).
+   rule doesn't keep is swapped for a fake one (section 8.7).
 
 ### 8.3 Which messages, and what the bot does
 
@@ -943,8 +943,6 @@ else is refused.
 
 ### 8.5 Replacing the message
 
-**planned (#110)**
-
 With `embeds_mode` `replace`, the original message, tracking query included, is replaced by a copy
 whose links are fixed:
 
@@ -974,8 +972,6 @@ section 4.3, so the draws of section 4.3 are the same in both modes. Shared case
 
 ### 8.6 A sticker for tracking junk
 
-**planned (#114)**
-
 A link **has tracking junk** when section 8.2 fixes it, its query (step 2) has at least one
 character after the `?`, and the rule matching it doesn't keep the query. Links that section 8.2
 skips don't count.
@@ -983,10 +979,10 @@ skips don't count.
 When `tracking_sticker` is set and a message has a link with tracking junk, then after its embed
 fix went out (the reply of section 8.3, or the replay of section 8.5):
 
-1. **Cooldown** (planned, #123). If `tracking_sticker_cooldown` isn't 0 and the message's author
+1. **Cooldown.** If `tracking_sticker_cooldown` isn't 0 and the message's author
    got the sticker in this server less than that many seconds before this message's time, stop.
    Nothing is drawn.
-2. **Chance** (planned, #123). Draw `roll = IntN(100)`; unless `roll < tracking_sticker_chance`,
+2. **Chance.** Draw `roll = IntN(100)`; unless `roll < tracking_sticker_chance`,
    stop. A chance of 100 still draws. Like the draws of section 9.2, this one is separate from the
    others; it comes after the message's redaction draws.
 3. The bot replies with the sticker and nothing else, without pinging anyone. It replies to the
@@ -999,8 +995,6 @@ times MAY be kept in memory only: after a restart, everyone can get the sticker 
 cases: the `tracking` section of [`cases/embed_replace.json`](cases/embed_replace.json).
 
 ### 8.7 Fake tracking tokens
-
-**planned (#116)**
 
 A tracking token ties a shared link to whoever shared it. Instead of dropping it, the bot swaps in
 a fake one, so the service gets junk back. When a link has tracking junk (section 8.6), each fixed

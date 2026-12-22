@@ -609,3 +609,45 @@ func TestPipelineLeavesMessagesToTheActingBot(t *testing.T) {
 		t.Errorf("hooks ran %d times on this bot's message, want 1", hooked)
 	}
 }
+
+// A settings event carries the embed and sticker settings, and a sticker the server doesn't have
+// becomes none, as in an import. When Discord can't say, the sticker stays.
+func TestSyncCarriesStickerSettings(t *testing.T) {
+	ctx := context.Background()
+	from, fromStore, sent, _ := newTestSyncer(t)
+	if _, err := fromStore.UpdateSettings(ctx, syncTestGuild, func(x *store.Settings) error {
+		x.EmbedsMode, x.TrackingSticker, x.TrackingStickerChance, x.TrackingStickerCooldown = store.EmbedsReply, 70, 25, 3600
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !from.flush(ctx, syncTestNow) || len(*sent) != 1 {
+		t.Fatalf("sent %d messages, want 1", len(*sent))
+	}
+	for has, want := range map[bool]snowflake.ID{true: 70, false: 0} {
+		to, toStore, _, _ := newTestSyncer(t)
+		to.hasSticker = func(_ context.Context, id snowflake.ID) bool { return has && id == 70 }
+		events, ok := to.read((*sent)[0].body)
+		if !ok {
+			t.Fatal("the message isn't readable")
+		}
+		if err := to.apply(ctx, snowflake.New(syncTestNow), events, syncTestNow); err != nil {
+			t.Fatal(err)
+		}
+		got, err := toStore.Settings(ctx, syncTestGuild)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.EmbedsMode != store.EmbedsReply || got.TrackingSticker != want || got.TrackingStickerChance != 25 || got.TrackingStickerCooldown != 3600 {
+			t.Errorf("has the sticker: %t: settings = %+v, want sticker %d", has, got, want)
+		}
+	}
+}
+
+func (f *fakeSyncAPI) GetStickers(snowflake.ID, ...rest.RequestOpt) ([]discord.Sticker, error) {
+	return nil, nil
+}
+
+func (f *roleAPI) GetStickers(snowflake.ID, ...rest.RequestOpt) ([]discord.Sticker, error) {
+	return nil, nil
+}

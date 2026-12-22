@@ -84,6 +84,8 @@ type syncer struct {
 	self    snowflake.ID
 	peers   []snowflake.ID
 	hasRole func(snowflake.ID) bool
+	// hasSticker reports whether the server has a sticker; nil takes every sticker.
+	hasSticker func(context.Context, snowflake.ID) bool
 	// send posts one sync message.
 	send func(ctx context.Context, text string, body []byte) error
 	log  *slog.Logger
@@ -493,6 +495,10 @@ func (s *syncer) settingsFile(ctx context.Context, v any, key string) (map[strin
 	}
 	if _, err := loadSettingsFile(raw, settings, tallies); err != nil {
 		return nil, skipf("`%s`: %v", key, err)
+	}
+	// Here rather than in settingsChange, which runs in a transaction: this asks Discord.
+	if id, _ := raw["tracking_sticker"].(int64); id != 0 && s.hasSticker != nil && !s.hasSticker(ctx, snowflake.ID(id)) {
+		raw["tracking_sticker"] = int64(0)
 	}
 	return raw, nil
 }

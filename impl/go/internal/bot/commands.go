@@ -189,5 +189,11 @@ func statusMessage(s store.Settings, tallies int, now time.Time) discord.Message
 	fmt.Fprintf(&b, "**Random redaction:** %g%% of messages; %g%% per word\n", float64(s.RandomChance)/100, float64(s.RandomWordChance)/100)
 	fmt.Fprintf(&b, "**Tallies:** %s · **Reactions to people:** %s\n", onOffText(s.TalliesEnabled), onOffText(s.ReactionsEnabled))
 	fmt.Fprintf(&b, "**Embed fixes:** %s, %s", pluralCount(len(s.EmbedFixes), "site"), onOffText(s.EmbedsEnabled))
+	if s.EmbedsEnabled {
+		fmt.Fprintf(&b, " (%s)", s.EmbedsMode)
+	}
+	if s.TrackingSticker != 0 {
+		fmt.Fprintf(&b, "\n**Tracking sticker:** %s", stickerRate(s))
+	}
 	return reply(b.String())
 }
