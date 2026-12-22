@@ -180,8 +180,8 @@ leaked token hands over the whole server.
 
 [deploy/ciabot.service.example](deploy/ciabot.service.example) is a generic, hardened unit: a
 throwaway user (`DynamicUser`), a read-only system except its own state directory and a private `/tmp`,
-no capabilities, a system call filter, memory and task limits, and outbound connections to the public
-internet only. The bot listens on no port, so there's nothing to open in a firewall. The paths below
+no capabilities, a system call filter, memory and task limits, and local and private network addresses
+blocked. The bot listens on no port, so there's nothing to open in a firewall. The paths below
 are examples; if you change them, change them in the unit too.
 
 1. **Get the binary.** [Build](#build) it on any machine, which gives you `bin/ciabot`. Or download
@@ -189,7 +189,8 @@ are examples; if you change them, change them in the unit too.
    [release](https://github.com/nullposters/ciabot/releases) and check them:
 
    ```sh
-   gh attestation verify ciabot-linux-amd64 --repo nullposters/ciabot
+   gh attestation verify ciabot-linux-amd64 --repo nullposters/ciabot \
+     --signer-workflow nullposters/ciabot/.github/workflows/release.yml --source-ref refs/heads/main
    sha256sum -c ciabot-linux-amd64.sha256
    mkdir -p bin && cp ciabot-linux-amd64 bin/ciabot
    ```
@@ -221,9 +222,10 @@ are examples; if you change them, change them in the unit too.
 
 Things to know:
 
-- **When it exits.** After an error or a crash it is started again 30 seconds later. After 5 starts in
-  10 minutes the unit gives up and is `failed`, so that a wrong token doesn't log in to Discord over
-  and over: fix the cause, then `sudo systemctl reset-failed ciabot && sudo systemctl start ciabot`.
+- **When it exits.** After an error or a crash, or when Discord can't be reached at startup, it is
+  started again 2 minutes later, for as long as it takes. So a mistake in the settings doesn't show as
+  `failed`: check the logs. After fixing one, `sudo systemctl restart ciabot` skips the wait. Don't
+  shorten it much: Discord resets the token of a bot that logs in more than 1,000 times a day.
 - **Memory.** `MemoryMax` covers the bot and the video tools it runs. When they reach it, the kernel
   kills the biggest process, normally the tool, and `OOMPolicy=continue` keeps the bot running; that
   video goes out as a link. In a unit of your own, set `OOMPolicy=continue` too: systemd's default
@@ -231,13 +233,17 @@ Things to know:
 - **DNS.** The unit blocks loopback and private addresses except `127.0.0.53`, the systemd-resolved
   stub. If the host resolves names some other way, allow that address with `systemctl edit ciabot`
   and an `IPAddressAllow=` line under `[Service]`.
+- **What the network block leaves open.** Services on the same machine that listen on all addresses can
+  still be reached through `127.0.0.53`, and so can public addresses of the machine and its network.
+  Add those, and for IPv6 the network's prefix, to `IPAddressDeny=` the same way.
 - **Topic worker.** For the bot to open its socket, set `SupplementaryGroups=` to the socket's group.
 - **Upgrading.** Install the new binary over the old one and `sudo systemctl restart ciabot`.
 - **Backups.** The database holds webhook tokens, so keep copies root-only. Stop the service and copy
   `ciabot.db`, or, while it runs,
   `sudo sh -c 'umask 077; sqlite3 /var/lib/ciabot/ciabot.db ".backup /root/ciabot-backup.db"'`.
 - **More than one bot.** Each needs its own application and token. Copy the unit under a new name and
-  give it its own `EnvironmentFile` and `StateDirectory`.
+  give it its own `EnvironmentFile` and `StateDirectory`. With pull deploy, see
+  [More than one bot](deploy/PULL-DEPLOY.md#more-than-one-bot) there.
 
 ## Commands
 

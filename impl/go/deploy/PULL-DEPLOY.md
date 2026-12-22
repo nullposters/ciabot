@@ -28,7 +28,7 @@ a signature: only the secret key can.
 | [`ciabot-updater.service`](ciabot-updater.service) | Runs `ciabot-updater` once: no root, read-only system except `/var/lib/ciabot-updater`, outbound to the public internet only. |
 | [`ciabot-updater.timer`](ciabot-updater.timer) | Every 10 minutes, and shortly after boot. |
 | [`ciabot-updater.sysusers.conf`](ciabot-updater.sysusers.conf) | The `ciabot-updater` system user (no home, no shell). |
-| [`ciabot-restart.service`](ciabot-restart.service) + [`ciabot-restart-if-new.sh`](ciabot-restart-if-new.sh) | Started after each updater run: restarts `ciabot.service` if the binary it runs isn't `current/ciabot`, and starts it if it failed before `current` was switched. Leaves a bot you stopped alone (one that had already failed: see "Day to day"). |
+| [`ciabot-restart.service`](ciabot-restart.service) + [`ciabot-restart-if-new.sh`](ciabot-restart-if-new.sh) | Started after each updater run: restarts `ciabot.service` if the binary it runs isn't `current/ciabot`, and starts it if it failed before `current` was switched. Leaves a bot you stopped or disabled alone (one that had already failed: see "Day to day"). |
 | [`ciabot.service.d/pull-deploy.conf`](ciabot.service.d/pull-deploy.conf) | Drop-in: run `/var/lib/ciabot-updater/current/ciabot` instead of `/usr/local/bin/ciabot`. |
 | [`ciabot.service.example`](ciabot.service.example) | The bot's own unit, with or without pull deploy. |
 | [`ciabot.service.d/egress.conf`](ciabot.service.d/egress.conf) | Drop-in for a bot unit of your own: block loopback, link-local and private ranges (DNS via the local resolver only). The example unit has this already. |
@@ -104,7 +104,7 @@ cd impl/go && make updater                          # bin/ciabot-updater (linux/
 # On the host:
 sudo install -m 0755 bin/ciabot-updater /usr/local/bin/ciabot-updater
 sudo install -D -m 0644 deploy/minisign.pub /etc/ciabot-updater/minisign.pub
-sudo install -m 0644 deploy/ciabot-updater.sysusers.conf /etc/sysusers.d/ciabot-updater.conf
+sudo install -D -m 0644 deploy/ciabot-updater.sysusers.conf /etc/sysusers.d/ciabot-updater.conf
 sudo systemd-sysusers
 sudo install -m 0644 deploy/ciabot-updater.service deploy/ciabot-updater.timer \
     deploy/ciabot-restart.service /etc/systemd/system/
@@ -138,6 +138,26 @@ signed-build check.
 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/ciabot-updater ./cmd/ciabot-updater`.
 The updater doesn't update itself: rebuild and reinstall it by hand when it changes.
 
+### More than one bot
+
+One updater serves every bot on the host. Give each further unit, say `ciabot-test.service` (made as in
+the README), the drop-in that points it at the installed release, and name all the units in the
+restart check, or a new release restarts only `ciabot.service`:
+
+```sh
+sudo install -D -m 0644 deploy/ciabot.service.d/pull-deploy.conf \
+    /etc/systemd/system/ciabot-test.service.d/pull-deploy.conf
+sudo systemctl edit ciabot-restart.service
+```
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/libexec/ciabot-restart-if-new ciabot.service ciabot-test.service
+```
+
+### Upgrading and DNS
+
 **Upgrading the restart check.** A `ciabot-restart-if-new` that doesn't know about failed bots only
 needs the script reinstalled as above. For a bot unit of your own, see
 the note on `egress.conf` and `OOMPolicy=` above too.
@@ -161,11 +181,13 @@ installs an older, valid signed release if there is one newer than what runs, bu
 an error, so the unit shows as failed and keeps failing while that release exists. Find out who
 uploaded that signature and delete it or the release.
 
-If the bot failed (`systemctl status ciabot` says so), the next release that is installed starts it
-again. To keep it down instead, run `sudo systemctl reset-failed ciabot`: it then counts as stopped.
+The example unit retries for good, so its bot moves to a new release at its next try. A bot whose unit
+gave up (`systemctl status ciabot` says `failed`) is started again by the next release that is
+installed. To keep it down instead, disable it, or run `sudo systemctl reset-failed ciabot`, after
+which it counts as stopped. `systemctl stop` alone doesn't change that it failed.
 
 The updater never installs a release older than the current one or than the one in `highest`, even if
-`current` is lost, and needs no root. It reads GitHub's release list as far as the installed release,
+`current` is lost, and needs no root. It reads GitHub's release list until past the installed release,
 however many other implementations' releases are in between; past 5,000 it gives up with an error.
 
 ## Is it a signed build?

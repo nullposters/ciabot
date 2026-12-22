@@ -32,9 +32,8 @@ MAX_TOPICS = 64
 MAX_EXAMPLES = 20
 MAX_NAME = 160
 MAX_EXAMPLE = 512
-# How many example vectors to keep, over all profiles. Each server can have two profiles: its tally
-# topics and its dossier interests. A vector takes about 3 KB, so this is about 50 MB: room for
-# hundreds of servers with a few topics each, and for 12 profiles of the largest size allowed.
+# How many examples to keep the vectors of, over all servers. Each takes 3 to 4 KB, so this is about
+# 60 MB: room for hundreds of servers with a few topics each. One request has at most 1,280 examples.
 CACHE_EXAMPLES = 16 * 1024
 # For a whole request to arrive, and again for its reply to be taken: one client is served at a time.
 SOCKET_TIMEOUT = 2.0
@@ -42,7 +41,6 @@ SOCKET_TIMEOUT = 2.0
 Embedding = Sequence[float]
 Embed = Callable[[Sequence[str]], Iterable[Embedding]]
 Examples = tuple[str, ...]
-Profile = tuple[Examples, ...]
 
 
 def unit(vector: Embedding) -> array:
@@ -65,18 +63,20 @@ class Scorer:
     def __init__(self, embed: Embed):
         self.embed = embed
         # Message vectors never enter this cache. Only configured example phrases are retained.
-        self.example_vectors: OrderedDict[Profile, dict[str, array]] = OrderedDict()
+        self.example_vectors: OrderedDict[str, array] = OrderedDict()
 
-    def examples(self, profile: Profile) -> dict[str, array]:
-        if profile not in self.example_vectors:
-            phrases = list(dict.fromkeys(phrase for group in profile for phrase in group))
-            self.example_vectors[profile] = {
-                phrase: unit(vector) for phrase, vector in zip(phrases, self.embed(phrases), strict=True)
-            }
-            while sum(map(len, self.example_vectors.values())) > CACHE_EXAMPLES:
-                self.example_vectors.popitem(last=False)
-        self.example_vectors.move_to_end(profile)
-        return self.example_vectors[profile]
+    def examples(self, groups: Sequence[Examples]) -> dict[str, array]:
+        phrases = dict.fromkeys(phrase for group in groups for phrase in group)
+        missing = [phrase for phrase in phrases if phrase not in self.example_vectors]
+        if missing:
+            for phrase, vector in zip(missing, self.embed(missing), strict=True):
+                self.example_vectors[phrase] = unit(vector)
+        for phrase in phrases:
+            self.example_vectors.move_to_end(phrase)
+        vectors = {phrase: self.example_vectors[phrase] for phrase in phrases}
+        while len(self.example_vectors) > CACHE_EXAMPLES:
+            self.example_vectors.popitem(last=False)
+        return vectors
 
     def score(self, request: object) -> dict:
         if not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] != VERSION:
@@ -112,7 +112,7 @@ class Scorer:
         if len(text.split()) < 2 or not groups:
             return reply("unscorable")
 
-        vectors = self.examples(tuple(groups))
+        vectors = self.examples(groups)
         (message,) = self.embed([text])
         message = unit(message)
         similarities = {
@@ -158,7 +158,7 @@ class Scorer:
             return max(-1.0, min(1.0, sum(a * b for a, b in zip(message, vector, strict=True))))
 
         rank = sorted(enumerate(self.embed(keys)), key=lambda item: -cosine(unit(item[1]))) if keys else []
-        vectors = self.examples(tuple(groups)) if groups else {}
+        vectors = self.examples(groups) if groups else {}
         scores = [max(cosine(vectors[phrase]) for phrase in group) for group in groups]
         return reply("ready", scores=scores, rank=[index for index, _ in rank])
 

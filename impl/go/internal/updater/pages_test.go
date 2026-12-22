@@ -3,6 +3,7 @@ package updater
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -34,11 +35,13 @@ func TestUpdateFindsASignedReleaseOnALaterPage(t *testing.T) {
 		name   string
 		newer  []fakeRelease // listed before the signed r60
 		behind []fakeRelease // listed after it
+		err    string        // what the run still reports
 	}{
-		{"behind other implementations", otherReleases(2*perPage + 1), nil},
-		{"behind unsigned releases", append([]fakeRelease{unsignedRelease("r61", "x")}, otherReleases(perPage)...), nil},
-		{"behind a refused release", append([]fakeRelease{signedRelease(newTestKey(t), "r61", "x")}, otherReleases(perPage)...), nil},
-		{"listed after the installed one", append(otherReleases(perPage-1), signedRelease(k, "r50", "bin-50")), []fakeRelease{signedRelease(k, "r49", "bin-49")}},
+		{"behind other implementations", otherReleases(2*perPage + 1), nil, ""},
+		{"behind unsigned releases", append([]fakeRelease{unsignedRelease("r61", "x")}, otherReleases(perPage)...), nil, ""},
+		{"behind a refused release", append([]fakeRelease{signedRelease(newTestKey(t), "r61", "x")}, otherReleases(perPage)...), nil, "refusing release r61"},
+		{"listed after the installed one", append(otherReleases(perPage-1), signedRelease(k, "r50", "bin-50")), []fakeRelease{signedRelease(k, "r49", "bin-49")}, ""},
+		{"with an old one out of order before it", append(otherReleases(perPage-1), signedRelease(k, "r3", "bin-3")), []fakeRelease{signedRelease(k, "r50", "bin-50")}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newFakeGitHub(t)
@@ -47,17 +50,20 @@ func TestUpdateFindsASignedReleaseOnALaterPage(t *testing.T) {
 			install(t, u, g, signedRelease(k, "r50", "bin-50"))
 			g.releases = append(append(tc.newer, signedRelease(k, "r60", "bin-60")), tc.behind...)
 
-			res, _ := u.Update(context.Background())
+			res, err := u.Update(context.Background())
 
 			if res != (Result{Updated: true, Tag: "r60", Previous: "r50"}) {
 				t.Fatalf("result = %+v", res)
+			}
+			if tc.err == "" && err != nil || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
+				t.Fatalf("err = %v, want %q", err, tc.err)
 			}
 		})
 	}
 }
 
-// The usual run asks GitHub once: its limit is 60 requests an hour.
-func TestUpdateStopsAtThePagePastTheInstalledRelease(t *testing.T) {
+// The usual run asks GitHub twice: its limit is 60 requests an hour.
+func TestUpdateStopsOnePagePastTheInstalledRelease(t *testing.T) {
 	k := newTestKey(t)
 	g := newFakeGitHub(t)
 	u := newUpdater(t, g, k, t.TempDir())
@@ -67,8 +73,8 @@ func TestUpdateStopsAtThePagePastTheInstalledRelease(t *testing.T) {
 
 	res, err := u.Update(context.Background())
 
-	if err != nil || res != (Result{Tag: "r50"}) || g.pages != 1 {
-		t.Fatalf("Update = %+v, %v after %d pages, want 1", res, err, g.pages)
+	if err != nil || res != (Result{Tag: "r50"}) || g.pages != 2 {
+		t.Fatalf("Update = %+v, %v after %d pages, want 2", res, err, g.pages)
 	}
 }
 
@@ -149,6 +155,27 @@ func TestUpdateRecordsTheHighestReleaseOfAnOlderUpdater(t *testing.T) {
 	}
 }
 
+// Otherwise a wrong number in highest would hold releases back without a word.
+func TestUpdateWarnsWhenHighestIsAboveCurrent(t *testing.T) {
+	k := newTestKey(t)
+	g := newFakeGitHub(t)
+	dir := t.TempDir()
+	u := newUpdater(t, g, k, dir)
+	install(t, u, g, signedRelease(k, "r50", "bin-50"))
+	if err := os.WriteFile(filepath.Join(dir, highestFile), []byte("r500\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g.releases = append(g.releases, signedRelease(k, "r60", "bin-60"))
+	var log strings.Builder
+	u.Log = slog.New(slog.NewTextHandler(&log, nil))
+
+	res, err := u.Update(context.Background())
+
+	if err != nil || res != (Result{Tag: "r50"}) || !strings.Contains(log.String(), "level=WARN") || !strings.Contains(log.String(), "highest=r500") {
+		t.Fatalf("Update = %+v, %v, log:\n%s", res, err, log.String())
+	}
+}
+
 // PULL-DEPLOY.md: deleting hold after a rollback lets the release that was left back in.
 func TestDeletingTheHoldReinstallsTheHeldRelease(t *testing.T) {
 	k := newTestKey(t)
@@ -177,6 +204,7 @@ func TestUpdateStopsWhenAnInstallFails(t *testing.T) {
 	g := newFakeGitHub(t)
 	dir := t.TempDir()
 	u := newUpdater(t, g, k, dir)
+	install(t, u, g, signedRelease(k, "r49", "bin-49"))
 	install(t, u, g, signedRelease(k, "r50", "bin-50"))
 	g.releases = append(append([]fakeRelease{signedRelease(k, "r60", "bin-60")}, otherReleases(perPage)...), signedRelease(k, "r55", "bin-55"))
 	// A directory where the highest record goes makes the install fail, also for root.
@@ -191,8 +219,8 @@ func TestUpdateStopsWhenAnInstallFails(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "install r60") || res != (Result{Tag: "r50"}) || g.pages != 1 {
 		t.Fatalf("Update = %+v, %v after %d pages", res, err, g.pages)
 	}
-	if s := readState(t, dir); s.current != rel("r50") {
-		t.Fatalf("current = %q, want r50", s.current)
+	if s := readState(t, dir); s.current != rel("r50") || s.previous != rel("r49") {
+		t.Fatalf("current = %q, previous = %q, want r50 and r49", s.current, s.previous)
 	}
 }
 

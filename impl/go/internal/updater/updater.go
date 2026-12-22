@@ -120,9 +120,14 @@ func (u *Updater) Update(ctx context.Context) (Result, error) {
 	// release ever installed may be installed again, to repair a lost current link, but nothing older.
 	held := u.heldTag()
 	floor := max(tagNumber(cur), tagNumber(held), highest-1)
+	if cur != "" && highest > max(tagNumber(cur), tagNumber(held)) {
+		u.Log.Warn("a higher release than the current one was installed here before: older ones than that are skipped",
+			slog.String("current", cur), slog.String("highest", fmt.Sprintf("r%d", highest)), slog.String("file", filepath.Join(u.StateDir, highestFile)))
+	}
 
 	// Every implementation's releases share one list, so the newest signed one can be on any page.
 	var refused []error
+	past := false
 	for page := 1; page <= maxPages; page++ {
 		rels, more, err := u.listReleases(ctx, page)
 		if err != nil {
@@ -140,10 +145,11 @@ func (u *Updater) Update(ctx context.Context) (Result, error) {
 			u.Log.Info("switched to release", slog.String("tag", tag), slog.String("previous", cur))
 			return Result{Updated: true, Tag: tag, Previous: cur}, errors.Join(refused...)
 		}
-		// The list isn't strictly in order, so one release at the floor doesn't mean the rest are older.
-		// A page that reaches past it and has nothing newer does.
-		past := len(rels) > 0 && rels[0].num <= floor && rels[len(rels)-1].num < floor
-		if !more || past {
+		// A page with nothing newer than the floor should be the end of it, but the list isn't strictly
+		// in order (within a day it goes by name), so look at one more.
+		done := past
+		past = past || len(rels) > 0 && rels[0].num <= floor
+		if !more || done {
 			if len(refused) == 0 {
 				u.Log.Info("no newer signed release", slog.String("current", cur), slog.String("held", held))
 			}
@@ -381,15 +387,16 @@ func (u *Updater) install(tag string, bin, sig []byte) error {
 	}
 	syncDir(rels)
 
+	// Before the links: if this run dies in between, the next one still installs this release, and
+	// previous still names one to roll back to.
+	if err := writeFileAtomic(filepath.Join(u.StateDir, highestFile), []byte(tag+"\n")); err != nil {
+		return err
+	}
 	old, _ := u.linkTag(currentLink)
 	if old != "" && old != tag {
 		if err := u.setLink(prevLink, old); err != nil {
 			return err
 		}
-	}
-	// Before the switch: if this run dies in between, the next one still installs this release.
-	if err := writeFileAtomic(filepath.Join(u.StateDir, highestFile), []byte(tag+"\n")); err != nil {
-		return err
 	}
 	if err := u.setLink(currentLink, tag); err != nil {
 		return err

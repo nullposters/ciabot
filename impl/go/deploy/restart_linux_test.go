@@ -23,16 +23,17 @@ func TestMain(m *testing.M) {
 // host is an updater state directory and a stub systemctl.
 type host struct {
 	dir   string
-	props map[string]string // what "systemctl show" answers
+	props map[string]string // what "systemctl show ciabot.service" answers
 }
 
 func newHost(t *testing.T) *host {
 	t.Helper()
 	h := &host{dir: t.TempDir(), props: map[string]string{}}
+	h.props["LoadState"], h.props["UnitFileState"] = "loaded", "enabled"
 	h.props["ExecStart"] = "{ path=" + h.dir + "/state/current/ciabot ; argv[]=" + h.dir + "/state/current/ciabot ; ignore_errors=no }"
 	h.write(t, "bin/systemctl", `#!/bin/sh
 case $1 in
-show) [ "$2" = -p ] && [ "$4" = --value ] && cat "$STUB/props/$3" ;;
+show) [ "$2 $4 $5" = "-p --value --timestamp=us+utc" ] && cat "$STUB/$6/$3" ;;
 *) echo "$*" >> "$STUB/calls" ;;
 esac
 `, 0o755)
@@ -105,19 +106,24 @@ func (h *host) fail(result string) {
 	h.props["ActiveState"], h.props["Result"], h.props["MainPID"] = "failed", result, "0"
 }
 
-// check runs the script and returns what it told systemd to do.
-func (h *host) check(t *testing.T) string {
+func (h *host) answer(t *testing.T, unit string, props map[string]string) {
 	t.Helper()
-	for k, v := range h.props {
-		h.write(t, "props/"+k, v+"\n", 0o644)
+	for k, v := range props {
+		h.write(t, unit+"/"+k, v+"\n", 0o644)
 	}
-	cmd := exec.Command("sh", "ciabot-restart-if-new.sh", filepath.Join(h.dir, "state"))
-	cmd.Env = append(os.Environ(), "PATH="+filepath.Join(h.dir, "bin")+":"+os.Getenv("PATH"), "STUB="+h.dir)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("script: %v\n%s", err, out)
-	}
+}
+
+// check runs the script and returns what it told systemd to do.
+func (h *host) check(t *testing.T, units ...string) (string, error) {
+	t.Helper()
+	h.answer(t, "ciabot.service", h.props)
+	cmd := exec.Command("sh", append([]string{"ciabot-restart-if-new.sh"}, units...)...)
+	cmd.Env = append(os.Environ(), "PATH="+filepath.Join(h.dir, "bin")+":"+os.Getenv("PATH"), "STUB="+h.dir,
+		"CIABOT_UPDATER_STATE="+filepath.Join(h.dir, "state"))
+	out, err := cmd.CombinedOutput()
+	t.Logf("script: %v\n%s", err, out)
 	calls, _ := os.ReadFile(filepath.Join(h.dir, "calls"))
-	return strings.ReplaceAll(strings.TrimSpace(string(calls)), "\n", "; ")
+	return strings.ReplaceAll(strings.TrimSpace(string(calls)), "\n", "; "), err
 }
 
 func TestRestartIfNew(t *testing.T) {
@@ -156,6 +162,11 @@ func TestRestartIfNew(t *testing.T) {
 			h.release(t, "r2")
 		}, ""},
 		{"stopped by hand but too slowly, new release", func(t *testing.T, h *host) { h.fail("timeout"); h.release(t, "r2") }, ""},
+		{"failed, then disabled by hand, new release", func(t *testing.T, h *host) {
+			h.fail("exit-code")
+			h.props["UnitFileState"] = "disabled"
+			h.release(t, "r2")
+		}, ""},
 		{"waiting to restart, new release", func(t *testing.T, h *host) {
 			h.fail("exit-code")
 			h.props["ActiveState"] = "activating"
@@ -167,9 +178,25 @@ func TestRestartIfNew(t *testing.T) {
 			h.release(t, "r1")
 			tc.do(t, h)
 
-			if got := h.check(t); got != tc.want {
-				t.Fatalf("systemctl calls = %q, want %q", got, tc.want)
+			if got, err := h.check(t); got != tc.want || err != nil {
+				t.Fatalf("systemctl calls = %q, %v, want %q", got, err, tc.want)
 			}
 		})
+	}
+}
+
+// One updater can serve several bots. Trouble with one of them doesn't keep the others back.
+func TestRestartIfNewSeveralUnits(t *testing.T) {
+	h := newHost(t)
+	h.release(t, "r1")
+	h.run(t)
+	h.answer(t, "gone.service", map[string]string{"LoadState": "not-found"})
+	h.answer(t, "second.service", h.props)
+	h.release(t, "r2")
+
+	got, err := h.check(t, "gone.service", "ciabot.service", "second.service")
+
+	if want := "try-restart ciabot.service; try-restart second.service"; got != want || err == nil {
+		t.Fatalf("systemctl calls = %q, %v, want %q and an error for gone.service", got, err, want)
 	}
 }

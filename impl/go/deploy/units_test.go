@@ -38,6 +38,8 @@ func TestBotUnitHasItsLimits(t *testing.T) {
 		"DynamicUser": "yes",
 		// systemd's default stops the bot when one of its tools runs out of memory.
 		"OOMPolicy": "continue",
+		// With a limit, an outage at startup leaves the bot down for good.
+		"StartLimitIntervalSec": "0",
 	} {
 		if v := directives(t, "ciabot.service.example", key); !slices.Equal(v, []string{want}) {
 			t.Errorf("%s = %q, want %q", key, v, want)

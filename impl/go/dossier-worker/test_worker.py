@@ -84,7 +84,7 @@ class ScorerTests(unittest.TestCase):
         self.scorer.score(self.request)
         self.request["topics"][0]["examples"] = ["weather forecast"]
         self.assertEqual(self.scorer.score(self.request)["topic"], "second")
-        self.assertEqual(self.calls[-2:], [["weather forecast", "snack time", "summer rain"], ["more rain"]])
+        self.assertEqual(self.calls[-2:], [["more rain"], ["more rain"]])
 
     @unittest.skipUnless(os.name == "posix", "the worker's Unix socket server is POSIX-only")
     def test_socket_recovers_after_unclean_shutdown(self):
@@ -126,6 +126,12 @@ class ScorerTests(unittest.TestCase):
             self.cached(embedded, [first, second, first, third])
             self.assertEqual(self.cached(embedded, [first, third]), [])
             self.assertEqual(self.cached(embedded, [second]), [["b 0", "b 1"]])
+
+    def test_only_new_examples_are_embedded(self):
+        embedded = []
+        self.scorer.embed = lambda texts: embedded.append(texts) or [[1.0, 0.0] for _ in texts]
+        self.cached(embedded, [self.profile("a", 2)])
+        self.assertEqual(self.cached(embedded, [self.profile("a", 3)]), [["a 2"]])
 
     @contextlib.contextmanager
     def running(self):

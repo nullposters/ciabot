@@ -47,11 +47,10 @@ The versioned reply always has a state. `match` includes `topic` and `similarity
 the best example stayed below the cutoff. `unscorable` means the message is too short or no topics
 are configured. `unavailable` also covers invalid requests and inference failures.
 
-Topics are compared to their highest-scoring example. Tied topics use input order. A profile's
-example vectors are prepared on the first request for that configuration and reused while cached.
-The cache holds 16,384 example vectors (about 50 MB when full), enough for hundreds of servers with a
-few topics each; past that, the profiles used longest ago are dropped. Allow for it in the worker's
-memory limit.
+Topics are compared to their highest-scoring example. Tied topics use input order. An example's
+vector is prepared on the first request that has it and reused while cached. The cache holds 16,384
+examples (about 60 MB when full), enough for hundreds of servers with a few topics each; past that,
+the ones used longest ago are dropped. Allow for it in the worker's memory limit.
 The initial request after a worker restart or an example change can take longer than warm requests.
 
 ## Measure a synthetic workload

@@ -7,6 +7,7 @@ Description=Bring CIABot onto the installed release
 
 [Service]
 Type=oneshot
+# With more than one bot, name all their units here, in a drop-in (PULL-DEPLOY.md).
 ExecStart=/usr/local/libexec/ciabot-restart-if-new
 PrivateNetwork=yes
 IPAddressDeny=any
