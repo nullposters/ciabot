@@ -71,6 +71,12 @@ type settingsData struct {
 	Reactions        []fileReaction  `toml:"reactions"`
 	Exclusions       []fileExclusion `toml:"exclusions"`
 
+	EmbedsMode string `toml:"embeds_mode"`
+	// The tracking sticker's ID, 0 for none, its percent and its seconds.
+	TrackingSticker         int64 `toml:"tracking_sticker"`
+	TrackingStickerChance   int   `toml:"tracking_sticker_chance"`
+	TrackingStickerCooldown int   `toml:"tracking_sticker_cooldown"`
+
 	Format        int            `toml:"format"`
 	Enabled       bool           `toml:"enabled"`
 	BaseChance    int            `toml:"base_chance"`
@@ -121,6 +127,8 @@ func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 		ChannelsCover:  cmp.Or(s.ChannelsCover, "redaction"),
 		TalliesEnabled: s.TalliesEnabled, ReactionsEnabled: s.ReactionsEnabled,
 		Reactions: []fileReaction{}, Exclusions: []fileExclusion{},
+		EmbedsMode: s.EmbedsMode, TrackingSticker: int64(s.TrackingSticker),
+		TrackingStickerChance: s.TrackingStickerChance, TrackingStickerCooldown: s.TrackingStickerCooldown,
 		Enabled:       s.Enabled,
 		BaseChance:    s.BaseChance,
 		Escalation:    s.Escalation,
@@ -268,6 +276,19 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 			s.Exclusions = r.exclusions(v)
 		case "embeds_enabled":
 			r.boolean(key, v, &s.EmbedsEnabled)
+		case "embeds_mode":
+			if value, ok := r.text(key, v); ok && r.want(key, value == store.EmbedsReply || value == store.EmbedsReplace, "reply or replace") {
+				s.EmbedsMode = value
+			}
+		case "tracking_sticker":
+			id, ok := v.(int64)
+			if r.want(key, ok && id >= 0, "a sticker ID, or 0 for none") {
+				s.TrackingSticker = snowflake.ID(id)
+			}
+		case "tracking_sticker_chance":
+			r.integer(key, v, &s.TrackingStickerChance, "a whole percent")
+		case "tracking_sticker_cooldown":
+			r.integer(key, v, &s.TrackingStickerCooldown, "whole seconds")
 		case "base_chance":
 			r.integer(key, v, &s.BaseChance, "a whole percent")
 		case "escalation":
@@ -655,6 +676,16 @@ func dropMissingChannels(s *store.Settings, has func(snowflake.ID) bool) string 
 	return note + "."
 }
 
+// dropMissingSticker clears an imported tracking sticker the server doesn't have (spec section 2.3,
+// step 6), and returns a note saying so, or "".
+func dropMissingSticker(s *store.Settings, has func(snowflake.ID) bool) string {
+	if s.TrackingSticker == 0 || has(s.TrackingSticker) {
+		return ""
+	}
+	s.TrackingSticker = 0
+	return "Left out the tracking sticker: it isn't one of this server's stickers."
+}
+
 // describeSettingsImport lists each change an import makes, in plain words.
 func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l loadedSettings) []string {
 	newTallies := oldTallies
@@ -694,6 +725,10 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 		lines = append(lines, fmt.Sprintf("Channel list: %s → %s", channelSummary(old), channelSummary(l.settings)))
 	}
 	scalar("embeds_enabled", a.EmbedsEnabled, b.EmbedsEnabled)
+	scalar("embeds_mode", a.EmbedsMode, b.EmbedsMode)
+	scalar("tracking_sticker", a.TrackingSticker, b.TrackingSticker)
+	scalar("tracking_sticker_chance", a.TrackingStickerChance, b.TrackingStickerChance)
+	scalar("tracking_sticker_cooldown", a.TrackingStickerCooldown, b.TrackingStickerCooldown)
 	lines = append(lines, embedFixChanges(old.EmbedFixes, l.settings.EmbedFixes)...)
 	if !sameWords(old.Words, l.settings.Words) {
 		key := func(words []store.Word) []string {

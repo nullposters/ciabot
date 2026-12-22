@@ -27,9 +27,9 @@ func domainError(err error) error {
 }
 
 // fixerText is a rule's host, what happens to the query and whether videos are uploaded, like
-// "`kkinstagram.com` (drops the query, uploads videos)".
+// "`kkinstagram.com` (fakes the query, uploads videos)".
 func fixerText(f store.EmbedFix) string {
-	what := "drops"
+	what := "fakes"
 	if f.KeepQuery {
 		what = "keeps"
 	}
@@ -40,7 +40,7 @@ func fixerText(f store.EmbedFix) string {
 	return fmt.Sprintf("`%s` (%s the query%s)", f.Host, what, upload)
 }
 
-// embedFixText is a rule as one line, like "`instagram.com` → `kkinstagram.com` (drops the query)".
+// embedFixText is a rule as one line, like "`instagram.com` → `kkinstagram.com` (fakes the query)".
 func embedFixText(f store.EmbedFix) string { return fmt.Sprintf("`%s` → %s", f.Site, fixerText(f)) }
 
 // embedFixChange says what changed in a site's rule, naming the query and uploads only if one of

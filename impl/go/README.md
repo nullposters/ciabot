@@ -44,7 +44,8 @@ slash commands, not env vars.
 
 ## Video uploads
 
-For embed-fix rules with `upload` on (Instagram by default), the bot posts the post's video itself
+Only with `/cia-admin set embeds_mode:reply`: replacing messages, the default for new servers, uploads
+nothing. For embed-fix rules with `upload` on (Instagram by default), the bot posts the post's video itself
 and falls back to the fixer link when it can't ([spec section 8.8](../../spec/SPEC.md)). It needs
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) on the host: the standalone `yt-dlp_linux` release binary
 next to `ciabot` works. Keep it current (`yt-dlp -U`), since sites change and old versions stop working.
@@ -132,7 +133,8 @@ Logs go to stdout. `Ctrl+C` (SIGINT) or SIGTERM shuts it down cleanly.
 ## Inviting the bot
 
 Gateway intents: Guilds, Guild Messages, Message Content, and Guild Presences when sync is set up. Permissions the bot needs: View Channels, Send Messages, Send Messages in Threads, Read Message History,
-Manage Messages, Manage Webhooks, Add Reactions, Use External Emojis, Embed Links, Attach Files. Embed fixes need Embed Links
+Manage Messages, Manage Webhooks, Add Reactions, Use External Emojis, Embed Links, Attach Files. Embed fixes need Manage Messages
+and Manage Webhooks to replace the message, Embed Links
 to reply with a preview, Attach Files to upload videos, and Manage Messages to hide the original's; a bot invited before them needs Embed Links
 and Attach Files (and Send Messages in Threads, for threads) added to its role. Administrator works too but isn't needed, and is a bigger blast radius
 if the token ever leaks.
@@ -146,7 +148,8 @@ if the token ever leaks.
 | `/cia-admin pause\|resume\|words\|styles\|set\|channels` | mods | Redaction settings, and switches for tallies and reactions to people. |
 | `/cia-admin reactions add\|remove\|list` | mods | React to a person's messages some of the time. |
 | `/cia-admin exclude add\|remove\|list` | mods | Leave users or roles out of features. |
-| `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds:` | mods | Embed fixes: the bot replies to Instagram, Twitter/X, TikTok, Reddit and Bluesky links with a fixer link that previews, and hides the original's preview. Instagram videos are uploaded as files instead (TikTok and Facebook can be too, see Video uploads); `embeds add upload:` turns that on or off per site. |
+| `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds: embeds_mode:` | mods | Embed fixes for Instagram, Twitter/X, TikTok, Reddit and Bluesky links, with a fixer link that previews and a fake tracking query. With `embeds_mode:replace` (new servers) the bot reposts the message with its links fixed. With `reply` (servers set up before the setting existed), or when it can't repost, it replies with the links and hides the original's preview. With `reply`, Instagram videos are uploaded as files instead (TikTok and Facebook can be too, see Video uploads); `embeds add upload:` turns that on or off per site. |
+| `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | Reply with one of the server's stickers when a link had tracking junk. No options turns it off. Cooldowns are kept in memory, so a restart ends them. |
 | `/cia-admin tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
 | `/cia-admin tally topic\|test` | mods | Count messages by what they're about, see [Topics](#topics). |
 | `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause and tally counts, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
@@ -213,7 +216,7 @@ spec:
   this bot's data has no dossiers or scores, so they would delete theirs. It does apply a push
   from another bot.
 - Without a topic worker, a tally's topic is kept and sent on, but this bot counts by words only.
-- A server this bot already had keeps `random_chance` 0 and has no reaction rules or exclusions
+- A server this bot already had keeps `random_chance` 0 and `embeds_mode` `reply`, and has no reaction rules or exclusions
   until they are set, and its settings events carry those values. When joining bots that already use
   these settings, run `sync push` from one of them before changing any setting here.
 - Its own dossier recording (below) is gated like everything else: it records a message only when

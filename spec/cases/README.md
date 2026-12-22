@@ -16,8 +16,8 @@ get censored, and what the censored message looks like).
 | [`replay.json`](replay.json) | The text of a replay: the reply quote line and the length limit. |
 | [`tally.json`](tally.json) | Tallies: the default tally, which tallies count a message, and how reactions are read. |
 | [`embed.json`](embed.json) | Embed fixes: which links are fixed, the fixed links, whether previews are hidden, and fixer hosts. |
-| [`embed_replace.json`](embed_replace.json) | Embed fixes that replace the message: the text with its links fixed, and which links have tracking junk. **planned (#110, #114)**: Go runs it once sections 8.5 and 8.6 are built. |
-| [`fake_query.json`](fake_query.json) | Fake tracking tokens: which characters of a query are swapped for random ones. **planned (#116)**: Go runs it once section 8.7 is built. |
+| [`embed_replace.json`](embed_replace.json) | Embed fixes that replace the message: the text with its links fixed, and which links have tracking junk. |
+| [`fake_query.json`](fake_query.json) | Fake tracking tokens: which characters of a query are swapped for random ones. |
 | [`reactions.json`](reactions.json) | Reactions to people: which reactions a message gets for given draws, and which rules are refused. |
 | [`bulk_words.json`](bulk_words.json) | Adding trigger words in bulk: what is added, skipped and cut off. |
 | [`exclusions.json`](exclusions.json) | Exclusions: which features a message's author is left out of, and which lists are refused. |
@@ -345,7 +345,7 @@ Tests SPEC.md section 8.5, step 1:
   fixes).
 
 The `tracking` section tests SPEC.md section 8.6: `rules` and `text` as above, and `want` is whether
-a link in `text` has tracking junk (**planned (#114)**).
+a link in `text` has tracking junk.
 
 In both sections, fixed links are written as section 8.2 makes them, before a query that the rule
 doesn't keep is swapped for a fake one (section 8.7), which is what `fake_query.json` tests.
@@ -365,7 +365,7 @@ doesn't keep is swapped for a fake one (section 8.7), which is what `fake_query.
 }
 ```
 
-Tests SPEC.md section 8.7 (**planned (#116)**). The fake is random, so a case says what it must
+Tests SPEC.md section 8.7. The fake is random, so a case says what it must
 look like rather than what it is:
 
 - `query`: a link's query, with its `?`.
