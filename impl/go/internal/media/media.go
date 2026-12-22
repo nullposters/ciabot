@@ -9,6 +9,10 @@
 // can't write a faststart MP4 to a pipe, so the remux and the re-encode go through a temp file (in
 // the service's private /tmp, which is RAM on a tmpfs host), deleted right away.
 //
+// yt-dlp only gets addresses made here, and only the extractors of the one site (sites.go); every file is asked for by the bot itself, at public
+// addresses (dial.go), and reaches ffmpeg as bytes (source.go); and the tools run under limits
+// (tool.go).
+//
 // A Fetcher doesn't limit how many fetches run at once: the caller does, since a video's memory is
 // only freed once it's posted.
 package media
@@ -76,8 +80,8 @@ type Video struct {
 	Format string
 }
 
-// Runner runs a command and returns its stdout. exec in production; tests swap it.
-type Runner func(ctx context.Context, name string, args ...string) ([]byte, error)
+// Runner runs a tool and returns its stdout. exec in production; tests swap it.
+type Runner func(ctx context.Context, t tool, args ...string) ([]byte, error)
 
 // Fetcher fetches videos. Create it with New; the zero value is not usable.
 type Fetcher struct {
@@ -89,8 +93,10 @@ type Fetcher struct {
 	redirects http.RoundTripper
 	// MaxBytes caps the upload limit to bound memory (spec section 8.8, step 3, allows it).
 	MaxBytes int64
-	// TempDir is where a remux or a re-encode writes its short-lived file; "" means os.TempDir().
+	// TempDir is where a remux or a re-encode keeps its short-lived files; "" means os.TempDir().
 	TempDir string
+	// stall overrides sourceStall, for tests.
+	stall time.Duration
 }
 
 // Tools are the external programs the fetcher found.
@@ -134,46 +140,14 @@ func New(t Tools) *Fetcher {
 	return &Fetcher{
 		ytdlp: t.YtDlp, ffmpeg: t.FFmpeg, ffprobe: t.FFprobe,
 		run:       execRunner,
-		http:      &http.Client{Timeout: 2 * time.Minute, CheckRedirect: httpsRedirectsOnly},
-		redirects: redirectTransport(),
+		http:      &http.Client{Timeout: 2 * time.Minute, Transport: newTransport(0)},
+		redirects: newTransport(maxRedirectHeader),
 		MaxBytes:  50 << 20,
 	}
 }
 
-// httpsRedirectsOnly keeps a download that started on https from being redirected off it.
-func httpsRedirectsOnly(req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 {
-		return errors.New("too many redirects")
-	}
-	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-		return fmt.Errorf("redirected from https to %s", req.URL.Scheme)
-	}
-	return nil
-}
-
-func execRunner(ctx context.Context, name string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = toolEnv(os.Environ())
-	stopGently(cmd)
-	cmd.WaitDelay = stopGrace
-	stdout := &cappedBuffer{max: maxInfo}
-	stderr := &stderrTail{max: maxStderr}
-	cmd.Stdout, cmd.Stderr = stdout, stderr
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		killGroup(cmd) // anything that ignored SIGTERM
-	}
-	if err == nil && stdout.over {
-		err = fmt.Errorf("more than %d bytes of output", maxInfo)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(name), err, lastLine(stderr.text()))
-	}
-	return stdout.Bytes(), nil
-}
-
 // toolEnv is the bot's environment without its token. The tools read files from the internet and
-// never need it; everything else stays, so PATH, temp, proxy and certificate settings still work.
+// never need it; everything else stays, so PATH, temp and certificate settings still work.
 func toolEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, kv := range environ {
@@ -236,7 +210,7 @@ func (b *stderrTail) drop(n int) {
 
 // text is the end of the output for lastLine, from the start of a line: an address cut in half
 // wouldn't be recognized as one. It is empty when what's gone mentioned cookies. lastLine ends the
-// output at the first mention, and after ffmpeg's come the cookies themselves, one to a line.
+// output at the first mention, and the cookies themselves could come after it.
 func (b *stderrTail) text() string {
 	if len(b.buf) > b.max {
 		b.drop(len(b.buf) - b.max)
@@ -256,12 +230,13 @@ func (b *stderrTail) text() string {
 
 // Version returns yt-dlp's version, to check at startup that it runs.
 func (f *Fetcher) Version(ctx context.Context) (string, error) {
-	out, err := f.run(ctx, f.ytdlp, "--version")
+	out, err := f.run(ctx, ytdlpTool(f.ytdlp), "--version")
 	return strings.TrimSpace(string(out)), err
 }
 
 // Fetch gets the video of the post at url, at most limit bytes (capped at MaxBytes). The video is
-// H.264 as far as yt-dlp says, or its own header where yt-dlp names no codec, with its own sound.
+// H.264 by its own header, with its own sound. A link that isn't to a video on one of the sites
+// fails without a request.
 // When no version can be posted as it is and one made to measure could, the error is a Reencoder.
 // Errors never hold the video's CDN address (it's signed) or its cookies; they may hold url.
 func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, error) {
@@ -272,7 +247,7 @@ func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, e
 	if err != nil {
 		return nil, err
 	}
-	info, err := f.resolve(ctx, target, s.extractors)
+	info, err := f.resolve(ctx, target, s)
 	if err != nil {
 		return nil, err
 	}
@@ -294,14 +269,15 @@ func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, e
 			data, err = f.download(ctx, got, limit) // the same file on another host
 		}
 		if err == nil {
-			if c.vcodec() == "" {
-				// yt-dlp named no codec, so the file's own header says. One that can't be read is
-				// taken to be H.264, as every such file was before.
-				if codec, ok := videoCodec(data); ok && !isH264(codec) {
-					refused = true
-					sizes[got.ID] = int64(len(data))
-					continue
-				}
+			// The file's own header has the last word, whatever yt-dlp says.
+			codec, ok := videoCodec(data)
+			if !ok {
+				return nil, errNotVideo
+			}
+			if !isH264(codec) {
+				refused = true
+				sizes[got.ID] = int64(len(data))
+				continue
 			}
 			return &Video{Name: name, Data: data, How: "progressive", Format: formatName(got.ID)}, nil
 		}
@@ -418,12 +394,11 @@ func (f format) known() bool    { return f.VCodec != nil && f.ACodec != nil }
 // names both codecs is taken at its word.
 func (f format) videoOnly() bool { return f.known() && f.hasVideo() && !f.hasAudio() }
 
-// direct: the format is a file at an http(s) address. An address with white space or a control byte
+// direct: the format is a file at an https address. An address with white space or a control byte
 // in it isn't one: Go's request would send it mended, and a tool's error would quote it with only its
 // start recognized as an address (lastLine).
 func (f format) direct() bool {
-	return (f.Protocol == "https" || f.Protocol == "http") &&
-		(strings.HasPrefix(f.URL, "https://") || strings.HasPrefix(f.URL, "http://")) &&
+	return f.Protocol == "https" && strings.HasPrefix(f.URL, "https://") &&
 		!strings.ContainsFunc(f.URL, func(r rune) bool { return r <= ' ' || r == 0x7f })
 }
 
@@ -455,12 +430,14 @@ type info struct {
 func (in *info) live() bool { return in.IsLive || in.LiveStatus == "is_live" }
 
 // resolve asks yt-dlp for the formats of the post at target. A carousel comes back as a playlist:
-// its first entry with a video is taken. Only the extractors named may read the link (never the
-// generic one), and a playlist (a profile link, say) stops at 20 entries, a carousel's most.
-func (f *Fetcher) resolve(ctx context.Context, target, extractors string) (*info, error) {
-	out, err := f.run(ctx, f.ytdlp, "-J", "--no-warnings", "--no-progress", "--ignore-config",
-		"--no-cache-dir", "--socket-timeout", "20", "--playlist-end", "20",
-		"--use-extractors", extractors, "--", target)
+// its first entry with a video is taken. Only the site's extractors may read the page or what it leads
+// to, nothing of the host's own yt-dlp setup is loaded (configuration, plugins, a proxy), and a
+// playlist stops at 20 entries, a carousel's most.
+func (f *Fetcher) resolve(ctx context.Context, target string, s site) (*info, error) {
+	args := []string{"-J", "--no-warnings", "--no-progress", "--ignore-config", "--no-plugin-dirs",
+		"--no-cache-dir", "--proxy", "", "--socket-timeout", "20", "--playlist-end", "20"}
+	args = append(args, s.options...)
+	out, err := f.run(ctx, ytdlpTool(f.ytdlp), append(args, "--use-extractors", s.extractors, "--", target)...)
 	if err != nil {
 		return nil, err
 	}
@@ -564,7 +541,7 @@ func single(f format) bool {
 }
 
 // playable: the format isn't a watermarked copy and names no codec but H.264. A format that names
-// none (Instagram's) is taken to be H.264 until its file is there to say.
+// none (Instagram's) counts as H.264. The file itself has the last word (Fetch).
 func playable(f format) bool {
 	c := f.vcodec()
 	return !f.watermarked() && (c == "" || isH264(c))
@@ -691,10 +668,9 @@ func pickRung(video []format, audio *format, secs float64, limit int64) (format,
 	return format{}, false
 }
 
-// download streams a format into memory, refusing anything over limit. yt-dlp's headers and
-// cookies for the format go with the request; Go drops the cookies if it's redirected to another
-// domain.
-func (f *Fetcher) download(ctx context.Context, fm format, limit int64) ([]byte, error) {
+// get asks for a format's file. yt-dlp's headers and cookies for the format go with the request; Go
+// drops the cookies if it's redirected to another domain. The answer's body is the caller's to close.
+func (f *Fetcher) get(ctx context.Context, client *http.Client, fm format) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fm.URL, nil)
 	if err != nil {
 		return nil, errors.New("download: bad address")
@@ -709,16 +685,26 @@ func (f *Fetcher) download(ctx context.Context, fm format, limit int64) ([]byte,
 	if c := cookieHeader(parseCookies(fm.Cookies)); c != "" {
 		req.Header.Set("Cookie", c)
 	}
-	resp, err := f.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("download: %w", withoutURL(err))
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
 		// The number and its usual name, not the server's own words for it: those can be anything,
 		// an address included, and as long as it likes.
 		return nil, fmt.Errorf("download: %s", strings.TrimSpace(strconv.Itoa(resp.StatusCode)+" "+http.StatusText(resp.StatusCode)))
 	}
+	return resp, nil
+}
+
+// download streams a format into memory, refusing anything over limit.
+func (f *Fetcher) download(ctx context.Context, fm format, limit int64) ([]byte, error) {
+	resp, err := f.get(ctx, f.http, fm)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
 	if resp.ContentLength > limit {
 		return nil, &sizeError{resp.ContentLength}
 	}
@@ -776,57 +762,33 @@ func blankQuoted(s string) string {
 	}
 }
 
-// inputArgs are ffmpeg/ffprobe's options for one network input: https only, the server's certificate
-// checked, with yt-dlp's headers and cookies. Before version 8 the tools don't check the certificate
-// unless told to (-tls_verify), and would hand the signed address and the cookies to whoever answers.
-// The cookies go in -cookies, never as a Cookie line in -headers: the tools send all of -headers
-// again wherever a redirect leads, and a cookie only to its own domain and path. A header with a
-// line break in it would add one of its own, so it's left out.
-func inputArgs(fm format) []string {
-	args := []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1"}
-	keys := make([]string, 0, len(fm.Headers))
-	for k, v := range fm.Headers {
-		if !strings.EqualFold(k, "Cookie") && !strings.ContainsAny(k+v, "\r\n") {
-			keys = append(keys, k)
-		}
-	}
-	if len(keys) > 0 {
-		sort.Strings(keys)
-		var b strings.Builder
-		for _, k := range keys {
-			b.WriteString(k + ": " + fm.Headers[k] + "\r\n")
-		}
-		args = append(args, "-headers", b.String())
-	}
-	host := ""
-	if u, err := url.Parse(fm.URL); err == nil {
-		host = strings.ToLower(u.Hostname())
-	}
-	if c := ffmpegCookies(parseCookies(fm.Cookies), host); c != "" {
-		args = append(args, "-cookies", c)
-	}
-	return append(args, "-i", fm.URL)
-}
-
+// duration asks ffprobe how many seconds a format's file lasts.
 func (f *Fetcher) duration(ctx context.Context, fm format) (float64, error) {
-	return f.probeDuration(ctx, inputArgs(fm)...)
+	in, err := f.openInputs(ctx, fm, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer in.close()
+	secs, err := f.probeSeconds(ctx, in.stdin(), append(slices.Clone(durationArgs), in.video...)...)
+	return secs, errors.Join(in.failed(), err)
 }
 
-// probeDuration asks ffprobe how many seconds an input lasts. input is its options, -i and the
-// input itself last.
-func (f *Fetcher) probeDuration(ctx context.Context, input ...string) (float64, error) {
-	return f.probeSeconds(ctx, append([]string{"-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"}, input...)...)
+var durationArgs = []string{"-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"}
+
+// fileDuration asks ffprobe how many seconds the file at name lasts.
+func (f *Fetcher) fileDuration(ctx context.Context, name string) (float64, error) {
+	return f.probeSeconds(ctx, nil, append(slices.Clone(durationArgs), "-i", name)...)
 }
 
 // streamDuration asks ffprobe how many seconds one stream of the file at name lasts: "v:0" is its
 // picture, "a:0" its sound.
 func (f *Fetcher) streamDuration(ctx context.Context, stream, name string) (float64, error) {
-	return f.probeSeconds(ctx, "-v", "error", "-select_streams", stream, "-show_entries", "stream=duration", "-of", "csv=p=0", "-i", name)
+	return f.probeSeconds(ctx, nil, "-v", "error", "-select_streams", stream, "-show_entries", "stream=duration", "-of", "csv=p=0", "-i", name)
 }
 
 // probeSeconds runs ffprobe with args, which ask it for one length in seconds.
-func (f *Fetcher) probeSeconds(ctx context.Context, args ...string) (float64, error) {
-	out, err := f.run(ctx, f.ffprobe, args...)
+func (f *Fetcher) probeSeconds(ctx context.Context, stdin io.ReadCloser, args ...string) (float64, error) {
+	out, err := f.run(ctx, ffmpegTool(f.ffprobe, stdin), args...)
 	if err != nil {
 		return 0, err
 	}
@@ -841,17 +803,23 @@ func (f *Fetcher) probeSeconds(ctx context.Context, args ...string) (float64, er
 // limit bytes. ffmpeg stops a little past limit (-fs) if the estimate was wrong, so the temp file
 // stays bounded, and a file over limit is refused before it's read.
 func (f *Fetcher) remux(ctx context.Context, video format, audio *format, limit int64) ([]byte, error) {
+	in, err := f.openInputs(ctx, video, audio)
+	if err != nil {
+		return nil, err
+	}
+	defer in.close()
 	return f.tempFile(func(name string) ([]byte, error) {
 		args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y"}
-		args = append(args, inputArgs(video)...)
+		args = append(args, in.video...)
 		maps := []string{"-map", "0:v:0"}
 		if audio != nil {
-			args = append(args, inputArgs(*audio)...)
+			args = append(args, in.audio...)
 			maps = append(maps, "-map", "1:a:0")
 		}
 		args = append(args, maps...)
 		args = append(args, "-c", "copy", "-movflags", "+faststart", "-fs", strconv.FormatInt(limit+1<<20, 10), "-f", "mp4", name)
-		if _, err := f.run(ctx, f.ffmpeg, args...); err != nil {
+		_, err := f.run(ctx, ffmpegTool(f.ffmpeg, in.stdin()), args...)
+		if err := errors.Join(in.failed(), err); err != nil {
 			return nil, err
 		}
 		st, err := os.Stat(name)
@@ -906,9 +874,9 @@ var (
 	cookieRe = regexp.MustCompile(`(?i)cookie`)
 )
 
-// lastLine is the last line of a tool's error output, short, with addresses taken out: ffmpeg's
-// errors quote the signed CDN address. The output also ends at the first mention of cookies, since
-// ffmpeg's "Error setting option cookies to value ..." goes on to quote them, one to a line.
+// lastLine is the last line of a tool's error output, short, with addresses taken out: a
+// tool's error can quote a signed one. The output also ends at the first mention of cookies, since
+// it could go on to quote them.
 func lastLine(s string) string {
 	if loc := cookieRe.FindStringIndex(s); loc != nil {
 		s = s[:loc[0]]

@@ -53,20 +53,24 @@ and falls back to the fixer link when it can't ([spec section 8.8](../../spec/SP
 next to `ciabot` works. Keep it current (`yt-dlp -U`), since sites change and old versions stop working.
 Without yt-dlp the bot logs a warning at startup and only posts links.
 
+- Uploads work for links to a video on Instagram, TikTok, Facebook, Reddit and Twitter/X. A rule with
+  `upload` on for any other site, Bluesky included, posts its link, and so does a link to anything else
+  (a profile, a photo post, a live stream). On Twitter/X that goes for a post whose first attachment is
+  a photo too, unless the link names the video (`/video/2`).
 - The video is held in memory, not kept anywhere, and dropped once it's posted (the smaller-version
-  case below also writes a temp file, deleted right after). One video at a time is fetched and posted;
+  case below also writes temp files, deleted right after). One video at a time is fetched and posted;
   at most 50 MiB, or less when the server's upload limit is lower (20 MiB, 50 MiB at boost level 2,
   100 MiB at level 3). If a video takes too long, its link goes out instead.
 - What gets posted is H.264, so it plays in every Discord client, phones included: the best single
-  file with the video's own sound that fits. yt-dlp's name for the codec decides, and the file's own
-  header when yt-dlp names none (a file whose header can't be read is taken to be H.264). When none
+  file with the video's own sound that fits. The file's own header has to say so, whatever yt-dlp
+  calls it, and a file that isn't an MP4 video by its header gets the link. When none
   fits, and `ffmpeg` and `ffprobe` are next to the binary or on `PATH`, the bot stream-copies a smaller
   H.264 rendition with its audio into one MP4, and failing that re-encodes the video to H.264/AAC sized
   to the limit (480p, or 360p when that leaves too little bitrate). Without them, such a video gets the
   link. A VP9, AV1 or HEVC rendition is never stream-copied: recent Instagram reels list only VP9 below
   the full file, so a reel too big to post whole is re-encoded.
-- A re-encode runs one at a time, with one decoder and one encoder thread, reads the video from its
-  address and gets 3 minutes. It isn't tried for a video over 4 and a half minutes, a source known to be
+- A re-encode runs one at a time, with one decoder and one encoder thread, on the
+  video as the bot downloads it, and gets 3 minutes. It isn't tried for a video over 4 and a half minutes, a source known to be
   over 150 MiB or more than 1920 pixels on a side, or one that would need under 300 kbit/s of video to
   fit: those get the link. Other videos wait for it as for any upload, and get their link after 90 seconds.
 - `ciabot video [-limit MiB] <link>` fetches one video the way an upload would and reports what it got,
@@ -77,8 +81,15 @@ Without yt-dlp the bot logs a warning at startup and only posts links.
   request in memory), and the standalone `yt-dlp_linux` unpacks about 85 MB into `/tmp` while it runs,
   which a private tmpfs `/tmp` counts against the service. A stopped yt-dlp gets SIGTERM, so it cleans
   that up. A re-encode adds its ffmpeg, about 120 MB for a source up to 1080p (measured on Linux with
-  ffmpeg 8), and its output, at most the upload limit, sits in `/tmp` until the bot has read it. The Go
+  ffmpeg 8), and its output, at most the upload limit, sits in `/tmp` until the bot has read it. An audio
+  track, and a source whose header comes last, sit there while ffmpeg reads them, at most 50 MiB each. The Go
   heap's soft limit is set to 3/4 of the cgroup's `MemoryMax`, unless `GOMEMLIMIT` is set.
+- On Linux each process of yt-dlp may allocate 160 MiB, and of ffmpeg 256 MiB (they need up to about 65
+  and 175); one that wants more fails, and the link goes out. On Windows the limit is the same. When one
+  ends, whatever it started is stopped too.
+- The bot downloads videos itself, over https from public addresses only, and hands ffmpeg the bytes.
+  No proxy is used, by the bot for videos or by yt-dlp, whatever `HTTPS_PROXY` says. With Linux 6.7 or
+  later, yt-dlp can only connect to port 443 (and 53) over TCP, and ffmpeg to nothing.
 
 ### TikTok and Facebook
 
@@ -90,9 +101,9 @@ Uploads work for TikTok and Facebook links too, once a mod turns them on:
 /cia-admin embeds add site:fb.watch host:facebed.com upload:True
 ```
 
-- TikTok: video links and short links (`vm.`, `vt.`, `/t/`). Profiles, live streams and photo posts get
-  the link. TikTok needs a yt-dlp build with `curl_cffi`.
-- Facebook: `/reel/<id>`, `/<page>/videos/<id>/` and share links (`/share/r/`, `/share/v/`,
+- TikTok: video links and short links (`vm.`, `vt.`, `/t/`), which cost one extra request to find their
+  video. Profiles, live streams and photo posts get the link. TikTok needs a yt-dlp build with `curl_cffi`.
+- Facebook: `/reel/<id>`, `/<page>/videos/<id>/`, posts by their id and share links (`/share/r/`, `/share/v/`,
   `/share/<code>/`). A share link costs one extra request to find its video.
 - `facebook.com/watch/?v=<id>` keeps the video id in the query, which a rule drops unless `keep_query`
   is on. With it dropped, the link can't be fetched and its fixed link is dead; with it on, the rest of

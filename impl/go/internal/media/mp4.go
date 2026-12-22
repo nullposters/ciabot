@@ -3,9 +3,8 @@ package media
 import "encoding/binary"
 
 // videoCodec reads the codec of an MP4's first video track from the file's own header: the type of
-// its sample entry, like "avc1", "hvc1", "vp09" or "av01". Sites whose whole files come without a
-// codec in yt-dlp's answer (Instagram, Facebook) serve more than H.264 under one name. ok is false
-// when data isn't an MP4 that says: a file cut short, another container, a header without a video
+// its sample entry, like "avc1", "hvc1", "vp09" or "av01". A site's own name for the codec can be
+// missing (Instagram, Facebook) or wrong. ok is false when data isn't an MP4 that says: a file cut short, another container, a header without a video
 // track.
 func videoCodec(data []byte) (fourcc string, ok bool) {
 	moov, ok := findBox(data, "moov")

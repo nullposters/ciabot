@@ -559,6 +559,23 @@ func TestEmbedFixWaitsForTheSlot(t *testing.T) {
 	}
 }
 
+func TestEmbedFixLinksWithoutAVideoDontWait(t *testing.T) {
+	// A rule that uploads, for a site videos aren't fetched from, or for a page that isn't a video's:
+	// the links go out at once, whatever another message's video is doing.
+	h, v := newUploadHarness(uploadPerms())
+	h.f.slot = make(chan struct{}, 1)
+	h.f.slot <- struct{}{} // another message's video, never done
+	h.f.uploadFor = time.Minute
+	start := time.Now()
+	h.run("https://instagram.com/someone", outcome{})
+	if took := time.Since(start); len(v.calls) != 0 || took > 10*time.Second || h.api.typing.Load() != 0 {
+		t.Errorf("fetched %+v, typed %d times, took %v; want none of it", v.calls, h.api.typing.Load(), took)
+	}
+	if got := replyTexts(t, h); !slices.Equal(got, []string{"https://kkinstagram.com/someone"}) {
+		t.Errorf("replies = %q, want the link", got)
+	}
+}
+
 func TestEmbedFixNoTypingWithoutUploads(t *testing.T) {
 	h, _ := newUploadHarness(uploadPerms())
 	h.run("https://x.com/a/status/1", outcome{})
