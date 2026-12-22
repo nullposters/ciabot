@@ -13,6 +13,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -135,7 +136,7 @@ func TestExcludedFromDossiers(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &dossierCollector{
-		store: st, guilds: []snowflake.ID{testGuild}, log: slog.New(slog.DiscardHandler),
+		store: st, log: slog.New(slog.DiscardHandler),
 		channels: fixedChannel{channelInfo{WebhookChannelID: m.ChannelID}},
 	}
 	s := store.DefaultSettings()
@@ -185,7 +186,7 @@ func TestSetShowsOldAndNewValues(t *testing.T) {
 // Discord refuses a command whose names, descriptions and choice values add up to over 8000
 // characters, and one with more than 25 options at any level. Refusing one fails them all.
 func TestCommandsFitDiscordLimits(t *testing.T) {
-	for _, c := range Commands() {
+	for _, c := range Commands(config.DossiersRoster) {
 		raw, err := json.Marshal(c)
 		if err != nil {
 			t.Fatal(err)

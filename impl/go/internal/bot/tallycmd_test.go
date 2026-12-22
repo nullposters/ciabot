@@ -16,6 +16,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -39,7 +40,7 @@ func runTallyChange(tally store.Tally, change tallyChange) (store.Tally, string,
 // adminTallyGroup is /cia-admin tally as it's registered.
 func adminTallyGroup(t *testing.T) discord.ApplicationCommandOptionSubCommandGroup {
 	t.Helper()
-	for _, c := range Commands() {
+	for _, c := range Commands(config.DossiersRoster) {
 		if c.CommandName() != "cia-admin" {
 			continue
 		}
@@ -76,7 +77,7 @@ func TestTallyCommands(t *testing.T) {
 }
 
 func TestRouterHandlesTallyCommands(t *testing.T) {
-	r := router(nil, slog.New(slog.DiscardHandler))
+	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil)
 	slash := int(discord.ApplicationCommandTypeSlash)
 	paths := []string{"/cia/leaderboard"}
 	for _, sub := range adminTallyGroup(t).Options {

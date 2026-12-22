@@ -105,7 +105,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 				return slices.Contains(cfg.SyncPeers, p.PresenceUser.ID)
 			}),
 		),
-		disgobot.WithEventListeners(routerFor(st, log, cfg.DossierGuilds, synced, model)),
+		disgobot.WithEventListeners(router(st, log, cfg.Dossiers, synced, model)),
 		// Set up new servers (default settings and tallies) as the bot sees them.
 		disgobot.WithEventListenerFunc(func(e *events.GuildReady) { ensureGuild(ctx, st, e.GuildID, log) }),
 		disgobot.WithEventListenerFunc(func(e *events.GuildJoin) { ensureGuild(ctx, st, e.GuildID, log) }),
@@ -177,7 +177,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 		log.Info("gateway closed")
 	}()
 
-	if err := syncCommands(ctx, client, cfg.DevGuildID, log); err != nil {
+	if err := syncCommands(ctx, client, cfg.DevGuildID, cfg.Dossiers, log); err != nil {
 		return stoppedEarly(ctx, err)
 	}
 
@@ -208,14 +208,14 @@ func stoppedEarly(ctx context.Context, err error) error {
 	return err
 }
 
-func syncCommands(ctx context.Context, client *disgobot.Client, devGuildID snowflake.ID, log *slog.Logger) error {
+func syncCommands(ctx context.Context, client *disgobot.Client, devGuildID snowflake.ID, dossiers string, log *slog.Logger) error {
 	var guilds []snowflake.ID
 	scope := "global"
 	if devGuildID != 0 {
 		guilds = []snowflake.ID{devGuildID}
 		scope = "dev guild " + devGuildID.String()
 	}
-	if err := handler.SyncCommands(client, Commands(), guilds, rest.WithCtx(ctx)); err != nil {
+	if err := handler.SyncCommands(client, Commands(dossiers), guilds, rest.WithCtx(ctx)); err != nil {
 		return fmt.Errorf("register slash commands (%s): %w", scope, err)
 	}
 	log.Info("slash commands registered", slog.String("scope", scope))

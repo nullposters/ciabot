@@ -37,7 +37,7 @@ func TestDossierTopicReactsOnFirstHit(t *testing.T) {
 	api := &fakeReactions{}
 	c := &dossierCollector{
 		store: st, api: api, channels: fakeChannels{info: channelInfo{ID: thread, ThreadID: thread, WebhookChannelID: parent}},
-		guilds: []snowflake.ID{guild}, client: dossiertopics.NewClient("unused"), log: slog.New(slog.DiscardHandler),
+		client: dossiertopics.NewClient("unused"), log: slog.New(slog.DiscardHandler),
 		queue: make(chan dossierScoreTask, 1),
 	}
 	send := func(offset time.Duration, out outcome) dossierScoreTask {

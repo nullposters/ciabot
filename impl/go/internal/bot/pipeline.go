@@ -374,10 +374,10 @@ func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store
 	}
 	p.hooks = append(p.hooks, tallies.hook, personalReactions(client.Rest, p.rng, p.log))
 	dossierCtx, cancelDossiers := context.WithCancel(ctx)
-	dossiers := &dossierCollector{store: st, api: client.Rest, channels: p.channels, guilds: cfg.DossierGuilds, log: p.log}
+	dossiers := &dossierCollector{store: st, api: client.Rest, channels: p.channels, log: p.log}
 	var dossierWG sync.WaitGroup
 	dossierWG.Go(func() { dossiers.prune(dossierCtx) })
-	if len(cfg.DossierGuilds) > 0 {
+	if cfg.Dossiers == config.DossiersRoster {
 		if cfg.DossierSocket != "" {
 			dossiers.client = dossiertopics.NewClient(cfg.DossierSocket)
 			dossiers.threshold = defaultDossierThreshold

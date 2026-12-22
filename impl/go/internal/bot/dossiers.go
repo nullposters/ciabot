@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"log/slog"
-	"slices"
 	"time"
 
 	"github.com/disgoorg/disgo/rest"
@@ -29,7 +28,6 @@ type dossierCollector struct {
 	store     *store.Store
 	api       reactionAPI
 	channels  channelSource
-	guilds    []snowflake.ID
 	client    *dossiertopics.Client
 	queue     chan dossierScoreTask
 	log       *slog.Logger
@@ -37,9 +35,6 @@ type dossierCollector struct {
 }
 
 func (c *dossierCollector) hook(ctx context.Context, in incoming, out outcome) {
-	if !slices.Contains(c.guilds, in.GuildID) {
-		return
-	}
 	cfg, err := c.store.DossierSettings(ctx, in.GuildID)
 	if err != nil {
 		c.log.Warn("read dossier collection settings", slog.Any("err", err))

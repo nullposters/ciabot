@@ -31,11 +31,10 @@ const (
 )
 
 type dossierCommands struct {
-	st      *store.Store
-	log     *slog.Logger
-	allowed []snowflake.ID
+	st  *store.Store
+	log *slog.Logger
 
-	// Serialize admin operations across the pilot. Activation has Discord side
+	// Serialize admin operations across servers. Activation has Discord side
 	// effects before writing the roster, and topic changes read before editing.
 	adminMu sync.Mutex
 }
@@ -119,7 +118,7 @@ func (d *dossierCommands) adminRoutes(r handler.Router) {
 func (d *dossierCommands) admin(name string, run func(context.Context, *handler.CommandEvent, snowflake.ID) (string, error)) handler.CommandHandler {
 	return func(e *handler.CommandEvent) error {
 		guild := e.GuildID()
-		if guild == nil || !slices.Contains(d.allowed, *guild) {
+		if guild == nil {
 			return e.CreateMessage(reply("Dossiers are unavailable in this server."))
 		}
 		member := e.Member()

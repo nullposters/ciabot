@@ -57,6 +57,21 @@ func TestLoad(t *testing.T) {
 			want: Config{Token: testToken, DBPath: "./ciabot.db", DevGuildID: snowflake.ID(123456789012345678)},
 		},
 		{
+			name: "roster dossiers",
+			vars: map[string]string{EnvToken: testToken, EnvDossiers: " Roster "},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", Dossiers: DossiersRoster},
+		},
+		{
+			name: "dossiers off",
+			vars: map[string]string{EnvToken: testToken, EnvDossiers: "off"},
+			want: Config{Token: testToken, DBPath: "./ciabot.db"},
+		},
+		{
+			name: "both dossier settings, for upgrading without a gap",
+			vars: map[string]string{EnvToken: testToken, EnvDossiers: "roster", EnvDossierGuilds: "1"},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", Dossiers: DossiersRoster, DossierGuildsIgnored: true},
+		},
+		{
 			name: "yt-dlp path is trimmed",
 			vars: map[string]string{EnvToken: testToken, EnvYtDlp: " /opt/side/ciabot/yt-dlp\n"},
 			want: Config{Token: testToken, DBPath: "./ciabot.db", YtDlp: "/opt/side/ciabot/yt-dlp"},
@@ -119,6 +134,16 @@ func TestLoadErrors(t *testing.T) {
 			name:    "announce channel not a number",
 			vars:    map[string]string{EnvToken: testToken, EnvAnnounceChannelID: "#bot-updates"},
 			wantErr: []string{"CIABOT_ANNOUNCE_CHANNEL_ID must be a Discord channel ID"},
+		},
+		{
+			name:    "unknown dossiers mode",
+			vars:    map[string]string{EnvToken: testToken, EnvDossiers: "enlist"},
+			wantErr: []string{`CIABOT_DOSSIERS must be off or roster, got "enlist"`},
+		},
+		{
+			name:    "old dossier server list alone",
+			vars:    map[string]string{EnvToken: testToken, EnvDossierGuilds: "1"},
+			wantErr: []string{"CIABOT_DOSSIER_GUILDS was replaced by CIABOT_DOSSIERS: set CIABOT_DOSSIERS=roster"},
 		},
 		{
 			name:    "all errors reported together",

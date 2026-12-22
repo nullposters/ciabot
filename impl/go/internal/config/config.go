@@ -2,6 +2,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -24,7 +25,10 @@ const (
 	// EnvAnnounceChannelID is a channel the bot posts to when it starts on a new build.
 	EnvAnnounceChannelID = "CIABOT_ANNOUNCE_CHANNEL_ID"
 	// EnvStateDirectory is set by systemd when the unit has StateDirectory=.
-	EnvStateDirectory   = "STATE_DIRECTORY"
+	EnvStateDirectory = "STATE_DIRECTORY"
+	// EnvDossiers is which kind of dossiers this deployment has, in every server it's in.
+	EnvDossiers = "CIABOT_DOSSIERS"
+	// EnvDossierGuilds is what EnvDossiers replaced.
 	EnvDossierGuilds    = "CIABOT_DOSSIER_GUILDS"
 	EnvTopicSocket      = "CIABOT_TOPIC_SOCKET"
 	EnvDossierSocket    = "CIABOT_DOSSIER_SOCKET"
@@ -38,6 +42,13 @@ const (
 	EnvSyncRoleGuild = "CIABOT_SYNC_ROLE_GUILD"
 	EnvSyncRoles     = "CIABOT_SYNC_ROLES"
 	EnvSyncRolePeers = "CIABOT_SYNC_ROLE_PEERS"
+)
+
+// The values of CIABOT_DOSSIERS. The spec's opt-in dossiers (section 10) will be another one.
+const (
+	DossiersOff = "off"
+	// DossiersRoster is Go's own dossiers: a server's managers activate them for a roster.
+	DossiersRoster = "roster"
 )
 
 // MaxSyncPeers is the most bots CIABOT_SYNC_PEERS can list.
@@ -62,8 +73,10 @@ type Config struct {
 	// AnnounceChannelID, when non-zero, is where the bot says so when it starts on a build it
 	// hasn't announced before.
 	AnnounceChannelID snowflake.ID
-	// DossierGuilds is the operator's allowlist. An empty list disables dossiers.
-	DossierGuilds []snowflake.ID
+	// Dossiers is DossiersRoster, or empty when this deployment has no dossiers.
+	Dossiers string
+	// DossierGuildsIgnored is whether the old CIABOT_DOSSIER_GUILDS is still set.
+	DossierGuildsIgnored bool
 	// DossierSocket is the optional local topic worker's Unix socket.
 	DossierSocket string
 	TopicSocket   string
@@ -112,14 +125,20 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 
-	if raw := strings.TrimSpace(getenv(EnvDossierGuilds)); raw != "" {
-		for _, field := range strings.Split(raw, ",") {
-			id, err := snowflake.Parse(strings.TrimSpace(field))
-			if err != nil || id == 0 {
-				errs = append(errs, fmt.Errorf("%s must contain comma-separated Discord server IDs", EnvDossierGuilds))
-				break
-			}
-			cfg.DossierGuilds = append(cfg.DossierGuilds, id)
+	switch raw := strings.ToLower(strings.TrimSpace(getenv(EnvDossiers))); raw {
+	case "", DossiersOff:
+	case DossiersRoster:
+		cfg.Dossiers = DossiersRoster
+	default:
+		errs = append(errs, fmt.Errorf("%s must be off or roster, got %q", EnvDossiers, raw))
+	}
+	// The old per-server list turned roster dossiers on. Say what replaced it instead of quietly
+	// recording nothing, or recording in servers the list left out.
+	if strings.TrimSpace(getenv(EnvDossierGuilds)) != "" {
+		if strings.TrimSpace(getenv(EnvDossiers)) == "" {
+			errs = append(errs, fmt.Errorf("%s was replaced by %s: set %s=roster (or off) and remove it", EnvDossierGuilds, EnvDossiers, EnvDossiers))
+		} else {
+			cfg.DossierGuildsIgnored = true
 		}
 	}
 	cfg.DossierSocket = strings.TrimSpace(getenv(EnvDossierSocket))
@@ -258,6 +277,7 @@ func (c Config) LogValue() slog.Value {
 		slog.String("dev_guild_id", c.devGuildString()),
 		slog.String("yt_dlp", c.YtDlp),
 		slog.String("announce_channel_id", idString(c.AnnounceChannelID)),
+		slog.String("dossiers", cmp.Or(c.Dossiers, DossiersOff)),
 		slog.String("sync_channel_id", idString(c.SyncChannelID)),
 		slog.Int("sync_peers", len(c.SyncPeers)),
 		slog.Bool("sync_act", c.SyncAct),
