@@ -126,6 +126,15 @@ func TestCreateTally(t *testing.T) {
 			t.Errorf("stored %+v", got)
 		}
 	})
+	t.Run("a repeated word counts once", func(t *testing.T) {
+		if _, err := createTally(ctx, st, guild, "cats", "Cat, cat, CAT, dog", bad, "", tallyTopicInput{}); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := st.Tally(ctx, guild, "cats")
+		if !reflect.DeepEqual(got.Words, []store.Word{{Text: "Cat"}, {Text: "dog"}}) {
+			t.Errorf("words = %v", got.Words)
+		}
+	})
 	t.Run("substring mode", func(t *testing.T) {
 		if _, err := createTally(ctx, st, guild, "py", "py", bad, "substring", tallyTopicInput{}); err != nil {
 			t.Fatal(err)
@@ -140,7 +149,6 @@ func TestCreateTally(t *testing.T) {
 			"existing name":   {"dotnet", "x", bad, "", "There's already a tally called **dotnet**."},
 			"bad name":        {"no spaces", "x", bad, "", "Not saved: tally name \"no spaces\" must be"},
 			"no words":        {"new", " , ", bad, "", "Give at least one word"},
-			"duplicate words": {"new", "a, A", bad, "", "Not saved: word \"A\" is listed twice."},
 			"bad reaction":    {"new", "a", "bad", "", "doesn't look like an emoji"},
 			"bad match":       {"new", "a", bad, "regex", "Unknown match mode"},
 		} {
@@ -218,6 +226,16 @@ func TestTallyWordChanges(t *testing.T) {
 		}
 		if msg != "Added **c\\#** (substring), **f sharp** (substring) to **dotnet**. It has 4 words." {
 			t.Errorf("msg = %q", msg)
+		}
+	})
+	t.Run("a repeated word is added and removed once", func(t *testing.T) {
+		got, msg, err := runTallyChange(base, addTallyWords("bird, Bird, bird", ""))
+		if err != nil || len(got.Words) != 3 || msg != "Added **bird** to **dotnet**. It has 3 words." {
+			t.Fatalf("added %v, %q, %v", got.Words, msg, err)
+		}
+		got, msg, err = runTallyChange(got, removeTallyWords("BIRD, bird"))
+		if err != nil || len(got.Words) != 2 || msg != "Removed **bird** from **dotnet**. It has 2 words." {
+			t.Errorf("removed %v, %q, %v", got.Words, msg, err)
 		}
 	})
 	t.Run("add skips and names listed words", func(t *testing.T) {
@@ -331,7 +349,7 @@ func TestLeaderboardMessage(t *testing.T) {
 	entries := []store.LeaderboardEntry{{UserID: 11, Count: 9}, {UserID: 22, Count: 3}}
 
 	m := leaderboardMessage(jsTally(), entries)
-	if want := "**Biggest JS enjoyers**\n1. <@11> · 9\n2. <@22> · 3"; m.Content != want {
+	if want := "Biggest JS enjoyers\n1. <@11> · 9\n2. <@22> · 3"; m.Content != want {
 		t.Errorf("content =\n%s\nwant\n%s", m.Content, want)
 	}
 	if m.Flags.Has(discord.MessageFlagEphemeral) {
@@ -343,7 +361,7 @@ func TestLeaderboardMessage(t *testing.T) {
 	}
 
 	plain := store.Tally{Name: "dot_net"}
-	if got := leaderboardMessage(plain, nil).Content; got != "**dot\\_net leaderboard**\nNobody yet." {
+	if got := leaderboardMessage(plain, nil).Content; got != "dot\\_net leaderboard\nNobody yet." {
 		t.Errorf("no header, no entries = %q", got)
 	}
 }
@@ -365,16 +383,16 @@ func TestLeaderboard(t *testing.T) {
 		}
 	}
 
-	m, err := leaderboard(ctx, st, guild, "js", nil)
+	m, err := leaderboard(ctx, st, slog.New(slog.DiscardHandler), guild, "js", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(m.Content, "\n")
-	if len(lines) != 1+leaderboardSize || lines[0] != "**Biggest JS enjoyers**" || lines[1] != "1. <@111> · 12" || lines[10] != "10. <@102> · 3" {
+	if len(lines) != 1+leaderboardSize || lines[0] != "Biggest JS enjoyers" || lines[1] != "1. <@111> · 12" || lines[10] != "10. <@102> · 3" {
 		t.Errorf("leaderboard =\n%s", m.Content)
 	}
 
-	_, err = leaderboard(ctx, st, guild, "nope", nil)
+	_, err = leaderboard(ctx, st, slog.New(slog.DiscardHandler), guild, "nope", nil)
 	wantUserError(t, err, "There's no tally called **nope**.")
 }
 

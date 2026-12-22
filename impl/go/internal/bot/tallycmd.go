@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -382,11 +383,14 @@ func tallyMatchMode(s string) (store.MatchMode, error) {
 }
 
 // parseWordList splits a comma-separated words option. Each word is trimmed with inner
-// whitespace collapsed; empty entries are dropped.
+// whitespace collapsed; empty entries and repeats, in any case, are dropped.
 func parseWordList(s string) ([]string, error) {
 	var out []string
+	seen := map[string]bool{}
 	for _, w := range strings.Split(s, ",") {
-		if w = normalizeWord(w); w != "" {
+		w = normalizeWord(w)
+		if key := strings.ToLower(w); key != "" && !seen[key] {
+			seen[key] = true
 			out = append(out, w)
 		}
 	}
@@ -522,7 +526,7 @@ func leaderboardHandler(st *store.Store, log *slog.Logger) handler.CommandHandle
 			return e.CreateMessage(failureReply(log, userCmd+" leaderboard", guildID.String(), err))
 		}
 		if !excludesRoles(settings, store.FeatureTallies) {
-			msg, err := leaderboard(e.Ctx, st, *guildID, name, nil)
+			msg, err := leaderboard(e.Ctx, st, log, *guildID, name, nil)
 			if err != nil {
 				return e.CreateMessage(failureReply(log, userCmd+" leaderboard", guildID.String(), err))
 			}
@@ -532,9 +536,7 @@ func leaderboardHandler(st *store.Store, log *slog.Logger) handler.CommandHandle
 		if err := e.DeferCreateMessage(false); err != nil {
 			return err
 		}
-		msg, err := leaderboard(e.Ctx, st, *guildID, name, func(ctx context.Context, id snowflake.ID) ([]snowflake.ID, error) {
-			ctx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
-			defer cancel()
+		msg, err := leaderboard(e.Ctx, st, log, *guildID, name, func(ctx context.Context, id snowflake.ID) ([]snowflake.ID, error) {
 			member, err := e.Client().Rest.GetMember(*guildID, id, rest.WithCtx(ctx))
 			if rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMember) {
 				return nil, nil
@@ -566,9 +568,12 @@ type roleLookup func(context.Context, snowflake.ID) ([]snowflake.ID, error)
 // leaderboard makes at most leaderboardSize+extraLookups requests (spec section 5.4).
 const extraLookups = 20
 
+// lookupTime bounds all of one leaderboard's lookups together.
+const lookupTime = 10 * time.Second
+
 // leaderboard loads and renders a tally's leaderboard, leaving out users excluded from tallies.
-// lookup may be nil when no role is excluded.
-func leaderboard(ctx context.Context, st *store.Store, guildID snowflake.ID, name string, lookup roleLookup) (discord.MessageCreate, error) {
+// lookup may be nil when no role is excluded. Someone whose roles can't be found stays on it.
+func leaderboard(ctx context.Context, st *store.Store, log *slog.Logger, guildID snowflake.ID, name string, lookup roleLookup) (discord.MessageCreate, error) {
 	t, err := st.Tally(ctx, guildID, name)
 	if errors.Is(err, store.ErrNotFound) {
 		return discord.MessageCreate{}, noSuchTally(name)
@@ -595,7 +600,10 @@ func leaderboard(ctx context.Context, st *store.Store, guildID snowflake.ID, nam
 		return discord.MessageCreate{}, err
 	}
 	filtered := entries[:0]
-	lookedUp := 0
+	lookedUp, failed := 0, 0
+	var firstErr error
+	lookupCtx, cancel := context.WithTimeout(ctx, lookupTime)
+	defer cancel()
 	for _, entry := range entries {
 		if settings.Excludes(entry.UserID, nil, store.FeatureTallies) {
 			continue
@@ -605,8 +613,11 @@ func leaderboard(ctx context.Context, st *store.Store, guildID snowflake.ID, nam
 				break
 			}
 			lookedUp++
-			roles, err := lookup(ctx, entry.UserID)
-			if err != nil || settings.Excludes(entry.UserID, roles, store.FeatureTallies) {
+			roles, err := lookup(lookupCtx, entry.UserID)
+			if err != nil {
+				failed++
+				firstErr = cmp.Or(firstErr, err)
+			} else if settings.Excludes(entry.UserID, roles, store.FeatureTallies) {
 				continue
 			}
 		}
@@ -615,18 +626,22 @@ func leaderboard(ctx context.Context, st *store.Store, guildID snowflake.ID, nam
 			break
 		}
 	}
+	if failed > 0 {
+		log.Warn("leaderboard: couldn't look up everyone's roles, showing them anyway",
+			slog.String("guild_id", guildID.String()), slog.Int("people", failed), slog.Any("first_err", safeErr(firstErr)))
+	}
 	return leaderboardMessage(t, filtered), nil
 }
 
-// leaderboardMessage shows a tally's top users under its header (or "<name> leaderboard" when
-// it has none). Unlike other replies it is visible to the whole channel, since it's there to be
+// leaderboardMessage shows a tally's top users under its header, as written (or "<name> leaderboard"
+// when it has none). Unlike other replies it is visible to the whole channel, since it's there to be
 // shown off. Users appear as mentions, which show their names, but nobody is pinged.
 func leaderboardMessage(t store.Tally, entries []store.LeaderboardEntry) discord.MessageCreate {
 	var b strings.Builder
 	if t.Header != "" {
-		b.WriteString("**" + t.Header + "**")
+		b.WriteString(t.Header)
 	} else {
-		b.WriteString("**" + escapeMarkdown(t.Name) + " leaderboard**")
+		b.WriteString(escapeMarkdown(t.Name) + " leaderboard")
 	}
 	if len(entries) == 0 {
 		b.WriteString("\nNobody yet.")
