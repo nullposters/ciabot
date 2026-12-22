@@ -37,6 +37,7 @@ struct StoreContract {
             Scenario("sync applies a replacement across batches without losing a later credit") { try await $0.syncReplacement() },
             Scenario("queued and sent replacements survive earlier peer data") { try await $0.pendingReplacements() },
             Scenario("dossier records follow channel consent through restart") { try await $0.syncDossierConsent() },
+            Scenario("dossier replacements preserve imported future days") { try await $0.syncFutureDossierDays() },
             Scenario("a pending enlistment preserves metadata over earlier dossier history") { try await $0.pendingEnlistment() },
             Scenario("a masked tally deletion clears counts and preserves a later reset") { try await $0.maskedTallyDeletion() },
             Scenario("masked credits cannot reappear after a reset") { try await $0.maskedCredit() },
@@ -283,6 +284,44 @@ struct StoreContract {
             for user in users {
                 #expect(try await store.dossier(for: guild, user: user, now: now)?.days[day]?.messages == 1)
             }
+        }
+    }
+
+    private func syncFutureDossierDays() async throws {
+        let channel: UInt64 = 3, user: UInt64 = 9, peerGuild: UInt64 = 2
+        let day = try GuildStore.day(at: now)
+        let tomorrow = Date(timeIntervalSince1970: Double(day + 1) * 86_400)
+        let todayTotals = DossierTotals(messages: 4)
+        let expected = DossierSnapshot(enlistedAt: now, days: [
+            day: todayTotals, day + 1: .init(messages: 7, redactions: 2),
+        ])
+        let sent = try await withStore { sender in
+            try await sender.observe(guild)
+            try await sender.startSync(guild: guild, channel: channel, startingAfter: 0, now: { now })
+            _ = try await sender.importActivity(.init(dossiers: [user: expected]), for: guild, now: now, apply: true)
+            #expect(try await sender.dossier(for: guild, user: user, now: tomorrow) == expected)
+            let exported = try await sender.activityData(for: guild, includeDossiers: true, now: now)
+            #expect(exported.dossiers?[user]?.days == [day: todayTotals])
+
+            let batch = try #require(try await sender.nextSyncBatch(guild: guild, now: now))
+            let envelope = try #require(SyncEnvelope.decode(batch.data, guild: guild))
+            await sender.acknowledgeSync(batch, message: 1)
+            let invalid = try await sender.applySync(envelope, guild: guild, channel: channel, message: 1,
+                                                     now: now, isSelf: true)
+            #expect(invalid.isEmpty)
+            #expect(try await sender.dossier(for: guild, user: user, now: tomorrow) == expected)
+            #expect(try await sender.nextSyncBatch(guild: guild, now: tomorrow) == nil)
+            return envelope
+        }
+        try await withStore { peer in
+            // The peer uses an independent guild partition in the same test database.
+            try await peer.observe(peerGuild)
+            try await peer.startSync(guild: peerGuild, channel: channel, startingAfter: 0, now: { now })
+            let invalid = try await peer.applySync(sent, guild: peerGuild, channel: channel, message: 1, now: now)
+            #expect(invalid.isEmpty)
+            #expect(try await peer.dossier(for: peerGuild, user: user, now: now)?.days == [day: todayTotals])
+            #expect(try await peer.dossier(for: peerGuild, user: user, now: tomorrow) == expected)
+            #expect(try await peer.nextSyncBatch(guild: peerGuild, now: tomorrow) == nil)
         }
     }
 

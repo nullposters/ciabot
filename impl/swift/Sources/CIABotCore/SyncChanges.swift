@@ -105,7 +105,8 @@ extension GuildStore {
             var recorded: [Int: DossierTotals]?
             if includeDays && person != nil {
                 let today = try Self.day(at: now)
-                recorded = try await days(guild: guild, user: user, from: today - 89, through: today)
+                // Dossier replacements also replicate future days accepted by data imports.
+                recorded = try await days(guild: guild, user: user, from: today - 89, through: .max)
             }
             return .dossier(user: user, enlisted: person?.enlistedAt, days: recorded)
         case .raads(let user):
