@@ -22,7 +22,9 @@ type tool struct {
 }
 
 // What the tools may hold, over what they need (measured on Linux: README, "Video uploads"), and
-// small enough for a service with a few hundred MB. They never run at the same time.
+// small enough for a service with a few hundred MB. At most two uploads are in progress (internal/bot).
+// Only a re-encode comes near ffmpeg's limit: one runs at a time, and no other upload's tools start
+// during it.
 const (
 	ytdlpMemory  = 160 << 20
 	ffmpegMemory = 256 << 20
@@ -35,7 +37,8 @@ func ffmpegTool(path string, stdin io.ReadCloser) tool {
 	return tool{path: path, memory: ffmpegMemory, stdin: stdin}
 }
 
-// execRunner runs t under its limits. When it returns, t is gone, and so is whatever t started.
+// execRunner runs t under its limits. When it returns, t is gone, and so are the processes t
+// started: on Linux those in its process group, where yt-dlp and ffmpeg leave theirs.
 func execRunner(ctx context.Context, t tool, args ...string) ([]byte, error) {
 	name := filepath.Base(t.path)
 	path, err := exec.LookPath(t.path)

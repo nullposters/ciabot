@@ -28,6 +28,8 @@ type site struct {
 	// short gives the address to ask where a link leads when the link is only a redirect to the
 	// video's page, "" when it's not; nil: the site has no such links.
 	short func(host, path string) string
+	// next is the page to try after yt-dlp failed with err on page, "" for none; nil: the site has none.
+	next func(page string, err error) string
 	// noPairing: the site's separate video and audio tracks are never joined into one file.
 	noPairing bool
 }
@@ -54,7 +56,7 @@ const facebookExtractors = "facebook,facebook:reel"
 
 // twitter: a post's page names the video in it, and with --no-playlist that's all that is read, not
 // the cards and links the post has besides.
-var twitter = site{extractors: "twitter", options: []string{"--no-playlist"}, page: twitterPage}
+var twitter = site{extractors: "twitter", options: []string{"--no-playlist"}, page: twitterPage, next: twitterNext}
 
 // siteFor returns how links on host are fetched; ok is false for a site that isn't covered.
 func siteFor(host string) (s site, ok bool) {
@@ -190,6 +192,16 @@ func twitterPage(path string, _ url.Values) string {
 		m[2] = "1"
 	}
 	return "https://x.com/i/status/" + m[1] + "/video/" + m[2]
+}
+
+// twitterNext is the page of a post's next attachment when yt-dlp says that page's isn't a video: a
+// post has up to four, photos and videos mixed.
+func twitterNext(page string, err error) string {
+	last := len(page) - 1
+	if page[last] >= '4' || !strings.Contains(err.Error(), "Media #"+page[last:]+" is not a video") {
+		return ""
+	}
+	return page[:last] + string(page[last]+1)
 }
 
 var linkScheme = regexp.MustCompile(`(?i)^https?://`)

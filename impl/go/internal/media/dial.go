@@ -97,11 +97,14 @@ func public(a netip.Addr) bool {
 	return a.IsValid()
 }
 
+// interfaceAddrs are this machine's addresses, each with its network; a variable for tests.
+var interfaceAddrs = net.InterfaceAddrs
+
 // onLocalNetwork reports whether a is this machine or on a network it's attached to: with IPv6 those
 // have public addresses too. It's false when the system doesn't say.
 func onLocalNetwork(a netip.Addr) bool {
 	a = a.Unmap()
-	addrs, _ := net.InterfaceAddrs()
+	addrs, _ := interfaceAddrs()
 	for _, n := range addrs {
 		if p, err := netip.ParsePrefix(n.String()); err == nil && p.Bits() > 0 && p.Contains(a) {
 			return true

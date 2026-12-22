@@ -55,8 +55,8 @@ Without yt-dlp the bot logs a warning at startup and only posts links.
 
 - Uploads work for links to a video on Instagram, TikTok, Facebook, Reddit and Twitter/X. A rule with
   `upload` on for any other site, Bluesky included, posts its link, and so does a link to anything else
-  (a profile, a photo post, a live stream). On Twitter/X that goes for GIFs too, and for a post whose
-  first attachment is a photo, unless the link names the video (`/video/2`).
+  (a profile, a photo post, a live stream). On Twitter/X that goes for GIFs too. Of a post
+  with several attachments, the first video is posted, counting from the one the link names (`/photo/2`).
 - The video is held in memory, not kept anywhere, and dropped once it's posted (the smaller-version
   case below also writes temp files, deleted right after). One video at a time is fetched and posted;
   at most 50 MiB, or less when the server's upload limit is lower (20 MiB, 50 MiB at boost level 2,
@@ -86,7 +86,8 @@ Without yt-dlp the bot logs a warning at startup and only posts links.
   heap's soft limit is set to 3/4 of the cgroup's `MemoryMax`, unless `GOMEMLIMIT` is set.
 - On Linux each process of yt-dlp may allocate 160 MiB, and of ffmpeg 256 MiB (they need up to about 65
   and 175); one that wants more fails, and the link goes out. On Windows the limit is the same. When one
-  ends, whatever it started is stopped too.
+  ends, the processes it started are stopped too (on Linux those in its process group, where yt-dlp
+  and ffmpeg leave theirs).
 - The bot downloads videos itself, over https from public addresses only, and hands ffmpeg the bytes.
   No proxy is used, by the bot for videos or by yt-dlp, whatever `HTTPS_PROXY` says. With Linux 6.7 or
   later, yt-dlp can only connect to port 443 (and 53) over TCP, and ffmpeg to nothing.

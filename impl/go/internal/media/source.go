@@ -88,15 +88,10 @@ func (f *Fetcher) openInputs(ctx context.Context, video format, audio *format) (
 	if err != nil {
 		return in, err
 	}
-	head, err := st.r.Peek(sourceHead)
-	if err != nil && err != io.EOF {
+	first, err := st.headerFirst()
+	if err != nil {
 		st.Close()
-		return in, fmt.Errorf("download: %w", withoutURL(err))
-	}
-	first, ok := headerFirst(head)
-	if !ok {
-		st.Close()
-		return in, errNotVideo
+		return in, err
 	}
 	if first {
 		in.stream, in.video = st, inputArgs("pipe", "pipe:0")
@@ -115,13 +110,16 @@ func (f *Fetcher) openInputs(ctx context.Context, video format, audio *format) (
 // spool puts a format's file, at most maxSpool of it, in a temp file that in removes, and returns its
 // name.
 func (f *Fetcher) spool(ctx context.Context, in *inputs, fm format) (string, error) {
-	resp, err := f.get(ctx, f.http, fm)
+	st, err := f.openStream(ctx, fm)
 	if err != nil {
 		return "", err
 	}
-	defer resp.Body.Close()
-	if resp.ContentLength > maxSpool {
-		return "", &sizeError{resp.ContentLength}
+	defer st.Close()
+	if st.length > maxSpool {
+		return "", &sizeError{st.length}
+	}
+	if _, err := st.headerFirst(); err != nil {
+		return "", err
 	}
 	tmp, err := os.CreateTemp(f.TempDir, "ciabot-source-*.mp4")
 	if err != nil {
@@ -129,17 +127,9 @@ func (f *Fetcher) spool(ctx context.Context, in *inputs, fm format) (string, err
 	}
 	defer tmp.Close()
 	in.files = append(in.files, tmp.Name())
-	body := bufio.NewReaderSize(resp.Body, sourceHead)
-	head, err := body.Peek(sourceHead)
-	if err != nil && err != io.EOF {
-		return "", fmt.Errorf("download: %w", withoutURL(err))
-	}
-	if _, ok := headerFirst(head); !ok {
-		return "", errNotVideo
-	}
-	n, err := io.Copy(tmp, io.LimitReader(body, maxSpool+1))
+	n, err := io.Copy(tmp, io.LimitReader(st, maxSpool+1))
 	if err != nil {
-		return "", fmt.Errorf("download: %w", withoutURL(err))
+		return "", st.readError(err)
 	}
 	if n > maxSpool {
 		return "", fmt.Errorf("%w: over %d bytes", ErrTooBig, maxSpool)
@@ -178,12 +168,14 @@ func headerFirst(head []byte) (first, ok bool) {
 	}
 }
 
-// stream is a source on its way to a tool. It ends when its server sends nothing for sourceStall,
-// but not when the tool is slow to read.
+// stream is a source on its way to a tool or a temp file. It ends when its server sends nothing for
+// sourceStall, but not when the tool is slow to read.
 type stream struct {
 	r     *bufio.Reader
 	body  io.ReadCloser
 	stall time.Duration
+	// length is the source's size as its server gives it, -1 if it doesn't.
+	length int64
 
 	mu     sync.Mutex
 	err    error
@@ -201,7 +193,7 @@ func (f *Fetcher) openStream(ctx context.Context, fm format) (*stream, error) {
 	if stall <= 0 {
 		stall = sourceStall
 	}
-	s := &stream{body: resp.Body, stall: stall}
+	s := &stream{body: resp.Body, stall: stall, length: resp.ContentLength}
 	s.r = bufio.NewReaderSize(readerFunc(s.fill), sourceHead)
 	return s, nil
 }
@@ -238,6 +230,28 @@ func (s *stream) failed() error {
 		return nil
 	}
 	return fmt.Errorf("read the source: %w", s.err)
+}
+
+// readError is what to say when reading s gave err: why it failed, when that's known.
+func (s *stream) readError(err error) error {
+	if failed := s.failed(); failed != nil {
+		return failed
+	}
+	return fmt.Errorf("download: %w", withoutURL(err))
+}
+
+// headerFirst is headerFirst for the start of s, which stays to be read. The error is errNotVideo when
+// s isn't an MP4.
+func (s *stream) headerFirst() (bool, error) {
+	head, err := s.r.Peek(sourceHead)
+	if err != nil && err != io.EOF {
+		return false, s.readError(err)
+	}
+	first, ok := headerFirst(head)
+	if !ok {
+		return false, errNotVideo
+	}
+	return first, nil
 }
 
 func (s *stream) Read(p []byte) (int, error) { return s.r.Read(p) }

@@ -2,6 +2,8 @@ package media
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -101,6 +103,25 @@ func TestNoProxy(t *testing.T) {
 		tr, ok := rt.(httpsOnly).next.(*http.Transport)
 		if !ok || tr.Proxy != nil {
 			t.Errorf("%s uses a proxy", name)
+		}
+	}
+}
+
+func TestAttachedNetworks(t *testing.T) {
+	// A network this machine is on isn't the internet, though its addresses may be public ones.
+	defer func(old func() ([]net.Addr, error)) { interfaceAddrs = old }(interfaceAddrs)
+	interfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.ParseIP("8.8.4.4"), Mask: net.CIDRMask(24, 32)},
+			&net.IPNet{IP: net.ParseIP("2606:4700::1"), Mask: net.CIDRMask(64, 128)},
+		}, nil
+	}
+	for address, refused := range map[string]bool{
+		"8.8.4.4:443": true, "8.8.4.200:443": true, "[::ffff:8.8.4.200]:443": true, "[2606:4700::abcd]:443": true,
+		"8.8.8.8:443": false, "[2606:4700:0:1::1]:443": false,
+	} {
+		if err := publicOnly("tcp", address, nil); errors.Is(err, errNotPublic) != refused {
+			t.Errorf("publicOnly(%s) = %v, want it refused: %v", address, err, refused)
 		}
 	}
 }

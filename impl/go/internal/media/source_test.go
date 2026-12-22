@@ -149,6 +149,33 @@ func TestStreamStalls(t *testing.T) {
 	}
 }
 
+func TestSpoolStalls(t *testing.T) {
+	// The same for a source on its way to a temp file, before and after its header has come.
+	for name, sent := range map[string][]byte{"nothing": nil, "a header": append(mp4("avc1"), make([]byte, 2*sourceHead)...)} {
+		stop := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Write(sent)
+			w.(http.Flusher).Flush()
+			<-stop
+		}))
+		f := newTestFetcher(t, &fakeTools{}, true)
+		f.stall = 500 * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		in := &inputs{}
+		_, err := f.spool(ctx, in, format{URL: srv.URL + "/a.mp4"})
+		if err == nil || !strings.Contains(err.Error(), "stalled") {
+			t.Errorf("after %s: spool() = %v, want the stall", name, err)
+		}
+		in.close()
+		if left := tempFiles(t, f); len(left) != 0 {
+			t.Errorf("after %s: temp files left behind: %v", name, left)
+		}
+		cancel()
+		close(stop)
+		srv.Close()
+	}
+}
+
 func TestStreamWaitsForASlowTool(t *testing.T) {
 	// Only the server's silence counts, not the time a tool takes over what it has. And a tool that
 	// stops reading early isn't a failure of the source.

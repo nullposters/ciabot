@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -381,5 +382,47 @@ func TestRedirectTargetRefused(t *testing.T) {
 	// A relative Location stays on the host that was asked, and fb.watch isn't Facebook.
 	if got, ok := redirectTarget("https://fb.watch/MadeUpCode4/", "/reel/1000000000000001/", facebookSite); ok {
 		t.Errorf("redirectTarget = %q for a redirect within fb.watch, want it refused", got)
+	}
+}
+
+func TestTwitterVideoAfterPhotos(t *testing.T) {
+	srv := newServer(t, map[string][]byte{"/prog.mp4": mp4("avc1")})
+	const page = "https://x.com/i/status/1000000000000000005/video/"
+	tests := []struct {
+		name, link string
+		kinds      string // of the post's attachments: p a photo, v a video
+		want       string // the numbers asked for
+		ok         bool
+	}{
+		{"a video first", "https://x.com/a/status/1000000000000000005", "vv", "1", true},
+		{"after photos", "https://x.com/a/status/1000000000000000005", "ppv", "123", true},
+		{"last", "https://x.com/a/status/1000000000000000005", "pppv", "1234", true},
+		{"from the photo the link names", "https://x.com/a/status/1000000000000000005/photo/2", "vppv", "234", true},
+		{"no video", "https://x.com/a/status/1000000000000000005", "pp", "123", false},
+		{"four photos", "https://x.com/a/status/1000000000000000005", "pppp", "1234", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			asked := ""
+			tools := &fakeTools{ytFn: func(args []string) (string, error) {
+				number, ok := strings.CutPrefix(args[len(args)-1], page)
+				if !ok || !slices.Contains(args, "--no-playlist") {
+					t.Errorf("yt-dlp ran with %q", args)
+				}
+				asked += number
+				n := int(number[0] - '0')
+				switch {
+				case n > len(tt.kinds):
+					return "", fmt.Errorf("yt-dlp: exit status 1: ERROR: [twitter] 1: Video #%d is unavailable", n)
+				case tt.kinds[n-1] == 'p':
+					return "", fmt.Errorf("yt-dlp: exit status 1: ERROR: [twitter] 1: Media #%d is not a video", n)
+				}
+				return infoJSON(srv.URL, true), nil
+			}}
+			v, err := newTestFetcher(t, tools, true).Fetch(context.Background(), tt.link, 20<<20)
+			if (err == nil) != tt.ok || (v != nil) != tt.ok || asked != tt.want {
+				t.Errorf("Fetch() = %v, %v after asking for %s; want a video: %v, after %s", v, err, asked, tt.ok, tt.want)
+			}
+		})
 	}
 }

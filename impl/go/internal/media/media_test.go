@@ -96,14 +96,22 @@ type fakeTools struct {
 	// ffmpegFn, when set, is ffmpeg: it can wait for ctx to end, fail, or write its output (the last
 	// of args) itself.
 	ffmpegFn func(ctx context.Context, args []string) error
+	// ytFn, when set, is yt-dlp.
+	ytFn     func(args []string) (string, error)
 	commands [][]string
+	tools    []tool // what each command ran as
 }
 
 func (f *fakeTools) run(ctx context.Context, tl tool, args ...string) ([]byte, error) {
 	name := tl.path
 	f.commands = append(f.commands, append([]string{name}, args...))
+	f.tools = append(f.tools, tl)
 	switch name {
 	case "yt-dlp":
+		if f.ytFn != nil {
+			out, err := f.ytFn(args)
+			return []byte(out), err
+		}
 		if f.ytErr != nil {
 			return nil, f.ytErr
 		}
@@ -139,8 +147,23 @@ func (f *fakeTools) ran(name string) [][]string {
 	return out
 }
 
+// checkLimits checks what every command that ran was allowed.
+func (f *fakeTools) checkLimits(t *testing.T) {
+	t.Helper()
+	for _, tl := range f.tools {
+		memory, network := int64(256<<20), false
+		if tl.path == "yt-dlp" {
+			memory, network = 160<<20, true
+		}
+		if tl.memory != memory || tl.network != network {
+			t.Errorf("%s ran with %d MiB, network %v; want %d MiB, %v", tl.path, tl.memory>>20, tl.network, memory>>20, network)
+		}
+	}
+}
+
 func newTestFetcher(t *testing.T, tools *fakeTools, ffmpeg bool) *Fetcher {
 	t.Helper()
+	t.Cleanup(func() { tools.checkLimits(t) })
 	tt := Tools{YtDlp: "yt-dlp"}
 	if ffmpeg {
 		tt.FFmpeg, tt.FFprobe = "ffmpeg", "ffprobe"
