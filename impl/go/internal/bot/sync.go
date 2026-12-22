@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -102,10 +103,16 @@ type syncer struct {
 	// outbox are the messages built but not sent yet, oldest first: a failed send is tried
 	// again first.
 	outbox []syncMessage
+	// unread are the messages this bot counted or recorded itself, until it reads its own event
+	// for them in the sync channel.
+	unread map[store.SeenMessage]bool
 
-	// sending keeps one flush at a time, and applying one sync message at a time.
+	// sending keeps one flush or push at a time, applying one sync message at a time, and building
+	// one build at a time, so messages stay in order. Take them in that order, with the store's
+	// Still before building, and mu last.
 	sending  sync.Mutex
 	applying sync.Mutex
+	building sync.Mutex
 }
 
 // syncThing is what a change sets, as remembered with its version (spec section 13.4).
@@ -117,6 +124,14 @@ func syncThing(c store.Change) string {
 		return string(c.Kind) + ":" + c.User.String()
 	}
 	return string(c.Kind)
+}
+
+// seenOf is how the store remembers the message of a count or record.
+func seenOf(c store.Change) store.SeenMessage {
+	if c.Kind == store.ChangeRecord {
+		return store.SeenMessage{Kind: store.SeenRecord, Message: c.Record.Message}
+	}
+	return store.SeenMessage{Kind: store.SeenCount, Scope: c.Tally, Message: c.Message}
 }
 
 // neededBy reports whether add would do nothing on a bot that hasn't applied set yet: the settings
@@ -158,6 +173,10 @@ func (s *syncer) changed(guildID snowflake.ID, c store.Change) {
 			s.batch = syncBatch{sets: rest}
 		}
 		b.adds = append(b.adds, c)
+		if s.unread == nil {
+			s.unread = map[store.SeenMessage]bool{}
+		}
+		s.unread[seenOf(c)] = true
 		return
 	}
 	thing := syncThing(c)
@@ -318,6 +337,8 @@ func (s *syncer) messages(events []map[string]any) ([]syncMessage, error) {
 // build turns the changes so far into messages to send (spec section 13.3). If a value can't be
 // read, the changes stay queued for the next try.
 func (s *syncer) build(ctx context.Context, now time.Time) error {
+	s.building.Lock()
+	defer s.building.Unlock()
 	s.mu.Lock()
 	batches := append(s.earlier, s.batch)
 	s.earlier, s.batch = nil, syncBatch{}
@@ -369,6 +390,11 @@ func (s *syncer) flushLocked(ctx context.Context, now time.Time) bool {
 		s.log.Error("sync: build messages, trying again later", slog.Any("err", err))
 		return false
 	}
+	return s.sendOutbox(ctx)
+}
+
+// sendOutbox sends the messages built already. Only call it with sending held.
+func (s *syncer) sendOutbox(ctx context.Context) bool {
 	for {
 		s.mu.Lock()
 		if len(s.outbox) == 0 {
@@ -392,13 +418,13 @@ func (s *syncer) flushLocked(ctx context.Context, now time.Time) bool {
 func (s *syncer) push(ctx context.Context, now time.Time) error {
 	s.sending.Lock()
 	defer s.sending.Unlock()
-	// Read first: a message counted before this is in the state, so its event must go out before
-	// it, or the other bots would count it twice. One counted from here on goes out after.
-	state, err := s.state(ctx, now)
+	state, err := s.snapshot(ctx, now)
 	if err != nil {
 		return err
 	}
-	if !s.flushLocked(ctx, now) {
+	// Only what was built with the snapshot: a change made since isn't in the state, so it must go
+	// out after it, or the state would undo it on every bot.
+	if !s.sendOutbox(ctx) {
 		return errSyncUnsent
 	}
 	if err := s.send(ctx, state.text, state.body); err != nil {
@@ -410,7 +436,38 @@ func (s *syncer) push(ctx context.Context, now time.Time) error {
 
 var errSyncUnsent = userErrorf("Not sent: the sync channel can't be written to right now. Try again in a minute.")
 
-// state is the message of a push.
+// snapshot builds the message of a push, and the messages for every change in it, which must go out
+// before it: the other bots would count a message twice otherwise. Changes made from here on stay
+// queued.
+func (s *syncer) snapshot(ctx context.Context, now time.Time) (state syncMessage, err error) {
+	// Nor may another bot's changes be applied halfway through it.
+	s.applying.Lock()
+	defer s.applying.Unlock()
+	err = s.st.Still(func() error {
+		if err := s.build(ctx, now); err != nil {
+			return err
+		}
+		state, err = s.state(ctx, now)
+		return err
+	})
+	return state, err
+}
+
+// markRead marks a count or record event as read from the channel.
+func (s *syncer) markRead(m store.SeenMessage) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.unread, m)
+}
+
+// unreadMessages are the messages this bot counted or recorded whose events it hasn't read yet.
+func (s *syncer) unreadMessages() []store.SeenMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Collect(maps.Keys(s.unread))
+}
+
+// state is the message of a push. Take it with snapshot.
 func (s *syncer) state(ctx context.Context, now time.Time) (syncMessage, error) {
 	settings, _, err := s.event(ctx, store.Change{Kind: store.ChangeSettings}, now)
 	if err != nil {
@@ -530,14 +587,14 @@ func (s *syncer) applyEvent(ctx context.Context, raw any, v store.SyncVersion, n
 		if err != nil {
 			return err
 		}
-		return s.set(ctx, "settings", v, func() error { return s.importSettings(ctx, file) })
+		return s.set(ctx, "settings", v, now, func() error { return s.importSettings(ctx, file) })
 	case "pause":
 		r := &fileReader{}
 		pause := r.pause(event["pause"])
 		if len(r.problems) > 0 {
 			return skipf("%s", strings.Join(r.problems, "; "))
 		}
-		return s.set(ctx, "pause", v, func() error {
+		return s.set(ctx, "pause", v, now, func() error {
 			_, err := s.st.ImportData(ctx, s.guild, store.DataImport{Pause: pause})
 			return err
 		})
@@ -556,12 +613,12 @@ func (s *syncer) applyEvent(ctx context.Context, raw any, v store.SyncVersion, n
 		if err := s.hasTally(ctx, name); err != nil {
 			return err
 		}
-		return s.set(ctx, "counts:"+name, v, func() error {
+		return s.set(ctx, "counts:"+name, v, now, func() error {
 			_, err := s.st.ImportData(ctx, s.guild, store.DataImport{Counts: d.counts})
 			return err
 		})
 	case "raads":
-		return s.applyRaads(ctx, event, v)
+		return s.applyRaads(ctx, event, v, now)
 	case "record", "dossier":
 		switch {
 		case !s.dossiers: // not kept here: skipped quietly
@@ -578,16 +635,22 @@ func (s *syncer) applyEvent(ctx context.Context, raw any, v store.SyncVersion, n
 }
 
 // set applies an event that sets a thing, if it is newer than what was applied before, and
-// remembers its version.
-func (s *syncer) set(ctx context.Context, thing string, v store.SyncVersion, apply func() error) error {
+// remembers its version. A change of this bot's own that is still waiting comes later in the
+// channel, so it is built now, with its own value rather than the one this sets.
+func (s *syncer) set(ctx context.Context, thing string, v store.SyncVersion, now time.Time, apply func() error) error {
 	newer, err := s.newer(ctx, thing, v)
 	if err != nil || !newer {
 		return err
 	}
-	if err := apply(); err != nil {
-		return err
-	}
-	return s.st.SetSyncVersion(ctx, s.guild, thing, v)
+	return s.st.Still(func() error {
+		if err := s.build(ctx, now); err != nil {
+			return err
+		}
+		if err := apply(); err != nil {
+			return err
+		}
+		return s.st.SetSyncVersion(ctx, s.guild, thing, v)
+	})
 }
 
 // hasTally returns a syncSkip if the server has no tally by that name.
@@ -616,6 +679,7 @@ func (s *syncer) applyCount(ctx context.Context, event map[string]any, now time.
 	if !ok {
 		return skipf("`at` must be a time, in Unix seconds")
 	}
+	s.markRead(store.SeenMessage{Kind: store.SeenCount, Scope: name, Message: message})
 	if err := s.hasTally(ctx, name); err != nil {
 		return err
 	}
@@ -631,7 +695,7 @@ func (s *syncer) applyCount(ctx context.Context, event map[string]any, now time.
 
 // applyRaads sets or deletes one person's score. Scores stay out of logs, so a skipped event's
 // reason never says what it was.
-func (s *syncer) applyRaads(ctx context.Context, event map[string]any, v store.SyncVersion) error {
+func (s *syncer) applyRaads(ctx context.Context, event map[string]any, v store.SyncVersion, now time.Time) error {
 	user, ok := syncID(event["user"])
 	if !ok {
 		return skipf("`user` must be an ID, as text")
@@ -641,7 +705,7 @@ func (s *syncer) applyRaads(ctx context.Context, event map[string]any, v store.S
 	if !has || value != nil && (!isNumber || score < 0 || score > store.MaxRaadsScore) {
 		return skipf("`score` must be null or a whole number from 0 to %d", store.MaxRaadsScore)
 	}
-	return s.set(ctx, syncThing(store.Change{Kind: store.ChangeRaads, User: user}), v, func() error {
+	return s.set(ctx, syncThing(store.Change{Kind: store.ChangeRaads, User: user}), v, now, func() error {
 		if value != nil {
 			return s.st.SetRaads(ctx, s.guild, user, int(score))
 		}
@@ -671,6 +735,7 @@ func (s *syncer) applyRecord(ctx context.Context, event map[string]any, now time
 	if !ok {
 		return skipf("%s", strings.Join(r.problems, "; "))
 	}
+	s.markRead(store.SeenMessage{Kind: store.SeenRecord, Message: message})
 	if message.Time().Before(now.Add(-syncRemember)) {
 		return nil
 	}
@@ -686,7 +751,7 @@ func (s *syncer) applyDossier(ctx context.Context, event map[string]any, v store
 	thing := syncThing(store.Change{Kind: store.ChangeDossier, User: user})
 	enlisted, has := event["enlisted"]
 	if has && enlisted == nil {
-		return s.set(ctx, thing, v, func() error {
+		return s.set(ctx, thing, v, now, func() error {
 			_, err := s.st.DeleteEnlistFile(ctx, s.guild, user)
 			return err
 		})
@@ -705,7 +770,7 @@ func (s *syncer) applyDossier(ctx context.Context, event map[string]any, v store
 		file = files[0]
 		file.DropOldDays(now)
 	}
-	return s.set(ctx, thing, v, func() error { return s.st.SetEnlistFile(ctx, s.guild, file) })
+	return s.set(ctx, thing, v, now, func() error { return s.st.SetEnlistFile(ctx, s.guild, file) })
 }
 
 // settingsFile reads an event's settings file and checks that this bot would import it. What it
@@ -771,6 +836,11 @@ func syncSettingsError(err error) error {
 
 // applyState makes the server exactly like the sender's (spec section 13.5): its settings and
 // tallies, and its data, with the counts, dossiers and scores the data leaves out deleted.
+//
+// What this bot changed itself and hasn't read back yet comes after the state in the channel, so
+// the state doesn't have it, and it has to survive. Values set are built now, before the state
+// replaces them, and set again when read back. Messages counted or recorded are forgotten, so they
+// add up again when read back, as they do on the other bots.
 func (s *syncer) applyState(ctx context.Context, event map[string]any, v store.SyncVersion, now time.Time) error {
 	newer, err := s.newer(ctx, store.SyncFloor, v)
 	if err != nil || !newer {
@@ -799,11 +869,16 @@ func (s *syncer) applyState(ctx context.Context, event map[string]any, v store.S
 	for _, f := range data.files {
 		f.DropOldDays(now)
 	}
-	return syncSettingsError(s.st.ApplySyncState(ctx, s.guild, v, s.settingsChange(file),
-		store.DataImport{
-			Pause: data.pause, Counts: data.counts, Raads: data.raads, Files: data.files,
-			Exact: true, ExactFiles: s.dossiers,
-		}))
+	return s.st.Still(func() error {
+		if err := s.build(ctx, now); err != nil {
+			return err
+		}
+		return syncSettingsError(s.st.ApplySyncState(ctx, s.guild, v, s.settingsChange(file),
+			store.DataImport{
+				Pause: data.pause, Counts: data.counts, Raads: data.raads, Files: data.files,
+				Exact: true, ExactFiles: s.dossiers,
+			}, s.unreadMessages()))
+	})
 }
 
 // syncID is a Discord ID written as a decimal string: not zero, and small enough to store.
