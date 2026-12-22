@@ -416,6 +416,20 @@ func TestPendingImports(t *testing.T) {
 	if _, state := p.take(id, 1, transferNow); state != importTaken {
 		t.Error("the import was taken twice")
 	}
+	// It stays taken however long it runs, also when another import is added.
+	late := transferNow.Add(2 * time.Minute)
+	p.add(pendingImport{userID: 1, expires: late}, late)
+	if _, state := p.take(id, 1, late); state != importTaken {
+		t.Error("an import still running was dropped")
+	}
+	p.leave(id, importUnanswered)
+	if _, state := p.take(id, 1, late); state != importUnanswered {
+		t.Error("an import that ran without a reply was forgotten")
+	}
+	p.add(pendingImport{userID: 1, expires: late}, late)
+	if _, ok := p.m[id]; ok {
+		t.Error("an import that ran wasn't dropped once it expired")
+	}
 	id = p.add(pendingImport{userID: 1, expires: transferNow.Add(time.Minute)}, transferNow)
 	if _, state := p.take(id, 1, transferNow.Add(2*time.Minute)); state != importGone {
 		t.Error("an expired import was taken")

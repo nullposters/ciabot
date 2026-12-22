@@ -111,7 +111,7 @@ func dumpServerData(d store.ServerData, now time.Time, extra ...dataKey) ([]byte
 		counts := d.Counts[t.Name]
 		dt := dataTally{Name: t.Name, Counts: make([]dataCount, len(counts))}
 		for j, c := range counts {
-			dt.Counts[j] = dataCount{User: c.UserID.String(), Count: c.Count, Last: c.Last.Unix()}
+			dt.Counts[j] = dataCount{User: c.UserID.String(), Count: c.Count, Last: fileTime(c.Last)}
 		}
 		if i > 0 {
 			b.WriteString(",")
@@ -144,6 +144,10 @@ func dumpServerData(d store.ServerData, now time.Time, extra ...dataKey) ([]byte
 // loadDataFile parses and checks a data file, reading the extra keys this deployment has. It
 // returns fileProblems listing every problem.
 func loadDataFile(data []byte, extra ...dataKey) (dataFile, error) {
+	return (&fileReader{}).dataFile(data, extra...)
+}
+
+func (r *fileReader) dataFile(data []byte, extra ...dataKey) (dataFile, error) {
 	if len(data) > maxDataFile {
 		return dataFile{}, fileProblems{fmt.Sprintf("the file is over %d MB", maxDataFile/(1024*1024))}
 	}
@@ -168,7 +172,6 @@ func loadDataFile(data []byte, extra ...dataKey) (dataFile, error) {
 	if format > dataFormat {
 		return dataFile{}, fileProblems{fmt.Sprintf("it's format %d, from a newer version of the bot; this one reads format %d", format, dataFormat)}
 	}
-	r := &fileReader{}
 	out := dataFile{counts: map[string][]store.TallyCount{}}
 	for _, key := range sortedKeys(obj) {
 		switch key {
@@ -221,6 +224,21 @@ func unixTime(v any) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return time.Unix(int64(math.Floor(f)), 0).UTC(), true
+}
+
+// fileTime is t as data files and sync events write a saved time, in Unix seconds. Imports used to
+// save later times than they take now, which are written as the latest one they take.
+func fileTime(t time.Time) int64 { return min(t.Unix(), maxUnixTime) }
+
+// savedTime is unixTime for a person's last counted message or when they enlisted. With lateTimes, a
+// time past the latest one is read as that one.
+func (r *fileReader) savedTime(v any) (time.Time, bool) {
+	if n, ok := v.(json.Number); ok && r.lateTimes {
+		if f, err := n.Float64(); err == nil && f > maxUnixTime {
+			v = json.Number(strconv.Itoa(maxUnixTime))
+		}
+	}
+	return unixTime(v)
 }
 
 func (r *fileReader) pause(v any) *store.Pause {
@@ -302,7 +320,7 @@ func (r *fileReader) tallyCounts(v any, out *dataFile) {
 			count, countOK := wholeNumber(c["count"])
 			countOK = countOK && count >= 1 && count <= math.MaxInt32
 			r.wantKey(c, at, "count", countOK, "a whole number, at least 1")
-			last, lastOK := unixTime(c["last"])
+			last, lastOK := r.savedTime(c["last"])
 			r.wantKey(c, at, "last", lastOK, "a time in Unix seconds, up to the year 9999")
 			switch {
 			case userOK && users[user]:
@@ -372,7 +390,7 @@ func describeData(cur store.ServerData, d dataFile, now time.Time) (changes, not
 		counts := slices.Clone(d.counts[name])
 		slices.SortFunc(counts, func(a, b store.TallyCount) int { return compareIDs(a.UserID, b.UserID) })
 		if slices.EqualFunc(counts, current, func(a, b store.TallyCount) bool {
-			return a.UserID == b.UserID && a.Count == b.Count && a.Last.Equal(b.Last)
+			return a.UserID == b.UserID && a.Count == b.Count && fileTime(a.Last) == fileTime(b.Last)
 		}) {
 			continue
 		}

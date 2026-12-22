@@ -46,7 +46,7 @@ type dataEnlistFile struct {
 // at now.
 func dataFileOf(f store.EnlistFile, now time.Time) dataEnlistFile {
 	f.DropOldDays(now)
-	out := dataEnlistFile{User: f.User.String(), Enlisted: f.Enlisted.Unix(), Days: []dataEnlistDay{}}
+	out := dataEnlistFile{User: f.User.String(), Enlisted: fileTime(f.Enlisted), Days: []dataEnlistDay{}}
 	for _, day := range slices.Sorted(maps.Keys(f.Days)) {
 		if day <= store.EnlistDay(now) {
 			out.Days = append(out.Days, dataEnlistDay{day, f.Days[day]})
@@ -87,7 +87,7 @@ func (r *fileReader) enlistFiles(v any) []store.EnlistFile {
 		here := places[i]
 		user, userOK := userID(obj["user"])
 		r.wantKey(obj, here, "user", userOK, "a user ID, as text")
-		enlisted, enlistedOK := unixTime(obj["enlisted"])
+		enlisted, enlistedOK := r.savedTime(obj["enlisted"])
 		r.wantKey(obj, here, "enlisted", enlistedOK, "a time in Unix seconds, up to the year 9999")
 		days := map[int64]store.EnlistTotals{}
 		var dayPlaces []string
@@ -189,7 +189,7 @@ func describeEnlistFiles(current, files []store.EnlistFile) string {
 	changed, replaced := 0, 0
 	for _, f := range files {
 		old, had := was[f.User]
-		if had && old.Enlisted.Equal(f.Enlisted) && maps.EqualFunc(old.Days, f.Days, sameEnlistTotals) {
+		if had && fileTime(old.Enlisted) == fileTime(f.Enlisted) && maps.EqualFunc(old.Days, f.Days, sameEnlistTotals) {
 			continue
 		}
 		changed++

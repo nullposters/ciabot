@@ -32,6 +32,10 @@ const (
 	settingsFormat = 1
 	// maxSettingsFile is the largest settings file an import reads.
 	maxSettingsFile = 256 * 1024
+	// maxSettingsDepth and maxSettingsPath limit nesting: how many tables and lists deep a value is,
+	// and the characters in the names on the way to it. A valid file needs about 4 and 30.
+	maxSettingsDepth = 50
+	maxSettingsPath  = 1000
 )
 
 // fileWords is a words table: the words in each match mode.
@@ -222,6 +226,10 @@ func readSettingsFile(data []byte) (map[string]any, error) {
 	if !utf8.Valid(data) {
 		return nil, fileProblems{"the file isn't UTF-8 text"}
 	}
+	if nestedTooDeep(string(data)) {
+		return nil, fileProblems{fmt.Sprintf("its tables and lists are nested more than %d deep, or have names over %d characters long",
+			maxSettingsDepth, maxSettingsPath)}
+	}
 	var raw map[string]any
 	if _, err := toml.Decode(string(data), &raw); err != nil {
 		return nil, fileProblems{fmt.Sprintf("it isn't valid TOML: %v", err)}
@@ -234,6 +242,104 @@ func readSettingsFile(data []byte) (map[string]any, error) {
 		return nil, fileProblems{fmt.Sprintf("it's format %d, from a newer version of the bot; this one reads format %d", format, settingsFormat)}
 	}
 	return raw, nil
+}
+
+// nestedTooDeep reports whether a TOML file is over maxSettingsDepth or maxSettingsPath. It reads the
+// file once, before the parser, whose work grows with both. It needn't find other mistakes: up to the
+// first one it reads the file as the parser does, and the parser stops there.
+func nestedTooDeep(s string) bool {
+	// place is how deep something is, and the length of the names on the way there.
+	type place struct{ depth, path int }
+	var (
+		table place   // the last [table] header
+		open  []place // the lists and inline tables around here
+		at    place   // the value here
+		key   place   // the name here, so far: its dots and its length
+		value bool    // after a top-level key's =
+	)
+	around := func() place {
+		if len(open) > 0 {
+			return open[len(open)-1]
+		}
+		return table
+	}
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; c {
+		case ' ', '\t', '\r':
+		case '#':
+			if end := strings.IndexByte(s[i:], '\n'); end >= 0 {
+				i += end - 1
+			} else {
+				i = len(s)
+			}
+		case '"', '\'':
+			n := tomlStringLen(s[i:])
+			key.path += n
+			i += n - 1
+		case '\n':
+			if len(open) == 0 {
+				at, value = table, false
+			}
+			key = place{}
+		case '=':
+			at = place{around().depth + key.depth + 1, around().path + key.path}
+			key = place{}
+			value = value || len(open) == 0
+		case ',':
+			at, key = around(), place{}
+		case '[', '{':
+			if len(open) == 0 && !value {
+				continue // a header starts
+			}
+			if c == '[' {
+				at.depth++
+			}
+			open, key = append(open, at), place{}
+		case ']', '}':
+			switch {
+			case len(open) > 0:
+				open = open[:len(open)-1]
+				at = around()
+			case key.path > 0: // a header ends
+				table = place{key.depth + 1, key.path}
+				at = table
+			}
+			key = place{}
+		default:
+			key.path++
+			if c == '.' {
+				key.depth++
+			}
+		}
+		if at.depth > maxSettingsDepth || at.path > maxSettingsPath {
+			return true
+		}
+	}
+	return false
+}
+
+// tomlStringLen is the length of the TOML string s starts with, quotes included.
+func tomlStringLen(s string) int {
+	quote := s[:1]
+	if long := strings.Repeat(quote, 3); strings.HasPrefix(s, long) {
+		quote = long
+	}
+	for i := len(quote); i < len(s); i++ {
+		switch {
+		case s[i] == '\\' && s[0] == '"':
+			i++
+		case strings.HasPrefix(s[i:], quote):
+			i += len(quote)
+			// A long string can end with quotes of its own.
+			for len(quote) == 3 && i < len(s) && s[i] == s[0] {
+				i++
+			}
+			return i
+		case s[i] == '\n' && len(quote) == 1:
+			return i
+		}
+	}
+	return len(s)
 }
 
 // loadedSettings is a settings file applied over a server's settings.
@@ -382,6 +488,8 @@ type fileReader struct {
 	ignored  []string
 	// guild is the server the file is for, or 0 when that doesn't matter.
 	guild snowflake.ID
+	// lateTimes is for sync events, see savedTime.
+	lateTimes bool
 }
 
 func (r *fileReader) problem(format string, args ...any) {
@@ -914,12 +1022,14 @@ func channelSummary(s store.Settings) string {
 type entryTexts[E any] struct {
 	added, removed func(E) string
 	changed        func(old, now E) string
-	// order is said when only the order did.
+	// loses reports whether a changed entry lost something it had. Nil: none does.
+	loses func(old, now E) bool
+	// order is said when the entries that stay are in a new order.
 	order string
 }
 
 // entryChanges lists what differs between two lists of entries that key tells apart: the entries
-// that are gone, and the new and changed ones.
+// that are gone or lost something, and the new and other changed ones.
 func entryChanges[E any, K comparable](before, after []E, key func(E) K, same func(a, b E) bool, say entryTexts[E]) (gone, changed []string) {
 	was := make(map[K]E, len(before))
 	for _, e := range before {
@@ -928,18 +1038,30 @@ func entryChanges[E any, K comparable](before, after []E, key func(E) K, same fu
 	now := make(map[K]bool, len(after))
 	for _, e := range after {
 		now[key(e)] = true
-		if old, ok := was[key(e)]; !ok {
+		switch old, ok := was[key(e)]; {
+		case !ok:
 			changed = append(changed, say.added(e))
-		} else if !same(old, e) {
+		case same(old, e):
+		case say.loses != nil && say.loses(old, e):
+			gone = append(gone, say.changed(old, e))
+		default:
 			changed = append(changed, say.changed(old, e))
 		}
 	}
+	var stay, stayed []K
 	for _, e := range before {
-		if !now[key(e)] {
+		if now[key(e)] {
+			stayed = append(stayed, key(e))
+		} else {
 			gone = append(gone, say.removed(e))
 		}
 	}
-	if len(gone)+len(changed) == 0 && !slices.EqualFunc(before, after, same) {
+	for _, e := range after {
+		if _, ok := was[key(e)]; ok {
+			stay = append(stay, key(e))
+		}
+	}
+	if !slices.Equal(stay, stayed) {
 		changed = append(changed, say.order)
 	}
 	return gone, changed

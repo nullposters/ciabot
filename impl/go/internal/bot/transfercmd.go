@@ -235,7 +235,6 @@ func importFailure(log *slog.Logger, guildID snowflake.ID, err error) discord.Me
 func importReply(lines, plain []string, last, filename string) discord.MessageUpdate {
 	m := discord.MessageUpdate{
 		Components:      &[]discord.LayoutComponent{},
-		Attachments:     &[]discord.AttachmentUpdate{},
 		AllowedMentions: noMentions(),
 	}
 	limit := maxReplyLen
@@ -251,7 +250,18 @@ func importReply(lines, plain []string, last, filename string) discord.MessageUp
 	}
 	content := strings.Join(shown, "\n")
 	m.Content = &content
+	m.Attachments = uploads(m.Files)
 	return m
+}
+
+// uploads lists files as the only attachments of an edited message. Discord leaves out an uploaded
+// file that isn't listed, and disgo only lists those with a description.
+func uploads(files []*discord.File) *[]discord.AttachmentUpdate {
+	list := make([]discord.AttachmentUpdate, len(files))
+	for i := range files {
+		list[i] = discord.NewAttachmentCreate(i)
+	}
+	return &list
 }
 
 // maxListFile is the most a list attached as a text file holds, in bytes: Discord refuses files over
@@ -305,9 +315,9 @@ type pendingImport struct {
 	expires time.Time
 	// changes and notes are what the preview showed.
 	changes, notes []string
-	// taken is set once one of its buttons was pressed. It's kept until it expires, so another
-	// press doesn't look like an unknown import.
-	taken bool
+	// state is what another press of its buttons gets. The import is kept after a press, so the next
+	// one doesn't look like an unknown import.
+	state importState
 }
 
 // modRights are what let someone use the admin commands: Manage Messages, or roles or a channel the
@@ -355,7 +365,7 @@ func (p *pendingImports) add(imp pendingImport, now time.Time) string {
 		p.m = map[string]pendingImport{}
 	}
 	for k, v := range p.m {
-		if now.After(v.expires) {
+		if now.After(v.expires) && v.state != importTaken {
 			delete(p.m, k)
 		}
 	}
@@ -367,15 +377,19 @@ func (p *pendingImports) add(imp pendingImport, now time.Time) string {
 type importState int
 
 const (
-	// importGone is an import that expired, isn't known, or is someone else's.
-	importGone importState = iota
-	// importTaken is one whose button was already pressed.
+	importReady importState = iota
+	// importTaken is an import with a press being handled.
 	importTaken
-	importReady
+	// importAnswered is one whose last press was handled, with a reply that has no buttons.
+	importAnswered
+	// importUnanswered is one that was saved, but the reply saying so couldn't be sent.
+	importUnanswered
+	// importGone is one that expired, isn't known, or is someone else's.
+	importGone
 )
 
 // take returns the import with this ID if it's ready. Only one call gets it, however many run at
-// once: the import is taken from then on.
+// once: the import is taken until leave.
 func (p *pendingImports) take(id string, userID snowflake.ID, now time.Time) (pendingImport, importState) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -383,14 +397,28 @@ func (p *pendingImports) take(id string, userID snowflake.ID, now time.Time) (pe
 	switch {
 	case !ok || imp.userID != userID:
 		return pendingImport{}, importGone
-	case imp.taken:
-		return pendingImport{}, importTaken
+	case imp.state != importReady:
+		return pendingImport{}, imp.state
 	case now.After(imp.expires):
 		delete(p.m, id)
 		return pendingImport{}, importGone
 	}
-	p.m[id] = pendingImport{userID: imp.userID, expires: imp.expires, taken: true}
+	taken := imp
+	taken.state = importTaken
+	p.m[id] = taken
 	return imp, importReady
+}
+
+// leave ends a take: the next press gets state. The file is dropped unless it can be imported again.
+func (p *pendingImports) leave(id string, state importState) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	imp := p.m[id]
+	if state != importReady {
+		imp = pendingImport{userID: imp.userID, expires: imp.expires}
+	}
+	imp.state = state
+	p.m[id] = imp
 }
 
 // fetchAttachment downloads an attached file of at most max bytes.
@@ -436,7 +464,9 @@ func (a admin) export(e *handler.CommandEvent) error {
 	if err != nil {
 		m = failureReply(a.log, "/"+adminCommandName+" export", guildID.String(), err)
 	}
-	_, err = e.UpdateInteractionResponse(discord.MessageUpdate{Content: &m.Content, Files: m.Files, AllowedMentions: noMentions()})
+	_, err = e.UpdateInteractionResponse(discord.MessageUpdate{
+		Content: &m.Content, Files: m.Files, Attachments: uploads(m.Files), AllowedMentions: noMentions(),
+	})
 	return err
 }
 
@@ -526,17 +556,36 @@ func importResult(p pendingImport, changes, notes []string) discord.MessageUpdat
 	return importReply(lines, plain, "", "import-changes.txt")
 }
 
-func (a admin) confirmImport(e *handler.ComponentEvent) error {
-	now := a.now()
-	p, state := a.pending.take(e.Vars["id"], e.User().ID, now)
-	switch {
-	case state == importTaken:
-		// A second press: the first one writes the reply.
+// lateImportPress answers a press of a button of an import that isn't ready.
+func lateImportPress(e *handler.ComponentEvent, state importState) error {
+	say := fmt.Sprintf("This import has expired. Run `/%s import` again.", adminCommandName)
+	switch state {
+	case importTaken, importAnswered:
+		// The press before this one writes the reply.
 		return e.DeferUpdateMessage()
-	case state == importGone:
-		return e.UpdateMessage(importReply([]string{fmt.Sprintf("Not imported: this import has expired. Run `/%s import` again.", adminCommandName)}, nil, "", ""))
-	case !p.mod.keptBy(modRightsOf(e.Member())):
-		return e.UpdateMessage(importReply([]string{"Not imported, nothing changed: you're no longer allowed to import here."}, nil, "", ""))
+	case importUnanswered:
+		say = "This import already ran. Import the file again to see what's left to change."
+	}
+	return e.UpdateMessage(importReply([]string{say}, nil, "", ""))
+}
+
+func (a admin) confirmImport(e *handler.ComponentEvent) error {
+	now, id := a.now(), e.Vars["id"]
+	p, state := a.pending.take(id, e.User().ID, now)
+	if state != importReady {
+		return lateImportPress(e, state)
+	}
+	// A reply that fails leaves the buttons there. Until the file is saved, Import then tries again.
+	next := importReady
+	defer func() { a.pending.leave(id, next) }()
+	answered := func(err error) error {
+		if err == nil {
+			next = importAnswered
+		}
+		return err
+	}
+	if !p.mod.keptBy(modRightsOf(e.Member())) {
+		return answered(e.UpdateMessage(importReply([]string{"Not imported, nothing changed: you're no longer allowed to import here."}, nil, "", "")))
 	}
 	// A big data file can take longer to save than Discord waits for a reply.
 	if err := e.DeferUpdateMessage(); err != nil {
@@ -548,20 +597,27 @@ func (a admin) confirmImport(e *handler.ComponentEvent) error {
 	}
 	changes, notes, err := p.im.apply(e.Ctx, now)
 	if err != nil {
-		return done(importFailure(a.log, p.im.guildID, err))
+		return answered(done(importFailure(a.log, p.im.guildID, err)))
 	}
 	a.log.Info("imported a file",
 		slog.String("kind", p.im.what()),
 		slog.String("guild_id", p.im.guildID.String()),
 		slog.String("user_id", e.User().ID.String()),
 	)
-	return done(importResult(p, changes, notes))
+	next = importUnanswered
+	return answered(done(importResult(p, changes, notes)))
 }
 
 func (a admin) cancelImport(e *handler.ComponentEvent) error {
-	if _, state := a.pending.take(e.Vars["id"], e.User().ID, a.now()); state == importTaken {
-		// Import was pressed first: its reply says what happened.
-		return e.DeferUpdateMessage()
+	id := e.Vars["id"]
+	if _, state := a.pending.take(id, e.User().ID, a.now()); state != importReady {
+		return lateImportPress(e, state)
 	}
-	return e.UpdateMessage(importReply([]string{"Not imported. Nothing changed."}, nil, "", ""))
+	next := importReady
+	defer func() { a.pending.leave(id, next) }()
+	if err := e.UpdateMessage(importReply([]string{"Not imported. Nothing changed."}, nil, "", "")); err != nil {
+		return err
+	}
+	next = importAnswered
+	return nil
 }

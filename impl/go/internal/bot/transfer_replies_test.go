@@ -33,11 +33,16 @@ type fakeReplies struct {
 	kinds   []string
 	updates []discord.MessageUpdate
 	creates []discord.MessageCreate
+	// fail makes a kind of response fail while it's set.
+	fail map[string]error
 }
 
 func (f *fakeReplies) UpdateInteractionResponse(_ snowflake.ID, _ string, m discord.MessageUpdate, _ ...rest.RequestOpt) (*discord.Message, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err := f.fail["edit"]; err != nil {
+		return nil, err
+	}
 	f.kinds = append(f.kinds, "edit")
 	f.updates = append(f.updates, m)
 	return &discord.Message{}, nil
@@ -52,8 +57,14 @@ func (f *fakeReplies) respond(kind discord.InteractionResponseType, data discord
 	defer f.mu.Unlock()
 	switch kind {
 	case discord.InteractionResponseTypeDeferredCreateMessage, discord.InteractionResponseTypeDeferredUpdateMessage:
+		if err := f.fail["defer"]; err != nil {
+			return err
+		}
 		f.kinds = append(f.kinds, "defer")
 	case discord.InteractionResponseTypeUpdateMessage:
+		if err := f.fail["update"]; err != nil {
+			return err
+		}
 		f.kinds = append(f.kinds, "update")
 		f.updates = append(f.updates, data.(discord.MessageUpdate))
 	case discord.InteractionResponseTypeCreateMessage:
@@ -162,6 +173,36 @@ func attached(t *testing.T, files []*discord.File) string {
 	return string(raw)
 }
 
+// checkAttachments checks the request bodies m makes, for an edit and for a response: Discord only
+// attaches the uploaded files they list, and drops the message's other files.
+func checkAttachments(t *testing.T, m discord.MessageUpdate, files int) {
+	t.Helper()
+	edit, err := m.ToBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := discord.InteractionResponse{Type: discord.InteractionResponseTypeUpdateMessage, Data: m}.ToBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]string, files)
+	for i := range ids {
+		ids[i] = fmt.Sprintf(`{"id":%d}`, i)
+	}
+	want := `"attachments":[` + strings.Join(ids, ",") + `]`
+	for name, body := range map[string]any{"edit": edit, "response": response} {
+		var raw string
+		if parts, ok := body.(*discord.MultipartBuffer); ok {
+			raw = parts.Buffer.String()
+		} else {
+			raw = string(mustJSON(t, body))
+		}
+		if !strings.Contains(raw, want) || strings.Count(raw, `name="files[`) != files {
+			t.Errorf("the body of the %s doesn't have %s and %d files:\n%.2000s", name, want, files, raw)
+		}
+	}
+}
+
 func checkLength(t *testing.T, content string) {
 	t.Helper()
 	if n := utf8.RuneCountInString(content); n > maxReplyLen {
@@ -219,13 +260,88 @@ func TestLongImportListsEverythingInAFile(t *testing.T) {
 			if want := "Ignored, as this bot doesn't know them: " + wantIgnored.String() + "."; !strings.Contains(all, want) {
 				t.Errorf("the file doesn't list every ignored key:\n%s", all)
 			}
+			checkAttachments(t, m, 1)
 		})
 	}
 	if !strings.HasSuffix(*preview.Content, "**Cancel**.") || len(*preview.Components) != 1 {
 		t.Error("the preview lost its buttons or what they do")
 	}
-	if len(*f.last(t).Components) != 0 || f.last(t).Attachments == nil || len(*f.last(t).Attachments) != 0 {
-		t.Error("the result keeps the preview's buttons or its file")
+	if len(*f.last(t).Components) != 0 {
+		t.Error("the result keeps the preview's buttons")
+	}
+}
+
+// A short reply takes the place of a preview that had a file.
+func TestShortImportReplyDropsThePreviewsFile(t *testing.T) {
+	checkAttachments(t, importReply([]string{"short"}, nil, "", ""), 0)
+}
+
+func TestImportSaysWhenEntriesThatStayAreReordered(t *testing.T) {
+	rule := func(user snowflake.ID, reaction string) store.ReactionRule {
+		return store.ReactionRule{User: user, Reaction: reaction, Chance: 100}
+	}
+	a, b, c := rule(5, "🇧🇦🇩"), rule(5, "👀"), rule(6, "👀")
+	const moved, added, removed = "Reaction rules: new order", "New reaction to <@6>: 👀 (100%)", "No more reaction to <@6> with 👀"
+	for name, tt := range map[string]struct {
+		before, after []store.ReactionRule
+		want          []string
+	}{
+		"only the order": {[]store.ReactionRule{a, b}, []store.ReactionRule{b, a}, []string{moved}},
+		"and a new one":  {[]store.ReactionRule{a, b}, []store.ReactionRule{b, a, c}, []string{added, moved}},
+		"and one gone":   {[]store.ReactionRule{a, c, b}, []store.ReactionRule{b, a}, []string{removed, moved}},
+		"new one first":  {[]store.ReactionRule{a, b}, []store.ReactionRule{c, a, b}, []string{added}},
+		"first one gone": {[]store.ReactionRule{c, a, b}, []store.ReactionRule{a, b}, []string{removed}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			old, now := store.DefaultSettings(), store.DefaultSettings()
+			old.Reactions, now.Reactions = tt.before, tt.after
+			if got := describeSettingsImport(old, nil, loadedSettings{settings: now}); !slices.Equal(got, tt.want) {
+				t.Errorf("changes = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestImportListsPartialLossesAsDeletions(t *testing.T) {
+	old, now := store.DefaultSettings(), store.DefaultSettings()
+	old.Exclusions = []store.Exclusion{
+		{User: 3, Features: []store.Feature{store.FeatureRedaction}},
+		{User: 4, Features: []store.Feature{store.FeatureRedaction, store.FeatureTallies}},
+	}
+	now.Exclusions = []store.Exclusion{
+		{User: 3, Features: []store.Feature{store.FeatureRedaction, store.FeatureTallies}},
+		{User: 4, Features: []store.Feature{store.FeatureTallies}},
+	}
+	old.DossierInterests = []string{"cheese", "tea"}
+	now.DossierInterests = old.DossierInterests
+	old.DossierExamples = []store.InterestExamples{{Interest: "cheese", Examples: []string{"a"}}, {Interest: "tea", Examples: []string{"b", "c"}}}
+	now.DossierExamples = []store.InterestExamples{{Interest: "cheese", Examples: []string{"a", "d"}}, {Interest: "tea", Examples: []string{"b"}}}
+	now.Enabled = false
+	got := describeSettingsImport(old, nil, loadedSettings{settings: now})
+	want := []string{
+		"Exclusion of <@4>: redaction, tallies → tallies",
+		"Examples of interest **tea**: 2 → 1 (1 removed)",
+		"`enabled`: on → off",
+		"Exclusion of <@3>: redaction → redaction, tallies",
+		"Examples of interest **cheese**: 1 → 2 (1 added)",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("changes =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestDataImportListsDeletionsFirst(t *testing.T) {
+	cur := store.ServerData{Counts: map[string][]store.TallyCount{
+		"js": {{UserID: 5, Count: 1, Last: transferNow}}, "pets": {{UserID: 6, Count: 2, Last: transferNow}},
+	}}
+	d, err := loadDataFile([]byte(`{"ciabot_data": 1, "pause": "forever", "tallies": [
+{"name": "js", "counts": [{"user": "5", "count": 3, "last": 1}]}, {"name": "pets", "counts": []}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := describeData(cur, d, transferNow)
+	if len(got) != 3 || got[0] != "Tally `pets`: its counts for 1 person are cleared" {
+		t.Errorf("changes = %q, want the cleared counts first", got)
 	}
 }
 
@@ -336,7 +452,7 @@ reaction = "🎉"
 		"`styles` must be a list of text",
 		"can't contain a backtick",
 		"reactions[1]: chance must be 1 through 100",
-		"reactions[1]: ",
+		"reactions[1]: That doesn't look like an emoji",
 		"`exclusions[1].features` has \"everything\", which isn't a feature",
 		"`exclusions[1].features` has tallies twice",
 		"exclusions[2]: the server's @everyone role can't be excluded",
@@ -468,6 +584,41 @@ func TestTimesThatCantBeSavedAreRefused(t *testing.T) {
 	}
 }
 
+// Imports used to save later times, which must not make the server's own export unusable.
+func TestSavedLateTimesAreCapped(t *testing.T) {
+	const latest = 253402300799
+	late := time.Unix(1796126400000, 0) // milliseconds, read as seconds
+	st := openTestStore(t)
+	if _, err := st.EnsureGuild(t.Context(), importGuild); err != nil {
+		t.Fatal(err)
+	}
+	_, err := st.ImportData(t.Context(), importGuild, store.DataImport{
+		Counts: map[string][]store.TallyCount{"js": {{UserID: 5, Count: 3, Last: late}}},
+		Files:  []store.EnlistFile{{User: 5, Enlisted: late}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := dumpData(t.Context(), st, importGuild, transferNow, dataDossiers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	im := importer{st: st, guildID: importGuild, content: file, dataKeys: []dataKey{dataDossiers}}
+	if changes, _, err := im.preview(t.Context(), transferNow); err != nil || len(changes) != 0 {
+		t.Errorf("importing its own export: %q, %v; want no changes\n%s", changes, err, file)
+	}
+
+	s := &syncer{st: st, guild: importGuild, dossiers: true}
+	counts, _, err := s.event(t.Context(), store.Change{Kind: store.ChangeCounts, Tally: "js"}, transferNow)
+	if err != nil || counts["counts"].([]dataCount)[0].Last != latest {
+		t.Errorf("counts event = %v, %v", counts, err)
+	}
+	dossier, _, err := s.event(t.Context(), store.Change{Kind: store.ChangeDossier, User: 5}, transferNow)
+	if err != nil || dossier["enlisted"] != int64(latest) {
+		t.Errorf("dossier event = %v, %v", dossier, err)
+	}
+}
+
 // In a zone ahead of UTC, the last accepted second is already in the year 10000, which can't be saved.
 func TestFileTimesAreInUTC(t *testing.T) {
 	at, ok := unixTime(json.Number("253402300799"))
@@ -521,9 +672,7 @@ func TestExportDefersItsReply(t *testing.T) {
 	if !slices.Equal(f.kinds, []string{"defer", "edit"}) {
 		t.Errorf("responses = %q, want the reply deferred before the files are made", f.kinds)
 	}
-	if n := len(f.last(t).Files); n != 2 {
-		t.Errorf("%d files, want 2", n)
-	}
+	checkAttachments(t, f.last(t), 2)
 }
 
 func TestConfirmChecksPermissionsAgain(t *testing.T) {
@@ -626,8 +775,85 @@ func TestImportButtonsActOnce(t *testing.T) {
 	if len(f.updates) != 1 {
 		t.Errorf("cancel after import replied %q", *f.last(t).Content)
 	}
-	if err := a.cancelImport(f.pressEvent(t, member, "unknown")); err != nil || !strings.HasPrefix(*f.last(t).Content, "Not imported.") {
+	if err := a.cancelImport(f.pressEvent(t, member, "unknown")); err != nil || !strings.HasPrefix(*f.last(t).Content, "This import has expired.") {
 		t.Errorf("cancel: %v, %q", err, *f.last(t).Content)
+	}
+}
+
+// While Import can't be acknowledged, nothing is saved and either button can be pressed again.
+func TestImportPressThatCantBeAcknowledged(t *testing.T) {
+	broken := errors.New("unknown interaction")
+	member := testMember(discord.PermissionManageMessages)
+	for name, tt := range map[string]struct {
+		again func(admin, *handler.ComponentEvent) error
+		want  string
+		saved bool
+	}{
+		"import again": {admin.confirmImport, "Imported **f.toml**:", true},
+		"cancel":       {admin.cancelImport, "Not imported. Nothing changed.", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := openTestStore(t)
+			a := testAdmin(st, "format = 1\nenabled = false\n")
+			_, id := importPending(t, a, member)
+			f := &fakeReplies{fail: map[string]error{"defer": broken}}
+			if err := a.confirmImport(f.pressEvent(t, member, id)); !errors.Is(err, broken) {
+				t.Fatalf("err = %v, want the failed acknowledgement", err)
+			}
+			if s, _ := serverState(t, st, importGuild); !s.Enabled {
+				t.Error("the import was saved without a reply")
+			}
+			f.fail = nil
+			if err := tt.again(a, f.pressEvent(t, member, id)); err != nil {
+				t.Fatal(err)
+			}
+			if got := *f.last(t).Content; !strings.HasPrefix(got, tt.want) {
+				t.Errorf("reply = %q, want %q", got, tt.want)
+			}
+			if s, _ := serverState(t, st, importGuild); s.Enabled == tt.saved {
+				t.Errorf("saved = %v, want %v", !s.Enabled, tt.saved)
+			}
+		})
+	}
+}
+
+// When a reply that takes the buttons away can't be sent, they still get an answer.
+func TestButtonsLeftByAFailedReplyAnswer(t *testing.T) {
+	broken := errors.New("bad gateway")
+	member := testMember(discord.PermissionManageMessages)
+	const ran = "This import already ran."
+	for name, tt := range map[string]struct {
+		fail  string
+		first func(admin, *handler.ComponentEvent) error
+		by    map[string]any
+		// afterImport and afterCancel are the replies to the next press.
+		afterImport, afterCancel string
+	}{
+		"import":            {"edit", admin.confirmImport, member, ran, ran},
+		"cancel":            {"update", admin.cancelImport, member, "Imported **f.toml**:", "Not imported. Nothing changed."},
+		"no longer allowed": {"update", admin.confirmImport, testMember(0), "Imported **f.toml**:", "Not imported. Nothing changed."},
+	} {
+		for button, press := range map[string]func(admin, *handler.ComponentEvent) error{"import": admin.confirmImport, "cancel": admin.cancelImport} {
+			t.Run(name+", then "+button, func(t *testing.T) {
+				a := testAdmin(openTestStore(t), "format = 1\nenabled = false\n")
+				_, id := importPending(t, a, member)
+				f := &fakeReplies{fail: map[string]error{tt.fail: broken}}
+				if err := tt.first(a, f.pressEvent(t, tt.by, id)); !errors.Is(err, broken) {
+					t.Fatalf("err = %v, want the failed reply", err)
+				}
+				f.fail = nil
+				if err := press(a, f.pressEvent(t, member, id)); err != nil {
+					t.Fatal(err)
+				}
+				want := tt.afterImport
+				if button == "cancel" {
+					want = tt.afterCancel
+				}
+				if got := *f.last(t).Content; !strings.HasPrefix(got, want) {
+					t.Errorf("reply = %q, want %q", got, want)
+				}
+			})
+		}
 	}
 }
 

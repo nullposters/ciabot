@@ -172,6 +172,7 @@ func dossierSettingChanges(a, b settingsData) (gone, lines []string) {
 			added:   func(e fileInterestExamples) string { return listChange(examplesOf(e), nil, e.Examples) },
 			removed: func(e fileInterestExamples) string { return listChange(examplesOf(e), e.Examples, nil) },
 			changed: func(old, e fileInterestExamples) string { return listChange(examplesOf(e), old.Examples, e.Examples) },
+			loses:   func(old, e fileInterestExamples) bool { return losesAny(old.Examples, e.Examples) },
 			order:   "Examples of interests: new order",
 		}))
 	entries(entryChanges(a.DossierReactions, b.DossierReactions,

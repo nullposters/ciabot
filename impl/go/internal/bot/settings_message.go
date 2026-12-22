@@ -162,6 +162,7 @@ func exclusionChanges(before, after []store.Exclusion) (gone, changed []string) 
 			changed: func(old, e store.Exclusion) string {
 				return fmt.Sprintf("Exclusion of %s: %s → %s", exclusionTarget(e), featureNames(old.Features), featureNames(e.Features))
 			},
+			loses: func(old, e store.Exclusion) bool { return losesAny(old.Features, e.Features) },
 			order: "Exclusions: new order",
 		})
 }
