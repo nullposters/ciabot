@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -375,13 +376,59 @@ func TestToolGateGivesPlacesBack(t *testing.T) {
 	})
 }
 
+// Two re-encodes that each held one of the places would wait for each other forever.
+func TestToolGateReencodesDontBlockEachOther(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newToolGate(2)
+		var fetches []func()
+		for range 2 {
+			done, err := g.fetch(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			fetches = append(fetches, done)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		errs := make(chan error, 2)
+		for range 2 {
+			go func() {
+				done, err := g.encode(ctx)
+				if err == nil {
+					done()
+				}
+				errs <- err
+			}()
+		}
+		for _, done := range fetches {
+			synctest.Wait()
+			done()
+		}
+		for range 2 {
+			if err := <-errs; err != nil {
+				t.Errorf("a re-encode never got its turn: %v", err)
+			}
+		}
+	})
+}
+
 // The bot as it starts lets two servers fetch at once, and gives a re-encode the tools alone.
 func TestStartedPipelineUploadLimits(t *testing.T) {
+	var holdPosts atomic.Bool
+	posting, hold := make(chan string, 10), make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(hold) })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
+			held := holdPosts.Load()
+			posting <- r.URL.Path
+			if held {
+				<-hold
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodGet {
-			fmt.Fprint(w, `{"id":"2000","type":0,"guild_id":"1000","name":"general"}`)
+			fmt.Fprintf(w, `{"id":%q,"type":0,"guild_id":"1000","name":"general"}`, path.Base(r.URL.Path))
 			return
 		}
 		fmt.Fprint(w, `{"id":"9001","channel_id":"2000","author":{"id":"5000","username":"x"}}`)
@@ -407,12 +454,15 @@ func TestStartedPipelineUploadLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	send := func(g snowflake.ID, link string) {
+		m := message("https://instagram.com/reel/" + link)
+		m.ChannelID = testChannel + g - testGuild // disgo posts one message at a time in a channel
 		client.EventManager.DispatchEvent(&events.GuildMessageCreate{GenericGuildMessage: &events.GenericGuildMessage{
-			GenericEvent: events.NewGenericEvent(client, 0, 0), GuildID: g, Message: message("https://instagram.com/reel/" + link),
+			GenericEvent: events.NewGenericEvent(client, 0, 0), GuildID: g, Message: m,
 		}})
 	}
 
 	started, release := make(chan string, 10), make(chan struct{})
+	defer letGo() // a failed test shouldn't hang
 	encoded, finish := make(chan struct{}), make(chan struct{})
 	videos := videosFunc(func(_ context.Context, url string) (*media.Video, error) {
 		started <- url
@@ -423,6 +473,9 @@ func TestStartedPipelineUploadLimits(t *testing.T) {
 				<-finish
 				return reencoded(), nil
 			}}
+		}
+		if strings.Contains(url, "Post") {
+			return &media.Video{Name: "v.mp4", Data: []byte(url)}, nil
 		}
 		return nil, errors.New("no video")
 	})
@@ -463,6 +516,22 @@ func TestStartedPipelineUploadLimits(t *testing.T) {
 	quiet("a fetch started beside a re-encode")
 	close(finish)
 	within("no fetch after the re-encode", started)
+	release <- struct{}{}
+
+	within("the re-encoded video wasn't posted", posting)
+
+	// A video being posted is in memory too, so it keeps its place.
+	holdPosts.Store(true)
+	for i := range 2 {
+		send(guilds[i], fmt.Sprintf("Post%d", i))
+		within("a video's fetch didn't start", started)
+		release <- struct{}{}
+		within("a video wasn't posted", posting)
+	}
+	send(guilds[2], "Post2")
+	quiet("a third upload started while two were being posted")
+	letGo()
+	within("the third upload never started", started)
 	release <- struct{}{}
 	stop()
 }
