@@ -355,6 +355,26 @@ func TestToolGateTakesTurns(t *testing.T) {
 	})
 }
 
+// A re-encode that gives up while a fetch runs gives back the place it had already taken.
+func TestToolGateGivesPlacesBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newToolGate(2)
+		done, err := g.fetch(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		short, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if _, err := g.encode(short); err == nil {
+			t.Error("a re-encode started beside a fetch")
+		}
+		done()
+		if len(g.next) != 0 || len(g.places) != 0 {
+			t.Errorf("still held: next %d, places %d", len(g.next), len(g.places))
+		}
+	})
+}
+
 // The bot as it starts lets two servers fetch at once, and gives a re-encode the tools alone.
 func TestStartedPipelineUploadLimits(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
