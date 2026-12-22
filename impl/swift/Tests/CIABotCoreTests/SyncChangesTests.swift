@@ -119,6 +119,36 @@ struct SyncChangesTests {
         }
     }
 
+    @Test("A record queued after a dossier import is remembered before the final days replacement")
+    func importedDossierReplay() async throws {
+        try await withSync { sender in
+            try await withSync { peer in
+                let day = try GuildStore.day(at: now)
+                let file = ActivityDataFile(dossiers: [8: .init(enlistedAt: now, days: [day: .init(messages: 3)])])
+                _ = try await sender.importActivity(file, for: 1, now: now, apply: true)
+                let token = try #require(try await sender.enlistment(for: 1, user: 8))
+                try await sender.recordDossier(token, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                               scored: false, interest: nil, messageID: source) { _ in true }
+
+                let declaration = try await take(sender)
+                let changes = try await take(sender)
+                try #require(declaration.count == 1 && changes.count == 2)
+                guard case .dossier(8, now, nil) = declaration[0],
+                      case .record(8, source, _, _) = changes[0],
+                      case .dossier(8, now, .some) = changes[1] else {
+                    Issue.record("Expected consent, then the record and the imported days")
+                    return
+                }
+                for store in [sender, peer] {
+                    try await store.applySync(.init(events: declaration), guild: 1, channel: 2, message: 1, now: now)
+                    try await store.applySync(.init(events: changes), guild: 1, channel: 2, message: 2, now: now)
+                    try await store.applySync(.init(events: [changes[0]]), guild: 1, channel: 2, message: 3, now: now)
+                    #expect(try await store.dossier(for: 1, user: 8, now: now)?.days[day]?.messages == 4)
+                }
+            }
+        }
+    }
+
     @Test("A push includes queued credits displaced by an earlier peer reset")
     func displacedSnapshot() async throws {
         try await withSync { store in
@@ -152,9 +182,17 @@ struct SyncChangesTests {
             let person = SyncEvent.dossier(user: 8, enlisted: now, days: nil)
             let record = SyncEvent.record(user: 8, message: source, day: day, totals: .init(messages: 1))
             try await store.applySync(.init(events: [person]), guild: 1, channel: 2, message: 1, now: now)
+            let token = try #require(try await store.enlistment(for: 1, user: 8))
+            try await store.recordDossier(token, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                          scored: false, interest: nil, messageID: source + 1) { _ in true }
             try await store.forget(for: 1, user: 8)
             try await store.applySync(.init(events: [record]), guild: 1, channel: 2, message: 2, now: now)
             let deletion = try await take(store)
+            try #require(deletion.count == 2)
+            guard case .record = deletion[0], case .dossier(8, nil, nil) = deletion[1] else {
+                Issue.record("A pending forget must follow the record without declaring consent")
+                return
+            }
             try await store.applySync(.init(events: deletion), guild: 1, channel: 2, message: 3, now: now, isSelf: true)
             try await store.applySync(.init(events: [person, record]), guild: 1, channel: 2, message: 4, now: now)
             #expect(try await store.dossier(for: 1, user: 8, now: now)?.days.isEmpty == true)

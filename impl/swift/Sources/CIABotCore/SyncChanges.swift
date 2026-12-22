@@ -100,6 +100,8 @@ extension GuildStore {
             return try await .counts(tally: name, counts: countMap(name, guild: guild))
         case let .dossier(user, includeDays):
             let person = try await storedPerson(guild: guild, user: user)
+            // A deletion belongs after any pending records, never in the declaration batch.
+            guard includeDays || person != nil else { return nil }
             var recorded: [Int: DossierTotals]?
             if includeDays && person != nil {
                 let today = try Self.day(at: now)
@@ -165,7 +167,10 @@ extension GuildStore {
             switch change {
             case .settings where declaresTally: declarations.append(change)
             case .settings: remaining.insert(change, at: 0)
-            case .dossier(_, false) where deltaKeys.contains(change.key): declarations.append(change)
+            case let .dossier(user, includeDays) where deltaKeys.contains(change.key):
+                // Peers must remember each record's source before installing the imported totals.
+                declarations.append(.dossier(user, includeDays: false))
+                if includeDays { remaining.append(change) }
             default: remaining.append(change)
             }
         }

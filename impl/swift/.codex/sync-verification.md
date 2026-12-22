@@ -2,6 +2,12 @@
 
 [Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
+## Replay after deletion or import · 2026-12-22
+
+Both writers started at `d59c1dd` in `impl/swift/`. The detached checkout at `/private/tmp/ciabot-212-tally-d59c1dd` owned `SyncStore.swift` and `SyncStoreTests.swift`. The integration checkout at `/Users/emily/Projects/shitposts/ciabot` on `features/CIA-193-swift-sync` owned `SyncChanges.swift`, `SyncChangesTests.swift` and this note.
+
+The focused macOS run passed 21 core and three adapter tests. Replaying a count after [tally recreation](https://github.com/nullposters/ciabot/pull/212#discussion_r5024124979) left the tally empty for both queued and prepared deletions. Replaying a record after [dossier import](https://github.com/nullposters/ciabot/pull/212#discussion_r5024124997) left the sender and peer at four messages each.
+
 ## Startup follow-up · 2026-12-22
 
 Both writers started at `f08a873` in `impl/swift/`. The integration checkout at `/Users/emily/Projects/shitposts/ciabot` on `features/CIA-193-swift-sync` owned `SyncHistory.swift`, `SyncStore.swift`, `SyncDeliveryTests.swift` and this note. The detached checkout at `/private/tmp/ciabot-212-scope-f08a873` owned `GatewayEvents.swift` and `GatewayEventsTests.swift`.
