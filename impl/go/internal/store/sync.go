@@ -23,7 +23,9 @@ const (
 	ChangePause ChangeKind = "pause"
 	// ChangeCount: a message counted for a tally.
 	ChangeCount ChangeKind = "count"
-	// ChangeCounts: a tally's counts were replaced or reset.
+	// ChangeCounts: a tally's counts were replaced or reset, or deleted with the tally. The last
+	// tells apart a tally made again under its old name, which starts at zero, from one that
+	// was only edited.
 	ChangeCounts ChangeKind = "counts"
 	// ChangeRecord: a message was recorded in a dossier (enlist.go).
 	ChangeRecord ChangeKind = "record"
@@ -86,7 +88,7 @@ func (s *Store) changing(ctx context.Context) (done func()) {
 
 // Still runs fn while no change the listener hears is under way: the listener has heard every
 // change saved so far, and hears of no other until fn returns. fn must not make such a change
-// itself, which would wait forever. Reading, quiet changes and ApplySyncState are fine.
+// itself, which would wait forever. Reading, quiet changes and ApplySync are fine.
 func (s *Store) Still(fn func() error) error {
 	s.gate.Lock()
 	defer s.gate.Unlock()
@@ -126,37 +128,6 @@ func settingsChanges(before, after Settings) []Change {
 	return out
 }
 
-// AddCount counts a message another bot counted (spec section 13.4): one more for the user,
-// whatever the cooldown, and their last counted time becomes the later of theirs and at. The
-// message is remembered, and a message already remembered for the tally changes nothing. It
-// reports whether it counted, or ErrNotFound if there is no such tally.
-func (s *Store) AddCount(ctx context.Context, guildID snowflake.ID, tally string, userID snowflake.ID, at time.Time, messageID snowflake.ID) (bool, error) {
-	counted := false
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		counted = false
-		if err := tallyExists(ctx, tx, guildID, tally); err != nil {
-			return err
-		}
-		seen, err := seenMessage(ctx, tx, guildID, SeenCount, tally, messageID)
-		if err != nil || seen {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?)
-			ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, last_at = MAX(last_at, excluded.last_at)`,
-			int64(guildID), tally, int64(userID), at.Unix())
-		if err != nil {
-			return err
-		}
-		counted = true
-		return remember(ctx, tx, guildID, SeenCount, tally, messageID)
-	})
-	if err != nil {
-		return false, fmt.Errorf("add count to tally %q: %w", tally, err)
-	}
-	return counted, nil
-}
-
 type rowQuerier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
@@ -177,24 +148,6 @@ func remember(ctx context.Context, db execer, guildID snowflake.ID, kind, scope 
 	return err
 }
 
-// Seen reports whether a message is remembered: counted for a tally (SeenCount, with the tally as
-// scope) or applied as a sync message (SeenSync).
-func (s *Store) Seen(ctx context.Context, guildID snowflake.ID, kind, scope string, messageID snowflake.ID) (bool, error) {
-	seen, err := seenMessage(ctx, s.db, guildID, kind, scope, messageID)
-	if err != nil {
-		return false, fmt.Errorf("look up remembered message %s: %w", messageID, err)
-	}
-	return seen, nil
-}
-
-// Remember records a message as seen.
-func (s *Store) Remember(ctx context.Context, guildID snowflake.ID, kind, scope string, messageID snowflake.ID) error {
-	if err := remember(ctx, s.db, guildID, kind, scope, messageID); err != nil {
-		return fmt.Errorf("remember message %s: %w", messageID, err)
-	}
-	return nil
-}
-
 // ForgetSeen deletes the remembered messages with an ID below before, in every server.
 func (s *Store) ForgetSeen(ctx context.Context, before snowflake.ID) error {
 	if _, err := s.db.ExecContext(ctx, "DELETE FROM sync_seen WHERE message_id < ?", int64(before)); err != nil {
@@ -213,41 +166,6 @@ type SyncVersion struct {
 // After reports whether v is newer than o.
 func (v SyncVersion) After(o SyncVersion) bool {
 	return v.Message > o.Message || (v.Message == o.Message && v.Position > o.Position)
-}
-
-// SyncVersionOf returns the version of the newest event applied for a thing, and whether there is
-// one.
-func (s *Store) SyncVersionOf(ctx context.Context, guildID snowflake.ID, thing string) (SyncVersion, bool, error) {
-	var (
-		message int64
-		v       SyncVersion
-	)
-	err := s.db.QueryRowContext(ctx, "SELECT message_id, position FROM sync_versions WHERE guild_id = ? AND thing = ?",
-		int64(guildID), thing).Scan(&message, &v.Position)
-	if errors.Is(err, sql.ErrNoRows) {
-		return SyncVersion{}, false, nil
-	}
-	if err != nil {
-		return SyncVersion{}, false, fmt.Errorf("sync version of %s: %w", thing, err)
-	}
-	v.Message = snowflake.ID(message)
-	return v, true, nil
-}
-
-// SetSyncVersion records the version of the newest event applied for a thing.
-func (s *Store) SetSyncVersion(ctx context.Context, guildID snowflake.ID, thing string, v SyncVersion) error {
-	return setSyncVersion(ctx, s.db, guildID, thing, v)
-}
-
-func setSyncVersion(ctx context.Context, db execer, guildID snowflake.ID, thing string, v SyncVersion) error {
-	_, err := db.ExecContext(ctx, `
-		INSERT INTO sync_versions (guild_id, thing, message_id, position) VALUES (?, ?, ?, ?)
-		ON CONFLICT (guild_id, thing) DO UPDATE SET message_id = excluded.message_id, position = excluded.position`,
-		int64(guildID), thing, int64(v.Message), v.Position)
-	if err != nil {
-		return fmt.Errorf("set sync version of %s: %w", thing, err)
-	}
-	return nil
 }
 
 // SyncCursor returns the newest sync message applied in the server, and whether there is one.
@@ -281,25 +199,143 @@ type SeenMessage struct {
 	Message     snowflake.ID
 }
 
-// ApplySyncState applies a peer's snapshot and its version together, and forgets the messages in
-// forget, so their events count again. It doesn't tell the listener, and roster dossiers aren't
-// part of a snapshot.
-func (s *Store) ApplySyncState(ctx context.Context, guildID snowflake.ID, v SyncVersion, settings func(*Settings, *[]Tally) error, data DataImport, forget []SeenMessage) error {
-	return s.inTx(ctx, func(tx *sql.Tx) error {
-		var pauseChanged bool
-		if err := importSettings(ctx, tx, guildID, settings, &pauseChanged); err != nil {
-			return err
+// ApplySync runs fn in one transaction: a sync message applies whole, with this bot's own unread
+// changes put back on top, or not at all. The listener hears nothing of it, so what came from
+// another bot is never sent back (spec section 13.3). Roster dossiers aren't part of sync.
+func (s *Store) ApplySync(ctx context.Context, guildID snowflake.ID, fn func(*SyncTx) error) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error { return fn(&SyncTx{ctx: ctx, tx: tx, guild: guildID}) })
+}
+
+// SyncTx is what applying a sync message does to one server's records. It is only good inside
+// ApplySync.
+type SyncTx struct {
+	ctx   context.Context
+	tx    *sql.Tx
+	guild snowflake.ID
+}
+
+// Try runs fn, and undoes what it changed if it fails, leaving the rest of the transaction.
+func (t *SyncTx) Try(fn func() error) error {
+	if _, err := t.tx.ExecContext(t.ctx, "SAVEPOINT sync_step"); err != nil {
+		return err
+	}
+	err := fn()
+	if err != nil {
+		if _, undo := t.tx.ExecContext(t.ctx, "ROLLBACK TO sync_step"); undo != nil {
+			return errors.Join(fmt.Errorf("undo: %w", undo), errors.New(err.Error()))
 		}
-		if _, _, err := importData(ctx, tx, guildID, data); err != nil {
-			return err
-		}
-		for _, m := range forget {
-			_, err := tx.ExecContext(ctx, "DELETE FROM sync_seen WHERE guild_id = ? AND kind = ? AND scope = ? AND message_id = ?",
-				int64(guildID), m.Kind, m.Scope, int64(m.Message))
-			if err != nil {
-				return fmt.Errorf("forget message %s: %w", m.Message, err)
-			}
-		}
-		return setSyncVersion(ctx, tx, guildID, SyncFloor, v)
-	})
+	}
+	if _, release := t.tx.ExecContext(t.ctx, "RELEASE sync_step"); release != nil {
+		return release
+	}
+	return err
+}
+
+// Seen reports whether a message is remembered.
+func (t *SyncTx) Seen(m SeenMessage) (bool, error) {
+	return seenMessage(t.ctx, t.tx, t.guild, m.Kind, m.Scope, m.Message)
+}
+
+// Remember records a message as seen.
+func (t *SyncTx) Remember(m SeenMessage) error {
+	return remember(t.ctx, t.tx, t.guild, m.Kind, m.Scope, m.Message)
+}
+
+// Forget undoes Remember, so the message can add up again.
+func (t *SyncTx) Forget(m SeenMessage) error {
+	_, err := t.tx.ExecContext(t.ctx, "DELETE FROM sync_seen WHERE guild_id = ? AND kind = ? AND scope = ? AND message_id = ?",
+		int64(t.guild), m.Kind, m.Scope, int64(m.Message))
+	if err != nil {
+		return fmt.Errorf("forget message %s: %w", m.Message, err)
+	}
+	return nil
+}
+
+// Version returns the version of the newest event applied for a thing, and whether there is one.
+func (t *SyncTx) Version(thing string) (v SyncVersion, known bool, err error) {
+	var message int64
+	err = t.tx.QueryRowContext(t.ctx, "SELECT message_id, position FROM sync_versions WHERE guild_id = ? AND thing = ?",
+		int64(t.guild), thing).Scan(&message, &v.Position)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SyncVersion{}, false, nil
+	}
+	if err != nil {
+		return SyncVersion{}, false, fmt.Errorf("sync version of %s: %w", thing, err)
+	}
+	v.Message = snowflake.ID(message)
+	return v, true, nil
+}
+
+// SetVersion records the version of the newest event applied for a thing.
+func (t *SyncTx) SetVersion(thing string, v SyncVersion) error {
+	_, err := t.tx.ExecContext(t.ctx, `
+		INSERT INTO sync_versions (guild_id, thing, message_id, position) VALUES (?, ?, ?, ?)
+		ON CONFLICT (guild_id, thing) DO UPDATE SET message_id = excluded.message_id, position = excluded.position`,
+		int64(t.guild), thing, int64(v.Message), v.Position)
+	if err != nil {
+		return fmt.Errorf("set sync version of %s: %w", thing, err)
+	}
+	return nil
+}
+
+// AddCount counts a message (spec section 13.4): one more for the user, whatever the cooldown, and
+// their last counted time becomes the later of theirs and at. The message is remembered, and one
+// already remembered for the tally changes nothing. It reports whether it counted, or ErrNotFound
+// if there is no such tally.
+func (t *SyncTx) AddCount(tally string, userID snowflake.ID, at time.Time, messageID snowflake.ID) (bool, error) {
+	if err := tallyExists(t.ctx, t.tx, t.guild, tally); err != nil {
+		return false, fmt.Errorf("add count to tally %q: %w", tally, err)
+	}
+	m := SeenMessage{Kind: SeenCount, Scope: tally, Message: messageID}
+	if seen, err := t.Seen(m); err != nil || seen {
+		return false, err
+	}
+	_, err := t.tx.ExecContext(t.ctx, `
+		INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?)
+		ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, last_at = MAX(last_at, excluded.last_at)`,
+		int64(t.guild), tally, int64(userID), at.Unix())
+	if err != nil {
+		return false, fmt.Errorf("add count to tally %q: %w", tally, err)
+	}
+	return true, t.Remember(m)
+}
+
+// Record is RecordEnlisted, but ErrNotFound for someone without a file.
+func (t *SyncTx) Record(r EnlistRecord, now time.Time) (bool, error) {
+	return recordEnlisted(t.ctx, t.tx, t.guild, r, now)
+}
+
+// SetFile is SetEnlistFile.
+func (t *SyncTx) SetFile(f EnlistFile) error { return setEnlistFile(t.ctx, t.tx, t.guild, f) }
+
+// DeleteFile deletes a person's file, if they have one.
+func (t *SyncTx) DeleteFile(userID snowflake.ID) error {
+	_, err := t.tx.ExecContext(t.ctx, "DELETE FROM enlist_files WHERE guild_id = ? AND user_id = ?", int64(t.guild), int64(userID))
+	return err
+}
+
+// SetRaads saves a person's score.
+func (t *SyncTx) SetRaads(userID snowflake.ID, score int) error {
+	return putRaads(t.ctx, t.tx, t.guild, []RaadsScore{{UserID: userID, Score: score}})
+}
+
+// DeleteRaads deletes a person's score, if they have one.
+func (t *SyncTx) DeleteRaads(userID snowflake.ID) error {
+	_, err := t.tx.ExecContext(t.ctx, "DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ?", int64(t.guild), int64(userID))
+	return err
+}
+
+// Tallies are the server's tallies, ordered by name.
+func (t *SyncTx) Tallies() ([]Tally, error) { return listTallies(t.ctx, t.tx, t.guild) }
+
+// ImportSettings is Store.ImportSettings. Undo it with Try if it fails.
+func (t *SyncTx) ImportSettings(fn func(*Settings, *[]Tally) error) error {
+	_, err := importSettings(t.ctx, t.tx, t.guild, fn)
+	return err
+}
+
+// ImportData is Store.ImportData. Undo it with Try if it fails.
+func (t *SyncTx) ImportData(d DataImport) error {
+	_, _, err := importData(t.ctx, t.tx, t.guild, d)
+	return err
 }

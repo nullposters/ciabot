@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,25 +74,21 @@ func TestSharedSyncCases(t *testing.T) {
 			if counted, ok := c.Before["counted"].([]any); ok {
 				for _, pair := range counted {
 					p := pair.([]any)
-					if err := st.Remember(ctx, guild, store.SeenCount, p[0].(string), mustID(t, p[1].(string))); err != nil {
-						t.Fatal(err)
-					}
+					remembered(t, st, store.SeenMessage{Kind: store.SeenCount, Scope: p[0].(string), Message: mustID(t, p[1].(string))})
 				}
 			}
 			if recorded, ok := c.Before["recorded"].([]any); ok {
 				for _, id := range recorded {
-					if err := st.Remember(ctx, guild, store.SeenRecord, "", mustID(t, id.(string))); err != nil {
-						t.Fatal(err)
-					}
+					remembered(t, st, store.SeenMessage{Kind: store.SeenRecord, Message: mustID(t, id.(string))})
 				}
 			}
 			s := &syncer{st: st, guild: guild, self: mustID(t, c.Self), dossiers: true, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			for _, p := range c.Peers {
 				s.peers = append(s.peers, mustID(t, p))
 			}
-			s.send = func(context.Context, string, []byte) error {
+			s.send = func(context.Context, string, []byte) (snowflake.ID, error) {
 				t.Error("applying sync messages sent one")
-				return nil
+				return 0, nil
 			}
 			st.SetListener(s.changed)
 			now := time.Unix(c.Now, 0)
@@ -107,7 +104,7 @@ func TestSharedSyncCases(t *testing.T) {
 				if !ok {
 					continue
 				}
-				if err := s.apply(ctx, mustID(t, m.ID), events, now); err != nil {
+				if err := s.apply(ctx, mustID(t, m.Author), mustID(t, m.ID), events, now); err != nil {
 					t.Fatalf("applying message %s: %v", m.ID, err)
 				}
 			}
@@ -204,6 +201,15 @@ func TestSharedSyncCases(t *testing.T) {
 	}
 }
 
+// remembered makes a store remember a message, as if it had been counted.
+func remembered(t *testing.T, st *store.Store, m store.SeenMessage) {
+	t.Helper()
+	err := st.ApplySync(t.Context(), syncTestGuild, func(tx *store.SyncTx) error { return tx.Remember(m) })
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // loadCaseFiles reads dossiers as a data file has them, so ones that leave zeros out compare equal.
 func loadCaseFiles(t *testing.T, dossiers any) map[snowflake.ID]store.EnlistFile {
 	t.Helper()
@@ -252,7 +258,7 @@ func TestSharedSyncActingCases(t *testing.T) {
 			for user, status := range c.Statuses {
 				info.statuses[mustID(t, user)] = status
 			}
-			r := &syncRunner{act: c.Act, presences: true, info: info}
+			r := &syncRunner{act: c.Act, presences: true, info: info, self: func() snowflake.ID { return self }}
 			for _, p := range c.Peers {
 				r.peers = append(r.peers, mustID(t, p))
 			}
@@ -295,10 +301,15 @@ type fakeSyncInfo struct {
 	statuses map[snowflake.ID]string
 	guild    snowflake.ID
 	problem  string
+	// failures, when set, is how often the check still fails with something that passes.
+	failures *atomic.Int32
 }
 
-func (f fakeSyncInfo) syncChannel(context.Context, snowflake.ID) (snowflake.ID, string) {
-	return f.guild, f.problem
+func (f fakeSyncInfo) syncChannel(context.Context, snowflake.ID) (snowflake.ID, string, bool) {
+	if f.failures != nil && f.failures.Add(-1) >= 0 {
+		return 0, "still loading", true
+	}
+	return f.guild, f.problem, false
 }
 
 func (f fakeSyncInfo) online(_, userID snowflake.ID) bool { return f.statuses[userID] == "online" }

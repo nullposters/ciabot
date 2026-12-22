@@ -176,39 +176,15 @@ type EnlistRecord struct {
 // it was recorded.
 func (s *Store) RecordEnlisted(ctx context.Context, guildID snowflake.ID, r EnlistRecord, now time.Time) (bool, error) {
 	defer s.changing(ctx)()
-	// A day of tomorrow is a message from around midnight, seen by a clock that runs behind.
-	if r.Day < firstEnlistDay(now) || r.Day > EnlistDay(now)+1 {
-		return false, nil
-	}
 	recorded := false
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		recorded = false
-		if enlisted, err := hasEnlistFile(ctx, tx, guildID, r.User); err != nil || !enlisted {
-			return err
-		}
-		if seen, err := seenMessage(ctx, tx, guildID, SeenRecord, "", r.Message); err != nil || seen {
-			return err
-		}
-		var totals EnlistTotals
-		var raw string
-		err := tx.QueryRowContext(ctx, "SELECT totals FROM enlist_days WHERE guild_id = ? AND user_id = ? AND day = ?",
-			int64(guildID), int64(r.User), r.Day).Scan(&raw)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-		case err != nil:
-			return err
-		default:
-			if err := json.Unmarshal([]byte(raw), &totals); err != nil {
-				return err
-			}
-		}
-		totals.Add(r.Totals)
-		if err := writeEnlistDay(ctx, tx, guildID, r.User, r.Day, totals); err != nil {
-			return err
-		}
-		recorded = true
-		return remember(ctx, tx, guildID, SeenRecord, "", r.Message)
+		var err error
+		recorded, err = recordEnlisted(ctx, tx, guildID, r, now)
+		return err
 	})
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("record message in dossier: %w", err)
 	}
@@ -216,6 +192,40 @@ func (s *Store) RecordEnlisted(ctx context.Context, guildID snowflake.ID, r Enli
 		s.notify(ctx, guildID, Change{Kind: ChangeRecord, Record: &r})
 	}
 	return recorded, nil
+}
+
+// recordEnlisted is RecordEnlisted in tx, but ErrNotFound for someone without a file.
+func recordEnlisted(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, r EnlistRecord, now time.Time) (bool, error) {
+	// A day of tomorrow is a message from around midnight, seen by a clock that runs behind.
+	if r.Day < firstEnlistDay(now) || r.Day > EnlistDay(now)+1 {
+		return false, nil
+	}
+	if enlisted, err := hasEnlistFile(ctx, tx, guildID, r.User); err != nil {
+		return false, err
+	} else if !enlisted {
+		return false, ErrNotFound
+	}
+	if seen, err := seenMessage(ctx, tx, guildID, SeenRecord, "", r.Message); err != nil || seen {
+		return false, err
+	}
+	var totals EnlistTotals
+	var raw string
+	err := tx.QueryRowContext(ctx, "SELECT totals FROM enlist_days WHERE guild_id = ? AND user_id = ? AND day = ?",
+		int64(guildID), int64(r.User), r.Day).Scan(&raw)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+	case err != nil:
+		return false, err
+	default:
+		if err := json.Unmarshal([]byte(raw), &totals); err != nil {
+			return false, err
+		}
+	}
+	totals.Add(r.Totals)
+	if err := writeEnlistDay(ctx, tx, guildID, r.User, r.Day, totals); err != nil {
+		return false, err
+	}
+	return true, remember(ctx, tx, guildID, SeenRecord, "", r.Message)
 }
 
 func writeEnlistDay(ctx context.Context, tx *sql.Tx, guildID, userID snowflake.ID, day int64, totals EnlistTotals) error {

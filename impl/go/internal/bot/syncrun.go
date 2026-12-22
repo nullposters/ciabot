@@ -39,8 +39,14 @@ const (
 	syncForgetEvery = 24 * time.Hour
 	// syncPage is how many messages one read of the channel's history asks for.
 	syncPage = 100
-	// syncReadTries is how often reading one sync message is tried before it is given up on.
-	syncReadTries = 3
+	// syncGiveUpAfter is how long reading one sync message is tried before it is given up on, so an
+	// outage doesn't lose it, and syncReadTries how often at least.
+	syncGiveUpAfter = 30 * time.Minute
+	syncReadTries   = 5
+	// syncRetryFirst is how long after a failure to read a sync message, or to start, comes the next
+	// try. The wait doubles each time, up to syncRetryMost.
+	syncRetryFirst = 5 * time.Second
+	syncRetryMost  = time.Minute
 	// syncCallTimeout bounds one round of reading or sending.
 	syncCallTimeout = 2 * time.Minute
 )
@@ -70,9 +76,9 @@ type syncAPI interface {
 
 // syncGuildInfo is what sync needs to know about the sync channel's server.
 type syncGuildInfo interface {
-	// syncChannel checks the sync channel (spec section 13.1). It returns the channel's server,
-	// or the problem that keeps the bot from syncing.
-	syncChannel(ctx context.Context, channelID snowflake.ID) (guildID snowflake.ID, problem string)
+	// syncChannel checks the sync channel (spec section 13.1). It returns the channel's server, or
+	// the problem that keeps the bot from syncing. temporary is whether asking again can help.
+	syncChannel(ctx context.Context, channelID snowflake.ID) (guildID snowflake.ID, problem string, temporary bool)
 	// online reports whether a user shows online in a server.
 	online(guildID, userID snowflake.ID) bool
 	// guildOf is the server a channel is in, when known.
@@ -109,39 +115,82 @@ type syncRunner struct {
 	// wake asks the loop to read the channel now.
 	wake chan struct{}
 	once sync.Once
-	// tries counts failed reads of the message the cursor is stuck before.
-	triesFor snowflake.ID
-	tries    int
+	// stuck is the message the cursor is stuck before.
+	stuck syncStuck
+	// early holds what changes before sync runs.
+	early earlySync
+}
+
+// syncStuck is a sync message that couldn't be read: how often, since when, and when to try again.
+type syncStuck struct {
+	message     snowflake.ID
+	tries       int
+	since, next time.Time
+}
+
+// syncBackoff is how long to wait after a number of failures in a row.
+func syncBackoff(failures int) time.Duration {
+	return min(syncRetryFirst<<min(failures-1, 10), syncRetryMost)
+}
+
+// earlySync keeps the changes made before sync runs, in any server: which one is synced isn't known
+// until its channel is.
+type earlySync struct {
+	mu      sync.Mutex
+	changes []earlyChange
+}
+
+type earlyChange struct {
+	guild  snowflake.ID
+	change store.Change
+}
+
+func (e *earlySync) changed(guildID snowflake.ID, c store.Change) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.changes = append(e.changes, earlyChange{guildID, c})
+}
+
+// handOver passes the changes so far to fn, in order, and forgets them.
+func (e *earlySync) handOver(fn func(snowflake.ID, store.Change)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, c := range e.changes {
+		fn(c.guild, c.change)
+	}
+	e.changes = nil
 }
 
 // actsOn reports whether this bot is the one to act on a message (spec section 13.6): always,
-// outside the synced server and while sync isn't running.
+// outside the synced server and while sync isn't running. While sync is still starting, the bots
+// take turns already: what this one counts goes out once it runs.
 func (r *syncRunner) actsOn(in incoming) bool {
-	s := r.sync.Load()
-	if s == nil {
-		// Still starting up: a bot that never takes a turn doesn't take one in the moment
-		// before sync runs either, so a restart doesn't make it act alongside the others.
-		if guildID, ok := r.info.guildOf(r.channel); !r.act && !r.decided.Load() && ok && guildID == in.GuildID {
-			return false
-		}
-		return true
+	var guildID snowflake.ID
+	if s := r.sync.Load(); s != nil {
+		guildID = s.guild
+	} else if !r.decided.Load() {
+		guildID, _ = r.info.guildOf(r.channel)
 	}
-	if in.GuildID != s.guild {
+	if guildID == 0 || in.GuildID != guildID {
 		return true
 	}
 	var candidates []snowflake.ID
-	if r.act {
-		candidates = append(candidates, s.self)
-	}
 	if r.presences {
 		for _, peer := range r.peers {
-			if r.info.online(s.guild, peer) {
+			if r.info.online(guildID, peer) {
 				candidates = append(candidates, peer)
 			}
 		}
 	}
-	bot, ok := actingBot(in.Message.ID, candidates)
-	return ok && bot == s.self
+	if !r.act {
+		return false
+	}
+	if len(candidates) == 0 {
+		return true
+	}
+	self := r.self()
+	bot, _ := actingBot(in.Message.ID, append(candidates, self))
+	return bot == self
 }
 
 // start begins syncing, once: call it when the bot's servers are loaded. It returns at once; the
@@ -153,6 +202,8 @@ func (r *syncRunner) start(ctx context.Context) (done <-chan struct{}) {
 		started = true
 		go func() {
 			defer close(finished)
+			// Counted messages are remembered whether or not sync runs.
+			go r.forgetOld(ctx)
 			r.run(ctx)
 		}()
 	})
@@ -170,16 +221,40 @@ func (r *syncRunner) announce() {
 	}
 }
 
-func (r *syncRunner) run(ctx context.Context) {
-	guildID, problem := r.info.syncChannel(ctx, r.channel)
-	defer r.decided.Store(true)
-	if problem != "" {
-		r.log.Error("not syncing: the sync channel can't be used",
-			slog.String("channel_id", r.channel.String()), slog.String("problem", problem))
-		return
+// check checks the sync channel and sets up its server, again and again while what's wrong may pass.
+// ok is false if the bot can't sync.
+func (r *syncRunner) check(ctx context.Context) (guildID snowflake.ID, ok bool) {
+	for failures := 1; ; failures++ {
+		guildID, problem, temporary := r.info.syncChannel(ctx, r.channel)
+		if problem == "" {
+			_, err := r.st.EnsureGuild(ctx, guildID)
+			if err == nil {
+				return guildID, true
+			}
+			problem, temporary = "its server can't be set up: "+err.Error(), true
+		}
+		log := r.log.With(slog.String("channel_id", r.channel.String()), slog.String("problem", problem))
+		if !temporary {
+			log.Error("not syncing: the sync channel can't be used")
+			return 0, false
+		}
+		wait := syncBackoff(failures)
+		log.Warn("not syncing yet: the sync channel can't be used, trying again", slog.Duration("in", wait))
+		select {
+		case <-ctx.Done():
+			return 0, false
+		case <-time.After(wait):
+		}
 	}
-	if _, err := r.st.EnsureGuild(ctx, guildID); err != nil {
-		r.log.Error("not syncing: set up the synced server", slog.Any("err", err))
+}
+
+func (r *syncRunner) run(ctx context.Context) {
+	defer r.st.SetListener(nil)
+	defer r.decided.Store(true)
+	guildID, ok := r.check(ctx)
+	if !ok {
+		r.st.SetListener(nil)
+		r.early.handOver(func(snowflake.ID, store.Change) {}) // nobody to send them to
 		return
 	}
 	s := &syncer{
@@ -191,6 +266,13 @@ func (r *syncRunner) run(ctx context.Context) {
 			}
 			return true
 		},
+		hasChannel: func(id snowflake.ID) bool {
+			if info, ok := r.info.(clientSyncInfo); ok {
+				g, found := info.guildOf(id)
+				return found && g == guildID
+			}
+			return true
+		},
 		hasSticker: func(ctx context.Context, id snowflake.ID) bool {
 			has, err := stickerCheck(ctx, r.api, guildID)
 			if err != nil {
@@ -199,102 +281,139 @@ func (r *syncRunner) run(ctx context.Context) {
 			}
 			return has(id)
 		},
-		send: func(ctx context.Context, text string, body []byte) error {
-			_, err := r.api.CreateMessage(r.channel, discord.MessageCreate{
+		send: func(ctx context.Context, text string, body []byte) (snowflake.ID, error) {
+			m, err := r.api.CreateMessage(r.channel, discord.MessageCreate{
 				Content:         text,
 				Files:           []*discord.File{discord.NewFile(syncFileName, "", bytes.NewReader(body))},
 				AllowedMentions: noMentions(),
 			}, rest.WithCtx(ctx))
-			return err
+			if err != nil {
+				return 0, err
+			}
+			return m.ID, nil
 		},
 	}
-	r.st.SetListener(s.changed)
-	defer r.st.SetListener(nil)
+	if err := r.hearChanges(ctx, s); err != nil {
+		r.log.Error("sync: note what the server has, trying again as messages come", slog.Any("err", err))
+	}
 	r.sync.Store(s)
-	r.decided.Store(true)
-	r.synced.set(s)
-	defer r.synced.set(nil)
 	defer r.sync.Store(nil)
+	defer r.synced.set(nil)
 
 	stopRoles := r.startRoles(ctx, guildID, s.self)
 	defer stopRoles()
-	r.forget(ctx)
-	r.read(ctx, s)
 	r.log.Info("syncing with other bots",
 		slog.String("guild_id", guildID.String()), slog.Int("peers", len(r.peers)), slog.Bool("acts", r.act))
+
+	// Until there is a place in the channel to read from, nothing goes out: this bot would never read
+	// it back.
+	placed := false
+	read := func() {
+		if placed = r.read(ctx, s) || placed; placed {
+			r.synced.set(s)
+		}
+	}
+	read()
 
 	send := time.NewTicker(syncSendEvery)
 	defer send.Stop()
 	reread := time.NewTicker(syncRereadEvery)
 	defer reread.Stop()
-	forget := time.NewTicker(syncForgetEvery)
-	defer forget.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			// One last try for what's still waiting, so a clean restart loses nothing.
+			// One last try for what's still waiting, so a clean restart loses nothing. Then this bot reads
+			// its own messages back: after a restart it wouldn't know they were unread.
+			last, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
+			defer cancel()
 			if s.pending() {
-				last, cancel := context.WithTimeout(context.WithoutCancel(ctx), closeTimeout)
 				s.flush(last, r.now())
-				cancel()
+			}
+			if placed {
+				r.stuck.next = time.Time{}
+				r.read(last, s)
 			}
 			return
 		case <-send.C:
-			if s.pending() {
+			if r.stuck.message != 0 || !placed {
+				read()
+			}
+			if placed && s.pending() {
 				call, cancel := context.WithTimeout(ctx, syncCallTimeout)
 				s.flush(call, r.now())
 				cancel()
 			}
 		case <-r.wake:
-			r.read(ctx, s)
+			read()
 		case <-reread.C:
-			r.read(ctx, s)
-		case <-forget.C:
-			r.forget(ctx)
+			read()
 		}
 	}
 }
 
-// forget deletes the remembered messages that are too old to matter, with a day to spare.
-func (r *syncRunner) forget(ctx context.Context) {
-	before := snowflake.New(r.now().Add(-syncRemember - 24*time.Hour))
-	if err := r.st.ForgetSeen(ctx, before); err != nil {
-		r.log.Error("sync: forget old messages", slog.Any("err", err))
+// hearChanges makes s hear every change from now on, after the ones made before sync ran.
+func (r *syncRunner) hearChanges(ctx context.Context, s *syncer) error {
+	return r.st.Still(func() error {
+		r.early.handOver(s.changed)
+		r.st.SetListener(s.changed)
+		return s.start(ctx)
+	})
+}
+
+// forgetOld deletes the remembered messages that are too old to matter, with a day to spare, now and
+// every day until ctx is done.
+func (r *syncRunner) forgetOld(ctx context.Context) {
+	tick := time.NewTicker(syncForgetEvery)
+	defer tick.Stop()
+	for {
+		before := snowflake.New(r.now().Add(-syncRemember - 24*time.Hour))
+		if err := r.st.ForgetSeen(ctx, before); err != nil && ctx.Err() == nil {
+			r.log.Error("sync: forget old messages", slog.Any("err", err))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
 	}
 }
 
 // read applies the sync channel's messages after the newest one read before, oldest first
 // (spec section 13.4). The first time, nothing sent before now applies. It stops at a message it
-// can't read or apply, to try again on the next read, and gives up on one after syncReadTries.
-func (r *syncRunner) read(ctx context.Context, s *syncer) {
-	ctx, cancel := context.WithTimeout(ctx, syncCallTimeout)
+// can't read or apply, to try again later, and gives up on one after syncGiveUpAfter. placed is
+// whether there is a place in the channel to read from.
+func (r *syncRunner) read(running context.Context, s *syncer) (placed bool) {
+	ctx, cancel := context.WithTimeout(running, syncCallTimeout)
 	defer cancel()
+	if r.stuck.message != 0 && r.now().Before(r.stuck.next) {
+		return true
+	}
 	log := r.log.With(slog.String("channel_id", r.channel.String()))
 
 	cursor, ok, err := r.st.SyncCursor(ctx, s.guild)
 	if err != nil {
 		log.Error("sync: read the cursor", slog.Any("err", err))
-		return
+		return false
 	}
 	if !ok {
 		latest, err := r.api.GetMessages(r.channel, 0, 0, 0, 1, rest.WithCtx(ctx))
 		if err != nil {
 			log.Error("sync: find the newest message in the sync channel", slog.Any("err", safeErr(err)))
-			return
+			return false
 		}
 		if len(latest) > 0 {
 			cursor = latest[0].ID
 		}
 		if err := r.st.SetSyncCursor(ctx, s.guild, cursor); err != nil {
 			log.Error("sync: save the cursor", slog.Any("err", err))
-			return
+			return false
 		}
 	}
 	for ctx.Err() == nil {
 		page, err := r.api.GetMessages(r.channel, 0, 0, cursor, syncPage, rest.WithCtx(ctx))
 		if err != nil {
 			log.Error("sync: read the sync channel", slog.Any("err", safeErr(err)))
-			return
+			return true
 		}
 		slices.SortFunc(page, func(a, b discord.Message) int { return cmp.Compare(a.ID, b.ID) })
 		for _, m := range page {
@@ -302,28 +421,43 @@ func (r *syncRunner) read(ctx context.Context, s *syncer) {
 				continue
 			}
 			if err := r.readMessage(ctx, s, m); err != nil {
-				if r.triesFor != m.ID {
-					r.triesFor, r.tries = m.ID, 0
-				}
-				r.tries++
-				if r.tries < syncReadTries {
+				if running.Err() != nil || !r.gaveUp(m.ID) {
 					log.Warn("sync: could not read a sync message, trying again later",
 						slog.String("message_id", m.ID.String()), slog.Any("err", safeErr(err)))
-					return
+					return true
 				}
 				log.Error("sync: gave up on a sync message",
 					slog.String("message_id", m.ID.String()), slog.Any("err", safeErr(err)))
+				if m.Author.ID == s.self {
+					if err := s.applyUnread(running, m.ID, r.now()); err != nil {
+						log.Error("sync: apply this bot's own message", slog.Any("err", err))
+						return true
+					}
+				}
 			}
-			cursor = m.ID
-			if err := r.st.SetSyncCursor(ctx, s.guild, cursor); err != nil {
+			// Not ctx: its time may be up when this gives up on a message.
+			if err := r.st.SetSyncCursor(running, s.guild, m.ID); err != nil {
 				log.Error("sync: save the cursor", slog.Any("err", err))
-				return
+				return true
 			}
+			cursor, r.stuck = m.ID, syncStuck{}
 		}
 		if len(page) < syncPage {
-			return
+			return true
 		}
 	}
+	return true
+}
+
+// gaveUp notes that reading a message failed, and reports whether to go on without it.
+func (r *syncRunner) gaveUp(message snowflake.ID) bool {
+	now := r.now()
+	if r.stuck.message != message {
+		r.stuck = syncStuck{message: message, since: now}
+	}
+	r.stuck.tries++
+	r.stuck.next = now.Add(syncBackoff(r.stuck.tries))
+	return r.stuck.tries >= syncReadTries && now.Sub(r.stuck.since) >= syncGiveUpAfter
 }
 
 // readMessage applies one message of the sync channel, if it is a sync message from this bot or
@@ -355,7 +489,7 @@ func (r *syncRunner) readMessage(ctx context.Context, s *syncer, m discord.Messa
 		log.Warn("sync: ignored a sync message: its sync.json isn't one for this server")
 		return nil
 	}
-	return s.apply(ctx, m.ID, events, r.now())
+	return s.apply(ctx, m.Author.ID, m.ID, events, r.now())
 }
 
 // syncChannelProblem checks the permissions the sync channel needs (spec section 13.1): everyone
@@ -488,6 +622,8 @@ func newSyncRunner(cfg config.Config, client *disgobot.Client, st *store.Store, 
 // client.
 func (r *syncRunner) listen(ctx context.Context, client *disgobot.Client) (stop func()) {
 	ctx, cancel := context.WithCancel(ctx)
+	// Messages count, and commands work, before sync runs.
+	r.st.SetListener(r.early.changed)
 	var (
 		mu   sync.Mutex
 		done <-chan struct{}
@@ -541,27 +677,28 @@ type clientSyncInfo struct {
 	channels *cacheChannels
 }
 
-func (c clientSyncInfo) syncChannel(ctx context.Context, channelID snowflake.ID) (snowflake.ID, string) {
+func (c clientSyncInfo) syncChannel(ctx context.Context, channelID snowflake.ID) (guildID snowflake.ID, problem string, temporary bool) {
 	ch, ok := c.caches.Channel(channelID)
 	if !ok {
-		return 0, "it isn't a channel this bot can see"
+		// Its server may be one Discord hasn't sent yet, as in an outage.
+		loading := len(c.caches.UnavailableGuildIDs()) > 0 || c.caches.UnreadyGuildsLen() > 0
+		return 0, "it isn't a channel this bot can see", loading
 	}
 	text, ok := ch.(discord.GuildTextChannel)
 	if !ok {
-		return 0, "it isn't a text channel"
+		return 0, "it isn't a text channel", false
 	}
-	guildID := text.GuildID()
+	guildID = text.GuildID()
 	// The @everyone role has the server's own ID.
 	everyone, ok := c.caches.Role(guildID, guildID)
 	if !ok {
-		return 0, "its server's roles aren't known yet"
+		return 0, "its server's roles aren't known yet", true
 	}
 	info, err := c.channels.channel(ctx, guildID, channelID)
 	if err != nil {
-		return 0, "its permissions can't be read: " + err.Error()
+		return 0, "its permissions can't be read: " + err.Error(), true
 	}
-	problem := syncChannelProblem(everyonePermissions(everyone.Permissions, text.PermissionOverwrites(), guildID), info.Perms, info.PermsKnown)
-	return guildID, problem
+	return guildID, syncChannelProblem(everyonePermissions(everyone.Permissions, text.PermissionOverwrites(), guildID), info.Perms, info.PermsKnown), false
 }
 
 func (c clientSyncInfo) guildOf(channelID snowflake.ID) (snowflake.ID, bool) {

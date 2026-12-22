@@ -70,28 +70,27 @@ func tallyCounts(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, tally st
 // fn returns an error or anything doesn't validate, nothing is saved.
 func (s *Store) ImportSettings(ctx context.Context, guildID snowflake.ID, fn func(st *Settings, tallies *[]Tally) error) error {
 	defer s.changing(ctx)()
-	pauseChanged := false
+	var changes []Change
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		return importSettings(ctx, tx, guildID, fn, &pauseChanged)
+		var err error
+		changes, err = importSettings(ctx, tx, guildID, fn)
+		return err
 	})
 	if err != nil {
 		return err
 	}
-	s.notify(ctx, guildID, Change{Kind: ChangeSettings})
-	if pauseChanged {
-		s.notify(ctx, guildID, Change{Kind: ChangePause})
-	}
+	s.notify(ctx, guildID, changes...)
 	return nil
 }
 
-func importSettings(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, fn func(*Settings, *[]Tally) error, pauseChanged *bool) error {
+func importSettings(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, fn func(*Settings, *[]Tally) error) ([]Change, error) {
 	st, err := loadSettings(ctx, tx, guildID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tallies, err := listTallies(ctx, tx, guildID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	old := make(map[string]bool, len(tallies))
 	for _, t := range tallies {
@@ -99,19 +98,22 @@ func importSettings(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, fn fu
 	}
 	before := st
 	if err := fn(&st, &tallies); err != nil {
-		return err
+		return nil, err
 	}
-	*pauseChanged = before.PausedForever != st.PausedForever || !before.PausedUntil.Equal(st.PausedUntil)
+	changes := []Change{{Kind: ChangeSettings}}
+	if before.PausedForever != st.PausedForever || !before.PausedUntil.Equal(st.PausedUntil) {
+		changes = append(changes, Change{Kind: ChangePause})
+	}
 	if len(tallies) > MaxTallies {
-		return ErrTooManyTallies
+		return nil, ErrTooManyTallies
 	}
 	if err := saveSettings(ctx, tx, guildID, st, time.Now()); err != nil {
-		return err
+		return nil, err
 	}
 	keep := make(map[string]bool, len(tallies))
 	for _, t := range tallies {
 		if keep[t.Name] {
-			return fmt.Errorf("tally %q: %w", t.Name, ErrExists)
+			return nil, fmt.Errorf("tally %q: %w", t.Name, ErrExists)
 		}
 		keep[t.Name] = true
 		if old[t.Name] {
@@ -120,17 +122,18 @@ func importSettings(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, fn fu
 			err = insertTally(ctx, tx, guildID, t)
 		}
 		if err != nil {
-			return fmt.Errorf("tally %q: %w", t.Name, err)
+			return nil, fmt.Errorf("tally %q: %w", t.Name, err)
 		}
 	}
-	for name := range old {
+	for _, name := range slices.Sorted(maps.Keys(old)) {
 		if !keep[name] {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM tallies WHERE guild_id = ? AND name = ?", int64(guildID), name); err != nil {
-				return fmt.Errorf("delete tally %q: %w", name, err)
+				return nil, fmt.Errorf("delete tally %q: %w", name, err)
 			}
+			changes = append(changes, Change{Kind: ChangeCounts, Tally: name})
 		}
 	}
-	return nil
+	return changes, nil
 }
 
 // Pause is a server's pause: until resumed (Forever), until a time, or none (zero).
@@ -149,7 +152,7 @@ type DataImport struct {
 	// Raads replace the RAADS-R score of each person in it.
 	Raads []RaadsScore
 	// Exact also clears the counts of every tally not in Counts, and the scores of everyone not in
-	// Raads (spec section 13.5). It is for ApplySyncState: the listener isn't told whose scores and
+	// Raads (spec section 13.5). It is for ApplySync: the listener isn't told whose scores and
 	// files were cleared.
 	Exact bool
 	// Files replace the dossiers of the people in them, days included (enlist.go). ExactFiles also
