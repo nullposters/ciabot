@@ -31,8 +31,8 @@ enum PostgreSQLTestSchema {
     }
 }
 
-@Suite(.enabled(if: PostgreSQLTestSchema.configured))
-struct PostgresIntegrationTestsMigrations {
+// Migrations and writes take the same database-wide advisory lock, even in separate schemas.
+extension PostgresIntegrationTests {
     private func openAndClose(_ location: PostgreSQLConnection, _ schema: String) async throws {
         let database = try await PostgreSQLDatabase.open(location, schema: schema)
         try await database.close()
