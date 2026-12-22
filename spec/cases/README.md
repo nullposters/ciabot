@@ -22,8 +22,8 @@ get censored, and what the censored message looks like).
 | [`bulk_words.json`](bulk_words.json) | Adding trigger words in bulk: what is added, skipped and cut off. |
 | [`exclusions.json`](exclusions.json) | Exclusions: which features a message's author is left out of, and which lists are refused. |
 | [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. Go skips the cases that set a setting it hasn't built yet (section 2.2 marks them planned). |
-| [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, which server interests are refused, and the examples, reactions and channels of settings files. **planned (#146)**: Go runs it once section 10 is built. |
-| [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
+| [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, which server interests are refused, and the examples, reactions and channels of settings files. |
+| [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. |
 | [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. |
 | [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. |
 | [`sync.json`](sync.json) | Sync with other bots: which sync messages a bot applies, what each event does to the server (`cases`), and which bot acts on a message (`acting`). **planned (#193)** for section 13. |
@@ -33,7 +33,8 @@ file is a test failure, not a skip. The Go runners are `impl/go/internal/match/c
 `impl/go/internal/match/url_cases_test.go`, `impl/go/internal/redact/cases_test.go`,
 `impl/go/internal/bot/cases_test.go` (replay), `impl/go/internal/bot/tally_cases_test.go`,
 `impl/go/internal/bot/transfer_cases_test.go` (settings and data files),
-`impl/go/internal/bot/raads_cases_test.go` and `impl/go/internal/embed/cases_test.go`; use them as a reference.
+`impl/go/internal/bot/raads_cases_test.go`, `impl/go/internal/bot/enlist_test.go` (dossiers) and
+`impl/go/internal/embed/cases_test.go`; use them as a reference.
 
 **Add a case here when you change matching or redaction behavior.** Language-specific tests (seeded
 random generators, statistics, internal APIs) stay in the implementation's own test suite.
@@ -590,7 +591,7 @@ Tests data files (SPEC.md section 2.5). `now` is the time of the import in Unix 
 - `invalid`: the file MUST be refused. It is given as JSON in `file`, or as raw text in `text`
   when it isn't valid JSON. Today is 1765000000 divided by 86400, as above.
 
-Until it has dossiers (section 10), an implementation ignores the `dossiers` key, so it skips the `imports` cases with `dossiers` in
+Without dossiers (section 10), an implementation ignores the `dossiers` key, so it skips the `imports` cases with `dossiers` in
 `before` or `file`, and the `invalid` cases with `dossiers` in `file`.
 
 ## topics.json
