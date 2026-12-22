@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
@@ -70,13 +71,34 @@ func changeTopic(examples string, provided bool, threshold int, set bool, state 
 			}
 			t.TopicThreshold = threshold
 		}
-		return fmt.Sprintf("**%s** now counts messages about %s.%s", name, topicSummary(*t), topicNote(state)), nil
+		return fmt.Sprintf("**%s** now counts messages about %s.%s", name, topicBrief(*t), topicNote(state)), nil
 	}
 }
 
-// topicSummary is a tally's topic for a reply.
+// maxBriefTopic is how many characters of examples a confirmation shows, more or less: the rest of
+// the reply has to fit in a message too. /cia-admin tally list shows them all.
+const maxBriefTopic = 300
+
+// topicSummary is a tally's whole topic, for the list of tallies.
 func topicSummary(t store.Tally) string {
-	return fmt.Sprintf("%s (threshold %d%%)", escapeMarkdown(strings.Join(t.Topic, ", ")), cmp.Or(t.TopicThreshold, store.DefaultTopicThreshold))
+	return topicText(t, escapeMarkdown(strings.Join(t.Topic, ", ")))
+}
+
+// topicBrief is topicSummary short enough for a confirmation.
+func topicBrief(t store.Tally) string {
+	shown, n := escapeMarkdown(t.Topic[0]), 1
+	for ; n < len(t.Topic); n++ {
+		next := shown + ", " + escapeMarkdown(t.Topic[n])
+		if utf8.RuneCountInString(next) > maxBriefTopic {
+			return topicText(t, fmt.Sprintf("%s and %d more", shown, len(t.Topic)-n))
+		}
+		shown = next
+	}
+	return topicText(t, shown)
+}
+
+func topicText(t store.Tally, examples string) string {
+	return fmt.Sprintf("%s (threshold %d%%)", examples, cmp.Or(t.TopicThreshold, store.DefaultTopicThreshold))
 }
 
 // topicNote warns that topics don't count while the model isn't ready.
@@ -94,7 +116,7 @@ func tallyCriteria(t store.Tally) string {
 		parts = append(parts, "with "+wordsBrief(t.Words))
 	}
 	if len(t.Topic) > 0 {
-		parts = append(parts, "about "+topicSummary(t))
+		parts = append(parts, "about "+topicBrief(t))
 	}
 	return strings.Join(parts, " or ")
 }
