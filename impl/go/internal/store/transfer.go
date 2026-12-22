@@ -69,6 +69,7 @@ func tallyCounts(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, tally st
 // exists keeps its counts, a new one is created, and one not listed is deleted with its counts. If
 // fn returns an error or anything doesn't validate, nothing is saved.
 func (s *Store) ImportSettings(ctx context.Context, guildID snowflake.ID, fn func(st *Settings, tallies *[]Tally) error) error {
+	defer s.changing(ctx)()
 	pauseChanged := false
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		return importSettings(ctx, tx, guildID, fn, &pauseChanged)
@@ -160,6 +161,7 @@ type DataImport struct {
 // ImportData applies d to the server in one transaction. It returns the tallies in d.Counts that
 // the server doesn't have, which are skipped.
 func (s *Store) ImportData(ctx context.Context, guildID snowflake.ID, d DataImport) (skipped []string, err error) {
+	defer s.changing(ctx)()
 	var changes []Change
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		var applyErr error

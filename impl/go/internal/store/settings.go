@@ -380,6 +380,7 @@ func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 // can't overwrite each other. If fn returns an error nothing is saved and that
 // error is returned. It returns the saved settings.
 func (s *Store) UpdateSettings(ctx context.Context, guildID snowflake.ID, fn func(*Settings) error) (Settings, error) {
+	defer s.changing(ctx)()
 	var st, before Settings
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -414,6 +415,7 @@ func loadSettings(ctx context.Context, tx *sql.Tx, guildID snowflake.ID) (Settin
 
 // SaveSettings validates st and stores it as the server's settings.
 func (s *Store) SaveSettings(ctx context.Context, guildID snowflake.ID, st Settings) error {
+	defer s.changing(ctx)()
 	var before Settings
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var err error
