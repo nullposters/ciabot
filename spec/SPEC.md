@@ -49,7 +49,7 @@ Process-wide configuration comes only from the environment.
 | `CIABOT_DB` | no | Where the implementation keeps its data (for a file-based store, the file path). Default: `$STATE_DIRECTORY/ciabot.db` when `STATE_DIRECTORY` is set (the first entry if it is a list), else `./ciabot.db`. Implementations with a non-file store SHOULD still honor this variable as their data location. |
 | `CIABOT_DEV_GUILD_ID` | no | A server ID. When set, slash commands are registered in that one server only (appears instantly) instead of globally. When unset, once per run for each server the bot is in or joins, remove any server-only slash commands the bot still has there (left over from running with this set), so commands don't show twice; servers with none are not written to. Not a valid non-zero ID: refuse to start. |
 
-| `CIABOT_COMMAND_NAME` | no | **planned (#94)**. The name of the bot's own commands (section 6): `/<name>` for anyone and `/<name>-admin` for mods. Default: `cia`. Surrounding whitespace is trimmed and the value is lowercased; it MUST then be 1 to 26 of `a-z`, `0-9`, `-`, `_` (Discord's 32-character limit, leaving room for `-admin`), and MUST NOT be `tally` or `leaderboard`. One name for every server the bot is in. |
+| `CIABOT_COMMAND_NAME` | no | The name of the bot's own commands (section 6): `/<name>` for anyone and `/<name>-admin` for mods. Default: `cia`. Surrounding whitespace is trimmed and the value is lowercased; it MUST then be 1 to 26 of `a-z`, `0-9`, `-`, `_` (Discord's 32-character limit, leaving room for `-admin`), and MUST NOT be `tally` or `leaderboard`. One name for every server the bot is in. |
 | `CIABOT_SYNC_CHANNEL` | no | The ID of a private text channel in the server to sync with other bots (section 13). Set with `CIABOT_SYNC_PEERS`, or neither: one without the other, or a value that isn't a valid non-zero ID, refuses to start. |
 | `CIABOT_SYNC_PEERS` | no | The user IDs of the other bots to sync with (section 13), comma-separated, with whitespace around each trimmed. At least one, each a valid non-zero ID, at most 25. |
 | `CIABOT_SYNC_ACT` | no | Whether this bot takes turns acting on messages in the synced server (section 13.6): `true` (the default) or `false`, any case, with surrounding whitespace trimmed. Anything else refuses to start. Ignored without `CIABOT_SYNC_CHANNEL`. |
@@ -614,7 +614,7 @@ applies permissions per top-level command, so commands for anyone and mod comman
 top-level commands: `/cia` for anyone and `/cia-admin` for mods, each with subcommands. Mods manage
 tallies with `/cia-admin tally …` and anyone can see a tally's leaderboard with `/cia leaderboard`.
 These used to be the top-level commands `/tally` and `/leaderboard`.
-`/cia` and `/cia-admin` are the defaults. With `CIABOT_COMMAND_NAME` (section 2.1, planned #94)
+`/cia` and `/cia-admin` are the defaults. With `CIABOT_COMMAND_NAME` (section 2.1)
 the bot uses `/<name>` and `/<name>-admin` everywhere
 this document says `/cia` and `/cia-admin`, including where a reply or help text names a command.
 Registering the commands replaces the ones registered before, so a renamed command doesn't linger

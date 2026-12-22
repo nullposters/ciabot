@@ -38,6 +38,7 @@ runs (`.env` is gitignored).
 | `CIABOT_SYNC_CHANNEL` | no | The ID of a private text channel in a server this bot shares with other CIABots. Set it together with `CIABOT_SYNC_PEERS`, or neither. See [Sync](#sync). |
 | `CIABOT_SYNC_PEERS` | no | The user IDs of the other bots to sync with, comma-separated, at most 25. |
 | `CIABOT_SYNC_ACT` | no | `true` (the default) or `false`. With `false` the bot keeps syncing but acts on no message in the synced server, and shows as Idle. |
+| `CIABOT_COMMAND_NAME` | no | The name of the bot's commands: `/<name>` and `/<name>-admin`, in every server. Default: `cia`. 1 to 26 of `a-z`, `0-9`, `-` and `_`, and not `tally` or `leaderboard`. |
 | `CIABOT_RAADS_URL` | no | An `https://` page where people can take the RAADS-R, which `/cia raads take` links to. At most 500 characters. A bad link stops the bot at startup. |
 
 Per-server settings (trigger words, chances, tallies, pause) live in the database and are changed with

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -46,6 +47,8 @@ const (
 	EnvSyncRolePeers = "CIABOT_SYNC_ROLE_PEERS"
 	// EnvRaadsURL is a page where people can take the RAADS-R (spec section 12).
 	EnvRaadsURL = "CIABOT_RAADS_URL"
+	// EnvCommandName is the name of the bot's own commands: /<name> and /<name>-admin.
+	EnvCommandName = "CIABOT_COMMAND_NAME"
 )
 
 // The values of CIABOT_DOSSIERS.
@@ -62,6 +65,12 @@ const MaxSyncPeers = 25
 
 // MaxRaadsURL is the longest CIABOT_RAADS_URL, in characters.
 const MaxRaadsURL = 500
+
+// DefaultCommandName is the commands' name when CIABOT_COMMAND_NAME is not set.
+const DefaultCommandName = "cia"
+
+// commandNames is what CIABOT_COMMAND_NAME can be: Discord's 32 characters, with room for -admin.
+var commandNames = regexp.MustCompile(`^[a-z0-9_-]{1,26}$`)
 
 // DefaultDBName is the database file name used when CIABOT_DB is not set.
 const DefaultDBName = "ciabot.db"
@@ -103,6 +112,8 @@ type Config struct {
 	SyncRoles     []string
 	// RaadsURL is what /cia raads take links to, or empty for no link.
 	RaadsURL string
+	// CommandName is the name of the bot's own commands: /<name> and /<name>-admin.
+	CommandName string
 }
 
 // Load builds a Config from getenv (os.Getenv in production).
@@ -164,6 +175,16 @@ func Load(getenv func(string) string) (Config, error) {
 		} else {
 			cfg.DossierThreshold = &threshold
 		}
+	}
+	switch name := strings.ToLower(strings.TrimSpace(getenv(EnvCommandName))); {
+	case name == "":
+		cfg.CommandName = DefaultCommandName
+	case !commandNames.MatchString(name):
+		errs = append(errs, fmt.Errorf("%s must be 1 to 26 of a-z, 0-9, - and _, got %q", EnvCommandName, name))
+	case name == "tally" || name == "leaderboard":
+		errs = append(errs, fmt.Errorf("%s can't be tally or leaderboard", EnvCommandName))
+	default:
+		cfg.CommandName = name
 	}
 	raadsURL, err := readRaadsURL(getenv(EnvRaadsURL))
 	if err != nil {
@@ -309,6 +330,7 @@ func (c Config) LogValue() slog.Value {
 		slog.Int("sync_peers", len(c.SyncPeers)),
 		slog.Bool("sync_act", c.SyncAct),
 		slog.String("raads_url", c.RaadsURL),
+		slog.String("command_name", c.CommandName),
 	)
 }
 

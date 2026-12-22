@@ -151,7 +151,7 @@ func tallyName(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
 // noSuchTally is the reply for a tally name that doesn't exist.
 func noSuchTally(name string) error {
-	return userErrorf("There's no tally called **%s**. `/cia-admin tally list` shows them.", escapeMarkdown(name))
+	return userErrorf("There's no tally called **%s**. `"+adminCmd+" tally list` shows them.", escapeMarkdown(name))
 }
 
 // applyTallyChange runs change on the tally's latest saved state in one transaction. The result
@@ -187,7 +187,7 @@ func (a tallyAdmin) modify(what string, mk func(discord.SlashCommandInteractionD
 		name := tallyName(d.String("tally"))
 		msg, err := applyTallyChange(e.Ctx, a.st, *guildID, name, mk(d))
 		if err != nil {
-			return e.CreateMessage(failureReply(a.log, "/cia-admin tally "+what, guildID.String(), err))
+			return e.CreateMessage(failureReply(a.log, adminCmd+" tally "+what, guildID.String(), err))
 		}
 		a.logChange(what, *guildID, e.User().ID, name)
 		return e.CreateMessage(reply(msg))
@@ -211,7 +211,7 @@ func (a tallyAdmin) create(e *handler.CommandEvent) error {
 	d := e.SlashCommandInteractionData()
 	msg, err := createTally(e.Ctx, a.st, *guildID, d.String("name"), d.String("words"), d.String("reaction"), d.String("match"), tallyTopicFrom(d))
 	if err != nil {
-		return e.CreateMessage(failureReply(a.log, "/cia-admin tally create", guildID.String(), err))
+		return e.CreateMessage(failureReply(a.log, adminCmd+" tally create", guildID.String(), err))
 	}
 	if d.String("topic") != "" {
 		msg += topicNote(a.model.state(e.Ctx))
@@ -254,7 +254,7 @@ func createTally(ctx context.Context, st *store.Store, guildID snowflake.ID, nam
 	case err != nil:
 		return "", err
 	}
-	return fmt.Sprintf("Created tally **%s**: messages %s get %s. `/cia leaderboard tally:%s` shows the counts.",
+	return fmt.Sprintf("Created tally **%s**: messages %s get %s. `"+userCmd+" leaderboard tally:%s` shows the counts.",
 		escapeMarkdown(name), tallyCriteria(t), t.Reaction, name), nil
 }
 
@@ -288,7 +288,7 @@ func (a tallyAdmin) byName(e *handler.CommandEvent, what string, act func(contex
 		err = noSuchTally(name)
 	}
 	if err != nil {
-		return e.CreateMessage(failureReply(a.log, "/cia-admin tally "+what, guildID.String(), err))
+		return e.CreateMessage(failureReply(a.log, adminCmd+" tally "+what, guildID.String(), err))
 	}
 	a.logChange(what, *guildID, e.User().ID, name)
 	return e.CreateMessage(reply(msg))
@@ -301,7 +301,7 @@ func (a tallyAdmin) list(e *handler.CommandEvent) error {
 	}
 	tallies, err := a.st.Tallies(e.Ctx, *guildID)
 	if err != nil {
-		return e.CreateMessage(failureReply(a.log, "/cia-admin tally list", guildID.String(), err))
+		return e.CreateMessage(failureReply(a.log, adminCmd+" tally list", guildID.String(), err))
 	}
 	return e.CreateMessage(talliesList(tallies))
 }
@@ -332,7 +332,7 @@ func talliesList(tallies []store.Tally) discord.MessageCreate {
 	if len(tallies) == 1 {
 		title = "1 tally"
 	}
-	return listMessage(title, items, plain, "No tallies yet. Create one with `/cia-admin tally create`.", "tallies.txt")
+	return listMessage(title, items, plain, "No tallies yet. Create one with `"+adminCmd+" tally create`.", "tallies.txt")
 }
 
 // wordsSummary lists a tally's words for a reply, marking substring ones.
@@ -446,13 +446,13 @@ func removeTallyWords(words string) tallyChange {
 		for _, w := range list {
 			i := findWord(t.Words, w)
 			if i < 0 {
-				return "", userErrorf("**%s** isn't a word of **%s**. `/cia-admin tally list` shows them.", escapeMarkdown(w), escapeMarkdown(t.Name))
+				return "", userErrorf("**%s** isn't a word of **%s**. `"+adminCmd+" tally list` shows them.", escapeMarkdown(w), escapeMarkdown(t.Name))
 			}
 			removed = append(removed, t.Words[i])
 			t.Words = slices.Delete(t.Words, i, i+1)
 		}
 		if len(t.Words) == 0 && len(t.Topic) == 0 {
-			return "", userErrorf("That would leave **%s** with no words. To get rid of it, use `/cia-admin tally delete`.", escapeMarkdown(t.Name))
+			return "", userErrorf("That would leave **%s** with no words. To get rid of it, use `"+adminCmd+" tally delete`.", escapeMarkdown(t.Name))
 		}
 		return fmt.Sprintf("Removed %s from **%s**. It has %s.", wordsBrief(removed), escapeMarkdown(t.Name), pluralCount(len(t.Words), "word")), nil
 	}
@@ -519,12 +519,12 @@ func leaderboardHandler(st *store.Store, log *slog.Logger) handler.CommandHandle
 			}
 		}
 		if err != nil {
-			return e.CreateMessage(failureReply(log, "/cia leaderboard", guildID.String(), err))
+			return e.CreateMessage(failureReply(log, userCmd+" leaderboard", guildID.String(), err))
 		}
 		if !excludesRoles(settings, store.FeatureTallies) {
 			msg, err := leaderboard(e.Ctx, st, *guildID, name, nil)
 			if err != nil {
-				return e.CreateMessage(failureReply(log, "/cia leaderboard", guildID.String(), err))
+				return e.CreateMessage(failureReply(log, userCmd+" leaderboard", guildID.String(), err))
 			}
 			return e.CreateMessage(msg)
 		}
@@ -545,7 +545,7 @@ func leaderboardHandler(st *store.Store, log *slog.Logger) handler.CommandHandle
 			return member.RoleIDs, nil
 		})
 		if err != nil {
-			msg = failureReply(log, "/cia leaderboard", guildID.String(), err)
+			msg = failureReply(log, userCmd+" leaderboard", guildID.String(), err)
 		}
 		_, err = e.UpdateInteractionResponse(discord.MessageUpdate{Content: &msg.Content, AllowedMentions: noMentions()})
 		return err
