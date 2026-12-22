@@ -46,6 +46,8 @@ const SyncFloor = "*"
 const (
 	// SeenCount is a message counted for a tally; the scope is the tally's name.
 	SeenCount = "count"
+	// SeenRecord is a message recorded in a dossier (RecordEnlisted); the scope is empty.
+	SeenRecord = "record"
 	// SeenSync is an applied sync message; the scope is empty.
 	SeenSync = "sync"
 )

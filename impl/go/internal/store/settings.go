@@ -191,6 +191,13 @@ type Settings struct {
 	TrackingSticker         snowflake.ID `json:"tracking_sticker,omitempty"`
 	TrackingStickerChance   int          `json:"tracking_sticker_chance"`
 	TrackingStickerCooldown int          `json:"tracking_sticker_cooldown"`
+
+	// The spec's opt-in dossiers (enlist_settings.go), kept in every CIABOT_DOSSIERS mode.
+	DossiersEnabled  bool               `json:"dossiers_enabled"`
+	DossierInterests []string           `json:"dossier_interests,omitempty"`
+	DossierExamples  []InterestExamples `json:"dossier_examples,omitempty"`
+	DossierReactions []InterestReaction `json:"dossier_reactions,omitempty"`
+	DossierChannels  []snowflake.ID     `json:"dossier_channels,omitempty"`
 }
 
 // Values of Settings.EmbedsMode.
@@ -234,7 +241,7 @@ func (s Settings) Paused(now time.Time) bool {
 
 // Validate reports every problem with s, joined.
 func (s Settings) Validate() error {
-	errs := s.validateMessageSettings()
+	errs := append(s.validateMessageSettings(), s.validateDossierSettings()...)
 	percent := func(name string, v int) {
 		if v < 0 || v > 100 {
 			errs = append(errs, fmt.Errorf("%s must be between 0 and 100, got %d", name, v))
@@ -433,6 +440,10 @@ func cloneSettings(st Settings) Settings {
 	for i := range st.Exclusions {
 		st.Exclusions[i].Features = slices.Clone(st.Exclusions[i].Features)
 	}
+	st.DossierInterests = slices.Clone(st.DossierInterests)
+	st.DossierExamples = slices.Clone(st.DossierExamples)
+	st.DossierReactions = slices.Clone(st.DossierReactions)
+	st.DossierChannels = slices.Clone(st.DossierChannels)
 	return st
 }
 

@@ -150,6 +150,10 @@ type DataImport struct {
 	Raads []RaadsScore
 	// Exact also clears the counts of every tally not in Counts (spec section 13.5).
 	Exact bool
+	// Files replace the dossiers of the people in them, days included (enlist.go). ExactFiles also
+	// deletes everyone else's; Exact alone leaves them.
+	Files      []EnlistFile
+	ExactFiles bool
 }
 
 // ImportData applies d to the server in one transaction. It returns the tallies in d.Counts that
@@ -220,6 +224,9 @@ func importData(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, d DataImp
 	}
 	if err := putRaads(ctx, tx, guildID, d.Raads); err != nil {
 		return nil, nil, err
+	}
+	if err := importEnlistFiles(ctx, tx, guildID, d.Files, d.ExactFiles); err != nil {
+		return nil, nil, fmt.Errorf("dossiers: %w", err)
 	}
 	return skipped, changes, nil
 }

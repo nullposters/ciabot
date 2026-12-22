@@ -444,6 +444,10 @@ func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store
 		}
 		p.hooks = append(p.hooks, dossiers.hook)
 	}
+	if cfg.Dossiers == config.DossiersEnlist {
+		recorder := &enlistRecorder{st: st, api: client.Rest, channels: p.channels, model: model, now: time.Now, log: p.log}
+		p.hooks = append(p.hooks, recorder.hook)
+	}
 	p.hooks = append(p.hooks, fixer.hook)
 	var (
 		mu      sync.Mutex

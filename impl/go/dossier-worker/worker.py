@@ -30,7 +30,8 @@ MAX_TOPICS = 64
 MAX_EXAMPLES = 20
 MAX_NAME = 160
 MAX_EXAMPLE = 512
-CACHE_SIZE = 2
+# Each server can have two profiles: its tally topics and its dossier interests.
+CACHE_SIZE = 8
 SOCKET_TIMEOUT = 2.0
 
 Embedding = Sequence[float]

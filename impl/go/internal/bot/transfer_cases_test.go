@@ -15,6 +15,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -27,10 +28,7 @@ const (
 // plannedSettings are the settings of spec section 2.2 this bot hasn't built yet, with their
 // issues. A settings file's key for one is ignored here, so a case whose file sets one is
 // skipped, and their values in a case's want aren't checked. Remove a key when it's built.
-var plannedSettings = map[string]string{
-	"dossiers_enabled":  "#146",
-	"dossier_interests": "#146",
-}
+var plannedSettings = map[string]string{}
 
 func readCases(t *testing.T, path string, v any) {
 	t.Helper()
@@ -153,8 +151,7 @@ type caseCount struct {
 	Last  float64 `json:"last"`
 }
 
-// TestSharedDataFileCases runs every case in spec/cases/data_file.json, but those with dossiers,
-// which this bot doesn't have yet (#146).
+// TestSharedDataFileCases runs every case in spec/cases/data_file.json, as a bot in enlist mode.
 func TestSharedDataFileCases(t *testing.T) {
 	type state struct {
 		Pause    any                    `json:"pause"`
@@ -188,15 +185,11 @@ func TestSharedDataFileCases(t *testing.T) {
 	const guild = snowflake.ID(1)
 	for _, c := range cases.Imports {
 		t.Run(c.Name, func(t *testing.T) {
-			_, before := c.Before["dossiers"]
-			_, file := c.File["dossiers"]
-			if before || file {
-				t.Skip("dossiers, planned in Go (#146)")
-			}
 			st := openTestStore(t)
 			seedDataCase(t, st, guild, c.Before)
 			now := time.Unix(c.Now, 0)
-			d, err := loadDataFile(mustJSON(t, c.File))
+			im := importer{content: mustJSON(t, c.File), dataKeys: dataKeys(config.DossiersEnlist)}
+			d, err := im.data(now)
 			if err != nil {
 				t.Fatalf("the file was refused: %v", err)
 			}
@@ -209,10 +202,11 @@ func TestSharedDataFileCases(t *testing.T) {
 			if err := applyData(ctx, st, guild, d); err != nil {
 				t.Fatal(err)
 			}
-			out, err := dumpData(ctx, st, guild, now)
+			out, err := dumpData(ctx, st, guild, now, im.dataKeys...)
 			if err != nil {
 				t.Fatal(err)
 			}
+			checkDossiers(t, out, c.Want.Dossiers)
 			var got struct {
 				Pause   any         `json:"pause"`
 				Tallies []dataTally `json:"tallies"`
@@ -256,16 +250,13 @@ func TestSharedDataFileCases(t *testing.T) {
 	}
 	for _, c := range cases.Invalid {
 		t.Run("invalid/"+c.Name, func(t *testing.T) {
-			if _, ok := c.File["dossiers"]; ok {
-				t.Skip("dossiers, planned in Go (#146)")
-			}
 			content := []byte(nil)
 			if c.Text != nil {
 				content = []byte(*c.Text)
 			} else {
 				content = mustJSON(t, c.File)
 			}
-			if _, err := loadDataFile(content); err == nil {
+			if _, err := loadDataFile(content, dataDossiers); err == nil {
 				t.Error("the file was accepted, want it refused")
 			} else if !errors.As(err, new(fileProblems)) {
 				t.Errorf("error %v isn't fileProblems", err)
@@ -291,10 +282,13 @@ func seedDataCase(t *testing.T, st *store.Store, guild snowflake.ID, before map[
 		t.Fatal(err)
 	}
 	seed := map[string]any{dataKind: dataFormat, "pause": before["pause"], "tallies": []any{}}
+	if files, ok := before["dossiers"]; ok {
+		seed["dossiers"] = files
+	}
 	for _, name := range sortedKeys(tallies) {
 		seed["tallies"] = append(seed["tallies"].([]any), map[string]any{"name": name, "counts": tallies[name]})
 	}
-	d, err := loadDataFile(mustJSON(t, seed))
+	d, err := loadDataFile(mustJSON(t, seed), dataDossiers)
 	if err != nil {
 		t.Fatalf("the case's before isn't a valid data file: %v", err)
 	}
