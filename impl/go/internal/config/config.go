@@ -48,11 +48,13 @@ const (
 	EnvRaadsURL = "CIABOT_RAADS_URL"
 )
 
-// The values of CIABOT_DOSSIERS. The spec's opt-in dossiers (section 10) will be another one.
+// The values of CIABOT_DOSSIERS.
 const (
 	DossiersOff = "off"
 	// DossiersRoster is Go's own dossiers: a server's managers activate them for a roster.
 	DossiersRoster = "roster"
+	// DossiersEnlist is the spec's dossiers (section 10): each person enlists, or doesn't.
+	DossiersEnlist = "enlist"
 )
 
 // MaxSyncPeers is the most bots CIABOT_SYNC_PEERS can list.
@@ -80,7 +82,7 @@ type Config struct {
 	// AnnounceChannelID, when non-zero, is where the bot says so when it starts on a build it
 	// hasn't announced before.
 	AnnounceChannelID snowflake.ID
-	// Dossiers is DossiersRoster, or empty when this deployment has no dossiers.
+	// Dossiers is DossiersRoster or DossiersEnlist, or empty when this deployment has no dossiers.
 	Dossiers string
 	// DossierGuildsIgnored is whether the old CIABOT_DOSSIER_GUILDS is still set. It does nothing.
 	DossierGuildsIgnored bool
@@ -136,10 +138,10 @@ func Load(getenv func(string) string) (Config, error) {
 
 	switch raw := strings.ToLower(strings.TrimSpace(getenv(EnvDossiers))); raw {
 	case "", DossiersOff:
-	case DossiersRoster:
-		cfg.Dossiers = DossiersRoster
+	case DossiersRoster, DossiersEnlist:
+		cfg.Dossiers = raw
 	default:
-		errs = append(errs, fmt.Errorf("%s must be off or roster, got %q", EnvDossiers, raw))
+		errs = append(errs, fmt.Errorf("%s must be off, roster or enlist, got %q", EnvDossiers, raw))
 	}
 	// The old per-server list turns nothing on: only CIABOT_DOSSIERS does, for the whole deployment.
 	cfg.DossierGuildsIgnored = strings.TrimSpace(getenv(EnvDossierGuilds)) != ""

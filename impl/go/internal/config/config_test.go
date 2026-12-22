@@ -62,6 +62,11 @@ func TestLoad(t *testing.T) {
 			want: Config{Token: testToken, DBPath: "./ciabot.db", Dossiers: DossiersRoster},
 		},
 		{
+			name: "enlist dossiers",
+			vars: map[string]string{EnvToken: testToken, EnvDossiers: "ENLIST"},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", Dossiers: DossiersEnlist},
+		},
+		{
 			name: "dossiers off",
 			vars: map[string]string{EnvToken: testToken, EnvDossiers: "off"},
 			want: Config{Token: testToken, DBPath: "./ciabot.db"},
@@ -142,8 +147,8 @@ func TestLoadErrors(t *testing.T) {
 		},
 		{
 			name:    "unknown dossiers mode",
-			vars:    map[string]string{EnvToken: testToken, EnvDossiers: "enlist"},
-			wantErr: []string{`CIABOT_DOSSIERS must be off or roster, got "enlist"`},
+			vars:    map[string]string{EnvToken: testToken, EnvDossiers: "everyone"},
+			wantErr: []string{`CIABOT_DOSSIERS must be off, roster or enlist, got "everyone"`},
 		},
 		{
 			name:    "raads link without https",
