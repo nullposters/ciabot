@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/disgoorg/snowflake/v2"
@@ -27,6 +28,8 @@ type Store struct {
 	db *sql.DB
 	// listener hears changes to a server's records (SetListener); nil when nobody listens.
 	listener atomic.Pointer[func(snowflake.ID, Change)]
+	// gate is held shared from a change until the listener heard it, and alone by Still.
+	gate sync.RWMutex
 }
 
 // Open opens (creating if needed) the database at path and applies any pending

@@ -1,5 +1,4 @@
 import Foundation
-import SQLiteNIO
 
 package struct ActivityImportResult: Sendable {
     package var changes = [String]()
@@ -13,7 +12,7 @@ extension GuildStore {
         try await activitySnapshot(for: guild, includeDossiers: includeDossiers, now: now).data
     }
 
-    /// Capture definitions, counts, scores and optional dossiers in one SQLite read transaction.
+    /// Capture definitions, counts, scores and optional dossiers in one read transaction.
     /// Encoding the two files afterwards cannot see a concurrent edit or tally deletion.
     func activitySnapshot(for guild: UInt64, includeDossiers: Bool, now: Date) async throws
         -> (settings: GuildSettings, tallies: TallyDefinitions, data: ActivityDataFile) {
@@ -37,15 +36,10 @@ extension GuildStore {
         document.raads = try await storedRaadsScores(for: guild)
         if includeDossiers {
             let today = try Self.day(at: now)
-            let rows = try await database.query("SELECT user_id,enlisted FROM dossier_people WHERE guild_id = ?", [.text(String(guild))])
             var people = [UInt64: DossierSnapshot]()
-            for row in rows {
-                guard case .text(let raw) = row.column("user_id"), let user = UInt64(raw), user > 0, String(user) == raw,
-                      let enlisted = row.column("enlisted")?.double, enlisted.isFinite, enlisted >= 0 else {
-                    throw StoreError.invalidStoredValue
-                }
+            for (user, enlistedAt) in try await session.people(for: guild) {
                 let recorded = try await days(guild: guild, user: user, from: today - 89, through: today)
-                people[user] = .init(enlistedAt: Date(timeIntervalSince1970: enlisted), days: recorded)
+                people[user] = .init(enlistedAt: enlistedAt, days: recorded)
             }
             document.dossiers = people
         }
@@ -58,7 +52,7 @@ extension GuildStore {
         }
     }
 
-    /// Caller owns the transaction. Only a confirmed local import may enqueue changes.
+    /// The caller owns the transaction. Only a confirmed local import goes back out to peers.
     @discardableResult
     func applyActivity(_ file: ActivityDataFile, for guild: UInt64, now: Date, apply: Bool, local: Bool) async throws -> ActivityImportResult {
         var settings = try await requireSettings(for: guild)
@@ -90,7 +84,7 @@ extension GuildStore {
                 let before = try await countMap(name, guild: guild)
                 guard counts != before else { continue }
                 if apply {
-                    try await replaceCounts(counts, name: name, guild: guild)
+                    try await session.replaceCounts(counts, for: name, guild: guild)
                     if local { stage(.counts(name), guild: guild) }
                 }
                 if counts.isEmpty {
@@ -102,57 +96,62 @@ extension GuildStore {
         }
         if let files = file.dossiers {
             let today = try Self.day(at: now)
-            for (user, person) in files.sorted(by: { $0.key < $1.key }) {
-                if apply && local { stage(.dossier(user, includeDays: true), guild: guild) }
-                let retained = person.days.filter { $0.key >= today - 89 }
-                let previous = try await storedPerson(guild: guild, user: user)
-                let previousDays = try await days(guild: guild, user: user, from: Int.min, through: Int.max)
-                guard previous?.enlistedAt != person.enlistedAt || previousDays != retained else { continue }
-                if apply {
-                    // A replacement is a new consent generation, even when the file repeats the timestamp.
-                    try await deletePerson(guild: guild, user: user)
-                    try await insertPerson(guild: guild, user: user, at: person.enlistedAt)
-                    for (day, totals) in retained { try await saveDay(guild: guild, user: user, day: day, totals: totals) }
-                }
-                result.changes.append("Replace the dossier for user \(user) (\(previousDays.count) stored days) with the supplied enlistment and \(retained.count) days.")
-            }
+            result.changes += try await importDossiers(files, for: guild, oldestDay: today - 89, apply: apply)
         }
-        if let scores = file.raads, !scores.isEmpty {
-            if apply && local {
-                for user in scores.keys.sorted() { stage(.raads(user), guild: guild) }
-            }
-            let previous = try await storedRaadsScores(for: guild)
-            let changed = scores.filter { previous[$0.key] != $0.value }
-            if !changed.isEmpty {
-                let replaced = changed.keys.count { previous[$0] != nil }
-                if apply {
-                    for (user, score) in changed.sorted(by: { $0.key < $1.key }) {
-                        try await saveRaadsScore(score, for: guild, user: user)
-                    }
-                }
-                result.changes.append("RAADS-R scores: \(changed.count) to import, including \(replaced) replacements.")
-            }
+        if let scores = file.raads, let change = try await importScores(scores, for: guild, apply: apply) {
+            result.changes.append(change)
+        }
+        if apply && local && syncSession?.guild == guild {
+            for user in file.dossiers?.keys ?? [:].keys { stage(.dossier(user, includeDays: true), guild: guild) }
+            for user in file.raads?.keys ?? [:].keys { stage(.raads(user), guild: guild) }
         }
         return result
     }
 
+    private func importDossiers(_ dossiers: [UInt64: DossierSnapshot], for guild: UInt64, oldestDay: Int,
+                                apply: Bool) async throws -> [String] {
+        var changes = [String]()
+        for batch in StoreSession.importBatches(dossiers.sorted { $0.key < $1.key }) {
+            let stored = try await session.dossierSummaries(for: batch.map(\.key), guild: guild)
+            let incoming = batch.map { user, person in
+                let days = person.days.filter { $0.key >= oldestDay }
+                return (user: user, snapshot: DossierSnapshot(enlistedAt: person.enlistedAt, days: days))
+            }
+            let candidates = incoming.filter { user, person in
+                stored[user]?.enlistedAt == person.enlistedAt && stored[user]?.dayCount == person.days.count
+            }
+            let unchanged = try await session.dossiersWithMatchingDays(Dictionary(uniqueKeysWithValues: candidates), for: guild)
+            let replacements = incoming.filter { !unchanged.contains($0.user) }
+            for (user, person) in replacements {
+                let previousDayCount = stored[user]?.dayCount ?? 0
+                changes.append("Replace the dossier for user \(user) (\(previousDayCount) stored days) with the supplied enlistment and \(person.days.count) days.")
+            }
+            if apply { try await session.replaceDossierBatch(replacements, for: guild) }
+        }
+        return changes
+    }
+
+    private func importScores(_ scores: [UInt64: Int], for guild: UInt64, apply: Bool) async throws -> String? {
+        var changed = 0
+        var replaced = 0
+        for batch in StoreSession.importBatches(scores.sorted { $0.key < $1.key }) {
+            let previous = try await session.raadsScores(for: batch.map(\.key), guild: guild)
+            let updates = batch.filter { previous[$0.key] != $0.value }
+            changed += updates.count
+            replaced += updates.count { previous[$0.key] != nil }
+            if apply { try await session.saveRaadsScoreBatch(updates, for: guild) }
+        }
+        guard changed > 0 else { return nil }
+        return "RAADS-R scores: \(changed) to import, including \(replaced) replacements."
+    }
+
     func countMap(_ name: String, guild: UInt64) async throws -> [UInt64: TallyCount] {
-        let rows = try await rankedCounts(name, for: guild)
+        let rows = try await session.rankedCounts(name, for: guild)
         var counts = [UInt64: TallyCount]()
         for (userID, count) in rows {
             guard count.lastCountedAt.timeIntervalSince1970 >= 0,
                   counts.updateValue(count, forKey: userID) == nil else { throw StoreError.invalidStoredValue }
         }
         return counts
-    }
-
-    func replaceCounts(_ counts: [UInt64: TallyCount], name: String, guild: UInt64) async throws {
-        let key: [SQLiteData] = [.text(String(guild)), .text(name)]
-        _ = try await database.query("DELETE FROM tally_counts WHERE guild_id = ? AND tally_name = ?", key)
-        for (user, count) in counts {
-            _ = try await database.query("""
-                INSERT INTO tally_counts (guild_id,tally_name,author_id,total,last_counted_at) VALUES (?,?,?,?,?)
-                """, key + [.text(String(user)), .text(String(count.total)), .float(count.lastCountedAt.timeIntervalSinceReferenceDate)])
-        }
     }
 }

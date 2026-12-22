@@ -41,6 +41,22 @@ class ScorerTests(unittest.TestCase):
         match = self.scorer.score(self.request)
         self.assertEqual(match, {"version": VERSION, "state": "match", "topic": "first", "similarity": 1.0})
 
+    def test_topic_analysis_preserves_dossier_requests(self):
+        topic = self.request["topics"][0]
+        query = {
+            "version": VERSION,
+            "operation": "analyze",
+            "text": "more rain",
+            "keys": ["weather forecast", "summer rain", "snack time"],
+            "topics": [topic],
+        }
+        self.assertEqual(self.scorer.score(query), {
+            "version": VERSION, "state": "ready", "scores": [1.0], "rank": [1, 0, 2],
+        })
+        self.assertEqual(self.scorer.score(self.request), {
+            "version": VERSION, "state": "match", "topic": "first", "similarity": 1.0,
+        })
+
     def test_low_confidence(self):
         self.request["text"] = "low confidence"
         self.assertEqual(self.scorer.score(self.request)["state"], "no_match")

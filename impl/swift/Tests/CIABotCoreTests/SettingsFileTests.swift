@@ -4,36 +4,73 @@ import TOMLDecoder
 
 @testable import CIABotCore
 
-private enum Value: Decodable, Equatable, Sendable {
-    case integer(Int64), string(String), boolean(Bool), list([Value]), table([String: Value])
+enum PortableSettingsValue: Decodable, Equatable, Sendable {
+    case integer(Int64), string(String), boolean(Bool)
+    case list([PortableSettingsValue]), table([String: PortableSettingsValue])
 
     init(from decoder: Decoder) throws {
         let field = try decoder.singleValueContainer()
         if let flag = try? field.decode(Bool.self) { self = .boolean(flag) }
         else if let value = try? field.decode(Int64.self) { self = .integer(value) }
         else if let text = try? field.decode(String.self) { self = .string(text) }
-        else if let list = try? field.decode([Value].self) { self = .list(list) }
-        else { self = .table(try field.decode([String: Value].self)) }
+        else if let list = try? field.decode([Self].self) { self = .list(list) }
+        else { self = .table(try field.decode([String: Self].self)) }
+    }
+
+    static func decode(_ data: Data) throws -> [String: Self] {
+        let table = try TOMLTable(source: data)
+        let parsed = try Dictionary<String, Any>(table)
+        let bytes = try JSONSerialization.data(withJSONObject: parsed)
+        return try JSONDecoder().decode([String: Self].self, from: bytes)
     }
 }
 
-private struct PortableCase: Decodable, Sendable, CustomTestStringConvertible {
-    struct Expected: Decodable, Sendable {
-        let settings: [String: Value]?
-        let tallies: Value?
+struct SettingsFileCase: Decodable, Sendable, CustomTestStringConvertible {
+    private struct Expected: Decodable, Sendable {
+        let settings: [String: PortableSettingsValue]?
+        let tallies: PortableSettingsValue?
         let ignored: [String]
     }
-    let name, file: String
-    let invalid: Bool?
-    let want: Expected?
+    private let name, file: String
+    private let invalid: Bool?
+    private let want: Expected?
     var testDescription: String { name }
 
     static func cases() throws -> [Self] {
-        struct Topics: Decodable { let settings_files: [PortableCase] }
+        struct Topics: Decodable { let settings_files: [SettingsFileCase] }
         let ordinary = try SharedFixtures.cases("settings_file.json", as: Self.self)
         let topics = try SharedFixtures.load("topics.json", as: Topics.self).settings_files
         try #require(ordinary.count >= 35 && topics.count >= 6)
         return ordinary + topics
+    }
+
+    func verify(_ contract: StoreContract) async throws {
+        let guild: UInt64 = 999
+        let saved = try await contract.withStore { store in
+            try await store.observe(guild)
+            let before = try await SettingsFile.export(store: store, guild: guild)
+            let result: SettingsImport.Result
+            do {
+                let input = try SettingsImport(Data(file.utf8))
+                result = try await input.process(store: store, guild: guild, checking: nil, apply: true)
+            } catch let error as TransferError {
+                #expect(invalid == true, "\(error)")
+                #expect(try await SettingsFile.export(store: store, guild: guild) == before)
+                return try PortableSettingsValue.decode(before)
+            }
+            let want = try #require(self.want)
+            let exported = try await SettingsFile.export(store: store, guild: guild)
+            let actual = try PortableSettingsValue.decode(exported)
+            #expect(actual["format"] == .integer(1))
+            for (key, expected) in want.settings ?? [:] { #expect(actual[key] == expected, "Field \(key)") }
+            if let expected = want.tallies { #expect(actual["tallies"] == expected) }
+            #expect(result.ignored == want.ignored.sorted())
+            return actual
+        }
+        try await contract.withStore { reopened in
+            let persisted = try await SettingsFile.export(store: reopened, guild: guild)
+            #expect(try PortableSettingsValue.decode(persisted) == saved)
+        }
     }
 }
 
@@ -102,33 +139,11 @@ private struct PortableCase: Decodable, Sendable, CustomTestStringConvertible {
         }
     }
 
-    @Test("TOML import, validation and typed re-export", arguments: try PortableCase.cases())
-    fileprivate func settingsFile(_ row: PortableCase) async throws {
+    @Test("TOML import, validation and typed re-export", arguments: try SettingsFileCase.cases())
+    func settingsFile(_ row: SettingsFileCase) async throws {
         let database = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: database.directory) }
-        try await database.withStore { store in
-            try await store.observe(999)
-            let before = try await SettingsFile.export(store: store, guild: 999)
-            let result: SettingsImport.Result
-            do {
-                let file = try SettingsImport(Data(row.file.utf8))
-                result = try await file.process(store: store, guild: 999, checking: nil, apply: true)
-            } catch let error as TransferError {
-                #expect(row.invalid == true, "\(error)")
-                #expect(try await SettingsFile.export(store: store, guild: 999) == before)
-                return
-            }
-            let want = try #require(row.want)
-            let exported = try await SettingsFile.export(store: store, guild: 999)
-            let table = try TOMLTable(source: exported)
-            let parsed = try Dictionary<String, Any>(table)
-            let bytes = try JSONSerialization.data(withJSONObject: parsed)
-            let actual = try JSONDecoder().decode([String: Value].self, from: bytes)
-            #expect(actual["format"] == .integer(1))
-            for (key, expected) in want.settings ?? [:] { #expect(actual[key] == expected, "Field \(key)") }
-            if let expected = want.tallies { #expect(actual["tallies"] == expected) }
-            #expect(result.ignored == want.ignored.sorted())
-        }
+        try await row.verify(StoreContract { try await GuildStore.open(settings: database.settings) })
     }
 
     @Test func settingsFileCodec() throws {

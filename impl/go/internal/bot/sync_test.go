@@ -101,32 +101,37 @@ func TestSyncSendsChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !s.flush(ctx, syncTestNow) || len(*sent) != 1 {
-		t.Fatalf("sent %d messages, want 1", len(*sent))
+	// The settings go in a message of their own, before the counts of a tally they may have made.
+	if !s.flush(ctx, syncTestNow) || len(*sent) != 2 {
+		t.Fatalf("sent %d messages, want 2", len(*sent))
 	}
-	m := (*sent)[0]
-	if m.text != "CIABot sync: 6 changes" || m.file.Format != 1 || m.file.Server != "1" {
+	first := (*sent)[0].file.Events
+	if len(first) != 1 || first[0]["type"] != "settings" {
+		t.Fatalf("the first message = %v, want the settings", first)
+	}
+	// Each event carries the value at the time of sending.
+	if file := first[0]["file"].(string); !strings.Contains(file, "base_chance = 40") || !strings.Contains(file, `name = "pets"`) {
+		t.Errorf("settings event's file:\n%s", file)
+	}
+	m := (*sent)[1]
+	if m.text != "CIABot sync: 5 changes" || m.file.Format != 1 || m.file.Server != "1" {
 		t.Errorf("message %q, format %d, server %q", m.text, m.file.Format, m.file.Server)
 	}
 	var types []string
 	for _, e := range m.file.Events {
 		types = append(types, e["type"].(string))
 	}
-	// Counted messages first, then each thing once, in the order it was last set.
-	if got, want := strings.Join(types, " "), "count count count settings pause counts"; got != want {
+	// Counted messages first, then each thing once, in the order it was first set.
+	if got, want := strings.Join(types, " "), "count count count pause counts"; got != want {
 		t.Fatalf("events = %s, want %s", got, want)
 	}
 	if e := m.file.Events[0]; e["tally"] != "pets" || e["user"] != "42" || e["message"] != "500" || e["at"] != float64(syncTestNow.Unix()) {
 		t.Errorf("count event = %v", e)
 	}
-	// Each carries the value at the time of sending.
-	if file := m.file.Events[3]["file"].(string); !strings.Contains(file, "base_chance = 40") || !strings.Contains(file, `name = "pets"`) {
-		t.Errorf("settings event's file:\n%s", file)
-	}
-	if got := m.file.Events[4]["pause"]; got != "forever" {
+	if got := m.file.Events[3]["pause"]; got != "forever" {
 		t.Errorf("pause = %v, want forever", got)
 	}
-	counts := m.file.Events[5]["counts"].([]any)
+	counts := m.file.Events[4]["counts"].([]any)
 	if len(counts) != 1 || counts[0].(map[string]any)["user"] != "44" {
 		t.Errorf("counts = %v, want only user 44's", counts)
 	}
@@ -143,7 +148,7 @@ func TestSyncSendsChanges(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].Count != 1 {
 		t.Errorf("counts after applying its own message = %+v, err %v", got, err)
 	}
-	if s.pending() || !s.flush(ctx, syncTestNow) || len(*sent) != 1 {
+	if s.pending() || !s.flush(ctx, syncTestNow) || len(*sent) != 2 {
 		t.Errorf("applying a sync message sent another: %d sent", len(*sent))
 	}
 }
@@ -216,7 +221,8 @@ func TestSyncSkipsWhatThisBotDoesNotKeep(t *testing.T) {
 	events, ok := s.read(syncFile[any](t,
 		map[string]any{"type": "record", "user": "42", "message": message, "words": 5},
 		map[string]any{"type": "dossier", "user": "42", "enlisted": nil},
-		map[string]any{"type": "raads", "user": "42", "score": 3},
+		map[string]any{"type": "raads", "user": "42", "score": 241},
+		map[string]any{"type": "raads", "user": "42"},
 		map[string]any{"type": "from-the-future"},
 		map[string]any{"type": "count", "tally": "nope", "user": "42", "message": message, "at": syncTestNow.Unix()},
 		map[string]any{"type": "count", "tally": "pets", "user": "0", "message": message, "at": syncTestNow.Unix()},
@@ -239,6 +245,9 @@ func TestSyncSkipsWhatThisBotDoesNotKeep(t *testing.T) {
 	if settings, _ := st.Settings(ctx, syncTestGuild); settings.BaseChance != store.DefaultSettings().BaseChance || settings.Paused(syncTestNow) {
 		t.Errorf("an invalid event changed the settings: %+v", settings)
 	}
+	if scores, err := st.RaadsScores(ctx, syncTestGuild); err != nil || len(scores) != 0 {
+		t.Errorf("invalid scores were saved: %v, %v", scores, err)
+	}
 }
 
 func TestSyncStateFromAnotherBot(t *testing.T) {
@@ -252,8 +261,22 @@ func TestSyncStateFromAnotherBot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The sender's state has dossiers and scores this bot doesn't keep, a tally counted by topic,
-	// and no "old" tally.
+	const dossierUser, dossierChannel snowflake.ID = 101, 102
+	if _, err := st.ActivateDossiers(ctx, syncTestGuild, store.DossierSettings{
+		Channels: []snowflake.ID{dossierChannel}, ShareChannel: dossierChannel,
+	}, []snowflake.ID{dossierUser}, syncTestNow.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordDossierActivity(ctx, store.DossierActivity{
+		Guild: syncTestGuild, User: dossierUser, Channel: dossierChannel, Message: snowflake.New(syncTestNow), Sent: syncTestNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetRaads(ctx, syncTestGuild, 42, 9); err != nil {
+		t.Fatal(err)
+	}
+	// The sender's state has dossiers, which this bot doesn't keep, a tally counted by topic, and no
+	// "old" tally.
 	state := map[string]any{
 		"type": "state",
 		"settings": "format = 1\nbase_chance = 33\n\n[[tallies]]\nname = \"pets\"\nreaction = \"🐾\"\nwords = { word = [\"cat\"] }\n\n" +
@@ -263,12 +286,22 @@ func TestSyncStateFromAnotherBot(t *testing.T) {
 			"pause":       "forever",
 			"tallies":     []any{map[string]any{"name": "vibes", "counts": []any{map[string]any{"user": "7", "count": 4, "last": 1700000000}}}},
 			"dossiers":    []any{map[string]any{"user": "7", "enlisted": 1700000000, "days": []any{}}},
-			"raads":       map[string]any{"7": 120},
+			"raads":       []any{map[string]any{"user": "7", "score": 120}},
 		},
 	}
 	events, _ := s.read(syncFile(t, state))
 	if err := s.apply(ctx, 9000, events, syncTestNow); err != nil {
 		t.Fatal(err)
+	}
+	dossier, err := st.ReadDossier(ctx, syncTestGuild, dossierUser, []snowflake.ID{dossierChannel}, syncTestNow)
+	if err != nil || dossier.Messages != 1 {
+		t.Fatalf("peer push changed the native dossier: %+v (%v)", dossier, err)
+	}
+	if n, err := st.EnlistedCount(ctx, syncTestGuild); err != nil || n != 0 {
+		t.Errorf("a bot without opt-in dossiers saved %d, %v", n, err)
+	}
+	if scores, err := st.RaadsScores(ctx, syncTestGuild); err != nil || len(scores) != 1 || scores[0] != (store.RaadsScore{UserID: 7, Score: 120}) {
+		t.Errorf("scores = %v, %v, want only the sender's", scores, err)
 	}
 	settings, _ := st.Settings(ctx, syncTestGuild)
 	if settings.BaseChance != 33 || !settings.PausedForever {
@@ -458,7 +491,7 @@ func TestSyncRunStartsAndStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := r.start(ctx)
 	deadline := time.Now().Add(5 * time.Second)
-	for !r.synced.is(syncTestGuild) {
+	for r.synced.in(syncTestGuild) == nil {
 		if time.Now().After(deadline) {
 			t.Fatal("sync didn't start")
 		}
@@ -476,7 +509,7 @@ func TestSyncRunStartsAndStops(t *testing.T) {
 	if m := api.posted[0]; m.AllowedMentions == nil || m.Content != "CIABot sync: 1 change" {
 		t.Errorf("posted message = %+v", m)
 	}
-	if r.synced.is(syncTestGuild) || r.sync.Load() != nil {
+	if r.synced.in(syncTestGuild) != nil || r.sync.Load() != nil {
 		t.Error("sync still looks running after it stopped")
 	}
 }
@@ -486,7 +519,7 @@ func TestSyncDoesNotRunWithABadChannel(t *testing.T) {
 	r, _, _ := newTestRunner(t, api, nil)
 	r.info = fakeSyncInfo{guild: syncTestGuild, problem: "@everyone can see it"}
 	<-r.start(context.Background())
-	if r.sync.Load() != nil || r.synced.is(syncTestGuild) {
+	if r.sync.Load() != nil || r.synced.in(syncTestGuild) != nil {
 		t.Error("sync runs through a channel that failed its checks")
 	}
 	// The bot then acts on everything, as one that doesn't sync.
@@ -593,4 +626,46 @@ func TestPipelineLeavesMessagesToTheActingBot(t *testing.T) {
 	if hooked != 1 {
 		t.Errorf("hooks ran %d times on this bot's message, want 1", hooked)
 	}
+}
+
+// A settings event carries the embed and sticker settings, and a sticker the server doesn't have
+// becomes none, as in an import. When Discord can't say, the sticker stays.
+func TestSyncCarriesStickerSettings(t *testing.T) {
+	ctx := context.Background()
+	from, fromStore, sent, _ := newTestSyncer(t)
+	if _, err := fromStore.UpdateSettings(ctx, syncTestGuild, func(x *store.Settings) error {
+		x.EmbedsMode, x.TrackingSticker, x.TrackingStickerChance, x.TrackingStickerCooldown = store.EmbedsReply, 70, 25, 3600
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !from.flush(ctx, syncTestNow) || len(*sent) != 1 {
+		t.Fatalf("sent %d messages, want 1", len(*sent))
+	}
+	for has, want := range map[bool]snowflake.ID{true: 70, false: 0} {
+		to, toStore, _, _ := newTestSyncer(t)
+		to.hasSticker = func(_ context.Context, id snowflake.ID) bool { return has && id == 70 }
+		events, ok := to.read((*sent)[0].body)
+		if !ok {
+			t.Fatal("the message isn't readable")
+		}
+		if err := to.apply(ctx, snowflake.New(syncTestNow), events, syncTestNow); err != nil {
+			t.Fatal(err)
+		}
+		got, err := toStore.Settings(ctx, syncTestGuild)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.EmbedsMode != store.EmbedsReply || got.TrackingSticker != want || got.TrackingStickerChance != 25 || got.TrackingStickerCooldown != 3600 {
+			t.Errorf("has the sticker: %t: settings = %+v, want sticker %d", has, got, want)
+		}
+	}
+}
+
+func (f *fakeSyncAPI) GetStickers(snowflake.ID, ...rest.RequestOpt) ([]discord.Sticker, error) {
+	return nil, nil
+}
+
+func (f *roleAPI) GetStickers(snowflake.ID, ...rest.RequestOpt) ([]discord.Sticker, error) {
+	return nil, nil
 }

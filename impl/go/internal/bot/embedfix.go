@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/nullposters/ciabot/impl/go/internal/embed"
 	"github.com/nullposters/ciabot/impl/go/internal/media"
+	"github.com/nullposters/ciabot/impl/go/internal/redact"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -52,7 +55,8 @@ const (
 
 // embedFixer replies to links that barely preview in Discord with fixed links that do, and hides
 // the original's previews (spec section 8). For rules that upload, it posts the video itself
-// first (section 8.8). Its hook runs in the message pipeline after the cover-up, so it sees every
+// first (section 8.8). When the pipeline already replaced the message with its links fixed (section
+// 8.5), only the tracking sticker (section 8.6) is left to do. Its hook runs in the message pipeline after the cover-up, so it sees every
 // message from a person, whatever the redaction settings (bypass prefix, pause, enabled, channel
 // lists). Bots and webhooks, the bot's own messages included, never get here.
 type embedFixer struct {
@@ -69,42 +73,71 @@ type embedFixer struct {
 	stopping context.Context
 	// limit is a server's upload limit in bytes (uploadLimit by its boost tier).
 	limit func(guildID snowflake.ID) int64
-	log   *slog.Logger
+	// rng draws the tracking sticker's chance.
+	rng redact.Rand
+	log *slog.Logger
 	// uploadFor overrides uploadTimeout, encodeFor media.EncodeBudget, typingTick typingEvery and
 	// freeMemory debug.FreeOSMemory, for tests.
 	uploadFor  time.Duration
 	encodeFor  time.Duration
 	typingTick time.Duration
 	freeMemory func()
+
+	// stickerMu guards lastSticker, when each person last got the tracking sticker, by the time of
+	// their message. It's kept in memory only.
+	stickerMu   sync.Mutex
+	lastSticker map[stickerKey]time.Time
 }
 
+// stickerKey is a person in a server.
+type stickerKey struct{ guild, user snowflake.ID }
+
 // hook is the embed fixer's messageHook. It replies to the replay when the cover-up replaced the
-// message (the original is gone then), else to the message itself. Problems are logged, never
-// shown in the channel.
+// message (the original is gone then), else to the message itself, and then sends the tracking
+// sticker if one is due. Problems are logged, never shown in the channel.
 func (f *embedFixer) hook(ctx context.Context, in incoming, out outcome) {
+	if excluded(in.settings, in.Message, store.FeatureEmbeds) {
+		return
+	}
 	m := in.Message
 	log := f.log.With(
 		slog.String("guild_id", in.GuildID.String()),
 		slog.String("channel_id", m.ChannelID.String()),
 		slog.String("message_id", m.ID.String()),
 	)
-	settings, err := f.settings.Settings(ctx, in.GuildID)
-	if err != nil {
-		log.Error("embed fixes: load settings", slog.Any("err", err))
-		return
+	settings := in.settings
+	if settings == nil {
+		loaded, err := f.settings.Settings(ctx, in.GuildID)
+		if err != nil {
+			log.Error("embed fixes: load settings", slog.Any("err", err))
+			return
+		}
+		settings = &loaded
 	}
 	if !settings.EmbedsEnabled || len(settings.EmbedFixes) == 0 {
 		return
 	}
-	fixes := embed.Find(m.Content, store.EmbedRules(settings.EmbedFixes))
-	if len(fixes.Links) == 0 {
+	if !out.Fixed && !f.reply(ctx, log, in, out, *settings) {
 		return
+	}
+	if settings.TrackingSticker != 0 && embed.HasTracking(m.Content, store.EmbedRules(settings.EmbedFixes)) {
+		f.sticker(ctx, log, in, out, *settings)
+	}
+}
+
+// reply replies with the message's fixed links and hides its previews (spec section 8.3). It
+// reports whether a fix went out.
+func (f *embedFixer) reply(ctx context.Context, log *slog.Logger, in incoming, out outcome, settings store.Settings) bool {
+	m := in.Message
+	fixes := embed.Find(m.Content, store.EmbedRules(settings.EmbedFixes), embed.FakeQuery)
+	if len(fixes.Links) == 0 {
+		return false
 	}
 
 	ch, err := f.channels.channel(ctx, in.GuildID, m.ChannelID)
 	if err != nil {
 		log.Error("embed fixes: look up channel", slog.Any("err", err))
-		return
+		return false
 	}
 	send := discord.PermissionSendMessages
 	if ch.ThreadID != 0 {
@@ -112,19 +145,19 @@ func (f *embedFixer) hook(ctx context.Context, in incoming, out outcome) {
 	}
 	if missing := ch.missing(send, discord.PermissionEmbedLinks); len(missing) > 0 {
 		log.Warn("embed fixes: missing permissions, no reply", slog.String("missing", strings.Join(missing, ", ")))
-		return
+		return false
 	}
 
 	target, flags := m.ID, m.Flags
 	if out.Replay != nil {
 		target, flags = out.Replay.ID, out.Replay.Flags
 	}
-	guildID, channelID := in.GuildID, m.ChannelID
-	ref := &discord.MessageReference{MessageID: &target, ChannelID: &channelID, GuildID: &guildID}
+	ref := replyReference(in, out)
 
 	uploaded := make([]bool, len(fixes.Links))
-	if len(fixes.Uploads) > 0 && f.videos != nil {
-		uploaded = f.upload(log, guildID, channelID, ch, ref, fixes)
+	// With replace, nothing is uploaded, also when it falls back to replying (spec section 8.8).
+	if len(fixes.Uploads) > 0 && f.videos != nil && settings.EmbedsMode == store.EmbedsReply {
+		uploaded = f.upload(log, in.GuildID, m.ChannelID, ch, ref, fixes)
 		// The pipeline's deadline may have passed while the videos went out.
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), replyTimeout)
@@ -145,18 +178,18 @@ func (f *embedFixer) hook(ctx context.Context, in incoming, out outcome) {
 			log.Error("embed fixes: reply failed",
 				slog.String("missing", permissionHint(err, "Send Messages or Embed Links")),
 				slog.Any("err", safeErr(err)))
-			return
+			return len(links) < len(fixes.Links) // a video may be out
 		}
 	}
 	log.Info("embed fixes: replied", slog.Int("links", len(links)), slog.Int("videos", len(fixes.Links)-len(links)),
 		slog.Bool("hide_previews", fixes.HidePreviews))
 
 	if !fixes.HidePreviews {
-		return
+		return true
 	}
 	if missing := ch.missing(discord.PermissionManageMessages); len(missing) > 0 {
 		log.Warn("embed fixes: can't hide previews", slog.String("missing", strings.Join(missing, ", ")))
-		return
+		return true
 	}
 	// Only SUPPRESS_EMBEDS may change on someone else's message, so keep its other flags as they are.
 	flags = flags.Add(discord.MessageFlagSuppressEmbeds)
@@ -165,6 +198,74 @@ func (f *embedFixer) hook(ctx context.Context, in incoming, out outcome) {
 			slog.String("missing", permissionHint(err, "Manage Messages")),
 			slog.Any("err", safeErr(err)))
 	}
+	return true
+}
+
+// replyReference makes a message a reply to the replay if there is one, else to the original.
+func replyReference(in incoming, out outcome) *discord.MessageReference {
+	target := in.Message.ID
+	if out.Replay != nil {
+		target = out.Replay.ID
+	}
+	return &discord.MessageReference{MessageID: &target, ChannelID: &in.Message.ChannelID, GuildID: &in.GuildID}
+}
+
+// sticker replies with the tracking sticker, unless its cooldown or its chance says no (spec section
+// 8.6).
+func (f *embedFixer) sticker(ctx context.Context, log *slog.Logger, in incoming, out outcome, settings store.Settings) {
+	undo, due := f.stickerDue(in, settings)
+	if !due {
+		return
+	}
+	// The pipeline's deadline may have passed while videos went out.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), replyTimeout)
+	defer cancel()
+	if _, err := f.api.CreateMessage(in.Message.ChannelID, discord.MessageCreate{
+		StickerIDs:       []snowflake.ID{settings.TrackingSticker},
+		MessageReference: replyReference(in, out),
+		AllowedMentions:  noMentions(),
+	}, rest.WithCtx(ctx)); err != nil {
+		undo()
+		log.Error("embed fixes: tracking sticker failed",
+			slog.String("sticker_id", settings.TrackingSticker.String()),
+			slog.String("missing", permissionHint(err, "Send Messages")),
+			slog.Any("err", safeErr(err)))
+	}
+}
+
+// stickerDue reports whether the message's author gets the tracking sticker: past their cooldown,
+// which draws nothing, and then by chance. Their cooldown starts right away, so two messages at once
+// don't both get it; undo takes that back when the sticker doesn't go out.
+func (f *embedFixer) stickerDue(in incoming, settings store.Settings) (undo func(), due bool) {
+	f.stickerMu.Lock()
+	defer f.stickerMu.Unlock()
+	key, at := stickerKey{in.GuildID, in.Message.Author.ID}, in.Message.ID.Time()
+	last, had := f.lastSticker[key]
+	cooldown := time.Duration(settings.TrackingStickerCooldown) * time.Second
+	if cooldown > 0 && had && at.Sub(last) < cooldown {
+		return nil, false
+	}
+	if f.rng.IntN(100) >= settings.TrackingStickerChance {
+		return nil, false
+	}
+	if f.lastSticker == nil {
+		f.lastSticker = map[stickerKey]time.Time{}
+	}
+	// No cooldown is longer than this, so older times don't matter anymore.
+	maps.DeleteFunc(f.lastSticker, func(_ stickerKey, t time.Time) bool { return at.Sub(t) > store.MaxTallyCooldown })
+	f.lastSticker[key] = at
+	return func() {
+		f.stickerMu.Lock()
+		defer f.stickerMu.Unlock()
+		if !f.lastSticker[key].Equal(at) {
+			return // a later message got it meanwhile
+		}
+		if had {
+			f.lastSticker[key] = last
+		} else {
+			delete(f.lastSticker, key)
+		}
+	}, true
 }
 
 // upload posts the video of each link whose rule uploads, each as its own reply (spec section

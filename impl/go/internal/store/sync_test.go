@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -126,6 +128,30 @@ func TestChangesAreReported(t *testing.T) {
 	step("a deleted tally", settings, func() error { return s.DeleteTally(ctx, guild, "dotnet") })
 	step("imported settings", settings, func() error {
 		return s.ImportSettings(ctx, guild, func(*Settings, *[]Tally) error { return nil })
+	})
+	step("a score", []Change{{Kind: ChangeRaads, User: 7}}, func() error { return s.SetRaads(ctx, guild, 7, 50) })
+	step("a deleted score", []Change{{Kind: ChangeRaads, User: 7}}, func() error { return s.DeleteRaads(ctx, guild, 7) })
+	step("no score to delete", nil, func() error {
+		if err := s.DeleteRaads(ctx, guild, 7); !errors.Is(err, ErrNotFound) {
+			t.Errorf("err = %v", err)
+		}
+		return nil
+	})
+	opened := Change{Kind: ChangeDossier, User: 7}
+	for _, want := range [][]Change{{opened}, nil} { // the second time, they have a file
+		step("enlisting", want, func() error { _, err := s.Enlist(ctx, guild, 7, enlistNow); return err })
+	}
+	record := EnlistRecord{User: 7, Message: 500, Day: EnlistDay(enlistNow), Totals: EnlistTotals{Messages: 1}}
+	for _, want := range [][]Change{{{Kind: ChangeRecord, Record: &record}}, nil} { // once per message
+		step("a recorded message", want, func() error { _, err := s.RecordEnlisted(ctx, guild, record, enlistNow); return err })
+	}
+	deleted := Change{Kind: ChangeDossier, User: 7, Days: true}
+	for _, want := range [][]Change{{deleted}, nil} {
+		step("a deleted dossier", want, func() error { _, err := s.DeleteEnlistFile(ctx, guild, 7); return err })
+	}
+	step("imported people", []Change{deleted, {Kind: ChangeRaads, User: 8}}, func() error {
+		_, err := s.ImportData(ctx, guild, DataImport{Files: []EnlistFile{{User: 7, Enlisted: enlistNow}}, Raads: []RaadsScore{{8, 1}}})
+		return err
 	})
 	step("a quiet change", nil, func() error {
 		_, err := s.UpdateSettings(Quiet(ctx), guild, func(st *Settings) error { st.BaseChance = 40; return nil })
@@ -273,4 +299,77 @@ func TestTallyKeepsItsTopic(t *testing.T) {
 			t.Errorf("%s: valid, want refused", name)
 		}
 	}
+}
+
+func TestApplySyncStateRollsBackOnInvalidCounts(t *testing.T) {
+	s := openTemp(t)
+	ctx := t.Context()
+	const guild snowflake.ID = 1
+	if err := s.CreateTally(ctx, guild, dotnet()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Settings(ctx, guild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := heard(s)
+	version := SyncVersion{Message: 7}
+	repeated := TallyCount{UserID: 1, Count: 2, Last: t0}
+	err = s.ApplySyncState(ctx, guild, version, func(st *Settings, tallies *[]Tally) error {
+		st.BaseChance = 33
+		return nil
+	}, DataImport{Pause: &Pause{Forever: true}, Counts: map[string][]TallyCount{"dotnet": {repeated, repeated}}, Exact: true}, nil)
+	if err == nil {
+		t.Fatal("invalid counts applied")
+	}
+	got, err := s.Settings(ctx, guild)
+	if err != nil || !reflect.DeepEqual(got, before) {
+		t.Fatalf("settings changed: %+v, %v", got, err)
+	}
+	if _, known, err := s.SyncVersionOf(ctx, guild, SyncFloor); err != nil || known {
+		t.Fatalf("failed push marked applied: %t %v", known, err)
+	}
+	if len(*changes) != 0 {
+		t.Fatalf("failed push produced changes: %v", *changes)
+	}
+}
+
+// Still never runs between a change being saved and the listener hearing of it.
+func TestStillSeesOnlyChangesHeard(t *testing.T) {
+	s, ctx := openTemp(t), context.Background()
+	const guild = snowflake.ID(1)
+	if err := s.CreateTally(ctx, guild, dotnet()); err != nil {
+		t.Fatal(err)
+	}
+	var heard atomic.Int64
+	s.SetListener(func(snowflake.ID, Change) { heard.Add(1) })
+	const changes = 200
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range changes {
+			if _, _, err := s.Increment(ctx, guild, "dotnet", 1, t0, snowflake.ID(i+1)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for saved := 0; saved < changes && !t.Failed(); {
+		err := s.Still(func() error {
+			before := int(heard.Load())
+			counts, err := s.TallyCounts(ctx, guild, "dotnet")
+			if err != nil {
+				return err
+			}
+			if len(counts) > 0 {
+				saved = counts[0].Count
+			}
+			if after := int(heard.Load()); saved != before || after != before {
+				t.Errorf("%d changes saved, but %d heard before and %d after", saved, before, after)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
 }

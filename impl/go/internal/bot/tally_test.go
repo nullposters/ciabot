@@ -249,8 +249,7 @@ func TestTallyHookStoreErrorsAreLogged(t *testing.T) {
 	})
 }
 
-// The pipeline runs the tally hook whatever stops the cover-up: here the bypass prefix and a
-// pause, with trigger words that would otherwise redact.
+// Bypass skips the whole pipeline; pause and enabled only stop redaction.
 func TestTallyHookRunsWhenCoverUpIsSkipped(t *testing.T) {
 	for name, edit := range map[string]func(*store.Settings){
 		"bypass prefix": func(s *store.Settings) {},
@@ -274,8 +273,12 @@ func TestTallyHookRunsWhenCoverUpIsSkipped(t *testing.T) {
 			if len(h.api.executes) != 0 {
 				t.Errorf("cover-up ran: %v", h.api.calls)
 			}
-			if len(th.store.incs) != 1 || len(th.api.got) != 3 {
-				t.Errorf("tally counted %v, reacted %v; want 1 and 3", th.store.incs, th.api.got)
+			counts, reactions := 1, 3
+			if name == "bypass prefix" {
+				counts, reactions = 0, 0
+			}
+			if len(th.store.incs) != counts || len(th.api.got) != reactions {
+				t.Errorf("tally counted %v, reacted %v; want %d and %d", th.store.incs, th.api.got, counts, reactions)
 			}
 		})
 	}

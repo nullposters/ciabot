@@ -18,6 +18,7 @@ const guild = snowflake.ID(111111111111111111)
 func TestDefaultSettings(t *testing.T) {
 	want := Settings{
 		Enabled:      true,
+		RandomChance: 50, RandomWordChance: 800, RandomMode: "words", ChannelsCover: "redaction", TalliesEnabled: true, ReactionsEnabled: true,
 		BaseChance:   20,
 		Escalation:   15,
 		MaxChance:    90,
@@ -38,6 +39,8 @@ func TestDefaultSettings(t *testing.T) {
 			{Site: "reddit.com", Host: "rxddit.com"},
 			{Site: "bsky.app", Host: "bskx.app"},
 		},
+		EmbedsMode:            "replace",
+		TrackingStickerChance: 100,
 	}
 	got := DefaultSettings()
 	if !reflect.DeepEqual(got, want) {
@@ -86,7 +89,7 @@ func TestSettingsValidate(t *testing.T) {
 			for i := range s.Words {
 				s.Words[i] = Word{Text: fmt.Sprintf("w%d", i)}
 			}
-		}, "at most 200 words"},
+		}, "at most 1000 words"},
 		{"no styles", func(s *Settings) { s.Styles = nil }, "at least one redaction style"},
 		{"blank style", func(s *Settings) { s.Styles = []string{" "} }, "redaction style is empty"},
 		{"style with backtick", func(s *Settings) { s.Styles = []string{"[RE`DACTED]"} }, "can't contain a backtick"},
@@ -199,6 +202,7 @@ func TestSettingsRoundTrip(t *testing.T) {
 		PausedForever: false,
 		EmbedsEnabled: false,
 		EmbedFixes:    []EmbedFix{{Site: "youtube.com", Host: "yt.example", KeepQuery: true}},
+		EmbedsMode:    EmbedsReply, TrackingSticker: 444444444444444444, TrackingStickerChance: 40, TrackingStickerCooldown: 3600,
 	}
 	if err := s.SaveSettings(ctx, guild, want); err != nil {
 		t.Fatal(err)
@@ -277,6 +281,8 @@ func TestSettingsMissingFieldsGetDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := DefaultSettings()
+	want.RandomChance = 0
+	want.EmbedsMode = EmbedsReply
 	want.Enabled = false
 	want.BaseChance = 33
 	if !reflect.DeepEqual(got, want) {
@@ -514,5 +520,65 @@ func TestUpdateSettingsConcurrentEditsAreNotLost(t *testing.T) {
 	}
 	if len(got.Words) != n {
 		t.Errorf("%d words stored, want %d (an update was lost)", len(got.Words), n)
+	}
+}
+
+func TestLegacySettingsKeepRandomRedactionOff(t *testing.T) {
+	st, err := decodeSettings(`{"base_chance":25}`, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.RandomChance != 0 || st.RandomWordChance != 800 || !st.TalliesEnabled || !st.ReactionsEnabled || st.BaseChance != 25 {
+		t.Fatalf("legacy settings decoded as %+v", st)
+	}
+	st, err = decodeSettings(`{"random_chance":50}`, 1)
+	if err != nil || st.RandomChance != 50 {
+		t.Fatalf("explicit settings decoded as %+v (%v)", st, err)
+	}
+}
+
+// A server stored before embeds_mode existed keeps getting replies, also once it is saved again; a
+// new server gets replace.
+func TestEmbedsModeStoredBeforeItExisted(t *testing.T) {
+	s, ctx := openTemp(t), context.Background()
+	if _, err := s.db.ExecContext(ctx, "INSERT INTO guild_settings (guild_id, settings, updated_at) VALUES (?, ?, 0)",
+		int64(guild), `{"enabled":true,"embeds_enabled":true}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnsureGuild(ctx, guild); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateSettings(ctx, guild, func(st *Settings) error { st.BaseChance = 1; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnsureGuild(ctx, guild+1); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[snowflake.ID]string{guild: EmbedsReply, guild + 1: EmbedsReplace} {
+		got, err := s.Settings(ctx, id)
+		if err != nil || got.EmbedsMode != want || got.TrackingSticker != 0 || got.TrackingStickerChance != 100 || got.TrackingStickerCooldown != 0 {
+			t.Errorf("server %s = %+v, %v; want mode %s and no sticker", id, got, err, want)
+		}
+	}
+}
+
+func TestValidateStickerAndMode(t *testing.T) {
+	for name, edit := range map[string]func(*Settings){
+		"mode":              func(s *Settings) { s.EmbedsMode = "upload" },
+		"chance 0":          func(s *Settings) { s.TrackingStickerChance = 0 },
+		"chance 101":        func(s *Settings) { s.TrackingStickerChance = 101 },
+		"negative cooldown": func(s *Settings) { s.TrackingStickerCooldown = -1 },
+		"cooldown too long": func(s *Settings) { s.TrackingStickerCooldown = 7*24*3600 + 1 },
+	} {
+		st := DefaultSettings()
+		edit(&st)
+		if st.Validate() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	st := DefaultSettings()
+	st.TrackingStickerCooldown = 7 * 24 * 3600
+	if err := st.Validate(); err != nil {
+		t.Errorf("a 7 day cooldown: %v", err)
 	}
 }

@@ -19,7 +19,7 @@ import (
 
 func (d *dossierCommands) view(e *handler.CommandEvent) error {
 	guild := e.GuildID()
-	if guild == nil || !slices.Contains(d.allowed, *guild) || e.Member() == nil || e.Member().Pending {
+	if guild == nil || e.Member() == nil || e.Member().Pending {
 		return e.CreateMessage(reply("Dossiers are unavailable in this server."))
 	}
 	if err := e.DeferCreateMessage(true); err != nil {
@@ -29,7 +29,7 @@ func (d *dossierCommands) view(e *handler.CommandEvent) error {
 	defer cancel()
 	message, err := d.readView(ctx, e, *guild)
 	if err != nil {
-		message = failureReply(d.log, "/cia dossier view", guild.String(), err).Content
+		message = failureReply(d.log, userCmd+" dossier view", guild.String(), err).Content
 	}
 	return updateDossierResponse(e, message)
 }

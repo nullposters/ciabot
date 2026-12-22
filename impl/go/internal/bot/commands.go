@@ -9,8 +9,8 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
-	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -23,22 +23,55 @@ type slashCommand struct {
 	routes func(r handler.Router)
 }
 
-// commandSet is every command the bot serves. A new feature adds its commands
-// here. st and log may be nil when only the definitions are needed.
-// synced is the server sync is running in, if any; nil when sync isn't set up.
-func commandSet(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced *syncedGuild) []slashCommand {
-	dossiers := &dossierCommands{st: st, log: log, allowed: allowed}
-	return []slashCommand{
-		ciaCommand(st, log, dossiers),
-		adminCommand(st, log, dossiers, synced),
-		tallyCommand(st, log),
-		leaderboardCommand(st, log),
+// with is the command with one more option and its routes.
+func (c slashCommand) with(option discord.ApplicationCommandOption, routes func(handler.Router)) slashCommand {
+	base := c.routes
+	c.create.Options = append(c.create.Options, option)
+	c.routes = func(r handler.Router) {
+		base(r)
+		routes(r)
 	}
+	return c
 }
 
-// Commands is every application command the bot registers.
-func Commands() []discord.ApplicationCommandCreate {
-	set := commandSet(nil, nil, nil, nil)
+// withSetOption is the /cia-admin command with one more option on its set subcommand.
+func (c slashCommand) withSetOption(option discord.ApplicationCommandOption) slashCommand {
+	for i, o := range c.create.Options {
+		if set, ok := o.(discord.ApplicationCommandOptionSubCommand); ok && set.Name == "set" {
+			set.Options = append(set.Options, option)
+			c.create.Options[i] = set
+		}
+	}
+	return c
+}
+
+// commandSet is every command the bot serves. A new feature adds its commands
+// here. st and log may be nil when only the definitions are needed.
+// synced is the server sync is running in, if any; nil when sync isn't set up. raadsURL is
+// config.Config.RaadsURL.
+func commandSet(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel, raadsURL string) []slashCommand {
+	raads := raadsCommands{st: st, log: log, link: raadsURL}
+	cia := ciaCommand(st, log, dossiers, model).with(raadsOptions(), func(r handler.Router) { r.Route("/raads", raads.routes) })
+	admin := adminCommand(st, log, dossiers, synced, model)
+	switch dossiers {
+	case config.DossiersRoster:
+		d := &dossierCommands{st: st, log: log}
+		cia = cia.with(dossierViewOptions(), func(r handler.Router) { r.Command("/dossier/view", d.view) })
+		admin = admin.with(dossierAdminOptions(), func(r handler.Router) { r.Route("/dossier", d.adminRoutes) })
+	case config.DossiersEnlist:
+		d := &enlistCommands{st: st, log: log, model: model, now: time.Now}
+		cia = cia.with(enlistOptions(), func(r handler.Router) { r.Route("/dossier", d.routes) })
+		admin = admin.with(enlistAdminOptions(), func(r handler.Router) {
+			r.Route("/dossiers", newAdmin(st, log, dossiers).enlistRoutes)
+		}).withSetOption(discord.ApplicationCommandOptionBool{Name: "dossiers", Description: "Switch dossiers on or off (off keeps the files)"})
+	}
+	return []slashCommand{cia, admin}
+}
+
+// Commands is every application command the bot registers, with the commands of its kind of
+// dossiers (config.Config.Dossiers).
+func Commands(dossiers string) []discord.ApplicationCommandCreate {
+	set := commandSet(nil, nil, dossiers, nil, nil, "")
 	cmds := make([]discord.ApplicationCommandCreate, len(set))
 	for i, c := range set {
 		cmds[i] = c.create
@@ -47,18 +80,9 @@ func Commands() []discord.ApplicationCommandCreate {
 }
 
 // router maps slash command paths to their handlers.
-func router(st *store.Store, log *slog.Logger, dossierGuilds ...[]snowflake.ID) *handler.Mux {
-	var allowed []snowflake.ID
-	if len(dossierGuilds) != 0 {
-		allowed = dossierGuilds[0]
-	}
-	return routerFor(st, log, allowed, nil)
-}
-
-// routerFor is router with the server sync is running in, for /cia-admin sync.
-func routerFor(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced *syncedGuild) *handler.Mux {
+func router(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel, raadsURL string) *handler.Mux {
 	r := handler.New()
-	for _, c := range commandSet(st, log, allowed, synced) {
+	for _, c := range commandSet(st, log, dossiers, synced, model, raadsURL) {
 		r.Route("/"+c.create.Name, c.routes)
 	}
 	return r
@@ -68,10 +92,10 @@ func routerFor(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced
 // nothing to do in DMs.
 var guildOnly = []discord.InteractionContextType{discord.InteractionContextTypeGuild}
 
-func ciaCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands) slashCommand {
+func ciaCommand(st *store.Store, log *slog.Logger, dossiers string, model *topicModel) slashCommand {
 	return slashCommand{
 		create: discord.SlashCommandCreate{
-			Name:        "cia",
+			Name:        userCommandName,
 			Description: "Agency business",
 			Contexts:    guildOnly,
 			Options: []discord.ApplicationCommandOption{
@@ -79,12 +103,17 @@ func ciaCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands) sl
 					Name:        "status",
 					Description: "Show what the agency is up to in this server",
 				},
-				dossierViewOptions(),
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "leaderboard",
+					Description: "Show a tally's leaderboard",
+					Options:     []discord.ApplicationCommandOption{tallyOption("The tally to show")},
+				},
 			},
 		},
 		routes: func(r handler.Router) {
-			r.Command("/status", statusHandler(st, log))
-			r.Command("/dossier/view", dossiers.view)
+			r.Command("/status", statusHandler(st, log, dossiers, model))
+			r.Command("/leaderboard", leaderboardHandler(st, log))
+			r.Autocomplete("/leaderboard", tallyAutocomplete(st, log))
 		},
 	}
 }
@@ -129,7 +158,7 @@ func failureReply(log *slog.Logger, what, guildID string, err error) discord.Mes
 	return errorMessage()
 }
 
-func statusHandler(st *store.Store, log *slog.Logger) handler.CommandHandler {
+func statusHandler(st *store.Store, log *slog.Logger, dossiers string, model *topicModel) handler.CommandHandler {
 	return func(e *handler.CommandEvent) error {
 		guildID := e.GuildID()
 		if guildID == nil {
@@ -137,15 +166,26 @@ func statusHandler(st *store.Store, log *slog.Logger) handler.CommandHandler {
 		}
 		settings, err := st.Settings(e.Ctx, *guildID)
 		if err != nil {
-			log.Error("/cia status: load settings", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+			log.Error(userCmd+" status: load settings", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 			return e.CreateMessage(errorMessage())
 		}
 		tallies, err := st.Tallies(e.Ctx, *guildID)
 		if err != nil {
-			log.Error("/cia status: load tallies", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+			log.Error(userCmd+" status: load tallies", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 			return e.CreateMessage(errorMessage())
 		}
-		return e.CreateMessage(statusMessage(settings, len(tallies), time.Now()))
+		msg := statusMessage(settings, len(tallies), time.Now())
+		if dossiers == config.DossiersEnlist {
+			enlisted, err := st.EnlistedCount(e.Ctx, *guildID)
+			if err != nil {
+				return e.CreateMessage(failureReply(log, userCmd+" status: count dossiers", guildID.String(), err))
+			}
+			msg.Content += fmt.Sprintf("\n**Dossiers:** %s, %d enlisted", onOffText(settings.DossiersEnabled), enlisted)
+		}
+		if model != nil || settings.RandomMode == "keywords" {
+			msg.Content += "\n**Topic model:** " + model.state(e.Ctx)
+		}
+		return e.CreateMessage(msg)
 	}
 }
 
@@ -173,6 +213,14 @@ func statusMessage(s store.Settings, tallies int, now time.Time) discord.Message
 		s.BaseChance, s.Escalation, s.MaxChance)
 	fmt.Fprintf(&b, "**Trigger words:** %d · **Styles:** %d · **Tallies:** %d\n", len(s.Words), len(s.Styles), tallies)
 	fmt.Fprintf(&b, "**Bypass:** %s\n", bypass)
+	fmt.Fprintf(&b, "**Random redaction:** %g%% of messages; %g%% per word\n", float64(s.RandomChance)/100, float64(s.RandomWordChance)/100)
+	fmt.Fprintf(&b, "**Tallies:** %s · **Reactions to people:** %s\n", onOffText(s.TalliesEnabled), onOffText(s.ReactionsEnabled))
 	fmt.Fprintf(&b, "**Embed fixes:** %s, %s", pluralCount(len(s.EmbedFixes), "site"), onOffText(s.EmbedsEnabled))
+	if s.EmbedsEnabled {
+		fmt.Fprintf(&b, " (%s)", s.EmbedsMode)
+	}
+	if s.TrackingSticker != 0 {
+		fmt.Fprintf(&b, "\n**Tracking sticker:** %s", stickerRate(s))
+	}
 	return reply(b.String())
 }

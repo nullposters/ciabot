@@ -2,9 +2,11 @@ package bot
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -16,11 +18,6 @@ import (
 
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
-
-// adminCommandName is the mod-only command. It is separate from /cia because
-// Discord applies default_member_permissions to a whole top-level command, and
-// /cia status is for everyone.
-const adminCommandName = "cia-admin"
 
 // maxReplyLen is Discord's message content limit. Longer lists go in a file.
 const maxReplyLen = 2000
@@ -36,13 +33,19 @@ var channelTypes = []discord.ChannelType{
 	discord.ChannelTypeGuildMedia,
 }
 
-func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, synced *syncedGuild) slashCommand {
-	a := admin{st: st, log: log, now: time.Now, pending: &pendingImports{}, fetch: fetchAttachment}
+func newAdmin(st *store.Store, log *slog.Logger, dossiers string) admin {
+	return admin{
+		st: st, log: log, now: time.Now, pending: &pendingImports{}, fetch: fetchAttachment,
+		dataKeys: dataKeys(dossiers),
+	}
+}
+
+func adminCommand(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel) slashCommand {
+	a := newAdmin(st, log, dossiers)
 	return slashCommand{
 		create: adminCommandCreate(),
 		routes: func(r handler.Router) {
-			r.Route("/dossier", dossiers.adminRoutes)
-			r.Command("/sync/push", syncPushHandler(synced))
+			r.Command("/sync/push", syncPushHandler(synced, log))
 			r.Command("/pause", a.mutate("pause", func(d discord.SlashCommandInteractionData, now time.Time) settingsChange {
 				return pauseChange(d.String("duration"), now)
 			}))
@@ -52,6 +55,17 @@ func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, 
 			r.Command("/words/add", a.mutate("words add", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
 				return addWord(d.String("text"), d.String("match"))
 			}))
+			r.Command("/words/add-bulk", a.mutate("words add-bulk", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return addBulkWords(d.String("words"), d.String("match"))
+			}))
+			r.Command("/channels/scope", a.mutate("channels scope", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return func(s *store.Settings) (string, error) {
+					s.ChannelsCover = d.String("covers")
+					return scopeReply(*s), nil
+				}
+			}))
+			a.messageRuleRoutes(r)
+			r.Route("/tally", tallyAdmin{st: st, log: log, model: model}.routes)
 			r.Command("/words/remove", a.mutate("words remove", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
 				return removeWord(d.String("text"))
 			}))
@@ -64,7 +78,11 @@ func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, 
 			}))
 			r.Command("/styles/list", a.view("styles list", stylesList))
 			r.Command("/set", a.mutate("set", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
-				return setChange(setOptionsFrom(d))
+				o := setOptionsFrom(d)
+				if o.RandomMode != nil && *o.RandomMode == "keywords" {
+					o.ModelState = model.state(context.Background())
+				}
+				return setChange(o)
 			}))
 			r.Command("/channels/allow", a.mutate("channels allow", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
 				return listChannel(store.ChannelsAllow, d.Snowflake("channel"))
@@ -88,7 +106,9 @@ func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, 
 				return removeEmbedFix(d.String("site"))
 			}))
 			r.Command("/embeds/list", a.view("embeds list", embedFixesList))
+			r.Command("/embeds/sticker", a.embedsSticker)
 			r.Autocomplete("/embeds/remove", embedSiteAutocomplete(st, log))
+			r.Autocomplete("/embeds/sticker", stickerAutocomplete(log))
 			r.Command("/export", a.export)
 			r.Command("/import", a.importFile)
 			r.Component("/import-confirm/{id}", a.confirmImport)
@@ -120,11 +140,13 @@ func adminCommandCreate() discord.SlashCommandCreate {
 		// in Server Settings > Integrations.
 		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageMessages),
 		Options: []discord.ApplicationCommandOption{
-			dossierAdminOptions(),
+			tallyAdminOptions(),
+			reactionOptions(),
+			exclusionOptions(),
 			sub("export", "Send this server's settings and tallies as a file to edit or import",
-				discord.ApplicationCommandOptionBool{Name: "data", Description: "Also send the pause and tally counts, to move the server to another bot account"}),
+				discord.ApplicationCommandOptionBool{Name: "data", Description: "Also send the data file, to move the server to another bot account"}),
 			sub("import", "Load settings and tallies, or data, after showing what changes",
-				discord.ApplicationCommandOptionAttachment{Name: "file", Description: "A settings (.toml) or data (.json) file from /cia-admin export", Required: true}),
+				discord.ApplicationCommandOptionAttachment{Name: "file", Description: "A settings (.toml) or data (.json) file from " + adminCmd + " export", Required: true}),
 			sub("pause", "Pause redaction for a while, or forever",
 				str("duration", "How long: 30m, 2h, 1d12h, 2w, or forever", true, 50)),
 			sub("resume", "End a pause"),
@@ -149,6 +171,8 @@ func adminCommandCreate() discord.SlashCommandCreate {
 								{Name: "substring", Value: string(store.MatchSubstring)},
 							},
 						}),
+					sub("add-bulk", "Add comma-separated trigger words or phrases",
+						str("words", "Comma-separated words or phrases", true, maxBulkInput), choice("match", "How to match", "word", "substring")),
 					sub("remove", "Remove a trigger word or phrase",
 						str("text", "The word or phrase", true, store.MaxWordLen)),
 					sub("list", "List the trigger words"),
@@ -166,12 +190,18 @@ func adminCommandCreate() discord.SlashCommandCreate {
 				},
 			},
 			sub("set", "Change chances, the bypass prefix, or switch redaction or embed fixes on or off",
+				discord.ApplicationCommandOptionFloat{Name: "random_chance", Description: "Chance (%) to randomly redact a message without a trigger", MinValue: ptr(0.0), MaxValue: ptr(100.0)},
+				discord.ApplicationCommandOptionFloat{Name: "random_word_chance", Description: "Chance (%) to redact each word in a randomly picked message", MinValue: ptr(0.0), MaxValue: ptr(100.0)},
+				choice("random_mode", "Random words, or the message's key words when the topic model is ready", "words", "keywords"),
+				discord.ApplicationCommandOptionBool{Name: "tallies", Description: "Switch tally counting and reactions on or off"},
+				discord.ApplicationCommandOptionBool{Name: "reactions", Description: "Switch reactions to people on or off"},
 				percent("base_chance", "Chance (%) the first trigger word in a message is redacted"),
 				percent("escalation", "Added to the chance (%) for each further trigger word"),
 				percent("max_chance", "Highest chance (%) for any one word"),
 				str("bypass_prefix", "Messages starting with this are never redacted; off turns it off", false, store.MaxBypassPrefix),
 				discord.ApplicationCommandOptionBool{Name: "enabled", Description: "Switch redaction on or off"},
-				discord.ApplicationCommandOptionBool{Name: "embeds", Description: "Switch embed fixes on or off (the sites are kept)"}),
+				discord.ApplicationCommandOptionBool{Name: "embeds", Description: "Switch embed fixes on or off (the sites are kept)"},
+				choice("embeds_mode", "Fix links by replying, or by replacing the message", store.EmbedsReply, store.EmbedsReplace)),
 			discord.ApplicationCommandOptionSubCommandGroup{
 				Name:        "channels",
 				Description: "Where the agency works",
@@ -183,16 +213,17 @@ func adminCommandCreate() discord.SlashCommandCreate {
 					sub("clear", "Remove one channel from the list, or empty it",
 						channel("Channel to remove; leave out to empty the list", false)),
 					sub("list", "Show where the agency works"),
+					sub("scope", "Set what the channel list covers", requiredChoice("covers", "Features covered by this list", "redaction", "everything")),
 				},
 			},
 			discord.ApplicationCommandOptionSubCommandGroup{
 				Name:        "embeds",
-				Description: "Embed fixes: replies with links that preview properly",
+				Description: "Embed fixes: links that preview properly",
 				Options: []discord.ApplicationCommandOptionSubCommand{
 					sub("add", "Fix a site's links with an embed fixer, or change its fixer",
 						str("site", "The site whose links to fix, like instagram.com (a pasted link works too)", true, maxDomainInput),
 						str("host", "The embed fixer, like kkinstagram.com", true, maxDomainInput),
-						discord.ApplicationCommandOptionBool{Name: "keep_query", Description: "Keep what comes after ? in links (default: no, it's usually tracking)"},
+						discord.ApplicationCommandOptionBool{Name: "keep_query", Description: "Keep what comes after ? in links (default: no, it's usually tracking, so it's faked)"},
 						discord.ApplicationCommandOptionBool{Name: "upload", Description: "Post the video itself when it can, the link if not (default: keep as is; off for a new site)"}),
 					sub("remove", "Stop fixing a site's links",
 						discord.ApplicationCommandOptionString{
@@ -200,6 +231,12 @@ func adminCommandCreate() discord.SlashCommandCreate {
 							MaxLength: ptr(maxDomainInput),
 						}),
 					sub("list", "List the embed fixes"),
+					sub("sticker", "Pick a sticker for links with tracking junk; no options turns it off",
+						discord.ApplicationCommandOptionString{
+							Name: "sticker", Description: "One of this server's stickers", Autocomplete: true, MaxLength: ptr(100),
+						},
+						discord.ApplicationCommandOptionInt{Name: "chance", Description: "How often it's sent, in percent", MinValue: ptr(1), MaxValue: ptr(100)},
+						str("cooldown", "Before the same person gets it again: 30m, 1d, or off", false, 50)),
 				},
 			},
 		},
@@ -215,6 +252,8 @@ type admin struct {
 	pending *pendingImports
 	// fetch downloads an attached file of at most max bytes.
 	fetch func(ctx context.Context, url string, max int) ([]byte, error)
+	// dataKeys are the data file keys this deployment has besides the ones every bot does.
+	dataKeys []dataKey
 }
 
 // settingsChange edits a server's settings in place and returns the reply for
@@ -261,17 +300,22 @@ func (a admin) mutate(what string, mk func(discord.SlashCommandInteractionData, 
 		if guildID == nil {
 			return e.CreateMessage(errorMessage())
 		}
-		msg, err := applyChange(e.Ctx, a.st, *guildID, mk(e.SlashCommandInteractionData(), a.now()))
-		if err != nil {
-			return e.CreateMessage(failureReply(a.log, "/cia-admin "+what, guildID.String(), err))
-		}
-		a.log.Info("settings changed",
-			slog.String("command", what),
-			slog.String("guild_id", guildID.String()),
-			slog.String("user_id", e.User().ID.String()),
-		)
-		return e.CreateMessage(reply(msg))
+		return a.change(e, what, *guildID, mk(e.SlashCommandInteractionData(), a.now()))
 	}
+}
+
+// change applies a settings change and replies with what it did.
+func (a admin) change(e *handler.CommandEvent, what string, guildID snowflake.ID, change settingsChange) error {
+	msg, err := applyChange(e.Ctx, a.st, guildID, change)
+	if err != nil {
+		return e.CreateMessage(failureReply(a.log, adminCmd+" "+what, guildID.String(), err))
+	}
+	a.log.Info("settings changed",
+		slog.String("command", what),
+		slog.String("guild_id", guildID.String()),
+		slog.String("user_id", e.User().ID.String()),
+	)
+	return e.CreateMessage(reply(msg))
 }
 
 // view handles a read-only subcommand.
@@ -283,7 +327,7 @@ func (a admin) view(what string, render func(store.Settings) discord.MessageCrea
 		}
 		s, err := a.st.Settings(e.Ctx, *guildID)
 		if err != nil {
-			return e.CreateMessage(failureReply(a.log, "/cia-admin "+what, guildID.String(), err))
+			return e.CreateMessage(failureReply(a.log, adminCmd+" "+what, guildID.String(), err))
 		}
 		return e.CreateMessage(render(s))
 	}
@@ -299,7 +343,7 @@ func pauseChange(arg string, now time.Time) settingsChange {
 		var msg string
 		if forever {
 			s.PausedForever, s.PausedUntil = true, time.Time{}
-			msg = "Redaction paused until someone runs `/cia-admin resume`."
+			msg = "Redaction paused until someone runs `" + adminCmd + " resume`."
 		} else {
 			until := now.Add(d)
 			s.PausedForever, s.PausedUntil = false, until
@@ -326,7 +370,7 @@ func offNote(s store.Settings) string {
 	if s.Enabled {
 		return ""
 	}
-	return " Note: redaction is switched off (`/cia-admin set enabled:True` turns it on)."
+	return " Note: redaction is switched off (`" + adminCmd + " set enabled:True` turns it on)."
 }
 
 // normalizeWord trims a word and collapses inner whitespace, as matching does.
@@ -362,7 +406,7 @@ func removeWord(text string) settingsChange {
 	return func(s *store.Settings) (string, error) {
 		i := findWord(s.Words, normalizeWord(text))
 		if i < 0 {
-			return "", userErrorf("**%s** isn't a trigger word. `/cia-admin words list` shows them.", escapeMarkdown(normalizeWord(text)))
+			return "", userErrorf("**%s** isn't a trigger word. `"+adminCmd+" words list` shows them.", escapeMarkdown(normalizeWord(text)))
 		}
 		removed := s.Words[i].Text
 		s.Words = slices.Delete(s.Words, i, i+1)
@@ -392,7 +436,7 @@ func removeStyle(text string) settingsChange {
 		text = strings.TrimSpace(text)
 		i := slices.Index(s.Styles, text)
 		if i < 0 {
-			return "", userErrorf("%s isn't a style. `/cia-admin styles list` shows them.", styleSpan(text))
+			return "", userErrorf("%s isn't a style. `"+adminCmd+" styles list` shows them.", styleSpan(text))
 		}
 		if len(s.Styles) == 1 {
 			return "", userErrorf("That's the last style, and at least one is needed. Add another first.")
@@ -407,6 +451,11 @@ type setOptions struct {
 	BaseChance, Escalation, MaxChance *int
 	BypassPrefix                      *string
 	Enabled, Embeds                   *bool
+	Tallies, Reactions, Dossiers      *bool
+	RandomChance, RandomWordChance    *float64
+	RandomMode, EmbedsMode            *string
+	// ModelState is the topic model's state, read when RandomMode is keywords.
+	ModelState string
 }
 
 func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
@@ -428,6 +477,27 @@ func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
 	}
 	if v, ok := d.OptBool("embeds"); ok {
 		o.Embeds = &v
+	}
+	if v, ok := d.OptBool("tallies"); ok {
+		o.Tallies = &v
+	}
+	if v, ok := d.OptBool("reactions"); ok {
+		o.Reactions = &v
+	}
+	if v, ok := d.OptBool("dossiers"); ok {
+		o.Dossiers = &v
+	}
+	if v, ok := d.OptFloat("random_chance"); ok {
+		o.RandomChance = &v
+	}
+	if v, ok := d.OptFloat("random_word_chance"); ok {
+		o.RandomWordChance = &v
+	}
+	if v, ok := d.OptString("random_mode"); ok {
+		o.RandomMode = &v
+	}
+	if v, ok := d.OptString("embeds_mode"); ok {
+		o.EmbedsMode = &v
 	}
 	return o
 }
@@ -462,6 +532,49 @@ func setChange(o setOptions) settingsChange {
 			lines = append(lines, fmt.Sprintf("Embed fixes: %s → %s", onOffText(s.EmbedsEnabled), onOffText(*o.Embeds)))
 			s.EmbedsEnabled = *o.Embeds
 		}
+		if o.EmbedsMode != nil {
+			lines = append(lines, fmt.Sprintf("Embeds mode: %s → %s", s.EmbedsMode, *o.EmbedsMode))
+			s.EmbedsMode = *o.EmbedsMode
+		}
+		for _, opt := range []struct {
+			name  string
+			value *float64
+			field *int
+		}{
+			{"Random chance", o.RandomChance, &s.RandomChance},
+			{"Random word chance", o.RandomWordChance, &s.RandomWordChance},
+		} {
+			if opt.value == nil {
+				continue
+			}
+			v := *opt.value * 100
+			if math.IsNaN(v) || v < 0 || v > 10000 || math.Abs(v-math.Round(v)) > 1e-8 {
+				return "", userErrorf("%s must be a percent from 0 to 100 with at most two decimal places.", opt.name)
+			}
+			lines = append(lines, fmt.Sprintf("%s: %g%% → %g%%", opt.name, float64(*opt.field)/100, math.Round(v)/100))
+			*opt.field = int(math.Round(v))
+		}
+		for _, opt := range []struct {
+			name  string
+			value *bool
+			field *bool
+		}{
+			{"Tallies", o.Tallies, &s.TalliesEnabled}, {"Reactions to people", o.Reactions, &s.ReactionsEnabled},
+			{"Dossiers", o.Dossiers, &s.DossiersEnabled},
+		} {
+			if opt.value != nil {
+				lines = append(lines, fmt.Sprintf("%s: %s → %s", opt.name, onOffText(*opt.field), onOffText(*opt.value)))
+				*opt.field = *opt.value
+			}
+		}
+		if o.RandomMode != nil {
+			line := fmt.Sprintf("Random mode: %s → %s", cmp.Or(s.RandomMode, "words"), *o.RandomMode)
+			if *o.RandomMode == "keywords" && o.ModelState != "ready" {
+				line += " (the topic model is " + o.ModelState + ", so random words are picked until it's ready)"
+			}
+			lines = append(lines, line)
+			s.RandomMode = *o.RandomMode
+		}
 		if len(lines) == 0 {
 			return "", userErrorf("Nothing to change: pick at least one option.")
 		}
@@ -492,7 +605,7 @@ func listChannel(mode store.ChannelMode, id snowflake.ID) settingsChange {
 			return "", userErrorf("Pick a channel.")
 		}
 		if s.ChannelMode != mode && len(s.Channels) > 0 {
-			return "", userErrorf("The channel list is %s list right now. Empty it with `/cia-admin channels clear` first.", modeName(s.ChannelMode))
+			return "", userErrorf("The channel list is %s list right now. Empty it with `"+adminCmd+" channels clear` first.", modeName(s.ChannelMode))
 		}
 		if slices.Contains(s.Channels, id) {
 			return "", userErrorf("<#%s> is already on the list.", id)
@@ -544,7 +657,7 @@ func wordsList(s store.Settings) discord.MessageCreate {
 			plain[i] += " (substring)"
 		}
 	}
-	return listMessage(pluralCount(len(s.Words), "trigger word"), items, plain, "No trigger words yet. Add one with `/cia-admin words add`.", "trigger-words.txt")
+	return listMessage(pluralCount(len(s.Words), "trigger word"), items, plain, "No trigger words yet. Add one with `"+adminCmd+" words add`.", "trigger-words.txt")
 }
 
 func stylesList(s store.Settings) discord.MessageCreate {

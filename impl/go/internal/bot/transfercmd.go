@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,8 +35,8 @@ const (
 )
 
 // exportMessage is the /cia-admin export reply: the server's settings file, and with data its
-// data file.
-func exportMessage(ctx context.Context, st *store.Store, guildID snowflake.ID, server string, data bool, now time.Time) (discord.MessageCreate, error) {
+// data file with the extra keys this deployment has.
+func exportMessage(ctx context.Context, st *store.Store, guildID snowflake.ID, server string, data bool, now time.Time, extra ...dataKey) (discord.MessageCreate, error) {
 	s, err := st.Settings(ctx, guildID)
 	if err != nil {
 		return discord.MessageCreate{}, err
@@ -47,8 +48,8 @@ func exportMessage(ctx context.Context, st *store.Store, guildID snowflake.ID, s
 	header := fmt.Sprintf(`CIABot settings for %s, exported %s UTC.
 Load them with /%s import, in this server or another. A key you leave out keeps its
 current value; a key that's here replaces it whole (all trigger words, all tallies...).
-Chances are whole percents, cooldowns seconds. Tally counts and the pause aren't in
-this file: export data:true sends them in a data file.`,
+Chances are whole percents, cooldowns seconds, tracking_sticker 0 none. Tally counts, RAADS-R
+scores and the pause aren't in this file: export data:true sends them in a data file.`,
 		strings.ReplaceAll(server, "\n", " "), now.UTC().Format("2006-01-02 15:04"), adminCommandName)
 	settings, err := dumpSettings(s, tallies, header)
 	if err != nil {
@@ -59,16 +60,20 @@ this file: export data:true sends them in a data file.`,
 	if !data {
 		return m, nil
 	}
-	content, err := dumpData(ctx, st, guildID, now)
+	content, err := dumpData(ctx, st, guildID, now, extra...)
 	if err != nil {
 		return discord.MessageCreate{}, err
 	}
 	if len(content) > maxDataFile {
 		return discord.MessageCreate{}, userErrorf("The data file would be over %d MB, more than an import takes.", maxDataFile/(1024*1024))
 	}
-	m.Content = fmt.Sprintf("This server's settings and tallies, and its data: the pause and tally counts. "+
-		"To move the server to another bot account, import the settings file there first, then the data file, each with `/%s import`.",
+	m.Content = fmt.Sprintf("This server's settings and tallies, and its data: the pause, tally counts and RAADS-R scores. "+
+		"To move the server to another bot account, import the settings file there first, then the data file, each with `/%s import`. "+
+		"The data file holds people's activity and scores: only give it to whoever runs the bot for this server.",
 		adminCommandName)
+	if slices.Contains(extra, dataDossiers) {
+		m.Content = strings.Replace(m.Content, "tally counts and RAADS-R scores", "tally counts, RAADS-R scores and dossiers", 1)
+	}
 	m.Files = append(m.Files, discord.NewFile(dataFileName, "", bytes.NewReader(content)))
 	return m, nil
 }
@@ -82,6 +87,20 @@ type importer struct {
 	content []byte
 	// hasChannel reports whether the server has a channel.
 	hasChannel func(snowflake.ID) bool
+	hasRole    func(snowflake.ID) bool
+	// hasSticker reports whether the server has a sticker; nil when that isn't known.
+	hasSticker func(snowflake.ID) bool
+	// dataKeys are the data file keys this deployment has besides the ones every bot does.
+	dataKeys []dataKey
+}
+
+// data reads the file as a data file, without the dossier days that are over at now.
+func (im importer) data(now time.Time) (dataFile, error) {
+	d, err := loadDataFile(im.content, im.dataKeys...)
+	for _, f := range d.files {
+		f.DropOldDays(now)
+	}
+	return d, err
 }
 
 // what the file holds, for the replies.
@@ -97,7 +116,7 @@ func (im importer) what() string {
 // fileProblems.
 func (im importer) preview(ctx context.Context, now time.Time) (changes, notes []string, err error) {
 	if isDataFile(im.content) {
-		d, err := loadDataFile(im.content)
+		d, err := im.data(now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -122,13 +141,18 @@ func (im importer) preview(ctx context.Context, now time.Time) (changes, notes [
 	return describeSettingsImport(s, tallies, loaded), notes, nil
 }
 
-// load applies a settings file over the server's settings, leaving out channels it doesn't have.
+// load applies a settings file over the server's settings, leaving out what the server doesn't have.
 func (im importer) load(raw map[string]any, s store.Settings, tallies []store.Tally) (loadedSettings, []string, error) {
 	loaded, err := loadSettingsFile(raw, s, tallies)
 	if err != nil {
 		return loadedSettings{}, nil, err
 	}
 	var notes []string
+	if _, ok := raw["exclusions"]; ok {
+		if removed := filterExclusionRoles(&loaded.settings, im.guildID, im.hasRole); removed > 0 {
+			notes = append(notes, fmt.Sprintf("Omitted %s for roles this server can't exclude.", pluralCount(removed, "entry")))
+		}
+	}
 	if len(loaded.ignored) > 0 {
 		notes = append(notes, ignoredNote(loaded.ignored))
 	}
@@ -137,13 +161,26 @@ func (im importer) load(raw map[string]any, s store.Settings, tallies []store.Ta
 			notes = append(notes, note)
 		}
 	}
+	if _, ok := raw["tracking_sticker"]; ok && im.hasSticker != nil {
+		if note := dropMissingSticker(&loaded.settings, im.hasSticker); note != "" {
+			notes = append(notes, note)
+		}
+	}
+	if _, ok := raw["dossier_channels"]; ok && im.hasChannel != nil {
+		if note := dropMissingDossierChannels(&loaded.settings, im.hasChannel); note != "" {
+			notes = append(notes, note)
+		}
+	}
+	for _, key := range loaded.leftOut {
+		notes = append(notes, fmt.Sprintf("Left out entries of `%s` for interests this server won't have.", key))
+	}
 	return loaded, notes, nil
 }
 
 // apply imports the file into the server's latest saved state, and returns what changed.
 func (im importer) apply(ctx context.Context, now time.Time) (done, notes []string, err error) {
 	if isDataFile(im.content) {
-		d, err := loadDataFile(im.content)
+		d, err := im.data(now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -280,7 +317,7 @@ func (a admin) export(e *handler.CommandEvent) error {
 	if g, ok := e.Client().Caches.Guild(*guildID); ok {
 		server = g.Name
 	}
-	m, err := exportMessage(e.Ctx, a.st, *guildID, server, e.SlashCommandInteractionData().Bool("data"), a.now())
+	m, err := exportMessage(e.Ctx, a.st, *guildID, server, e.SlashCommandInteractionData().Bool("data"), a.now(), a.dataKeys...)
 	if err != nil {
 		return e.CreateMessage(failureReply(a.log, "/"+adminCommandName+" export", guildID.String(), err))
 	}
@@ -321,14 +358,24 @@ func (a admin) importFile(e *handler.CommandEvent) error {
 		return update(importFailure(a.log, *guildID, err), nil)
 	}
 	im := importer{
-		st:      a.st,
-		guildID: *guildID,
-		name:    escapeMarkdown(file.Filename),
-		content: content,
+		st:       a.st,
+		guildID:  *guildID,
+		name:     escapeMarkdown(file.Filename),
+		content:  content,
+		dataKeys: a.dataKeys,
+		hasRole: func(id snowflake.ID) bool {
+			_, ok := e.Client().Caches.Role(*guildID, id)
+			return ok
+		},
 		hasChannel: func(id snowflake.ID) bool {
 			c, ok := e.Client().Caches.Channel(id)
 			return ok && c.GuildID() == *guildID
 		},
+	}
+	if !isDataFile(content) {
+		if im.hasSticker, err = stickerCheck(e.Ctx, e.Client().Rest, *guildID); err != nil {
+			a.log.Warn("import: list the server's stickers, keeping the file's", slog.Any("err", safeErr(err)))
+		}
 	}
 	now := a.now()
 	changes, notes, err := im.preview(e.Ctx, now)

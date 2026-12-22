@@ -164,6 +164,12 @@ actor SettingsTransfer {
             reply = Reply(text: error.description)
         } catch let error as ActivityDataFile.Invalid {
             reply = Reply(text: error.description)
+        } catch GuildStore.StoreError.uncertainObservation {
+            diagnostic("Could not confirm server settings before processing a transfer.")
+            reply = Reply(text: DiscordCommands.uncertainObservationReply)
+        } catch GuildStore.StoreError.uncertainWrite {
+            diagnostic("Could not confirm a settings or activity transfer write.")
+            reply = Reply(text: DiscordCommands.uncertainWriteReply)
         } catch {
             diagnostic("Could not process a settings or activity transfer.")
             reply = Reply(text: "Could not complete the transfer. Check the attachment and server access, then try again.")

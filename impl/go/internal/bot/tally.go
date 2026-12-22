@@ -13,6 +13,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/dossiertopics"
 	"github.com/nullposters/ciabot/impl/go/internal/match"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
@@ -134,13 +135,13 @@ type reactionAPI interface {
 }
 
 // tallyCounter counts messages for the server's tallies and reacts on them. Its hook runs in
-// the message pipeline after the cover-up, so it sees every message from a person, whatever the
-// redaction settings (bypass prefix, pause, enabled, channel lists).
+// the message pipeline after the cover-up. The tally switch and exclusions gate counting and reactions.
 type tallyCounter struct {
 	tallies tallyStore
 	api     reactionAPI
 	now     func() time.Time
 	log     *slog.Logger
+	model   *topicModel
 }
 
 // hook is the tally counter's messageHook. For each tally the message matches, it adds one to
@@ -149,6 +150,9 @@ type tallyCounter struct {
 // the cooldown kept the message from counting. Problems are logged, never shown.
 func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 	m := in.Message
+	if in.settings != nil && (!in.settings.TalliesEnabled || excluded(in.settings, m, store.FeatureTallies)) {
+		return
+	}
 	log := c.log.With(
 		slog.String("guild_id", in.GuildID.String()),
 		slog.String("channel_id", m.ChannelID.String()),
@@ -159,14 +163,17 @@ func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 		log.Error("tallies: load", slog.Any("err", err))
 		return
 	}
-	matched := matchingTallies(tallies, m.Content)
+	matched := matchWithTopics(ctx, c.model, tallies, m.Content)
 	if len(matched) == 0 {
 		return
 	}
 
-	target := m.ID
+	channel, target := m.ChannelID, m.ID
 	if out.Replay != nil {
 		target = out.Replay.ID
+		if out.Replay.ChannelID != 0 {
+			channel = out.Replay.ChannelID
+		}
 	}
 	at := m.CreatedAt
 	if at.IsZero() {
@@ -185,8 +192,10 @@ func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 			log.Warn("tallies: stored reaction is not valid", slog.String("tally", t.Name), slog.Any("err", err))
 			continue
 		}
+		// Every matching tally reacts; a spelled word only keeps reactions to people from adding another.
+		claimSpelled(in, reactions)
 		for _, r := range reactions {
-			if err := c.api.AddReaction(m.ChannelID, target, apiEmoji(r), rest.WithCtx(ctx)); err != nil {
+			if err := c.api.AddReaction(channel, target, apiEmoji(r), rest.WithCtx(ctx)); err != nil {
 				// One letter failing means the word can't be spelled: stop this tally's reactions.
 				log.Warn("tallies: react failed",
 					slog.String("tally", t.Name),
@@ -196,4 +205,43 @@ func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 			}
 		}
 	}
+}
+
+// matchWithTopics is matchingTallies plus the tallies whose topic the message is about (spec
+// section 5.3). Only tallies that need it are scored, all in one request.
+func matchWithTopics(ctx context.Context, m *topicModel, tallies []store.Tally, text string) []store.Tally {
+	if m == nil {
+		return matchingTallies(tallies, text)
+	}
+	hasURL := match.HasURL(text)
+	counts := make([]bool, len(tallies))
+	var topics []dossiertopics.Topic
+	var indices []int
+	for i, t := range tallies {
+		if t.SkipURLs && hasURL {
+			continue
+		}
+		counts[i] = match.New(terms(t.Words)).Any(text)
+		if !counts[i] && len(t.Topic) > 0 {
+			topics = append(topics, dossiertopics.Topic{Name: t.Name, Examples: t.Topic})
+			indices = append(indices, i)
+		}
+	}
+	if len(topics) > 0 {
+		spans, plain := textForTopics(text)
+		if len(spans) >= 2 {
+			if result, ok := m.analyze(ctx, plain, topics, nil); ok {
+				for j, i := range indices {
+					counts[i] = topicCounts(result.Scores[j], tallies[i])
+				}
+			}
+		}
+	}
+	var out []store.Tally
+	for i, t := range tallies {
+		if counts[i] {
+			out = append(out, t)
+		}
+	}
+	return out
 }

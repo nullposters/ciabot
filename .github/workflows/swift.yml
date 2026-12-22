@@ -1,7 +1,3 @@
-# Checks for impl/swift, based on impl-template.yml.example.
-# GitHub-hosted runners, read-only token, no secrets, and SHA-pinned actions.
-# The starter suite runs spec/cases/url.json. The rewrite is complete once it runs every shared case.
-# Path filters cover the Swift implementation and shared spec. There are no release or deploy steps.
 name: CI swift
 
 on:
@@ -10,6 +6,12 @@ on:
       - "impl/swift/**"
       - "spec/**"
       - ".github/workflows/swift.yml"
+      - ".github/workflows/swift-release.yml"
+  workflow_call:
+    outputs:
+      version:
+        description: Version reported by the tested Swift executable
+        value: ${{ jobs.check.outputs.version }}
 
 permissions:
   contents: read
@@ -17,15 +19,49 @@ permissions:
 jobs:
   check:
     name: Swift checks
+    environment:
+      name: swift
+      deployment: false
     runs-on: ubuntu-latest
-    container: swift:6.4.2-noble
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: impl/swift
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          # Reopening the schema must preserve the case of the owner's role name.
+          POSTGRES_USER: BotUser
+          POSTGRES_PASSWORD: ciabot-test
+          POSTGRES_DB: ciabot_test
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U BotUser -d ciabot_test"
+          --health-interval 2s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Unit tests and shared URL cases
-        run: swift test --force-resolved-versions
+      - name: Unit tests, shared cases and PostgreSQL integration tests
+        env:
+          CIABOT_TEST_POSTGRES_URL: postgresql://BotUser:ciabot-test@127.0.0.1/ciabot_test?sslmode=disable
+        # Share loopback with PostgreSQL so plaintext stays local and no port is published.
+        run: |
+          docker run --rm --network "container:${{ job.services.postgres.id }}" \
+            --env CIABOT_TEST_POSTGRES_URL \
+            --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace/impl/swift \
+            swift:6.4.2-noble swift test -c debug --force-resolved-versions
+      - name: Read and validate the bot version
+        id: version
+        shell: bash
+        run: |
+          version=$(docker run --rm --network none \
+            --volume "$GITHUB_WORKSPACE:/workspace:ro" --workdir /workspace/impl/swift \
+            swift:6.4.2-noble .build/debug/ciabot --version)
+          number='(0|[1-9][0-9]*)'
+          pattern="^$number\\.$number\\.$number(-(alpha|beta|rc)(\\.$number)?)?$"
+          # Docker tags have a 128-character limit including the v- prefix.
+          if [[ ! "$version" =~ $pattern || ${#version} -gt 126 ]]; then
+            echo "::error::Expected X.Y.Z with an optional -alpha, -beta or -rc suffix and optional prerelease number."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"

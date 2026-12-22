@@ -42,6 +42,10 @@ import TOMLDecoder
     func replicatedState(_ row: Row) async throws {
         let db = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: db.directory) }
+        try await verify(row, on: StoreContract { try await GuildStore.open(settings: db.settings) })
+    }
+
+    func verify(_ row: Row, on db: StoreContract) async throws {
         let guild: UInt64 = 1, channel: UInt64 = 2
         let now = Date(timeIntervalSince1970: row.now)
         let bot = try #require(UInt64(row.bot)), peers = try Set(row.peers.map { try #require(UInt64($0)) })

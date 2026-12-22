@@ -30,6 +30,8 @@ Each stage folder contains a README and one file per assignment. Numeric filenam
 
 For stages 9–18, use the [extension plan](../implementation-plan-extensions.md) and the prerequisites in each stage README. Record the exact revision containing the prerequisites before dispatch.
 
+For PostgreSQL support, see the [Stage 20 plan](../implementation-plan-postgresql.md) and [initial assignments](stage-20/README.md).
+
 ## Dispatch
 
 Record the base from the integration branch and check that `git show <base>:impl/swift/.codex/prompts/stage-N/N.M.md` displays the assigned prompt before creating its worktree. For an older implementation base that lacks the prompt, attach the complete numbered prompt, stage prerequisites and shared instructions from the reviewed revision to the assignment. Give each writer the [implementation prompt](implement-feature.md), the numbered assignment file, and a filled-in header. Assignment paths are relative to `impl/swift/`. For the proposed new files, `Core` means `Sources/CIABotCore/`, `App` means `Sources/CIABot/`, and `Tests` means `Tests/CIABotCoreTests/`. Reuse existing files where appropriate and settle exact paths before dispatch. Use the [planning prompt](plan-feature.md) if a handoff needs design work.

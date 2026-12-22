@@ -1,8 +1,26 @@
 # Swift Stage 19 verification
 
-[Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves SQLite and how to select the authoritative peer.
+[Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
-## Revisions and work split
+## Refresh for 1.0.0-beta.1 · 2026-12-22
+
+Codex was the sole writer on `swift/211-sync-refresh` in `/Users/emily/Projects/shitposts/ciabot`. The branch starts at `origin/main` (`482386609f869c627c499362495da1eb4e3b77c3`) after Go PRs #218–225. It adapts [#212](https://github.com/nullposters/ciabot/pull/212) at `74af9bca1532fd158c005eab2b2b8a3516e22c6a` to the current database and startup code. Changes are confined to `impl/swift/` under `Sources/`, `Tests/`, `.codex/`, the Swift package files, `.env-example` and `README.md`. All package versions and revisions stayed pinned.
+
+| Check | Result |
+| --- | --- |
+| Linux arm64, Swift 6.4.2, PostgreSQL 16 and SQLite | All 314 core and 117 adapter tests passed, including `realEmbeddings` with the local encoder and model. |
+| Linux debug executable | `--check-database` passed against both disposable stores. With `--require-postgresql`, PostgreSQL passed and SQLite was rejected. |
+| macOS arm64, Swift 6.4.2, PostgreSQL 16 and SQLite | 430 passed. Only `realEmbeddings` was skipped. The explicit TestingMacros path below was needed. Both platforms reported `1.0.0-beta.1` for `ciabot --version`. |
+| [Store contract](../Tests/CIABotCoreTests/StoreContract.swift) and [PostgreSQL](../Tests/CIABotCoreTests/PostgresIntegrationTests.swift) | Both engines passed the 24 sync cases and 37 store scenarios. Checks cover retry after a lost response, local credits across peer deletion and recreation, edits during upload, omitted records and isolation across guilds. A failed cursor write rolled back PostgreSQL state and metadata together. Replay succeeded after reopening. |
+| [Schema upgrade](../Tests/CIABotCoreTests/PostgresMigrationTests.swift) | Tested an upgrade from populated version 2, rollback of failed migration and rejection of a future schema. Read the [rollback instructions](../README.md#storage-and-rollback) before startup. |
+| [Election](../Tests/CIABotCoreTests/SyncElectionTests.swift), [dossiers](../Tests/CIABotCoreTests/DossierSettingsTests.swift) and [two peers](../Tests/CIABotAdapterTests/SyncIntegrationTests.swift) | All 11 election cases, 25 dossier settings cases and the offline two-bot test passed. |
+| Go and Python on the same checkout | Go tests matching `Sync\|RoleHandshake\|Acting` passed in `internal/bot`, `internal/config` and `internal/store`. Python passed 158 tests selected by `-k sync` in `test_sync.py`, `test_sync_roles.py` and `test_spec_cases.py`. |
+
+Both Swift runs used `swift test --force-resolved-versions --jobs 6` and a disposable database via `CIABOT_TEST_POSTGRES_URL`. Linux also used `CIABOT_TEST_TOPIC_EXECUTABLE` and `CIABOT_TEST_TOPIC_MODEL`. Discord was simulated. The shared fixtures exercise wire compatibility. Live Discord, a direct exchange between languages and hosted CI remain unverified for this local revision.
+
+## Original SQLite verification · 2026-12-17
+
+### Revisions and work split
 
 - Main and #202 merge base `733ae00055cd1986b7b74ba772a4220a7bbaf88e`
 - [Implementation plan](implementation-plan-sync.md) and common worktree base `bf16c5b4c3db387de510107c9acc432e0d70cc64`
@@ -20,7 +38,7 @@ The [numbered assignments](prompts/stage-19/README.md) list the source and test 
 
 Channel validation moved to `SyncChannel` before the gateway work. The final settings merge shares one validation path for moderator previews, confirmed imports and received state. The pipeline passes the original message ID when it commits either kind of credit.
 
-## Offline evidence
+### Offline evidence
 
 | Check | Result |
 | --- | --- |
@@ -34,7 +52,7 @@ Channel validation moved to `SyncChannel` before the gateway work. The final set
 | [Mode isolation](../Tests/CIABotAdapterTests/SyncModeIntegrationTests.swift) | Explicit and inferred role-only sessions announced and polled without state traffic. Explicit and inferred state-only sessions replicated without role traffic. Active and passive `both` exchanged both protocols. A wrong expected guild stopped both before any attachment request. |
 | [Gateway](../Tests/CIABotAdapterTests/GatewayEventsTests.swift) and [delivery](../Tests/CIABotAdapterTests/DiscordSyncTests.swift) | Passive operation, a second guild, queued decisions, status changes, member departure, failed sends, independent edits during upload, private command handling and simulated intent refusal passed. [History](../Tests/CIABotAdapterTests/SyncHistoryTests.swift) resumed through multiple pages and a transient gap. |
 
-## Commands and limits
+### Commands and limits
 
 Run from `impl/swift/`. The baseline had 242 core and 96 adapter tests. On the integrated revision, Swift Testing reported 272 core tests in 18 suites and 110 adapter tests in eight suites. Of these, 381 passed and one optional test was skipped. There were no failures. The Stage 19 filter ran 11 core and four adapter tests. Each parameterized test reported its individual rows. The whitespace check passed.
 

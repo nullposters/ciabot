@@ -48,8 +48,7 @@ type Tally struct {
 	Cooldown time.Duration
 	// SkipURLs makes messages that contain a URL not count.
 	SkipURLs bool
-	// Topic is the tally's topic examples (spec section 5.1). This bot doesn't count by topic:
-	// it keeps the topic so settings files and sync carry it to bots that do.
+	// Topic is the tally's topic examples (spec section 5.1).
 	Topic []string
 	// TopicThreshold is how close a message must be to the topic, in percent. Zero means the
 	// default.
@@ -150,6 +149,7 @@ var ErrTooManyTallies = fmt.Errorf("a server can have at most %d tallies", MaxTa
 // CreateTally adds a tally to the server. It returns ErrExists if the server
 // already has one with that name, or ErrTooManyTallies.
 func (s *Store) CreateTally(ctx context.Context, guildID snowflake.ID, t Tally) error {
+	defer s.changing(ctx)()
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		var n int
 		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM tallies WHERE guild_id = ?", int64(guildID)).Scan(&n); err != nil {
@@ -198,6 +198,7 @@ func insertTally(ctx context.Context, db execer, guildID snowflake.ID, t Tally) 
 // UpdateTally replaces everything but the name of an existing tally. Counts are
 // kept. It returns ErrNotFound if there is no such tally.
 func (s *Store) UpdateTally(ctx context.Context, guildID snowflake.ID, t Tally) error {
+	defer s.changing(ctx)()
 	if err := updateTally(ctx, s.db, guildID, t); err != nil {
 		return err
 	}
@@ -233,6 +234,7 @@ func updateTally(ctx context.Context, db execer, guildID snowflake.ID, t Tally) 
 // the result doesn't validate, nothing is saved and that error is returned. It
 // returns the saved tally, or ErrNotFound if there is no such tally.
 func (s *Store) ModifyTally(ctx context.Context, guildID snowflake.ID, name string, fn func(*Tally) error) (Tally, error) {
+	defer s.changing(ctx)()
 	var t Tally
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		row := tx.QueryRowContext(ctx, `
@@ -334,6 +336,7 @@ func scanTally(row interface{ Scan(...any) error }) (Tally, error) {
 
 // DeleteTally removes a tally and its counts, or returns ErrNotFound.
 func (s *Store) DeleteTally(ctx context.Context, guildID snowflake.ID, name string) error {
+	defer s.changing(ctx)()
 	res, err := s.db.ExecContext(ctx, "DELETE FROM tallies WHERE guild_id = ? AND name = ?", int64(guildID), name)
 	if err != nil {
 		return fmt.Errorf("delete tally %q: %w", name, err)
@@ -348,6 +351,7 @@ func (s *Store) DeleteTally(ctx context.Context, guildID snowflake.ID, name stri
 // ResetTally clears a tally's counts and keeps its settings. It returns
 // ErrNotFound if there is no such tally.
 func (s *Store) ResetTally(ctx context.Context, guildID snowflake.ID, name string) error {
+	defer s.changing(ctx)()
 	err := s.inTx(ctx, func(tx *sql.Tx) error {
 		if err := tallyExists(ctx, tx, guildID, name); err != nil {
 			return fmt.Errorf("reset tally %q: %w", name, err)
@@ -373,6 +377,7 @@ func (s *Store) ResetTally(ctx context.Context, guildID snowflake.ID, name strin
 // messageID, when not zero, is the message: it is remembered once counted, and a message already
 // remembered for the tally (another bot counted it, spec section 13.4) isn't counted again.
 func (s *Store) Increment(ctx context.Context, guildID snowflake.ID, tally string, userID snowflake.ID, at time.Time, messageID snowflake.ID) (count int, counted bool, err error) {
+	defer s.changing(ctx)()
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
 		counted = false
 		var cooldown int64

@@ -27,9 +27,9 @@ func domainError(err error) error {
 }
 
 // fixerText is a rule's host, what happens to the query and whether videos are uploaded, like
-// "`kkinstagram.com` (drops the query, uploads videos)".
+// "`kkinstagram.com` (fakes the query, uploads videos)".
 func fixerText(f store.EmbedFix) string {
-	what := "drops"
+	what := "fakes"
 	if f.KeepQuery {
 		what = "keeps"
 	}
@@ -40,7 +40,7 @@ func fixerText(f store.EmbedFix) string {
 	return fmt.Sprintf("`%s` (%s the query%s)", f.Host, what, upload)
 }
 
-// embedFixText is a rule as one line, like "`instagram.com` → `kkinstagram.com` (drops the query)".
+// embedFixText is a rule as one line, like "`instagram.com` → `kkinstagram.com` (fakes the query)".
 func embedFixText(f store.EmbedFix) string { return fmt.Sprintf("`%s` → %s", f.Site, fixerText(f)) }
 
 // embedFixChange says what changed in a site's rule, naming the query and uploads only if one of
@@ -60,7 +60,7 @@ func embedsOffNote(s store.Settings) string {
 	if s.EmbedsEnabled {
 		return ""
 	}
-	return "\nNote: embed fixes are switched off (`/cia-admin set embeds:True` turns them on)."
+	return "\nNote: embed fixes are switched off (`" + adminCmd + " set embeds:True` turns them on)."
 }
 
 // addEmbedFix adds a rule for site, or replaces the site's rule (spec section 6.1). upload nil
@@ -101,7 +101,7 @@ func removeEmbedFix(site string) settingsChange {
 		}
 		i := slices.IndexFunc(s.EmbedFixes, func(f store.EmbedFix) bool { return f.Site == site })
 		if i < 0 {
-			return "", userErrorf("`%s` has no embed fix. `/cia-admin embeds list` shows them.", site)
+			return "", userErrorf("`%s` has no embed fix. `"+adminCmd+" embeds list` shows them.", site)
 		}
 		s.EmbedFixes = slices.Delete(s.EmbedFixes, i, i+1)
 		return fmt.Sprintf("Links to `%s` aren't fixed anymore. %s", site, pluralCount(len(s.EmbedFixes), "embed-fix site")), nil
@@ -119,7 +119,7 @@ func embedFixesList(s store.Settings) discord.MessageCreate {
 	if !s.EmbedsEnabled {
 		title += " (switched off)"
 	}
-	return listMessage(title, items, plain, "No embed fixes. Add one with `/cia-admin embeds add`.", "embed-fixes.txt")
+	return listMessage(title, items, plain, "No embed fixes. Add one with `"+adminCmd+" embeds add`.", "embed-fixes.txt")
 }
 
 // embedSiteAutocomplete suggests the server's embed-fix sites that contain what was typed so far.

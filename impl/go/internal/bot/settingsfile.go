@@ -54,7 +54,6 @@ type fileTally struct {
 	Cooldown int64  `toml:"cooldown"`
 	SkipURLs bool   `toml:"skip_urls"`
 	// Topic and TopicThreshold (spec section 5.1) are written only for a tally that has a topic.
-	// This bot doesn't count by topic; it carries them for the bots that do.
 	Topic          []string  `toml:"topic,omitempty"`
 	TopicThreshold int       `toml:"topic_threshold,omitzero"`
 	Words          fileWords `toml:"words"`
@@ -63,6 +62,27 @@ type fileTally struct {
 // settingsData is what a settings file holds, in the order it's written. Slices are never nil,
 // so an empty list is written as [] and replaces the server's on import.
 type settingsData struct {
+	RandomChance     int             `toml:"random_chance"`
+	RandomWordChance int             `toml:"random_word_chance"`
+	RandomMode       string          `toml:"random_mode"`
+	ChannelsCover    string          `toml:"channels_cover"`
+	TalliesEnabled   bool            `toml:"tallies_enabled"`
+	ReactionsEnabled bool            `toml:"reactions_enabled"`
+	Reactions        []fileReaction  `toml:"reactions"`
+	Exclusions       []fileExclusion `toml:"exclusions"`
+
+	EmbedsMode string `toml:"embeds_mode"`
+	// The tracking sticker's ID, 0 for none, its percent and its seconds.
+	TrackingSticker         int64 `toml:"tracking_sticker"`
+	TrackingStickerChance   int   `toml:"tracking_sticker_chance"`
+	TrackingStickerCooldown int   `toml:"tracking_sticker_cooldown"`
+
+	DossiersEnabled  bool                   `toml:"dossiers_enabled"`
+	DossierInterests []string               `toml:"dossier_interests"`
+	DossierExamples  []fileInterestExamples `toml:"dossier_examples"`
+	DossierReactions []fileInterestReaction `toml:"dossier_reactions"`
+	DossierChannels  []int64                `toml:"dossier_channels"`
+
 	Format        int            `toml:"format"`
 	Enabled       bool           `toml:"enabled"`
 	BaseChance    int            `toml:"base_chance"`
@@ -107,7 +127,14 @@ func asFileWords(words []store.Word) fileWords {
 // asSettingsData is a server's settings and tallies as a settings file's keys.
 func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 	d := settingsData{
-		Format:        settingsFormat,
+		Format:       settingsFormat,
+		RandomChance: s.RandomChance, RandomWordChance: s.RandomWordChance,
+		RandomMode:     cmp.Or(s.RandomMode, "words"),
+		ChannelsCover:  cmp.Or(s.ChannelsCover, "redaction"),
+		TalliesEnabled: s.TalliesEnabled, ReactionsEnabled: s.ReactionsEnabled,
+		Reactions: []fileReaction{}, Exclusions: []fileExclusion{},
+		EmbedsMode: s.EmbedsMode, TrackingSticker: int64(s.TrackingSticker),
+		TrackingStickerChance: s.TrackingStickerChance, TrackingStickerCooldown: s.TrackingStickerCooldown,
 		Enabled:       s.Enabled,
 		BaseChance:    s.BaseChance,
 		Escalation:    s.Escalation,
@@ -120,6 +147,19 @@ func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 		EmbedFixes:    []fileEmbedFix{},
 		Words:         asFileWords(s.Words),
 		Tallies:       []fileTally{},
+	}
+	for _, r := range s.Reactions {
+		d.Reactions = append(d.Reactions, fileReaction{User: int64(r.User), Reaction: r.Reaction, Chance: r.Chance})
+	}
+	for _, e := range s.Exclusions {
+		entry := fileExclusion{Features: e.Features}
+		if e.User != 0 {
+			entry.User = ptr(int64(e.User))
+		}
+		if e.Role != 0 {
+			entry.Role = ptr(int64(e.Role))
+		}
+		d.Exclusions = append(d.Exclusions, entry)
 	}
 	for _, id := range s.Channels {
 		d.Channels = append(d.Channels, int64(id))
@@ -143,6 +183,7 @@ func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 		}
 		d.Tallies = append(d.Tallies, ft)
 	}
+	d.addDossierSettings(s)
 	return d
 }
 
@@ -200,6 +241,8 @@ type loadedSettings struct {
 	hasTallies bool
 	// ignored are the keys this bot doesn't know, like "tallies[2].colour".
 	ignored []string
+	// leftOut are the dossier keys with entries for interests the server won't have.
+	leftOut []string
 }
 
 // loadSettingsFile applies a parsed settings file over a copy of the server's settings. It
@@ -220,8 +263,43 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 		case "format", "tallies":
 		case "enabled":
 			r.boolean(key, v, &s.Enabled)
+		case "random_chance":
+			r.integer(key, v, &s.RandomChance, "an integer in hundredths of a percent")
+		case "random_word_chance":
+			r.integer(key, v, &s.RandomWordChance, "an integer in hundredths of a percent")
+		case "random_mode":
+			if value, ok := r.text(key, v); ok && r.want(key, value == "words" || value == "keywords", "words or keywords") {
+				s.RandomMode = value
+			}
+		case "channels_cover":
+			if value, ok := r.text(key, v); ok && r.want(key, value == "redaction" || value == "everything", "redaction or everything") {
+				s.ChannelsCover = value
+			}
+		case "tallies_enabled":
+			r.boolean(key, v, &s.TalliesEnabled)
+		case "reactions_enabled":
+			r.boolean(key, v, &s.ReactionsEnabled)
+		case "reactions":
+			s.Reactions = r.reactions(v)
+		case "exclusions":
+			s.Exclusions = r.exclusions(v)
+		case "dossiers_enabled", "dossier_interests", "dossier_examples", "dossier_reactions", "dossier_channels":
+			r.dossierSetting(key, v, &s)
 		case "embeds_enabled":
 			r.boolean(key, v, &s.EmbedsEnabled)
+		case "embeds_mode":
+			if value, ok := r.text(key, v); ok && r.want(key, value == store.EmbedsReply || value == store.EmbedsReplace, "reply or replace") {
+				s.EmbedsMode = value
+			}
+		case "tracking_sticker":
+			id, ok := v.(int64)
+			if r.want(key, ok && id >= 0, "a sticker ID, or 0 for none") {
+				s.TrackingSticker = snowflake.ID(id)
+			}
+		case "tracking_sticker_chance":
+			r.integer(key, v, &s.TrackingStickerChance, "a whole percent")
+		case "tracking_sticker_cooldown":
+			r.integer(key, v, &s.TrackingStickerCooldown, "whole seconds")
 		case "base_chance":
 			r.integer(key, v, &s.BaseChance, "a whole percent")
 		case "escalation":
@@ -275,6 +353,7 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 	if v, ok := raw["tallies"]; ok {
 		out.tallies, out.hasTallies = r.tallies(v)
 	}
+	out.leftOut = r.matchInterests(&s)
 	if len(r.problems) == 0 {
 		r.validation("", s.Validate())
 	}
@@ -498,7 +577,7 @@ func (r *fileReader) tallies(v any) ([]store.Tally, bool) {
 		"cooldown":  {isInt, "whole seconds"},
 		"skip_urls": {isBool, "true or false"},
 		"words":     {isTable, "a table with `word` and `substring` lists"},
-		// Kept, not used: this bot doesn't count by topic (spec section 11).
+		// Spec section 11.
 		"topic":           {isList, "a list of texts"},
 		"topic_threshold": {isInt, "a whole percent"},
 	}, "name", "reaction")
@@ -543,8 +622,11 @@ func (r *fileReader) tallies(v any) ([]store.Tally, bool) {
 				ok = false
 				continue
 			}
-			if len(topic) > 0 {
-				tally.Topic = topic
+			// Read like typed examples (spec section 6.2), but a blank one stays and refuses the file.
+			for _, example := range topic {
+				if example = normalizeWord(example); !slices.Contains(tally.Topic, example) {
+					tally.Topic = append(tally.Topic, example)
+				}
 			}
 		}
 		if threshold, has := t["topic_threshold"].(int64); has {
@@ -606,6 +688,16 @@ func dropMissingChannels(s *store.Settings, has func(snowflake.ID) bool) string 
 	return note + "."
 }
 
+// dropMissingSticker clears an imported tracking sticker the server doesn't have (spec section 2.3,
+// step 6), and returns a note saying so, or "".
+func dropMissingSticker(s *store.Settings, has func(snowflake.ID) bool) string {
+	if s.TrackingSticker == 0 || has(s.TrackingSticker) {
+		return ""
+	}
+	s.TrackingSticker = 0
+	return "Left out the tracking sticker: it isn't one of this server's stickers."
+}
+
 // describeSettingsImport lists each change an import makes, in plain words.
 func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l loadedSettings) []string {
 	newTallies := oldTallies
@@ -623,6 +715,20 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 	scalar("base_chance", a.BaseChance, b.BaseChance)
 	scalar("escalation", a.Escalation, b.Escalation)
 	scalar("max_chance", a.MaxChance, b.MaxChance)
+	scalar("random_chance", a.RandomChance, b.RandomChance)
+	scalar("random_word_chance", a.RandomWordChance, b.RandomWordChance)
+	scalar("random_mode", a.RandomMode, b.RandomMode)
+	scalar("channels_cover", a.ChannelsCover, b.ChannelsCover)
+	scalar("tallies_enabled", a.TalliesEnabled, b.TalliesEnabled)
+	scalar("reactions_enabled", a.ReactionsEnabled, b.ReactionsEnabled)
+	if !slices.Equal(a.Reactions, b.Reactions) {
+		lines = append(lines, "Reaction rules change.")
+	}
+	if !slices.EqualFunc(a.Exclusions, b.Exclusions, func(a, b fileExclusion) bool {
+		return sameOptionalID(a.User, b.User) && sameOptionalID(a.Role, b.Role) && slices.Equal(a.Features, b.Features)
+	}) {
+		lines = append(lines, "Exclusions change.")
+	}
 	scalar("bypass_prefix", a.BypassPrefix, b.BypassPrefix)
 	if !slices.Equal(a.Styles, b.Styles) {
 		lines = append(lines, listChange("Styles", a.Styles, b.Styles))
@@ -630,7 +736,13 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 	if a.ChannelMode != b.ChannelMode || !slices.Equal(a.Channels, b.Channels) {
 		lines = append(lines, fmt.Sprintf("Channel list: %s → %s", channelSummary(old), channelSummary(l.settings)))
 	}
+	scalar("dossiers_enabled", a.DossiersEnabled, b.DossiersEnabled)
+	lines = append(lines, dossierSettingChanges(a, b)...)
 	scalar("embeds_enabled", a.EmbedsEnabled, b.EmbedsEnabled)
+	scalar("embeds_mode", a.EmbedsMode, b.EmbedsMode)
+	scalar("tracking_sticker", a.TrackingSticker, b.TrackingSticker)
+	scalar("tracking_sticker_chance", a.TrackingStickerChance, b.TrackingStickerChance)
+	scalar("tracking_sticker_cooldown", a.TrackingStickerCooldown, b.TrackingStickerCooldown)
 	lines = append(lines, embedFixChanges(old.EmbedFixes, l.settings.EmbedFixes)...)
 	if !sameWords(old.Words, l.settings.Words) {
 		key := func(words []store.Word) []string {

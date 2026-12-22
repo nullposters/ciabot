@@ -26,8 +26,8 @@ const (
 type Rule struct {
 	Site string
 	Host string
-	// KeepQuery keeps the link's query string (?...). By default it's dropped, since on the
-	// sites fixers cover it's tracking.
+	// KeepQuery keeps the link's query string (?...). By default it's swapped for a fake one
+	// (FakeQuery), since on the sites fixers cover it's tracking.
 	KeepQuery bool
 	// Upload makes the bot post the linked post's video itself, with the fixed link as the
 	// fallback (spec section 8.8).
@@ -68,11 +68,13 @@ type Upload struct {
 }
 
 // Find returns the fixed links for a message, the ones to upload and whether its previews can be
-// hidden (spec sections 8.2, 8.3 and 8.8).
-func Find(text string, rules []Rule) Fixes {
+// hidden (spec sections 8.2, 8.3 and 8.8). fake makes the query a link with tracking junk ends with
+// (spec section 8.7): FakeQuery, or nil for none. Repeats are found before faking.
+func Find(text string, rules []Rule, fake func(string) string) Fixes {
 	code := match.CodeSpans(text)
 	spoilers := spoilerSpans(text, code)
 	var fixes Fixes
+	var seen []string // the links before faking, in the order of fixes.Links
 	allFixed := true
 	for _, u := range match.URLs(text) {
 		start := u[0]
@@ -87,18 +89,61 @@ func Find(text string, rules []Rule) Fixes {
 		switch {
 		case !ok:
 			allFixed = false
-		case slices.Contains(fixes.Links, l.fixed):
+		case slices.Contains(seen, l.fixed):
 		case len(fixes.Links) < MaxLinks:
 			if l.rule.Upload {
 				fixes.Uploads = append(fixes.Uploads, Upload{Index: len(fixes.Links), Source: l.source})
 			}
-			fixes.Links = append(fixes.Links, l.fixed)
+			seen = append(seen, l.fixed)
+			fixes.Links = append(fixes.Links, l.posted(fake))
 		default:
 			allFixed = false
 		}
 	}
 	fixes.HidePreviews = len(fixes.Links) > 0 && allFixed
 	return fixes
+}
+
+// FixText returns text with every link that spec section 8.2 fixes replaced by its fixed link, for
+// replacing the message (spec section 8.5), or false when there is none. Punctuation trimmed off a
+// link stays after it. fake is as for Find; every link gets its own draws.
+func FixText(text string, rules []Rule, fake func(string) string) (string, bool) {
+	var b strings.Builder
+	end := 0
+	for _, l := range fixedLinks(text, rules) {
+		b.WriteString(text[end:l.start])
+		b.WriteString(l.posted(fake))
+		end = l.end
+	}
+	if end == 0 {
+		return text, false
+	}
+	b.WriteString(text[end:])
+	return b.String(), true
+}
+
+// HasTracking reports whether a link in text has tracking junk (spec section 8.6).
+func HasTracking(text string, rules []Rule) bool {
+	return slices.ContainsFunc(fixedLinks(text, rules), func(l fixedLink) bool { return l.junk != "" })
+}
+
+// fixedLinks are the links in text that spec section 8.2 fixes, in order: not in code, after a <
+// or in a spoiler, and matched by a rule.
+func fixedLinks(text string, rules []Rule) []fixedLink {
+	code := match.CodeSpans(text)
+	spoilers := spoilerSpans(text, code)
+	var out []fixedLink
+	for _, u := range match.URLs(text) {
+		start := u[0]
+		if inside(start, code) || inside(start, spoilers) || (start > 0 && text[start-1] == '<') {
+			continue
+		}
+		if l, ok := fixLink(text[u[0]:u[1]], rules); ok {
+			l.start, l.end = start, start+len(trim(text[u[0]:u[1]]))
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 func inside(pos int, spans [][2]int) bool {
@@ -169,6 +214,19 @@ type fixedLink struct {
 	fixed  string // on the fixer's host
 	source string // the same post on its own site (spec section 8.8, step 2)
 	rule   Rule
+	// junk is the query the rule doesn't keep, with its ?, when there is anything after that
+	// (spec section 8.6).
+	junk string
+	// start and end are where the trimmed link is in the text; only fixedLinks sets them.
+	start, end int
+}
+
+// posted is the fixed link as the bot posts it: with a fake query for its tracking junk.
+func (l fixedLink) posted(fake func(string) string) string {
+	if l.junk == "" || fake == nil {
+		return l.fixed
+	}
+	return l.fixed + fake(l.junk)
 }
 
 func fixLink(link string, rules []Rule) (fixedLink, bool) {
@@ -204,13 +262,18 @@ func fixLink(link string, rules []Rule) (fixedLink, bool) {
 	if best == nil {
 		return fixedLink{}, false
 	}
+	junk := ""
 	if !best.KeepQuery {
+		if len(query) > 1 {
+			junk = query
+		}
 		query = ""
 	}
 	return fixedLink{
 		fixed:  "https://" + best.Host + path + query,
 		source: "https://" + host + path + query,
 		rule:   *best,
+		junk:   junk,
 	}, true
 }
 

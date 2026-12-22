@@ -2,7 +2,7 @@
 
 **Stage 19 is implemented locally.** See [verification and remaining checks](sync-verification.md) for [Swift #211](https://github.com/nullposters/ciabot/issues/211). [PR #202](https://github.com/nullposters/ciabot/pull/202) supplied the §13.7 observer. This plan records the starting point for [#193](https://github.com/nullposters/ciabot/issues/193) and how Swift adds §§13.1–13.6.
 
-Work from `impl/swift/` on `features/CIA-193-swift-sync`. The rebased planning revision is [`733ae00055cd1986b7b74ba772a4220a7bbaf88e`](https://github.com/nullposters/ciabot/commit/733ae00055cd1986b7b74ba772a4220a7bbaf88e). The assignments started with [19a and 19b](prompts/stage-19/README.md). Use the current [spec](../../../spec/SPEC.md) and [fixture contracts](../../../spec/cases/README.md) for transfers and sync. [Stages 9–18](implementation-plan-extensions.md) describe an older transfer format.
+The original work in `impl/swift/` on `features/CIA-193-swift-sync` started from [`733ae00055cd1986b7b74ba772a4220a7bbaf88e`](https://github.com/nullposters/ciabot/commit/733ae00055cd1986b7b74ba772a4220a7bbaf88e) with [19a and 19b](prompts/stage-19/README.md). The refresh on `swift/211-sync-refresh` uses the shared store session for both SQLite and PostgreSQL. Use the current [spec](../../../spec/SPEC.md) and [fixture contracts](../../../spec/cases/README.md) for transfers and sync. [Stages 9–18](implementation-plan-extensions.md) describe an older transfer format.
 
 ## Scope of #211 at the planning revision
 

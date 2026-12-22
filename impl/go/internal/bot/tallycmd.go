@@ -7,20 +7,14 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
-	"github.com/disgoorg/omit"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/nullposters/ciabot/impl/go/internal/store"
-)
-
-// Tally command names. /tally is for mods and /leaderboard for anyone: Discord applies
-// default_member_permissions to a whole top-level command, so they can't share one.
-const (
-	tallyCommandName       = "tally"
-	leaderboardCommandName = "leaderboard"
 )
 
 // leaderboardSize is how many users a leaderboard lists.
@@ -32,55 +26,42 @@ const maxAutocompleteChoices = 25
 // maxWordsOption bounds the comma-separated words option.
 const maxWordsOption = 1000
 
-// tallySubcommands are the /tally subcommands with a tally option, which autocompletes.
-var tallySubcommands = []string{"delete", "reset", "words-add", "words-remove", "reaction", "header", "cooldown", "skip-urls"}
+// maxTopicOption fits a full topic: its examples and the commas between them.
+const maxTopicOption = store.MaxTopicExamples * (store.MaxTopicExample + 2)
 
-func tallyCommand(st *store.Store, log *slog.Logger) slashCommand {
-	t := tallyAdmin{st: st, log: log}
-	return slashCommand{
-		create: tallyCommandCreate(),
-		routes: func(r handler.Router) {
-			r.Command("/create", t.create)
-			r.Command("/delete", t.delete)
-			r.Command("/reset", t.reset)
-			r.Command("/list", t.list)
-			r.Command("/words-add", t.modify("words-add", func(d discord.SlashCommandInteractionData) tallyChange {
-				return addTallyWords(d.String("words"), d.String("match"))
-			}))
-			r.Command("/words-remove", t.modify("words-remove", func(d discord.SlashCommandInteractionData) tallyChange {
-				return removeTallyWords(d.String("words"))
-			}))
-			r.Command("/reaction", t.modify("reaction", func(d discord.SlashCommandInteractionData) tallyChange {
-				return setTallyReaction(d.String("reaction"))
-			}))
-			r.Command("/header", t.modify("header", func(d discord.SlashCommandInteractionData) tallyChange {
-				return setTallyHeader(d.String("text"))
-			}))
-			r.Command("/cooldown", t.modify("cooldown", func(d discord.SlashCommandInteractionData) tallyChange {
-				return setTallyCooldown(d.String("duration"))
-			}))
-			r.Command("/skip-urls", t.modify("skip-urls", func(d discord.SlashCommandInteractionData) tallyChange {
-				return setTallySkipURLs(d.Bool("enabled"))
-			}))
-			for _, sub := range tallySubcommands {
-				r.Autocomplete("/"+sub, tallyAutocomplete(st, log))
-			}
-		},
-	}
-}
+// tallySubcommands are the /cia-admin tally subcommands with a tally option, which autocompletes.
+var tallySubcommands = []string{"delete", "reset", "words-add", "words-remove", "reaction", "header", "cooldown", "skip-urls", "topic"}
 
-func leaderboardCommand(st *store.Store, log *slog.Logger) slashCommand {
-	return slashCommand{
-		create: discord.SlashCommandCreate{
-			Name:        leaderboardCommandName,
-			Description: "Show a tally's leaderboard",
-			Contexts:    guildOnly,
-			Options:     []discord.ApplicationCommandOption{tallyOption("The tally to show")},
-		},
-		routes: func(r handler.Router) {
-			r.Command("/", leaderboardHandler(st, log))
-			r.Autocomplete("/", tallyAutocomplete(st, log))
-		},
+// routes registers the handlers of /cia-admin tally.
+func (t tallyAdmin) routes(r handler.Router) {
+	r.Command("/create", t.create)
+	r.Command("/delete", t.delete)
+	r.Command("/reset", t.reset)
+	r.Command("/list", t.list)
+	r.Command("/words-add", t.modify("words-add", func(d discord.SlashCommandInteractionData) tallyChange {
+		return addTallyWords(d.String("words"), d.String("match"))
+	}))
+	r.Command("/words-remove", t.modify("words-remove", func(d discord.SlashCommandInteractionData) tallyChange {
+		return removeTallyWords(d.String("words"))
+	}))
+	r.Command("/reaction", t.modify("reaction", func(d discord.SlashCommandInteractionData) tallyChange {
+		return setTallyReaction(d.String("reaction"))
+	}))
+	r.Command("/header", t.modify("header", func(d discord.SlashCommandInteractionData) tallyChange {
+		return setTallyHeader(d.String("text"))
+	}))
+	r.Command("/cooldown", t.modify("cooldown", func(d discord.SlashCommandInteractionData) tallyChange {
+		return setTallyCooldown(d.String("duration"))
+	}))
+	r.Command("/skip-urls", t.modify("skip-urls", func(d discord.SlashCommandInteractionData) tallyChange {
+		return setTallySkipURLs(d.Bool("enabled"))
+	}))
+	r.Command("/topic", t.modify("topic", func(d discord.SlashCommandInteractionData) tallyChange {
+		return setTallyTopic(d, t.model.state(context.Background()))
+	}))
+	r.Command("/test", testTopicHandler(t.st, t.log, t.model))
+	for _, sub := range tallySubcommands {
+		r.Autocomplete("/"+sub, tallyAutocomplete(t.st, t.log))
 	}
 }
 
@@ -90,7 +71,8 @@ func tallyOption(desc string) discord.ApplicationCommandOptionString {
 	return discord.ApplicationCommandOptionString{Name: "tally", Description: desc, Required: true, Autocomplete: true, MaxLength: &maxLen}
 }
 
-func tallyCommandCreate() discord.SlashCommandCreate {
+// tallyAdminOptions is the /cia-admin tally group.
+func tallyAdminOptions() discord.ApplicationCommandOptionSubCommandGroup {
 	str := func(name, desc string, required bool, maxLen int) discord.ApplicationCommandOptionString {
 		return discord.ApplicationCommandOptionString{Name: name, Description: desc, Required: required, MaxLength: &maxLen}
 	}
@@ -110,19 +92,27 @@ func tallyCommandCreate() discord.SlashCommandCreate {
 	}
 	reaction := str("reaction", "One emoji, a custom emoji, or a short word in letter emoji like 🇧🇦🇩", true, store.MaxReactionLen)
 
-	return discord.SlashCommandCreate{
-		Name:        tallyCommandName,
-		Description: "Reaction tallies for this server (mods)",
-		Contexts:    guildOnly,
-		// Mods only by default; server admins can re-assign it per role or channel
-		// in Server Settings > Integrations.
-		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageMessages),
-		Options: []discord.ApplicationCommandOption{
+	threshold := discord.ApplicationCommandOptionInt{Name: "threshold", Description: "How close to the topic a message must be, in percent (default 35)", MinValue: ptr(1), MaxValue: ptr(100)}
+	optionalWords := words("Words that count, comma-separated; needed without a topic")
+	optionalWords.Required = false
+
+	return discord.ApplicationCommandOptionSubCommandGroup{
+		Name:        "tally",
+		Description: "Reaction tallies for this server",
+		Options: []discord.ApplicationCommandOptionSubCommand{
 			sub("create", "Create a tally",
 				str("name", "Name: lower-case letters, digits, - or _", true, 32),
-				words("Words that count, comma-separated"),
 				reaction,
-				matchOpt),
+				optionalWords,
+				matchOpt,
+				str("topic", "Examples of what messages are about, comma-separated", false, maxTopicOption),
+				threshold),
+			sub("topic", "Set a tally's topic or threshold; with neither, remove the topic",
+				tallyOption("The tally"),
+				str("examples", "Examples of what messages are about, comma-separated", false, maxTopicOption),
+				threshold),
+			sub("test", "Show a message's key words and how it scores on each tally's topic",
+				str("text", "The message to test", true, 2000)),
 			sub("delete", "Delete a tally and its counts", tallyOption("The tally to delete")),
 			sub("reset", "Clear a tally's counts, keep its settings", tallyOption("The tally to reset")),
 			sub("list", "List this server's tallies"),
@@ -144,10 +134,11 @@ func tallyCommandCreate() discord.SlashCommandCreate {
 	}
 }
 
-// tallyAdmin holds what the /tally handlers need.
+// tallyAdmin holds what the /cia-admin tally handlers need.
 type tallyAdmin struct {
-	st  *store.Store
-	log *slog.Logger
+	st    *store.Store
+	log   *slog.Logger
+	model *topicModel
 }
 
 // tallyChange edits a tally in place and returns the reply for the mod. A userError rejects the
@@ -160,7 +151,7 @@ func tallyName(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
 // noSuchTally is the reply for a tally name that doesn't exist.
 func noSuchTally(name string) error {
-	return userErrorf("There's no tally called **%s**. `/tally list` shows them.", escapeMarkdown(name))
+	return userErrorf("There's no tally called **%s**. `"+adminCmd+" tally list` shows them.", escapeMarkdown(name))
 }
 
 // applyTallyChange runs change on the tally's latest saved state in one transaction. The result
@@ -196,7 +187,7 @@ func (a tallyAdmin) modify(what string, mk func(discord.SlashCommandInteractionD
 		name := tallyName(d.String("tally"))
 		msg, err := applyTallyChange(e.Ctx, a.st, *guildID, name, mk(d))
 		if err != nil {
-			return e.CreateMessage(failureReply(a.log, "/tally "+what, guildID.String(), err))
+			return e.CreateMessage(failureReply(a.log, adminCmd+" tally "+what, guildID.String(), err))
 		}
 		a.logChange(what, *guildID, e.User().ID, name)
 		return e.CreateMessage(reply(msg))
@@ -218,29 +209,37 @@ func (a tallyAdmin) create(e *handler.CommandEvent) error {
 		return e.CreateMessage(errorMessage())
 	}
 	d := e.SlashCommandInteractionData()
-	msg, err := createTally(e.Ctx, a.st, *guildID, d.String("name"), d.String("words"), d.String("reaction"), d.String("match"))
+	msg, err := createTally(e.Ctx, a.st, *guildID, d.String("name"), d.String("words"), d.String("reaction"), d.String("match"), tallyTopicFrom(d))
 	if err != nil {
-		return e.CreateMessage(failureReply(a.log, "/tally create", guildID.String(), err))
+		return e.CreateMessage(failureReply(a.log, adminCmd+" tally create", guildID.String(), err))
+	}
+	if d.String("topic") != "" {
+		msg += topicNote(a.model.state(e.Ctx))
 	}
 	a.logChange("create", *guildID, e.User().ID, tallyName(d.String("name")))
 	return e.CreateMessage(reply(msg))
 }
 
-// createTally builds a tally from the /tally create options and stores it.
-func createTally(ctx context.Context, st *store.Store, guildID snowflake.ID, name, words, reaction, matchMode string) (string, error) {
+// createTally builds a tally from the /cia-admin tally create options and stores it.
+func createTally(ctx context.Context, st *store.Store, guildID snowflake.ID, name, words, reaction, matchMode string, topic tallyTopicInput) (string, error) {
 	name = tallyName(name)
 	mode, err := tallyMatchMode(matchMode)
 	if err != nil {
 		return "", err
 	}
-	list, err := parseWordList(words)
-	if err != nil {
-		return "", err
+	if topic.threshold != 0 && len(topic.examples) == 0 {
+		return "", userErrorf("A threshold needs a `topic`.")
+	}
+	var list []string
+	if strings.TrimSpace(words) != "" || len(topic.examples) == 0 {
+		if list, err = parseWordList(words); err != nil {
+			return "", err
+		}
 	}
 	if _, err := parseReaction(reaction); err != nil {
 		return "", err
 	}
-	t := store.Tally{Name: name, Reaction: strings.TrimSpace(reaction)}
+	t := store.Tally{Name: name, Reaction: strings.TrimSpace(reaction), Topic: topic.examples, TopicThreshold: topic.threshold}
 	for _, w := range list {
 		t.Words = append(t.Words, store.Word{Text: w, Mode: mode})
 	}
@@ -255,8 +254,8 @@ func createTally(ctx context.Context, st *store.Store, guildID snowflake.ID, nam
 	case err != nil:
 		return "", err
 	}
-	return fmt.Sprintf("Created tally **%s**: messages with %s get %s. `/leaderboard tally:%s` shows the counts.",
-		escapeMarkdown(name), wordsBrief(t.Words), t.Reaction, name), nil
+	return fmt.Sprintf("Created tally **%s**: messages %s get %s. `"+userCmd+" leaderboard tally:%s` shows the counts.",
+		escapeMarkdown(name), tallyCriteria(t), t.Reaction, name), nil
 }
 
 func (a tallyAdmin) delete(e *handler.CommandEvent) error {
@@ -289,7 +288,7 @@ func (a tallyAdmin) byName(e *handler.CommandEvent, what string, act func(contex
 		err = noSuchTally(name)
 	}
 	if err != nil {
-		return e.CreateMessage(failureReply(a.log, "/tally "+what, guildID.String(), err))
+		return e.CreateMessage(failureReply(a.log, adminCmd+" tally "+what, guildID.String(), err))
 	}
 	a.logChange(what, *guildID, e.User().ID, name)
 	return e.CreateMessage(reply(msg))
@@ -302,7 +301,7 @@ func (a tallyAdmin) list(e *handler.CommandEvent) error {
 	}
 	tallies, err := a.st.Tallies(e.Ctx, *guildID)
 	if err != nil {
-		return e.CreateMessage(failureReply(a.log, "/tally list", guildID.String(), err))
+		return e.CreateMessage(failureReply(a.log, adminCmd+" tally list", guildID.String(), err))
 	}
 	return e.CreateMessage(talliesList(tallies))
 }
@@ -313,6 +312,9 @@ func talliesList(tallies []store.Tally) discord.MessageCreate {
 	plain := make([]string, len(tallies))
 	for i, t := range tallies {
 		var extra []string
+		if len(t.Topic) > 0 {
+			extra = append(extra, "topic "+topicSummary(t))
+		}
 		if t.SkipURLs {
 			extra = append(extra, "skips messages with links")
 		}
@@ -330,7 +332,7 @@ func talliesList(tallies []store.Tally) discord.MessageCreate {
 	if len(tallies) == 1 {
 		title = "1 tally"
 	}
-	return listMessage(title, items, plain, "No tallies yet. Create one with `/tally create`.", "tallies.txt")
+	return listMessage(title, items, plain, "No tallies yet. Create one with `"+adminCmd+" tally create`.", "tallies.txt")
 }
 
 // wordsSummary lists a tally's words for a reply, marking substring ones.
@@ -405,14 +407,32 @@ func addTallyWords(words, matchMode string) tallyChange {
 			return "", err
 		}
 		var added []store.Word
+		var skipped []string
 		for _, w := range list {
 			if i := findWord(t.Words, w); i >= 0 {
-				return "", userErrorf("**%s** is already a word of **%s**.", escapeMarkdown(t.Words[i].Text), escapeMarkdown(t.Name))
+				if name := "**" + escapeMarkdown(t.Words[i].Text) + "**"; !slices.Contains(skipped, name) {
+					skipped = append(skipped, name)
+				}
+				continue
 			}
 			added = append(added, store.Word{Text: w, Mode: mode})
 		}
+		if len(added) == 0 {
+			if len(skipped) == 1 {
+				return "", userErrorf("%s is already a word of **%s**.", skipped[0], escapeMarkdown(t.Name))
+			}
+			return "", userErrorf("**%s** already has all of those words.", escapeMarkdown(t.Name))
+		}
 		t.Words = append(t.Words, added...)
-		return fmt.Sprintf("Added %s to **%s**. It has %s.", wordsBrief(added), escapeMarkdown(t.Name), pluralCount(len(t.Words), "word")), nil
+		msg := fmt.Sprintf("Added %s to **%s**. It has %s.", wordsBrief(added), escapeMarkdown(t.Name), pluralCount(len(t.Words), "word"))
+		if len(skipped) > 0 {
+			names := strings.Join(skipped[:min(len(skipped), maxBriefWords)], ", ")
+			if more := len(skipped) - maxBriefWords; more > 0 {
+				names += fmt.Sprintf(" and %d more", more)
+			}
+			msg += " Already there: " + names + "."
+		}
+		return msg, nil
 	}
 }
 
@@ -426,13 +446,13 @@ func removeTallyWords(words string) tallyChange {
 		for _, w := range list {
 			i := findWord(t.Words, w)
 			if i < 0 {
-				return "", userErrorf("**%s** isn't a word of **%s**. `/tally list` shows them.", escapeMarkdown(w), escapeMarkdown(t.Name))
+				return "", userErrorf("**%s** isn't a word of **%s**. `"+adminCmd+" tally list` shows them.", escapeMarkdown(w), escapeMarkdown(t.Name))
 			}
 			removed = append(removed, t.Words[i])
 			t.Words = slices.Delete(t.Words, i, i+1)
 		}
-		if len(t.Words) == 0 {
-			return "", userErrorf("That would leave **%s** with no words. To get rid of it, use `/tally delete`.", escapeMarkdown(t.Name))
+		if len(t.Words) == 0 && len(t.Topic) == 0 {
+			return "", userErrorf("That would leave **%s** with no words. To get rid of it, use `"+adminCmd+" tally delete`.", escapeMarkdown(t.Name))
 		}
 		return fmt.Sprintf("Removed %s from **%s**. It has %s.", wordsBrief(removed), escapeMarkdown(t.Name), pluralCount(len(t.Words), "word")), nil
 	}
@@ -489,16 +509,66 @@ func leaderboardHandler(st *store.Store, log *slog.Logger) handler.CommandHandle
 		if guildID == nil {
 			return e.CreateMessage(errorMessage())
 		}
-		msg, err := leaderboard(e.Ctx, st, *guildID, tallyName(e.SlashCommandInteractionData().String("tally")))
-		if err != nil {
-			return e.CreateMessage(failureReply(log, "/leaderboard", guildID.String(), err))
+		name := tallyName(e.SlashCommandInteractionData().String("tally"))
+		settings, err := st.Settings(e.Ctx, *guildID)
+		if err == nil {
+			// Check the name first: once the reply is deferred, errors show in the channel.
+			_, err = st.Tally(e.Ctx, *guildID, name)
+			if errors.Is(err, store.ErrNotFound) {
+				err = noSuchTally(name)
+			}
 		}
-		return e.CreateMessage(msg)
+		if err != nil {
+			return e.CreateMessage(failureReply(log, userCmd+" leaderboard", guildID.String(), err))
+		}
+		if !excludesRoles(settings, store.FeatureTallies) {
+			msg, err := leaderboard(e.Ctx, st, *guildID, name, nil)
+			if err != nil {
+				return e.CreateMessage(failureReply(log, userCmd+" leaderboard", guildID.String(), err))
+			}
+			return e.CreateMessage(msg)
+		}
+		// Looking up members' roles can take longer than Discord waits for a reply.
+		if err := e.DeferCreateMessage(false); err != nil {
+			return err
+		}
+		msg, err := leaderboard(e.Ctx, st, *guildID, name, func(ctx context.Context, id snowflake.ID) ([]snowflake.ID, error) {
+			ctx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
+			defer cancel()
+			member, err := e.Client().Rest.GetMember(*guildID, id, rest.WithCtx(ctx))
+			if rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMember) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			return member.RoleIDs, nil
+		})
+		if err != nil {
+			msg = failureReply(log, userCmd+" leaderboard", guildID.String(), err)
+		}
+		_, err = e.UpdateInteractionResponse(discord.MessageUpdate{Content: &msg.Content, AllowedMentions: noMentions()})
+		return err
 	}
 }
 
-// leaderboard loads and renders a tally's leaderboard.
-func leaderboard(ctx context.Context, st *store.Store, guildID snowflake.ID, name string) (discord.MessageCreate, error) {
+// excludesRoles reports whether some role is excluded from a feature.
+func excludesRoles(s store.Settings, f store.Feature) bool {
+	return slices.ContainsFunc(s.Exclusions, func(e store.Exclusion) bool {
+		return e.Role != 0 && slices.Contains(e.Features, f)
+	})
+}
+
+// roleLookup finds a member's roles; someone who left the server has none.
+type roleLookup func(context.Context, snowflake.ID) ([]snowflake.ID, error)
+
+// extraLookups is how many places after the top ones are looked at when roles are excluded, so one
+// leaderboard makes at most leaderboardSize+extraLookups requests (spec section 5.4).
+const extraLookups = 20
+
+// leaderboard loads and renders a tally's leaderboard, leaving out users excluded from tallies.
+// lookup may be nil when no role is excluded.
+func leaderboard(ctx context.Context, st *store.Store, guildID snowflake.ID, name string, lookup roleLookup) (discord.MessageCreate, error) {
 	t, err := st.Tally(ctx, guildID, name)
 	if errors.Is(err, store.ErrNotFound) {
 		return discord.MessageCreate{}, noSuchTally(name)
@@ -506,11 +576,46 @@ func leaderboard(ctx context.Context, st *store.Store, guildID snowflake.ID, nam
 	if err != nil {
 		return discord.MessageCreate{}, err
 	}
-	entries, err := st.Leaderboard(ctx, guildID, name, leaderboardSize)
+	settings, err := st.Settings(ctx, guildID)
 	if err != nil {
 		return discord.MessageCreate{}, err
 	}
-	return leaderboardMessage(t, entries), nil
+	limit := leaderboardSize
+	for _, x := range settings.Exclusions {
+		if x.User != 0 && slices.Contains(x.Features, store.FeatureTallies) {
+			limit++
+		}
+	}
+	byRole := lookup != nil && excludesRoles(settings, store.FeatureTallies)
+	if byRole {
+		limit += extraLookups
+	}
+	entries, err := st.Leaderboard(ctx, guildID, name, limit)
+	if err != nil {
+		return discord.MessageCreate{}, err
+	}
+	filtered := entries[:0]
+	lookedUp := 0
+	for _, entry := range entries {
+		if settings.Excludes(entry.UserID, nil, store.FeatureTallies) {
+			continue
+		}
+		if byRole {
+			if lookedUp == leaderboardSize+extraLookups {
+				break
+			}
+			lookedUp++
+			roles, err := lookup(ctx, entry.UserID)
+			if err != nil || settings.Excludes(entry.UserID, roles, store.FeatureTallies) {
+				continue
+			}
+		}
+		filtered = append(filtered, entry)
+		if len(filtered) == leaderboardSize {
+			break
+		}
+	}
+	return leaderboardMessage(t, filtered), nil
 }
 
 // leaderboardMessage shows a tally's top users under its header (or "<name> leaderboard" when

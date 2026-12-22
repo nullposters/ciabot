@@ -145,7 +145,7 @@ extension SyncGatewayTests {
     }
 }
 
-private final class OversizedRoleResponse: URLProtocol, @unchecked Sendable {
+private final class OversizedRoleResponse: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -158,6 +158,11 @@ private final class OversizedRoleResponse: URLProtocol, @unchecked Sendable {
     }
     override func stopLoading() {}
 }
+
+#if !canImport(FoundationNetworking)
+// Darwin URLProtocol is Sendable. The stub adds no mutable state.
+extension OversizedRoleResponse: @unchecked Sendable {}
+#endif
 
 extension DiscordSyncTests {
     @Test func enforcesRoleBudgetOnActualBytes() async throws {

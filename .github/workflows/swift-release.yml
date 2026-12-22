@@ -1,0 +1,325 @@
+name: Release swift
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "impl/swift/**"
+      - "!impl/swift/**/*.md"
+      - "!impl/swift/Tests/**"
+      - ".github/workflows/swift.yml"
+      - ".github/workflows/swift-release.yml"
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  IMAGE: registry.digitalocean.com/nullposters/ciabot-swift
+
+jobs:
+  checks:
+    if: github.repository == 'nullposters/ciabot'
+    uses: ./.github/workflows/swift.yml
+    permissions:
+      contents: read
+
+  release-precheck:
+    needs: checks
+    environment:
+      name: swift
+      deployment: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - name: Skip publication for an already released version
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.checks.outputs.version }}
+        run: |
+          tag="swift-v$VERSION"
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -s --arg tag "$tag" 'any(.[][]; .tag_name == $tag and (.draft | not))')
+          if [[ "$published" == true ]]; then
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern "ciabot-swift-v$VERSION.json" --output - |
+              jq -e --arg tag "$tag" --arg version "$VERSION" --arg image "$IMAGE" '
+                .format == 1 and .tag == $tag and .version == $version and .image == $image and
+                (.commit | test("^[0-9a-f]{40}$")) and (.digest | test("^sha256:[0-9a-f]{64}$"))' >/dev/null
+            echo "::notice::$tag already exists. Bump CIABot.version to publish a new release."
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: [checks, release-precheck]
+    environment:
+      name: swift
+      deployment: false
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.checks.outputs.version }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ciabot-test
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 10
+    permissions:
+      contents: read
+    # Each matrix leg supplies a distinct immutable artifact ID.
+    outputs:
+      amd64: ${{ steps.artifact.outputs.amd64 }}
+      arm64: ${{ steps.artifact.outputs.arm64 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build production image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: impl/swift
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          provenance: false
+          sbom: false
+          tags: ${{ env.IMAGE }}:latest-${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+      - name: Check production version against the tested executable
+        run: |
+          actual=$(docker run --rm --network none "$IMAGE:latest-$ARCH" --version)
+          test "$actual" = "$VERSION"
+      - name: Check the SQLite fallback and bundled tools
+        run: |
+          docker run --rm --network none --entrypoint sh "$IMAGE:latest-$ARCH" -ec '
+            test "$STATE_DIRECTORY" = /data
+            test "$CIABOT_YTDLP" = off
+            sqlite3 "$STATE_DIRECTORY/ciabot.db" "CREATE TABLE guilds (id TEXT PRIMARY KEY)"
+            /opt/ciabot/ciabot --check-database
+            if /opt/ciabot/ciabot --check-database --require-postgresql; then
+              echo "PostgreSQL was required but the SQLite probe passed" >&2
+              exit 1
+            fi
+            yt-dlp --version >&2
+            printf "%s" "topic model readiness" | timeout 30s "$CIABOT_TOPIC_EXECUTABLE" \
+              --file /dev/stdin --model "$CIABOT_TOPIC_MODEL" --pooling mean --embd-normalize 2 \
+              --embd-output-format array --no-escape --log-verbosity 1 \
+              --n-gpu-layers 0 --threads 2 --ctx-size 512 --batch-size 512
+          ' | jq -e 'type == "array" and length == 1 and
+            (.[0] | type == "array" and length == 384 and all(type == "number") and any(. != 0))' >/dev/null
+      - name: Check PostgreSQL selection with only the four connection settings
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$POSTGRES_CONTAINER" psql -v ON_ERROR_STOP=1 -U postgres -d postgres \
+            -c 'CREATE SCHEMA ciabot; CREATE TABLE ciabot.guilds (id text PRIMARY KEY)'
+          docker run --rm --network "container:$POSTGRES_CONTAINER" \
+            --env 'DB_URL=postgresql://127.0.0.1?sslmode=disable' --env DB_USERNAME=postgres \
+            --env DB_PASSWORD=ciabot-test --env DB_DBNAME=postgres \
+            "$IMAGE:latest-$ARCH" --require-postgresql --check-database
+      - name: Save the tested image
+        if: needs.release-precheck.outputs.publish == 'true'
+        run: docker image save --output "$RUNNER_TEMP/$ARCH.tar" "$IMAGE:latest-$ARCH"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        if: needs.release-precheck.outputs.publish == 'true'
+        with:
+          name: swift-image-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.tar
+          compression-level: 1
+          retention-days: 30
+          if-no-files-found: error
+      - name: Record the tested artifact
+        id: artifact
+        if: needs.release-precheck.outputs.publish == 'true'
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: echo "$ARCH=$ARTIFACT_ID" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish swift-v${{ needs.checks.outputs.version }}
+    needs: [checks, release-precheck, build]
+    if: needs.release-precheck.outputs.publish == 'true'
+    # Only this job reads DOCR_TOKEN, after @emilybelnavis approves publication.
+    environment: swift-release
+    # An outstanding approval must not block tests and builds on later merges.
+    concurrency:
+      group: swift-release
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.checks.outputs.version }}
+      TAG: swift-v${{ needs.checks.outputs.version }}
+      ASSET: ciabot-swift-v${{ needs.checks.outputs.version }}.json
+    steps:
+      - name: Verify approval before using registry credentials
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Fail closed if the environment rules change or an administrator bypasses them.
+          if ! gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" |
+            jq -e 'any(.[]; .state == "approved" and .user.login == "emilybelnavis" and
+              any(.environments[]; .name == "swift-release"))' >/dev/null; then
+            echo "::error::Could not verify @emilybelnavis's approval of swift-release for this run."
+            exit 1
+          fi
+      - name: Check registry configuration
+        env:
+          DOCR_TOKEN: ${{ secrets.DOCR_TOKEN }}
+        run: |
+          if [[ -z "$DOCR_TOKEN" ]]; then
+            echo "::error::Set DOCR_TOKEN in the swift-release environment."
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.amd64 }},${{ needs.build.outputs.arm64 }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/swift-images
+          digest-mismatch: error
+      - name: Load both tested images and check their identities
+        run: |
+          for arch in amd64 arm64; do
+            docker image load --input "$RUNNER_TEMP/swift-images/$arch.tar"
+          done
+          for arch in amd64 arm64; do
+            docker image inspect "$IMAGE:latest-$arch" |
+              jq -e --arg arch "$arch" --arg sha "$GITHUB_SHA" --arg version "$VERSION" '
+                .[0] | .Os == "linux" and .Architecture == $arch and
+                .Config.Labels["org.opencontainers.image.version"] == $version and
+                .Config.Labels["org.opencontainers.image.revision"] == $sha' >/dev/null
+          done
+      - name: Recheck releases, drafts and Git tags after approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Drafts are only visible to the write-capable, protected job.
+          matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -s --arg tag "$TAG" --arg sha "$GITHUB_SHA" '
+              any(.[][]; .tag_name == $tag or
+                ((.tag_name // "" | startswith("swift-")) and .target_commitish == $sha))')
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" |
+            jq --arg ref "refs/tags/$TAG" 'any(.[]; .ref == $ref)')
+          if [[ "$matches" != false || "$tagged" != false ]]; then
+            echo "::error::A Swift release, draft or Git tag already exists for this version or commit. Leaving DOCR unchanged."
+            exit 1
+          fi
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: registry.digitalocean.com
+          username: ciabot
+          password: ${{ secrets.DOCR_TOKEN }}
+      - name: Push the tested architectures and create the version index
+        id: push
+        run: |
+          for arch in amd64 arm64; do
+            docker push --platform "linux/$arch" "$IMAGE:latest-$arch" | tee "$RUNNER_TEMP/$arch.log"
+            digest=$(awk '$2 == "digest:" { print $3 }' "$RUNNER_TEMP/$arch.log")
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Missing or ambiguous manifest digest for linux/$arch."
+              exit 1
+            fi
+            echo "$digest" > "$RUNNER_TEMP/$arch.digest"
+          done
+
+          amd64=$(<"$RUNNER_TEMP/amd64.digest")
+          arm64=$(<"$RUNNER_TEMP/arm64.digest")
+          docker buildx imagetools create --tag "$IMAGE:v-$VERSION" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          manifest=$(docker buildx imagetools inspect "$IMAGE:v-$VERSION" --format '{{json .Manifest}}')
+          digest=$(jq -er --arg amd64 "$amd64" --arg arm64 "$arm64" '
+            select((.manifests | length) == 2 and
+              any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $amd64) and
+              any(.manifests[]; .platform.os == "linux" and .platform.architecture == "arm64" and .digest == $arm64)) |
+            .digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$manifest")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Verify the image's build provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          gh attestation verify "oci://$IMAGE@$DIGEST" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/swift-release.yml" \
+            --source-ref refs/heads/main \
+            --source-digest "$GITHUB_SHA" \
+            --deny-self-hosted-runners
+      - name: Promote the attested index to latest and publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          docker buildx imagetools create --prefer-index=false --tag "$IMAGE:latest" "$IMAGE@$DIGEST"
+          for tag in "v-$VERSION" latest; do
+            actual=$(docker buildx imagetools inspect "$IMAGE:$tag" --format '{{json .Manifest}}' | jq -er .digest)
+            test "$actual" = "$DIGEST"
+          done
+
+          jq -n --arg tag "$TAG" --arg image "$IMAGE" --arg digest "$DIGEST" --arg commit "$GITHUB_SHA" \
+            --arg version "$VERSION" --arg amd64 "$(<"$RUNNER_TEMP/amd64.digest")" --arg arm64 "$(<"$RUNNER_TEMP/arm64.digest")" \
+            '{format: 1, tag: $tag, version: $version, image: $image, digest: $digest, commit: $commit,
+              platforms: {"linux/amd64": $amd64, "linux/arm64": $arm64}}' > "$RUNNER_TEMP/$ASSET"
+
+          prerelease=false
+          if [[ "$VERSION" == *-* ]]; then prerelease=true; fi
+          gh release create "$TAG" "$RUNNER_TEMP/$ASSET" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TAG" \
+            --prerelease="$prerelease" \
+            --latest=false \
+            --notes-file - <<NOTES
+          Built from $GITHUB_SHA for linux/amd64 and linux/arm64.
+
+          Pull the versioned image with Docker. The registry selects the platform automatically.
+
+          \`\`\`sh
+          docker pull $IMAGE:v-$VERSION
+          \`\`\`
+
+          Verify the signed image index after authenticating to DigitalOcean Container Registry.
+
+          \`\`\`sh
+          gh attestation verify oci://$IMAGE@$DIGEST \\
+            --repo $GITHUB_REPOSITORY \\
+            --signer-workflow $GITHUB_REPOSITORY/.github/workflows/swift-release.yml \\
+            --source-ref refs/heads/main \\
+            --source-digest $GITHUB_SHA \\
+            --deny-self-hosted-runners
+          \`\`\`
+          NOTES

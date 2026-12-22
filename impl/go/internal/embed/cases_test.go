@@ -110,7 +110,7 @@ func TestSharedCases(t *testing.T) {
 			if c.Rules != nil {
 				rules = toRules(*c.Rules)
 			}
-			got := Find(c.Text, rules)
+			got := Find(c.Text, rules, nil)
 			if !slices.Equal(got.Links, *c.Want) && (len(got.Links) > 0 || len(*c.Want) > 0) {
 				t.Errorf("Find(%q).Links = %q, want %q", c.Text, got.Links, *c.Want)
 			}
@@ -182,5 +182,114 @@ func TestSharedHosts(t *testing.T) {
 				t.Errorf("ParseHost(%q, %q) = %q, want %q", c.Value, c.Site, got, *c.Want)
 			}
 		})
+	}
+}
+
+// readCaseFile reads another shared case file, failing on fields v doesn't have.
+func readCaseFile(t *testing.T, name string, v any) {
+	t.Helper()
+	data, err := os.ReadFile("../../../../spec/cases/" + name)
+	if err != nil {
+		t.Fatalf("reading shared cases: %v", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		t.Fatalf("parsing %s: %v", name, err)
+	}
+}
+
+// TestSharedReplaceCases runs every case in spec/cases/embed_replace.json.
+func TestSharedReplaceCases(t *testing.T) {
+	var file struct {
+		Version int `json:"version"`
+		Cases   []struct {
+			Name  string      `json:"name"`
+			Rules *[]caseRule `json:"rules"`
+			Text  string      `json:"text"`
+			Want  *string     `json:"want"`
+		} `json:"cases"`
+		Tracking []struct {
+			Name  string      `json:"name"`
+			Rules *[]caseRule `json:"rules"`
+			Text  string      `json:"text"`
+			Want  *bool       `json:"want"`
+		} `json:"tracking"`
+	}
+	readCaseFile(t, "embed_replace.json", &file)
+	if file.Version != 1 || len(file.Cases) == 0 || len(file.Tracking) == 0 {
+		t.Fatalf("version %d, %d cases, %d tracking", file.Version, len(file.Cases), len(file.Tracking))
+	}
+	rules := func(own *[]caseRule) []Rule {
+		if own != nil {
+			return toRules(*own)
+		}
+		return toRules(loadCases(t).DefaultRules)
+	}
+	for _, c := range file.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			got, ok := FixText(c.Text, rules(c.Rules), nil)
+			if ok != (c.Want != nil) || ok && got != *c.Want {
+				t.Errorf("FixText(%q) = %q, %t; want %v", c.Text, got, ok, c.Want)
+			}
+		})
+	}
+	for _, c := range file.Tracking {
+		t.Run("tracking/"+c.Name, func(t *testing.T) {
+			if c.Want == nil {
+				t.Fatal("case needs \"want\"")
+			}
+			if got := HasTracking(c.Text, rules(c.Rules)); got != *c.Want {
+				t.Errorf("HasTracking(%q) = %t, want %t", c.Text, got, *c.Want)
+			}
+		})
+	}
+}
+
+// TestSharedFakeQueryCases runs every case in spec/cases/fake_query.json.
+func TestSharedFakeQueryCases(t *testing.T) {
+	var file struct {
+		Version int `json:"version"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Query string `json:"query"`
+			Mask  string `json:"mask"`
+		} `json:"cases"`
+	}
+	readCaseFile(t, "fake_query.json", &file)
+	if file.Version != 1 || len(file.Cases) == 0 {
+		t.Fatalf("version %d, %d cases", file.Version, len(file.Cases))
+	}
+	for _, c := range file.Cases {
+		t.Run(c.Name, func(t *testing.T) {
+			for range 50 {
+				checkMask(t, c.Query, FakeQuery(c.Query), c.Mask)
+			}
+		})
+	}
+}
+
+// checkMask checks a fake query against its mask (see spec/cases/README.md).
+func checkMask(t *testing.T, query, fake, mask string) {
+	t.Helper()
+	q, f := []rune(query), []rune(fake)
+	if len(q) != len(mask) || len(f) != len(mask) {
+		t.Fatalf("FakeQuery(%q) = %q: %d characters, mask %q has %d", query, fake, len(f), mask, len(mask))
+	}
+	for i, m := range mask {
+		ok := false
+		switch m {
+		case '-':
+			ok = f[i] == q[i]
+		case 'a':
+			ok = 'a' <= f[i] && f[i] <= 'z'
+		case 'A':
+			ok = 'A' <= f[i] && f[i] <= 'Z'
+		case '0':
+			ok = '0' <= f[i] && f[i] <= '9'
+		}
+		if !ok {
+			t.Fatalf("FakeQuery(%q) = %q, against mask %q at %d", query, fake, mask, i)
+		}
 	}
 }

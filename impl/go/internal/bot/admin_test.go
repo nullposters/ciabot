@@ -16,6 +16,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -45,7 +46,7 @@ func wantUserError(t *testing.T, err error, want string) {
 }
 
 func TestAdminCommandCreate(t *testing.T) {
-	c := adminCommandCreate()
+	c := Commands(config.DossiersRoster)[1].(discord.SlashCommandCreate)
 	if c.Name != "cia-admin" {
 		t.Errorf("Name = %q", c.Name)
 	}
@@ -72,12 +73,14 @@ func TestAdminCommandCreate(t *testing.T) {
 	}
 	want := map[string][]string{
 		"pause": nil, "resume": nil, "set": nil, "export": nil, "import": nil,
-		"words":    {"add", "remove", "list"},
-		"styles":   {"add", "remove", "list"},
-		"sync":     {"push"},
-		"channels": {"allow", "deny", "clear", "list"},
-		"embeds":   {"add", "remove", "list"},
-		"dossier":  {"activate", "deactivate", "add-user", "remove-user", "set-topic", "topic-emoji", "remove-topic", "topics"},
+		"words":     {"add", "add-bulk", "remove", "list"},
+		"styles":    {"add", "remove", "list"},
+		"sync":      {"push"},
+		"channels":  {"allow", "deny", "clear", "list", "scope"},
+		"reactions": {"add", "remove", "list"}, "exclude": {"add", "remove", "list"},
+		"tally":   {"create", "topic", "test", "delete", "reset", "list", "words-add", "words-remove", "reaction", "header", "cooldown", "skip-urls"},
+		"embeds":  {"add", "remove", "list", "sticker"},
+		"dossier": {"activate", "deactivate", "add-user", "remove-user", "set-topic", "topic-emoji", "remove-topic", "topics"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("subcommands = %v, want %v", got, want)
@@ -85,14 +88,14 @@ func TestAdminCommandCreate(t *testing.T) {
 }
 
 func TestRouterHandlesAdminCommands(t *testing.T) {
-	r := router(nil, slog.New(slog.DiscardHandler))
+	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil, "")
 	slash := int(discord.ApplicationCommandTypeSlash)
 	for _, p := range []string{
 		"/cia-admin/pause", "/cia-admin/resume", "/cia-admin/set",
 		"/cia-admin/words/add", "/cia-admin/words/remove", "/cia-admin/words/list",
 		"/cia-admin/styles/add", "/cia-admin/styles/remove", "/cia-admin/styles/list",
 		"/cia-admin/channels/allow", "/cia-admin/channels/deny", "/cia-admin/channels/clear", "/cia-admin/channels/list",
-		"/cia-admin/embeds/add", "/cia-admin/embeds/remove", "/cia-admin/embeds/list",
+		"/cia-admin/embeds/add", "/cia-admin/embeds/remove", "/cia-admin/embeds/list", "/cia-admin/embeds/sticker",
 		"/cia-admin/dossier/activate", "/cia-admin/dossier/deactivate", "/cia-admin/dossier/add-user",
 		"/cia-admin/dossier/remove-user", "/cia-admin/dossier/set-topic", "/cia-admin/dossier/topic-emoji", "/cia-admin/dossier/remove-topic", "/cia-admin/dossier/topics",
 		"/cia-admin/export", "/cia-admin/import",
@@ -108,8 +111,10 @@ func TestRouterHandlesAdminCommands(t *testing.T) {
 			t.Errorf("router has no handler for the button %s", id)
 		}
 	}
-	if !r.Match("/cia-admin/embeds/remove", discord.InteractionTypeAutocomplete, slash) {
-		t.Error("router has no autocomplete for /cia-admin/embeds/remove")
+	for _, p := range []string{"/cia-admin/embeds/remove", "/cia-admin/embeds/sticker"} {
+		if !r.Match(p, discord.InteractionTypeAutocomplete, slash) {
+			t.Errorf("router has no autocomplete for %s", p)
+		}
 	}
 	if r.Match("/cia-admin/words/nope", discord.InteractionTypeApplicationCommand, slash) {
 		t.Error("router matched an unknown subcommand")
@@ -441,7 +446,7 @@ func TestLongListIsAttached(t *testing.T) {
 		s.Words = append(s.Words, store.Word{Text: fmt.Sprintf("word-number-%03d", i)})
 	}
 	got := wordsList(s)
-	if got.Content != "**200 trigger words** (attached, too long for one message)" {
+	if got.Content != "**1000 trigger words** (attached, too long for one message)" {
 		t.Errorf("Content = %q", got.Content)
 	}
 	if len(got.Files) != 1 || got.Files[0].Name != "trigger-words.txt" {
@@ -526,7 +531,7 @@ func TestApplyChange(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = applyChange(ctx, st, guild, addWord("one more", ""))
-		wantUserError(t, err, "at most 200 words, got 201")
+		wantUserError(t, err, "at most 1000 words, got 1001")
 	})
 	t.Run("change error saves nothing", func(t *testing.T) {
 		before, _ := st.Settings(ctx, guild)

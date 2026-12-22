@@ -2,13 +2,17 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/nullposters/ciabot/impl/go/internal/syncroles"
@@ -24,8 +28,12 @@ const (
 	// EnvAnnounceChannelID is a channel the bot posts to when it starts on a new build.
 	EnvAnnounceChannelID = "CIABOT_ANNOUNCE_CHANNEL_ID"
 	// EnvStateDirectory is set by systemd when the unit has StateDirectory=.
-	EnvStateDirectory   = "STATE_DIRECTORY"
+	EnvStateDirectory = "STATE_DIRECTORY"
+	// EnvDossiers is which kind of dossiers this deployment has, in every server it's in.
+	EnvDossiers = "CIABOT_DOSSIERS"
+	// EnvDossierGuilds is what EnvDossiers replaced.
 	EnvDossierGuilds    = "CIABOT_DOSSIER_GUILDS"
+	EnvTopicSocket      = "CIABOT_TOPIC_SOCKET"
 	EnvDossierSocket    = "CIABOT_DOSSIER_SOCKET"
 	EnvDossierThreshold = "CIABOT_DOSSIER_THRESHOLD"
 	// EnvSyncChannel is a private channel to sync a shared server through, and EnvSyncPeers the
@@ -37,10 +45,32 @@ const (
 	EnvSyncRoleGuild = "CIABOT_SYNC_ROLE_GUILD"
 	EnvSyncRoles     = "CIABOT_SYNC_ROLES"
 	EnvSyncRolePeers = "CIABOT_SYNC_ROLE_PEERS"
+	// EnvRaadsURL is a page where people can take the RAADS-R (spec section 12).
+	EnvRaadsURL = "CIABOT_RAADS_URL"
+	// EnvCommandName is the name of the bot's own commands: /<name> and /<name>-admin.
+	EnvCommandName = "CIABOT_COMMAND_NAME"
+)
+
+// The values of CIABOT_DOSSIERS.
+const (
+	DossiersOff = "off"
+	// DossiersRoster is Go's own dossiers: a server's managers activate them for a roster.
+	DossiersRoster = "roster"
+	// DossiersEnlist is the spec's dossiers (section 10): each person enlists, or doesn't.
+	DossiersEnlist = "enlist"
 )
 
 // MaxSyncPeers is the most bots CIABOT_SYNC_PEERS can list.
 const MaxSyncPeers = 25
+
+// MaxRaadsURL is the longest CIABOT_RAADS_URL, in characters.
+const MaxRaadsURL = 500
+
+// DefaultCommandName is the commands' name when CIABOT_COMMAND_NAME is not set.
+const DefaultCommandName = "cia"
+
+// commandNames is what CIABOT_COMMAND_NAME can be: Discord's 32 characters, with room for -admin.
+var commandNames = regexp.MustCompile(`^[a-z0-9_-]{1,26}$`)
 
 // DefaultDBName is the database file name used when CIABOT_DB is not set.
 const DefaultDBName = "ciabot.db"
@@ -61,10 +91,13 @@ type Config struct {
 	// AnnounceChannelID, when non-zero, is where the bot says so when it starts on a build it
 	// hasn't announced before.
 	AnnounceChannelID snowflake.ID
-	// DossierGuilds is the operator's allowlist. An empty list disables dossiers.
-	DossierGuilds []snowflake.ID
+	// Dossiers is DossiersRoster or DossiersEnlist, or empty when this deployment has no dossiers.
+	Dossiers string
+	// DossierGuildsIgnored is whether the old CIABOT_DOSSIER_GUILDS is still set. It does nothing.
+	DossierGuildsIgnored bool
 	// DossierSocket is the optional local topic worker's Unix socket.
 	DossierSocket string
+	TopicSocket   string
 	// DossierThreshold overrides the minimum cosine score when populated.
 	DossierThreshold *float64
 	// SyncChannelID, when non-zero, is the channel the bot syncs a shared server through, with
@@ -77,6 +110,10 @@ type Config struct {
 	SyncRoleGuild snowflake.ID
 	SyncRolePeers []snowflake.ID
 	SyncRoles     []string
+	// RaadsURL is what /cia raads take links to, or empty for no link.
+	RaadsURL string
+	// CommandName is the name of the bot's own commands: /<name> and /<name>-admin.
+	CommandName string
 }
 
 // Load builds a Config from getenv (os.Getenv in production).
@@ -110,17 +147,23 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 
-	if raw := strings.TrimSpace(getenv(EnvDossierGuilds)); raw != "" {
-		for _, field := range strings.Split(raw, ",") {
-			id, err := snowflake.Parse(strings.TrimSpace(field))
-			if err != nil || id == 0 {
-				errs = append(errs, fmt.Errorf("%s must contain comma-separated Discord server IDs", EnvDossierGuilds))
-				break
-			}
-			cfg.DossierGuilds = append(cfg.DossierGuilds, id)
-		}
+	switch raw := strings.ToLower(strings.TrimSpace(getenv(EnvDossiers))); raw {
+	case "", DossiersOff:
+	case DossiersRoster, DossiersEnlist:
+		cfg.Dossiers = raw
+	default:
+		errs = append(errs, fmt.Errorf("%s must be off, roster or enlist, got %q", EnvDossiers, raw))
 	}
+	// The old per-server list turns nothing on: only CIABOT_DOSSIERS does, for the whole deployment.
+	cfg.DossierGuildsIgnored = strings.TrimSpace(getenv(EnvDossierGuilds)) != ""
 	cfg.DossierSocket = strings.TrimSpace(getenv(EnvDossierSocket))
+	cfg.TopicSocket = strings.TrimSpace(getenv(EnvTopicSocket))
+	if cfg.TopicSocket != "" && !filepath.IsAbs(cfg.TopicSocket) {
+		errs = append(errs, fmt.Errorf("%s must be an absolute socket path", EnvTopicSocket))
+	}
+	if cfg.TopicSocket != "" && cfg.DossierSocket != "" && filepath.Clean(cfg.TopicSocket) == filepath.Clean(cfg.DossierSocket) {
+		errs = append(errs, fmt.Errorf("%s and %s need separate worker sockets", EnvTopicSocket, EnvDossierSocket))
+	}
 	if cfg.DossierSocket != "" && !filepath.IsAbs(cfg.DossierSocket) {
 		errs = append(errs, fmt.Errorf("%s must be an absolute socket path", EnvDossierSocket))
 	}
@@ -133,6 +176,21 @@ func Load(getenv func(string) string) (Config, error) {
 			cfg.DossierThreshold = &threshold
 		}
 	}
+	switch name := strings.ToLower(strings.TrimSpace(getenv(EnvCommandName))); {
+	case name == "":
+		cfg.CommandName = DefaultCommandName
+	case !commandNames.MatchString(name):
+		errs = append(errs, fmt.Errorf("%s must be 1 to 26 of a-z, 0-9, - and _, got %q", EnvCommandName, name))
+	case name == "tally" || name == "leaderboard":
+		errs = append(errs, fmt.Errorf("%s can't be tally or leaderboard", EnvCommandName))
+	default:
+		cfg.CommandName = name
+	}
+	raadsURL, err := readRaadsURL(getenv(EnvRaadsURL))
+	if err != nil {
+		errs = append(errs, err)
+	}
+	cfg.RaadsURL = raadsURL
 	errs = append(errs, cfg.loadSync(getenv)...)
 	errs = append(errs, cfg.loadSyncRoles(getenv)...)
 	if len(errs) > 0 {
@@ -218,6 +276,24 @@ func (c *Config) loadSyncRoles(getenv func(string) string) []error {
 	return nil
 }
 
+// readRaadsURL reads CIABOT_RAADS_URL (spec section 2.1): empty, or an https link that can go in
+// angle brackets.
+func readRaadsURL(raw string) (string, error) {
+	const scheme = "https://"
+	link := strings.TrimSpace(raw)
+	switch {
+	case link == "":
+		return "", nil
+	case len(link) <= len(scheme) || !strings.EqualFold(link[:len(scheme)], scheme):
+		return "", fmt.Errorf("%s must be a link starting with %s", EnvRaadsURL, scheme)
+	case strings.ContainsAny(link, "<>") || strings.ContainsFunc(link, unicode.IsSpace):
+		return "", fmt.Errorf("%s can't have spaces, < or > in it", EnvRaadsURL)
+	case utf8.RuneCountInString(link) > MaxRaadsURL:
+		return "", fmt.Errorf("%s can be at most %d characters", EnvRaadsURL, MaxRaadsURL)
+	}
+	return link, nil
+}
+
 // parseID reads a Discord ID: decimal digits, not zero, and small enough to store.
 func parseID(raw string) (snowflake.ID, bool) {
 	if raw == "" || strings.TrimLeft(raw, "0123456789") != "" {
@@ -249,9 +325,12 @@ func (c Config) LogValue() slog.Value {
 		slog.String("dev_guild_id", c.devGuildString()),
 		slog.String("yt_dlp", c.YtDlp),
 		slog.String("announce_channel_id", idString(c.AnnounceChannelID)),
+		slog.String("dossiers", cmp.Or(c.Dossiers, DossiersOff)),
 		slog.String("sync_channel_id", idString(c.SyncChannelID)),
 		slog.Int("sync_peers", len(c.SyncPeers)),
 		slog.Bool("sync_act", c.SyncAct),
+		slog.String("raads_url", c.RaadsURL),
+		slog.String("command_name", c.CommandName),
 	)
 }
 

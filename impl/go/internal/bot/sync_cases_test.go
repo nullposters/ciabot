@@ -22,10 +22,6 @@ import (
 // The shared sync cases (see spec/cases/README.md).
 const syncCasesPath = "../../../../spec/cases/sync.json"
 
-// syncKept are the events this bot applies. It keeps no dossiers as spec section 10 describes
-// them and no RAADS-R scores, so record, dossier and raads events do nothing here.
-var syncKept = []string{"count", "counts", "pause", "settings", "state"}
-
 type syncCaseMessage struct {
 	ID     string          `json:"id"`
 	Author string          `json:"author"`
@@ -33,31 +29,8 @@ type syncCaseMessage struct {
 	Text   *string         `json:"text"`
 }
 
-// eventTypes are the types of the events in a case's messages.
-func eventTypes(messages []syncCaseMessage) []string {
-	var types []string
-	for _, m := range messages {
-		var file struct {
-			Events []json.RawMessage `json:"events"`
-		}
-		if m.Text != nil || json.Unmarshal(m.File, &file) != nil {
-			continue
-		}
-		for _, raw := range file.Events {
-			var event struct {
-				Type string `json:"type"`
-			}
-			if json.Unmarshal(raw, &event) == nil && event.Type != "" {
-				types = append(types, event.Type)
-			}
-		}
-	}
-	return types
-}
-
-// TestSharedSyncCases runs the cases of spec/cases/sync.json, checking what this bot keeps: the
-// pause, the tallies' counts and the settings. A case whose events are all about dossiers or
-// RAADS-R scores is skipped.
+// TestSharedSyncCases runs the cases of spec/cases/sync.json as a bot with the spec's opt-in
+// dossiers.
 func TestSharedSyncCases(t *testing.T) {
 	var cases struct {
 		Version int `json:"version"`
@@ -71,7 +44,7 @@ func TestSharedSyncCases(t *testing.T) {
 			Want     struct {
 				Pause    any                    `json:"pause"`
 				Tallies  map[string][]caseCount `json:"tallies"`
-				Dossiers []any                  `json:"dossiers"`
+				Dossiers any                    `json:"dossiers"`
 				Raads    map[string]any         `json:"raads"`
 				Settings map[string]any         `json:"settings"`
 			} `json:"want"`
@@ -87,16 +60,16 @@ func TestSharedSyncCases(t *testing.T) {
 	}
 	ctx := context.Background()
 	const guild = snowflake.ID(1)
-	ran := 0
 	for _, c := range cases.Cases {
 		t.Run(c.Name, func(t *testing.T) {
-			types := eventTypes(c.Messages)
-			if len(types) > 0 && !slices.ContainsFunc(types, func(k string) bool { return slices.Contains(syncKept, k) }) {
-				t.Skip("only dossier and RAADS-R events, which this bot doesn't keep")
-			}
-			ran++
 			st := openTestStore(t)
 			seedDataCase(t, st, guild, c.Before)
+			scored, _ := c.Before["raads"].(map[string]any)
+			for user, score := range scored {
+				if err := st.SetRaads(ctx, guild, mustID(t, user), int(score.(float64))); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if counted, ok := c.Before["counted"].([]any); ok {
 				for _, pair := range counted {
 					p := pair.([]any)
@@ -105,7 +78,14 @@ func TestSharedSyncCases(t *testing.T) {
 					}
 				}
 			}
-			s := &syncer{st: st, guild: guild, self: mustID(t, c.Self), log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+			if recorded, ok := c.Before["recorded"].([]any); ok {
+				for _, id := range recorded {
+					if err := st.Remember(ctx, guild, store.SeenRecord, "", mustID(t, id.(string))); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			s := &syncer{st: st, guild: guild, self: mustID(t, c.Self), dossiers: true, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 			for _, p := range c.Peers {
 				s.peers = append(s.peers, mustID(t, p))
 			}
@@ -135,13 +115,14 @@ func TestSharedSyncCases(t *testing.T) {
 				t.Error("applying sync messages left changes to send")
 			}
 
-			out, err := dumpData(ctx, st, guild, now)
+			out, err := dumpData(ctx, st, guild, now, dataDossiers)
 			if err != nil {
 				t.Fatal(err)
 			}
 			var got struct {
-				Pause   any         `json:"pause"`
-				Tallies []dataTally `json:"tallies"`
+				Pause    any         `json:"pause"`
+				Tallies  []dataTally `json:"tallies"`
+				Dossiers any         `json:"dossiers"`
 			}
 			if err := json.Unmarshal(out, &got); err != nil {
 				t.Fatalf("the export isn't JSON: %v\n%s", err, out)
@@ -171,6 +152,24 @@ func TestSharedSyncCases(t *testing.T) {
 			}
 			if !reflect.DeepEqual(gotTallies, wantTallies) {
 				t.Errorf("tallies = %v, want %v", gotTallies, wantTallies)
+			}
+			gotFiles, wantFiles := loadCaseFiles(t, got.Dossiers), loadCaseFiles(t, c.Want.Dossiers)
+			if !reflect.DeepEqual(gotFiles, wantFiles) {
+				t.Errorf("dossiers = %+v, want %+v", gotFiles, wantFiles)
+			}
+			scores, err := st.RaadsScores(ctx, guild)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotRaads := map[string]any{}
+			for _, r := range scores {
+				gotRaads[r.UserID.String()] = float64(r.Score)
+			}
+			if c.Want.Raads == nil {
+				c.Want.Raads = map[string]any{}
+			}
+			if !reflect.DeepEqual(gotRaads, c.Want.Raads) {
+				t.Errorf("RAADS-R scores = %v, want %v", gotRaads, c.Want.Raads)
 			}
 
 			if len(c.Want.Settings) == 0 {
@@ -203,9 +202,27 @@ func TestSharedSyncCases(t *testing.T) {
 			}
 		})
 	}
-	if ran == 0 {
-		t.Error("every case was skipped")
+}
+
+// loadCaseFiles reads dossiers as a data file has them, so ones that leave zeros out compare equal.
+func loadCaseFiles(t *testing.T, dossiers any) map[snowflake.ID]store.EnlistFile {
+	t.Helper()
+	if dossiers == nil {
+		dossiers = []any{}
 	}
+	d, err := loadDataFile(mustJSON(t, map[string]any{dataKind: dataFormat, "dossiers": dossiers}), dataDossiers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[snowflake.ID]store.EnlistFile{}
+	for _, f := range d.files {
+		for day, totals := range f.Days {
+			totals.Add(store.EnlistTotals{}) // no nil maps
+			f.Days[day] = totals
+		}
+		out[f.User] = f
+	}
+	return out
 }
 
 // TestSharedSyncActingCases runs the acting cases of spec/cases/sync.json (spec section 13.6).

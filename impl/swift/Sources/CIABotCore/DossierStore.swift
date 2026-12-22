@@ -1,5 +1,4 @@
 import Foundation
-import SQLiteNIO
 
 /// Swift String equality folds canonical equivalents. Interest names are identified
 /// by their exact Unicode scalar sequences, including across SQLite round trips.
@@ -86,6 +85,12 @@ package struct DossierEnlistment: Equatable, Sendable {
     let user: UInt64
     let generation: String
     package let enlistedAt: Date
+
+    static func fresh(guild: UInt64, user: UInt64, at date: Date) throws -> Self {
+        let timestamp = date.timeIntervalSince1970
+        guard timestamp.isFinite, timestamp >= 0, user != 0 else { throw GuildStore.StoreError.invalidStoredValue }
+        return .init(guild: guild, user: user, generation: UUID().uuidString, enlistedAt: date)
+    }
 }
 
 /// The consent and channel policy needed once a queued original's thread resolves.
@@ -97,22 +102,6 @@ package struct DossierIntake: Sendable {
 }
 
 extension GuildStore {
-    func createDossierTables() async throws {
-        _ = try await database.query("""
-            CREATE TABLE IF NOT EXISTS dossier_people (
-                guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
-                user_id TEXT NOT NULL, enlisted REAL NOT NULL, generation TEXT NOT NULL,
-                PRIMARY KEY (guild_id, user_id))
-            """)
-        _ = try await database.query("""
-            CREATE TABLE IF NOT EXISTS dossier_days (
-                guild_id TEXT NOT NULL, user_id TEXT NOT NULL, day INTEGER NOT NULL, totals TEXT NOT NULL,
-                PRIMARY KEY (guild_id, user_id, day),
-                FOREIGN KEY (guild_id, user_id) REFERENCES dossier_people(guild_id, user_id) ON DELETE CASCADE)
-            """)
-        _ = try await database.query("CREATE INDEX IF NOT EXISTS dossier_expiry ON dossier_days(day)")
-    }
-
     static func day(at now: Date) throws -> Int {
         let value = floor(now.timeIntervalSince1970 / 86_400)
         guard let day = Int(exactly: value), day >= Int.min + 89 else { throw StoreError.invalidTimestamp }
@@ -121,9 +110,7 @@ extension GuildStore {
 
     package func enlistedCount(for guild: UInt64) async throws -> Int {
         try await transaction(writing: false) {
-            let rows = try await database.query("SELECT count(*) AS n FROM dossier_people WHERE guild_id = ?", [.text(String(guild))])
-            guard let n = rows.first?.column("n")?.integer else { throw StoreError.invalidStoredValue }
-            return Int(n)
+            try await session.enlistedCount(for: guild)
         }
     }
 
@@ -132,20 +119,10 @@ extension GuildStore {
         try await transaction {
             let settings = try await requireSettings(for: guild)
             guard settings.dossiersEnabled && eligible(settings) else { return false }
-            let added = try await insertPerson(guild: guild, user: user, at: now)
+            let added = try await session.insertPerson(.fresh(guild: guild, user: user, at: now))
             if added { stage(.dossier(user, includeDays: false), guild: guild) }
             return added
         }
-    }
-
-    @discardableResult
-    func insertPerson(guild: UInt64, user: UInt64, at now: Date) async throws -> Bool {
-        guard now.timeIntervalSince1970.isFinite, now.timeIntervalSince1970 >= 0, user != 0 else { throw StoreError.invalidStoredValue }
-        let rows = try await database.query("""
-            INSERT INTO dossier_people (guild_id,user_id,enlisted,generation) VALUES (?,?,?,?)
-            ON CONFLICT (guild_id,user_id) DO NOTHING RETURNING user_id
-            """, [.text(String(guild)), .text(String(user)), .float(now.timeIntervalSince1970), .text(UUID().uuidString)])
-        return !rows.isEmpty
     }
 
     @discardableResult
@@ -159,9 +136,7 @@ extension GuildStore {
 
     @discardableResult
     func deletePerson(guild: UInt64, user: UInt64) async throws -> Bool {
-        let rows = try await database.query("DELETE FROM dossier_people WHERE guild_id = ? AND user_id = ? RETURNING user_id",
-                                            [.text(String(guild)), .text(String(user))])
-        return !rows.isEmpty
+        try await session.deletePerson(guild: guild, user: user)
     }
 
     package func enlistment(for guild: UInt64, user: UInt64) async throws -> DossierEnlistment? {
@@ -191,26 +166,11 @@ extension GuildStore {
     }
 
     func storedPerson(guild: UInt64, user: UInt64) async throws -> DossierEnlistment? {
-        let rows = try await database.query("SELECT enlisted,generation FROM dossier_people WHERE guild_id = ? AND user_id = ?",
-                                            [.text(String(guild)), .text(String(user))])
-        guard let row = rows.first else { return nil }
-        guard let time = row.column("enlisted")?.double, time.isFinite, time >= 0, let generation = row.column("generation")?.string
-        else { throw StoreError.invalidStoredValue }
-        return .init(guild: guild, user: user, generation: generation, enlistedAt: Date(timeIntervalSince1970: time))
+        try await session.person(guild: guild, user: user)
     }
 
     func days(guild: UInt64, user: UInt64, from: Int, through: Int) async throws -> [Int: DossierTotals] {
-        let rows = try await database.query("""
-            SELECT day,totals FROM dossier_days WHERE guild_id = ? AND user_id = ? AND day BETWEEN ? AND ?
-            """, [.text(String(guild)), .text(String(user)), .integer(SQLiteInt64(from)), .integer(SQLiteInt64(through))])
-        var result = [Int: DossierTotals]()
-        for row in rows {
-            guard case .integer(let day) = row.column("day"), day >= 0 else { throw StoreError.invalidStoredValue }
-            let totals = try Self.decode(DossierTotals.self, from: row, column: "totals")
-            try totals.validate()
-            result[Int(day)] = totals
-        }
-        return result
+        try await session.days(guild: guild, user: user, from: from, through: through)
     }
 
     package func dossier(for guild: UInt64, user: UInt64, now: Date) async throws -> DossierSnapshot? {
@@ -223,24 +183,8 @@ extension GuildStore {
 
     package func topTally(for guild: UInt64, user: UInt64) async throws -> (name: String, count: UInt64)? {
         try await transaction(writing: false) {
-            let rows = try await database.query("""
-                SELECT tally_name,total FROM tally_counts WHERE guild_id = ? AND author_id = ?
-                ORDER BY length(total) DESC, total DESC, tally_name LIMIT 1
-                """, [.text(String(guild)), .text(String(user))])
-            guard let row = rows.first else { return nil }
-            guard let name = row.column("tally_name")?.string, let count = row.column("total")?.string.flatMap(UInt64.init)
-            else { throw StoreError.invalidStoredValue }
-            return (name, count)
+            try await session.topTally(for: guild, user: user)
         }
-    }
-
-    func saveDay(guild: UInt64, user: UInt64, day: Int, totals: DossierTotals) async throws {
-        guard day >= 0 else { throw StoreError.invalidTimestamp }
-        try totals.validate()
-        _ = try await database.query("""
-            INSERT INTO dossier_days (guild_id,user_id,day,totals) VALUES (?,?,?,?)
-            ON CONFLICT (guild_id,user_id,day) DO UPDATE SET totals = excluded.totals
-            """, [.text(String(guild)), .text(String(user)), .integer(SQLiteInt64(day)), try Self.json(totals)])
     }
 
     @discardableResult
@@ -269,16 +213,16 @@ extension GuildStore {
             }
             var totals = try await days(guild: token.guild, user: token.user, from: day, through: day)[day] ?? .init()
             try totals.add(delta)
-            try await saveDay(guild: token.guild, user: token.user, day: day, totals: totals)
+            try await session.saveDay(guild: token.guild, user: token.user, day: day, totals: totals)
             return true
         }
     }
 
     package func pruneDossiers(now: Date) async throws {
         try await transaction {
-            try await pruneSyncSources(now: now)
+            try await session.pruneSyncSources(now: now)
             let oldest = try Self.day(at: now) - 89
-            _ = try await database.query("DELETE FROM dossier_days WHERE day < ?", [.integer(SQLiteInt64(oldest))])
+            try await session.pruneDays(before: oldest)
         }
     }
 
