@@ -2,7 +2,6 @@ package bot
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -56,13 +55,9 @@ func dataFileOf(f store.EnlistFile, now time.Time) dataEnlistFile {
 	return out
 }
 
-// dumpEnlistFiles writes the dossiers key: everyone enlisted, one person a line, with their days in
-// the window at now.
-func dumpEnlistFiles(ctx context.Context, b *bytes.Buffer, st *store.Store, guildID snowflake.ID, now time.Time) error {
-	files, err := st.EnlistFiles(ctx, guildID)
-	if err != nil {
-		return err
-	}
+// dumpEnlistFiles writes the dossiers key: files are everyone enlisted, one person a line, with their
+// days in the window at now.
+func dumpEnlistFiles(b *bytes.Buffer, files []store.EnlistFile, now time.Time) error {
 	b.WriteString(",\n  \"dossiers\": [")
 	for i, f := range files {
 		raw, err := json.Marshal(dataFileOf(f, now))
@@ -91,27 +86,34 @@ func (r *fileReader) enlistFiles(v any) []store.EnlistFile {
 	for i, obj := range objs {
 		here := places[i]
 		user, userOK := userID(obj["user"])
-		r.want(here+".user", userOK, "a user ID, as text")
+		r.wantKey(obj, here, "user", userOK, "a user ID, as text")
 		enlisted, enlistedOK := unixTime(obj["enlisted"])
-		r.want(here+".enlisted", enlistedOK, "a time, in Unix seconds")
+		r.wantKey(obj, here, "enlisted", enlistedOK, "a time in Unix seconds, up to the year 9999")
 		days := map[int64]store.EnlistTotals{}
-		dayPlaces, dayObjs := r.objects(here+".days", obj["days"], "day", "totals")
+		var dayPlaces []string
+		var dayObjs []map[string]any
+		if list, has := obj["days"]; has {
+			dayPlaces, dayObjs = r.objects(here+".days", list, "day", "totals")
+		}
 		for j, d := range dayObjs {
 			at := dayPlaces[j]
 			day, dayOK := wholeNumber(d["day"])
-			r.want(at+".day", dayOK, "a whole number")
-			totals, totalsOK := r.enlistTotals(at+".totals", d["totals"])
+			r.wantKey(d, at, "day", dayOK, "a whole number")
+			var totals store.EnlistTotals
+			if v, has := d["totals"]; has {
+				totals, _ = r.enlistTotals(at+".totals", v)
+			}
 			if _, twice := days[day]; dayOK && twice {
 				r.problem("`%s` has day %d twice", here, day)
 			}
-			if dayOK && totalsOK {
+			if dayOK {
 				days[day] = totals
 			}
 		}
 		switch {
 		case userOK && users[user]:
 			r.problem("user %s has two dossiers", user)
-		case userOK && enlistedOK:
+		case userOK:
 			users[user] = true
 			out = append(out, store.EnlistFile{User: user, Enlisted: enlisted, Days: days})
 		}
@@ -178,12 +180,8 @@ func (r *fileReader) enlistTotals(where string, v any) (store.EnlistTotals, bool
 	return out, ok
 }
 
-// describeEnlistFiles is what importing files would change, or "".
-func describeEnlistFiles(ctx context.Context, st *store.Store, guildID snowflake.ID, files []store.EnlistFile) (string, error) {
-	current, err := st.EnlistFiles(ctx, guildID)
-	if err != nil {
-		return "", err
-	}
+// describeEnlistFiles is what importing files over the current ones would change, or "".
+func describeEnlistFiles(current, files []store.EnlistFile) string {
 	was := map[snowflake.ID]store.EnlistFile{}
 	for _, f := range current {
 		was[f.User] = f
@@ -200,13 +198,13 @@ func describeEnlistFiles(ctx context.Context, st *store.Store, guildID snowflake
 		}
 	}
 	if changed == 0 {
-		return "", nil
+		return ""
 	}
 	line := "Dossiers: " + pluralCount(changed, "file")
 	if replaced > 0 {
 		line += fmt.Sprintf(", replacing %s this bot has", pluralCount(replaced, "file"))
 	}
-	return line, nil
+	return line
 }
 
 func sameEnlistTotals(a, b store.EnlistTotals) bool {

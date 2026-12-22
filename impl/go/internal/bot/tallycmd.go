@@ -227,6 +227,9 @@ func createTally(ctx context.Context, st *store.Store, guildID snowflake.ID, nam
 	if err != nil {
 		return "", err
 	}
+	if topic.given && len(topic.examples) == 0 {
+		return "", errNoExamples()
+	}
 	if topic.threshold != 0 && len(topic.examples) == 0 {
 		return "", userErrorf("A threshold needs a `topic`.")
 	}

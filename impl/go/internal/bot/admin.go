@@ -279,9 +279,9 @@ func applyChange(ctx context.Context, st *store.Store, guildID snowflake.ID, cha
 	return msg, err
 }
 
-// rejected turns validation errors into a userError listing each problem.
+// rejected turns validation errors into a userError listing each problem once.
 func rejected(err error) error {
-	problems := strings.Split(err.Error(), "\n")
+	problems := withoutRepeats(strings.Split(err.Error(), "\n"))
 	if len(problems) == 1 {
 		return userErrorf("Not saved: %s.", escapeMarkdown(problems[0]))
 	}
@@ -291,6 +291,21 @@ func rejected(err error) error {
 		b.WriteString("\n- " + escapeMarkdown(p))
 	}
 	return userError{msg: b.String()}
+}
+
+// reply is the reply saying e. When that's too long for one message, it shows the first lines and
+// attaches the whole text as a file.
+func (e userError) reply() discord.MessageCreate {
+	lines, all := fitLines(strings.Split(e.msg, "\n"), maxReplyLen)
+	if all {
+		return reply(e.msg)
+	}
+	if len(lines) == 1 {
+		lines = []string{"The agency can't do that. The attached file says why."}
+	}
+	m := reply(strings.Join(lines, "\n"))
+	m.Files = []*discord.File{discord.NewFile("problems.txt", "", strings.NewReader(plainText(e.msg)+"\n"))}
+	return m
 }
 
 // mutate handles a settings-changing subcommand.
@@ -414,10 +429,11 @@ func removeWord(text string) settingsChange {
 	}
 }
 
-// findWord returns the index of text in words, compared case-insensitively
-// (matching is case-insensitive), or -1.
+// findWord returns the index of text in words, compared as settings are checked and messages
+// matched, or -1.
 func findWord(words []store.Word, text string) int {
-	return slices.IndexFunc(words, func(w store.Word) bool { return strings.EqualFold(normalizeWord(w.Text), text) })
+	text = store.FoldWord(text)
+	return slices.IndexFunc(words, func(w store.Word) bool { return store.FoldWord(normalizeWord(w.Text)) == text })
 }
 
 func addStyle(text string) settingsChange {
@@ -721,6 +737,32 @@ func escapeMarkdown(s string) string {
 			b.WriteByte('\\')
 		}
 		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// plainText is a reply's text without the backslashes of escapeMarkdown, to go in a file. Text in
+// backticks has none.
+func plainText(s string) string {
+	var b strings.Builder
+	escaped, code := false, false
+	for _, r := range s {
+		switch {
+		case escaped:
+			if !strings.ContainsRune(markdownChars, r) {
+				b.WriteByte('\\')
+			}
+			escaped = false
+		case r == '\\' && !code:
+			escaped = true
+			continue
+		case r == '`':
+			code = !code
+		}
+		b.WriteRune(r)
+	}
+	if escaped {
+		b.WriteByte('\\')
 	}
 	return b.String()
 }

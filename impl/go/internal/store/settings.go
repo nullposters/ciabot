@@ -313,6 +313,10 @@ func (s Settings) Validate() error {
 	return errors.Join(errs...)
 }
 
+// FoldWord is a word as it's compared with others: in lower case, as matching folds it (spec
+// section 3.3).
+func FoldWord(text string) string { return strings.ToLower(text) }
+
 // validateWords checks a trigger or tally word list. Duplicates are compared
 // case-insensitively, since matching is case-insensitive.
 func validateWords(words []Word, max int) []error {
@@ -322,7 +326,7 @@ func validateWords(words []Word, max int) []error {
 	}
 	seen := make(map[string]bool, len(words))
 	for _, w := range words {
-		key := strings.ToLower(w.Text)
+		key := FoldWord(w.Text)
 		switch {
 		case strings.TrimSpace(w.Text) == "":
 			errs = append(errs, errors.New("word is empty"))

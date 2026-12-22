@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -82,24 +81,21 @@ type dataRaads struct {
 
 // dumpData writes the server's data file at now, with the extra keys this deployment has.
 func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now time.Time, extra ...dataKey) ([]byte, error) {
-	s, err := st.Settings(ctx, guildID)
+	d, err := st.ServerData(ctx, guildID)
 	if err != nil {
 		return nil, err
 	}
+	return dumpServerData(d, now, extra...)
+}
+
+// dumpServerData writes d as the data file of a server at now.
+func dumpServerData(d store.ServerData, now time.Time, extra ...dataKey) ([]byte, error) {
 	var pause any // null: not paused
 	switch {
-	case s.PausedForever:
+	case d.Settings.PausedForever:
 		pause = "forever"
-	case s.Paused(now):
-		pause = s.PausedUntil.Unix()
-	}
-	tallies, err := st.Tallies(ctx, guildID)
-	if err != nil {
-		return nil, err
-	}
-	raads, err := st.RaadsScores(ctx, guildID)
-	if err != nil {
-		return nil, err
+	case d.Settings.Paused(now):
+		pause = d.Settings.PausedUntil.Unix()
 	}
 	var b bytes.Buffer
 	line := func(v any) string {
@@ -111,11 +107,8 @@ func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now ti
 	}
 	fmt.Fprintf(&b, "{\n  %q: %d,\n  \"pause\": %s,\n  \"tallies\": [", dataKind, dataFormat, line(pause))
 	// One tally or score per line: small enough to send, and still readable.
-	for i, t := range tallies {
-		counts, err := st.TallyCounts(ctx, guildID, t.Name)
-		if err != nil {
-			return nil, err
-		}
+	for i, t := range d.Tallies {
+		counts := d.Counts[t.Name]
 		dt := dataTally{Name: t.Name, Counts: make([]dataCount, len(counts))}
 		for j, c := range counts {
 			dt.Counts[j] = dataCount{User: c.UserID.String(), Count: c.Count, Last: c.Last.Unix()}
@@ -125,22 +118,22 @@ func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now ti
 		}
 		b.WriteString("\n    " + line(dt))
 	}
-	if len(tallies) > 0 {
+	if len(d.Tallies) > 0 {
 		b.WriteString("\n  ")
 	}
 	b.WriteString("],\n  \"raads\": [")
-	for i, r := range raads {
+	for i, r := range d.Raads {
 		if i > 0 {
 			b.WriteString(",")
 		}
 		b.WriteString("\n    " + line(dataRaads{User: r.UserID.String(), Score: r.Score}))
 	}
-	if len(raads) > 0 {
+	if len(d.Raads) > 0 {
 		b.WriteString("\n  ")
 	}
 	b.WriteString("]")
 	if slices.Contains(extra, dataDossiers) {
-		if err := dumpEnlistFiles(ctx, &b, st, guildID, now); err != nil {
+		if err := dumpEnlistFiles(&b, d.Files, now); err != nil {
 			return nil, err
 		}
 	}
@@ -213,17 +206,21 @@ func wholeNumber(v any) (int64, bool) {
 	return i, err == nil
 }
 
-// unixTime is a JSON number of Unix seconds, at least 0, kept to the second (rounded down).
+// maxUnixTime is the last second of the year 9999, UTC: later times can't be saved.
+const maxUnixTime = 253402300799
+
+// unixTime is a JSON number of Unix seconds, from 0 through maxUnixTime, kept to the second (rounded
+// down). It's in UTC, as its year in a zone ahead could be past 9999.
 func unixTime(v any) (time.Time, bool) {
 	n, ok := v.(json.Number)
 	if !ok {
 		return time.Time{}, false
 	}
 	f, err := n.Float64()
-	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) || f < 0 || f > 1e15 {
+	if err != nil || math.IsInf(f, 0) || math.IsNaN(f) || f < 0 || math.Floor(f) > maxUnixTime {
 		return time.Time{}, false
 	}
-	return time.Unix(int64(math.Floor(f)), 0), true
+	return time.Unix(int64(math.Floor(f)), 0).UTC(), true
 }
 
 func (r *fileReader) pause(v any) *store.Pause {
@@ -234,15 +231,15 @@ func (r *fileReader) pause(v any) *store.Pause {
 		return &store.Pause{Forever: true}
 	}
 	at, ok := unixTime(v)
-	if !r.want("pause", ok, `null, "forever", or a time in Unix seconds`) {
+	if !r.want("pause", ok, `null, "forever", or a time in Unix seconds, up to the year 9999`) {
 		return nil
 	}
 	return &store.Pause{Until: at}
 }
 
 // objects reads a JSON array of objects, listing unknown keys as ignored and each missing key
-// as a problem. It returns where each object is, numbered from 0, and the objects that have
-// every key.
+// as a problem. It returns where each object is, numbered from 0, and the objects, missing keys or
+// not: wantKey checks the ones that are there.
 func (r *fileReader) objects(where string, v any, keys ...string) (places []string, objs []map[string]any) {
 	items, ok := v.([]any)
 	if !r.want(where, ok, "a list") {
@@ -267,11 +264,19 @@ func (r *fileReader) objects(where string, v any, keys ...string) (places []stri
 		}
 		if len(missing) > 0 {
 			r.problem("`%s` needs %s", here, strings.Join(missing, ", "))
-			continue
 		}
 		places, objs = append(places, here), append(objs, obj)
 	}
 	return places, objs
+}
+
+// wantKey is want for a key of an object, but false without a problem when the key is missing:
+// objects has listed that.
+func (r *fileReader) wantKey(obj map[string]any, where, key string, ok bool, what string) bool {
+	if _, has := obj[key]; !has {
+		return false
+	}
+	return r.want(where+"."+key, ok, what)
 }
 
 func (r *fileReader) tallyCounts(v any, out *dataFile) {
@@ -279,35 +284,38 @@ func (r *fileReader) tallyCounts(v any, out *dataFile) {
 	for i, t := range tallies {
 		here := places[i]
 		name, ok := t["name"].(string)
-		if !r.want(here+".name", ok && store.ValidTallyName(name), "a tally name") {
-			continue
-		}
-		if _, dup := out.counts[name]; dup {
+		named := r.wantKey(t, here, "name", ok && store.ValidTallyName(name), "a tally name")
+		if _, dup := out.counts[name]; named && dup {
 			r.problem("tally `%s` is listed twice", name)
-			continue
 		}
 		counts := []store.TallyCount{}
 		users := map[snowflake.ID]bool{}
-		cplaces, cobjs := r.objects(here+".counts", t["counts"], "user", "count", "last")
+		var cplaces []string
+		var cobjs []map[string]any
+		if list, has := t["counts"]; has {
+			cplaces, cobjs = r.objects(here+".counts", list, "user", "count", "last")
+		}
 		for j, c := range cobjs {
 			at := cplaces[j]
 			user, userOK := userID(c["user"])
-			r.want(at+".user", userOK, "a user ID, as text")
+			r.wantKey(c, at, "user", userOK, "a user ID, as text")
 			count, countOK := wholeNumber(c["count"])
 			countOK = countOK && count >= 1 && count <= math.MaxInt32
-			r.want(at+".count", countOK, "a whole number, at least 1")
+			r.wantKey(c, at, "count", countOK, "a whole number, at least 1")
 			last, lastOK := unixTime(c["last"])
-			r.want(at+".last", lastOK, "a time, in Unix seconds")
+			r.wantKey(c, at, "last", lastOK, "a time in Unix seconds, up to the year 9999")
 			switch {
 			case userOK && users[user]:
-				r.problem("tally `%s` counts user %s twice", name, user)
-			case userOK && countOK && lastOK:
+				r.problem("`%s` counts user %s twice", here, user)
+			case userOK:
 				users[user] = true
 				counts = append(counts, store.TallyCount{UserID: user, Count: int(count), Last: last})
 			}
 		}
-		out.counts[name] = counts
-		out.names = append(out.names, name)
+		if named {
+			out.counts[name] = counts
+			out.names = append(out.names, name)
+		}
 	}
 }
 
@@ -319,10 +327,10 @@ func (r *fileReader) raads(v any) []store.RaadsScore {
 	places, objs := r.objects("raads", v, "user", "score")
 	for i, o := range objs {
 		user, userOK := userID(o["user"])
-		r.want(places[i]+".user", userOK, "a user ID, as text")
+		r.wantKey(o, places[i], "user", userOK, "a user ID, as text")
 		score, scoreOK := wholeNumber(o["score"])
 		scoreOK = scoreOK && score >= 0 && score <= store.MaxRaadsScore
-		r.want(places[i]+".score", scoreOK, fmt.Sprintf("a whole number from 0 to %d", store.MaxRaadsScore))
+		r.wantKey(o, places[i], "score", scoreOK, fmt.Sprintf("a whole number from 0 to %d", store.MaxRaadsScore))
 		if userOK && users[user] {
 			r.problem("`%s` is a second score for the same person", places[i])
 		}
@@ -345,26 +353,21 @@ func userID(v any) (snowflake.ID, bool) {
 	return snowflake.ID(n), true
 }
 
-// describeData lists what importing d would change at now, and notes on what it leaves out.
-func describeData(ctx context.Context, st *store.Store, guildID snowflake.ID, d dataFile, now time.Time) (changes, notes []string, err error) {
+// describeData lists what importing d over the server's data cur changes at now, what it deletes
+// first, and notes on what it leaves out.
+func describeData(cur store.ServerData, d dataFile, now time.Time) (changes, notes []string) {
+	var cleared []string
 	if d.pause != nil {
-		s, err := st.Settings(ctx, guildID)
-		if err != nil {
-			return nil, nil, err
-		}
-		was := showPause(store.Pause{Until: s.PausedUntil, Forever: s.PausedForever}, now)
+		was := showPause(store.Pause{Until: cur.Settings.PausedUntil, Forever: cur.Settings.PausedForever}, now)
 		if is := showPause(*d.pause, now); was != is {
 			changes = append(changes, fmt.Sprintf("Pause: %s → %s", was, is))
 		}
 	}
 	for _, name := range d.names {
-		current, err := st.TallyCounts(ctx, guildID, name)
-		if errors.Is(err, store.ErrNotFound) {
+		current, has := cur.Counts[name]
+		if !has {
 			notes = append(notes, fmt.Sprintf("Skipped tally `%s`: this server has none by that name. Import the settings file first.", name))
 			continue
-		}
-		if err != nil {
-			return nil, nil, err
 		}
 		counts := slices.Clone(d.counts[name])
 		slices.SortFunc(counts, func(a, b store.TallyCount) int { return compareIDs(a.UserID, b.UserID) })
@@ -376,16 +379,12 @@ func describeData(ctx context.Context, st *store.Store, guildID snowflake.ID, d 
 		if len(counts) > 0 {
 			changes = append(changes, fmt.Sprintf("Tally `%s`: counts for %s replace the counts for %s", name, people(len(counts)), people(len(current))))
 		} else {
-			changes = append(changes, fmt.Sprintf("Tally `%s`: its counts for %s are cleared", name, people(len(current))))
+			cleared = append(cleared, fmt.Sprintf("Tally `%s`: its counts for %s are cleared", name, people(len(current))))
 		}
 	}
 	if len(d.raads) > 0 {
-		saved, err := st.RaadsScores(ctx, guildID)
-		if err != nil {
-			return nil, nil, err
-		}
-		current := make(map[snowflake.ID]int, len(saved))
-		for _, r := range saved {
+		current := make(map[snowflake.ID]int, len(cur.Raads))
+		for _, r := range cur.Raads {
 			current[r.UserID] = r.Score
 		}
 		added, replaced := 0, 0
@@ -401,21 +400,23 @@ func describeData(ctx context.Context, st *store.Store, guildID snowflake.ID, d 
 			changes = append(changes, fmt.Sprintf("RAADS-R scores: %d added, %d replaced", added, replaced))
 		}
 	}
-	if line, err := describeEnlistFiles(ctx, st, guildID, d.files); err != nil {
-		return nil, nil, err
-	} else if line != "" {
+	if line := describeEnlistFiles(cur.Files, d.files); line != "" {
 		changes = append(changes, line)
 	}
 	if len(d.ignored) > 0 {
 		notes = append(notes, ignoredNote(d.ignored))
 	}
-	return changes, notes, nil
+	return append(cleared, changes...), notes
 }
 
-// applyData imports d into the server, against its latest saved state.
-func applyData(ctx context.Context, st *store.Store, guildID snowflake.ID, d dataFile) error {
-	_, err := st.ImportData(ctx, guildID, store.DataImport{Pause: d.pause, Counts: d.counts, Raads: d.raads, Files: d.files})
-	return err
+// applyData imports d into the server's latest saved state, and returns what that changed at now.
+func applyData(ctx context.Context, st *store.Store, guildID snowflake.ID, d dataFile, now time.Time) (changes, notes []string, err error) {
+	in := store.DataImport{Pause: d.pause, Counts: d.counts, Raads: d.raads, Files: d.files}
+	err = st.ImportDataOver(ctx, guildID, in, func(cur store.ServerData) { changes, notes = describeData(cur, d, now) })
+	if err != nil {
+		return nil, nil, err
+	}
+	return changes, notes, nil
 }
 
 func showPause(p store.Pause, now time.Time) string {

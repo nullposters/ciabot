@@ -53,7 +53,8 @@ type fileTally struct {
 	Header   string `toml:"header"`
 	Cooldown int64  `toml:"cooldown"`
 	SkipURLs bool   `toml:"skip_urls"`
-	// Topic and TopicThreshold (spec section 5.1) are written only for a tally that has a topic.
+	// Topic and TopicThreshold (spec section 5.1) are left out for a tally without a topic and with
+	// the default threshold.
 	Topic          []string  `toml:"topic,omitempty"`
 	TopicThreshold int       `toml:"topic_threshold,omitzero"`
 	Words          fileWords `toml:"words"`
@@ -152,7 +153,7 @@ func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 		d.Reactions = append(d.Reactions, fileReaction{User: int64(r.User), Reaction: r.Reaction, Chance: r.Chance})
 	}
 	for _, e := range s.Exclusions {
-		entry := fileExclusion{Features: e.Features}
+		entry := fileExclusion{Features: sortedFeatures(e.Features)}
 		if e.User != 0 {
 			entry.User = ptr(int64(e.User))
 		}
@@ -161,10 +162,12 @@ func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 		}
 		d.Exclusions = append(d.Exclusions, entry)
 	}
-	for _, id := range s.Channels {
-		d.Channels = append(d.Channels, int64(id))
+	if s.ChannelMode != store.ChannelsAll { // which ignores the list, and an import refuses the two together
+		for _, id := range s.Channels {
+			d.Channels = append(d.Channels, int64(id))
+		}
+		slices.Sort(d.Channels)
 	}
-	slices.Sort(d.Channels)
 	for _, f := range s.EmbedFixes {
 		d.EmbedFixes = append(d.EmbedFixes, fileEmbedFix(f))
 	}
@@ -177,9 +180,9 @@ func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 			SkipURLs: t.SkipURLs,
 			Words:    asFileWords(t.Words),
 		}
-		if len(t.Topic) > 0 {
-			ft.Topic = t.Topic
-			ft.TopicThreshold = cmp.Or(t.TopicThreshold, store.DefaultTopicThreshold)
+		// A tally that lost its topic keeps its threshold, so it's written unless it's the default.
+		if threshold := topicThreshold(t); len(t.Topic) > 0 || threshold != store.DefaultTopicThreshold {
+			ft.Topic, ft.TopicThreshold = t.Topic, threshold
 		}
 		d.Tallies = append(d.Tallies, ft)
 	}
@@ -247,9 +250,16 @@ type loadedSettings struct {
 
 // loadSettingsFile applies a parsed settings file over a copy of the server's settings. It
 // returns fileProblems listing every problem: types and values the file gets wrong, then the
-// rules of spec sections 2.2 and 5.1.
+// rules of spec sections 2.2 and 5.1, checked on what could be read.
 func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Tally) (loadedSettings, error) {
-	r := &fileReader{}
+	return loadServerSettingsFile(raw, cur, tallies, 0)
+}
+
+// loadServerSettingsFile is loadSettingsFile for a file whose exclusions can't name the @everyone
+// role of guild, which is the server's own ID.
+func loadServerSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Tally, guild snowflake.ID) (loadedSettings, error) {
+	r := &fileReader{guild: guild}
+	failed := map[string]bool{} // the keys with a problem of their own
 	s := cur
 	s.Words = slices.Clone(cur.Words)
 	s.Styles = slices.Clone(cur.Styles)
@@ -258,7 +268,7 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 	out := loadedSettings{tallies: tallies}
 
 	for _, key := range sortedKeys(raw) {
-		v := raw[key]
+		v, before := raw[key], len(r.problems)
 		switch key {
 		case "format", "tallies":
 		case "enabled":
@@ -311,7 +321,7 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 				s.BypassPrefix = p
 			}
 		case "styles":
-			if styles, ok := r.textList(key, v); ok {
+			if styles, ok := r.textList(key, v); ok || len(styles) > 0 {
 				s.Styles = make([]string, len(styles))
 				for i, st := range styles {
 					s.Styles[i] = strings.TrimSpace(st)
@@ -324,25 +334,20 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 				s.ChannelMode = mode
 			}
 		case "channels":
-			if ids, ok := r.ids(key, v, "a list of channel IDs"); ok {
-				slices.Sort(ids)
-				s.Channels = ids
-			}
+			s.Channels = r.ids(key, v, "a list of channel IDs")
+			slices.Sort(s.Channels)
 		case "embed_fixes":
-			if fixes, ok := r.embedFixes(key, v); ok {
-				s.EmbedFixes = fixes
-			}
+			s.EmbedFixes = r.embedFixes(key, v)
 		case "words":
-			if words, ok := r.words(key, v); ok {
-				s.Words = words
-			}
+			s.Words = r.words(key, v, store.MaxWords)
 		default:
 			r.ignored = append(r.ignored, key)
 		}
+		failed[key] = len(r.problems) > before
 	}
 	_, hasChannels := raw["channels"]
 	_, hasMode := raw["channel_mode"]
-	if hasChannels || hasMode {
+	if (hasChannels || hasMode) && !failed["channel_mode"] {
 		if s.ChannelMode == store.ChannelsAll && len(s.Channels) > 0 {
 			r.problem("`channels` must be empty when `channel_mode` is all")
 		} else if len(s.Channels) == 0 {
@@ -351,23 +356,32 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 		}
 	}
 	if v, ok := raw["tallies"]; ok {
-		out.tallies, out.hasTallies = r.tallies(v)
+		out.tallies, out.hasTallies = r.tallies(v), true
 	}
 	out.leftOut = r.matchInterests(&s)
-	if len(r.problems) == 0 {
-		r.validation("", s.Validate())
+	// The two chances are checked against each other: one that couldn't be read mustn't make the
+	// other look wrong.
+	if failed["base_chance"] {
+		s.BaseChance = 0
 	}
+	if failed["max_chance"] {
+		s.MaxChance = 100
+	}
+	r.validation("", s.Validate())
 	if len(r.problems) > 0 {
-		return loadedSettings{}, fileProblems(r.problems)
+		return loadedSettings{}, fileProblems(withoutRepeats(r.problems))
 	}
 	out.settings, out.ignored = s, r.ignored
 	return out, nil
 }
 
-// fileReader collects the problems and ignored keys of a file as it reads it.
+// fileReader collects the problems and ignored keys of a file as it reads it. A value with a problem
+// refuses the file, so what's read next to it only serves to find the other problems.
 type fileReader struct {
 	problems []string
 	ignored  []string
+	// guild is the server the file is for, or 0 when that doesn't matter.
+	guild snowflake.ID
 }
 
 func (r *fileReader) problem(format string, args ...any) {
@@ -380,6 +394,14 @@ func (r *fileReader) want(where string, ok bool, what string) bool {
 		r.problem("`%s` must be %s", where, what)
 	}
 	return ok
+}
+
+// atMost records a problem when a list has more entries than max, but the ones that could be read
+// don't: validation only sees those.
+func (r *fileReader) atMost(what string, listed, read, max int) {
+	if listed > max && read <= max {
+		r.problem("at most %d %s, got %d", max, what, listed)
+	}
 }
 
 // validation adds each problem of a store validation error, after prefix.
@@ -426,49 +448,53 @@ func list(v any) ([]any, bool) {
 	return nil, false
 }
 
+// textList reads a list of text. When something else is in it, that's a problem, and the texts are
+// returned without it.
 func (r *fileReader) textList(where string, v any) ([]string, bool) {
 	items, ok := list(v)
 	out := make([]string, 0, len(items))
 	for _, item := range items {
-		s, isText := item.(string)
-		ok = ok && isText
-		out = append(out, s)
+		if s, isText := item.(string); isText {
+			out = append(out, s)
+		} else {
+			ok = false
+		}
 	}
 	return out, r.want(where, ok, "a list of text")
 }
 
-func (r *fileReader) ids(where string, v any, what string) ([]snowflake.ID, bool) {
+func (r *fileReader) ids(where string, v any, what string) []snowflake.ID {
 	items, ok := list(v)
 	out := make([]snowflake.ID, 0, len(items))
 	for _, item := range items {
-		n, isInt := item.(int64)
-		ok = ok && isInt && n >= 0
-		out = append(out, snowflake.ID(n))
+		if n, isInt := item.(int64); isInt && n >= 0 {
+			out = append(out, snowflake.ID(n))
+		} else {
+			ok = false
+		}
 	}
-	return out, r.want(where, ok, what)
+	r.want(where, ok, what)
+	return out
 }
 
-// words reads a words table. A mode left out has no words.
-func (r *fileReader) words(where string, v any) ([]store.Word, bool) {
+// words reads a words table of at most max words. A mode left out has no words.
+func (r *fileReader) words(where string, v any, max int) []store.Word {
 	table, ok := v.(map[string]any)
-	if !r.want(where, ok, "a table with `word` and `substring` lists") {
-		return nil, false
-	}
+	r.want(where, ok, "a table with `word` and `substring` lists")
 	words := []store.Word{}
+	listed := 0
 	for _, mode := range sortedKeys(table) {
 		if mode != string(store.MatchWord) && mode != string(store.MatchSubstring) {
 			r.ignored = append(r.ignored, where+"."+mode)
 			continue
 		}
-		texts, ok := r.textList(where+"."+mode, table[mode])
-		if !ok {
-			return nil, false
-		}
+		texts, _ := r.textList(where+"."+mode, table[mode])
+		listed += len(texts)
 		for _, text := range texts {
 			text = normalizeWord(text)
 			if text == "" {
 				r.problem("`%s.%s` has a blank word", where, mode)
-				return nil, false
+				continue
 			}
 			w := store.Word{Text: text}
 			if mode == string(store.MatchSubstring) {
@@ -477,13 +503,19 @@ func (r *fileReader) words(where string, v any) ([]store.Word, bool) {
 			words = append(words, w)
 		}
 	}
-	return byMode(words), true
+	r.atMost("words", listed, len(words), max)
+	return byMode(words)
 }
 
 // byMode is a copy of words with word mode first, then substring, each in its own order: as a
-// file lists them.
+// file lists them, and with one way to write word mode.
 func byMode(words []store.Word) []store.Word {
 	words = slices.Clone(words)
+	for i := range words {
+		if words[i].Mode == store.MatchWord {
+			words[i].Mode = ""
+		}
+	}
 	slices.SortStableFunc(words, func(a, b store.Word) int { return cmp.Compare(a.Mode, b.Mode) })
 	return words
 }
@@ -508,19 +540,22 @@ func isTable(v any) bool { _, ok := v.(map[string]any); return ok }
 func isList(v any) bool  { _, ok := list(v); return ok }
 
 // tables reads an array of tables, checking the type of each known key and that the required
-// ones are there, and listing unknown keys as ignored. Tables are numbered from 1.
-func (r *fileReader) tables(where string, v any, fields map[string]tableField, required ...string) ([]map[string]any, bool) {
+// ones are there, and listing unknown keys as ignored. Tables are numbered from 1. An entry that
+// isn't a table is nil; a key in the others can still be missing or of the wrong type, and the
+// problem is already recorded then.
+func (r *fileReader) tables(where string, v any, fields map[string]tableField, required ...string) []map[string]any {
 	items, ok := list(v)
-	out := make([]map[string]any, 0, len(items))
-	for _, item := range items {
+	out := make([]map[string]any, len(items))
+	for i, item := range items {
 		t, isT := item.(map[string]any)
 		ok = ok && isT
-		out = append(out, t)
+		out[i] = t
 	}
-	if !r.want(where, ok, "a list of tables") {
-		return nil, false
-	}
+	r.want(where, ok, "a list of tables")
 	for i, t := range out {
+		if t == nil {
+			continue
+		}
 		here := fmt.Sprintf("%s[%d]", where, i+1)
 		for _, key := range sortedKeys(t) {
 			f, known := fields[key]
@@ -528,49 +563,56 @@ func (r *fileReader) tables(where string, v any, fields map[string]tableField, r
 				r.ignored = append(r.ignored, here+"."+key)
 			} else if !f.check(t[key]) {
 				r.problem("`%s.%s` must be %s", here, key, f.what)
-				ok = false
 			}
 		}
 		for _, key := range required {
 			if _, has := t[key]; !has {
 				r.problem("`%s` needs `%s`", here, key)
-				ok = false
 			}
 		}
 	}
-	return out, ok
+	return out
 }
 
-func (r *fileReader) embedFixes(where string, v any) ([]store.EmbedFix, bool) {
-	tables, ok := r.tables(where, v, map[string]tableField{
+func (r *fileReader) embedFixes(where string, v any) []store.EmbedFix {
+	tables := r.tables(where, v, map[string]tableField{
 		"site":       {isText, "a domain"},
 		"host":       {isText, "a domain"},
 		"keep_query": {isBool, "true or false"},
 		"upload":     {isBool, "true or false"},
 	}, "site", "host")
-	if !ok {
-		return nil, false
-	}
 	fixes := []store.EmbedFix{}
 	for i, t := range tables {
-		site, err := embed.ParseSite(t["site"].(string))
-		if err == nil {
-			var host string
-			if host, err = embed.ParseHost(t["host"].(string), site); err == nil {
-				keep, _ := t["keep_query"].(bool)
-				upload, _ := t["upload"].(bool)
-				fixes = append(fixes, store.EmbedFix{Site: site, Host: host, KeepQuery: keep, Upload: upload})
-				continue
+		site, valid := t["site"].(string)
+		host, hasHost := t["host"].(string)
+		var err error
+		if valid {
+			if site, err = embed.ParseSite(site); err != nil {
+				r.problem("`%s[%d]`: %v", where, i+1, err)
+				valid = false
 			}
 		}
-		r.problem("`%s[%d]`: %v", where, i+1, err)
-		ok = false
+		if !valid {
+			site = ""
+		}
+		if hasHost {
+			if host, err = embed.ParseHost(host, site); err != nil {
+				r.problem("`%s[%d]`: %v", where, i+1, err)
+				valid = false
+			}
+		}
+		if valid && hasHost {
+			keep, _ := t["keep_query"].(bool)
+			upload, _ := t["upload"].(bool)
+			fixes = append(fixes, store.EmbedFix{Site: site, Host: host, KeepQuery: keep, Upload: upload})
+		}
 	}
-	return fixes, ok
+	r.atMost("embed-fix sites", len(tables), len(fixes), embed.MaxRules)
+	return fixes
 }
 
-func (r *fileReader) tallies(v any) ([]store.Tally, bool) {
-	tables, ok := r.tables("tallies", v, map[string]tableField{
+func (r *fileReader) tallies(v any) []store.Tally {
+	tables := r.tables("tallies", v, map[string]tableField{
 		"name":      {isText, "text"},
 		"reaction":  {isText, "text"},
 		"header":    {isText, "text"},
@@ -581,47 +623,46 @@ func (r *fileReader) tallies(v any) ([]store.Tally, bool) {
 		"topic":           {isList, "a list of texts"},
 		"topic_threshold": {isInt, "a whole percent"},
 	}, "name", "reaction")
-	if !ok {
-		return nil, false
-	}
 	tallies := []store.Tally{}
 	seen := map[string]bool{}
 	for i, t := range tables {
+		if t == nil {
+			continue
+		}
 		here := fmt.Sprintf("tallies[%d]", i+1)
-		name := tallyName(t["name"].(string))
-		if seen[name] {
-			r.problem("two tallies are called %q", name)
-			ok = false
-		}
-		seen[name] = true
-		reaction := strings.TrimSpace(t["reaction"].(string))
-		if _, err := parseReaction(reaction); err != nil {
-			r.problem("`%s.reaction`: %v", here, err)
-			ok = false
-		}
-		words := []store.Word{}
-		if w, has := t["words"]; has {
-			if words, has = r.words(here+".words", w); !has {
-				ok = false
-				continue
-			}
-		}
 		header, _ := t["header"].(string)
 		cooldown, _ := t["cooldown"].(int64)
 		skip, _ := t["skip_urls"].(bool)
-		tally := store.Tally{
-			Name:     name,
-			Words:    words,
-			Reaction: reaction,
-			Header:   strings.TrimSpace(header),
-			SkipURLs: skip,
-		}
-		if raw, has := t["topic"]; has {
-			topic, isTexts := r.textList(here+".topic", raw)
-			if !isTexts {
-				ok = false
-				continue
+		tally := store.Tally{Words: []store.Word{}, Header: strings.TrimSpace(header), SkipURLs: skip}
+		who := "`" + here + "`"
+		if name, ok := t["name"].(string); ok {
+			tally.Name = tallyName(name)
+			who = "tally " + tally.Name
+			if seen[tally.Name] {
+				r.problem("two tallies are called %q", tally.Name)
 			}
+			seen[tally.Name] = true
+		} else {
+			tally.Name = "x" // for the checks below: the problem is recorded
+		}
+		if reaction, ok := t["reaction"].(string); ok {
+			tally.Reaction = strings.TrimSpace(reaction)
+			if _, err := parseReaction(tally.Reaction); err != nil {
+				r.problem("`%s.reaction`: %v", here, err)
+				ok = false
+			}
+			if !ok {
+				tally.Reaction = "x"
+			}
+		} else {
+			tally.Reaction = "x"
+		}
+		before := len(r.problems)
+		if w, has := t["words"]; has && isTable(w) {
+			tally.Words = r.words(here+".words", w, store.MaxTallyWords)
+		}
+		if raw, has := t["topic"]; has && isList(raw) {
+			topic, _ := r.textList(here+".topic", raw)
 			// Read like typed examples (spec section 6.2), but a blank one stays and refuses the file.
 			for _, example := range topic {
 				if example = normalizeWord(example); !slices.Contains(tally.Topic, example) {
@@ -629,30 +670,44 @@ func (r *fileReader) tallies(v any) ([]store.Tally, bool) {
 				}
 			}
 		}
+		unread := len(r.problems) > before || t["words"] != nil && !isTable(t["words"]) || t["topic"] != nil && !isList(t["topic"])
+		if unread && len(tally.Words) == 0 && len(tally.Topic) == 0 {
+			tally.Words = []store.Word{{Text: "x"}} // it has some, only not readable ones
+		}
 		if threshold, has := t["topic_threshold"].(int64); has {
 			if threshold < 1 || threshold > 100 {
-				r.problem("tally %s: topic threshold must be 1 to 100", name)
-				ok = false
+				r.problem("%s: topic threshold must be 1 to 100", who)
 			} else if threshold != store.DefaultTopicThreshold {
 				tally.TopicThreshold = int(threshold)
 			}
 		}
 		if cooldown > int64(store.MaxTallyCooldown.Seconds()) || cooldown < 0 {
-			r.problem("tally %s: cooldown must be 0 to %d seconds", name, int64(store.MaxTallyCooldown.Seconds()))
-			ok = false
+			r.problem("%s: cooldown must be 0 to %d seconds", who, int64(store.MaxTallyCooldown.Seconds()))
 		} else {
 			tally.Cooldown = time.Duration(cooldown) * time.Second
 		}
-		before := len(r.problems)
-		r.validation("tally "+name+": ", tally.Validate())
-		ok = ok && len(r.problems) == before
+		r.validation(who+": ", tally.Validate())
 		tallies = append(tallies, tally)
 	}
 	if len(tables) > store.MaxTallies {
 		r.problem("a server can have at most %d tallies", store.MaxTallies)
-		ok = false
 	}
-	return tallies, ok
+	return tallies
+}
+
+func topicThreshold(t store.Tally) int { return cmp.Or(t.TopicThreshold, store.DefaultTopicThreshold) }
+
+// withoutRepeats is lines with only the first of each that are the same.
+func withoutRepeats(lines []string) []string {
+	seen := make(map[string]bool, len(lines))
+	var out []string
+	for _, line := range lines {
+		if !seen[line] {
+			out = append(out, line)
+		}
+		seen[line] = true
+	}
+	return out
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -698,14 +753,25 @@ func dropMissingSticker(s *store.Settings, has func(snowflake.ID) bool) string {
 	return "Left out the tracking sticker: it isn't one of this server's stickers."
 }
 
-// describeSettingsImport lists each change an import makes, in plain words.
+// describeSettingsImport lists each change an import makes, in plain words. What it deletes comes
+// first, tallies before the rest as their counts go too.
 func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l loadedSettings) []string {
 	newTallies := oldTallies
 	if l.hasTallies {
 		newTallies = l.tallies
 	}
 	a, b := asSettingsData(old, oldTallies), asSettingsData(l.settings, newTallies)
-	var lines []string
+	var deleted, lines []string
+	entries := func(gone, changed []string) {
+		deleted, lines = append(deleted, gone...), append(lines, changed...)
+	}
+	if l.hasTallies {
+		for _, t := range oldTallies {
+			if !slices.ContainsFunc(l.tallies, func(n store.Tally) bool { return n.Name == t.Name }) {
+				deleted = append(deleted, fmt.Sprintf("Deleted tally **%s**, with its counts", escapeMarkdown(t.Name)))
+			}
+		}
+	}
 	scalar := func(key string, was, now any) {
 		if was != now {
 			lines = append(lines, fmt.Sprintf("`%s`: %s → %s", key, showValue(was), showValue(now)))
@@ -721,14 +787,8 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 	scalar("channels_cover", a.ChannelsCover, b.ChannelsCover)
 	scalar("tallies_enabled", a.TalliesEnabled, b.TalliesEnabled)
 	scalar("reactions_enabled", a.ReactionsEnabled, b.ReactionsEnabled)
-	if !slices.Equal(a.Reactions, b.Reactions) {
-		lines = append(lines, "Reaction rules change.")
-	}
-	if !slices.EqualFunc(a.Exclusions, b.Exclusions, func(a, b fileExclusion) bool {
-		return sameOptionalID(a.User, b.User) && sameOptionalID(a.Role, b.Role) && slices.Equal(a.Features, b.Features)
-	}) {
-		lines = append(lines, "Exclusions change.")
-	}
+	entries(reactionChanges(old.Reactions, l.settings.Reactions))
+	entries(exclusionChanges(old.Exclusions, l.settings.Exclusions))
 	scalar("bypass_prefix", a.BypassPrefix, b.BypassPrefix)
 	if !slices.Equal(a.Styles, b.Styles) {
 		lines = append(lines, listChange("Styles", a.Styles, b.Styles))
@@ -737,19 +797,19 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 		lines = append(lines, fmt.Sprintf("Channel list: %s → %s", channelSummary(old), channelSummary(l.settings)))
 	}
 	scalar("dossiers_enabled", a.DossiersEnabled, b.DossiersEnabled)
-	lines = append(lines, dossierSettingChanges(a, b)...)
+	entries(dossierSettingChanges(a, b))
 	scalar("embeds_enabled", a.EmbedsEnabled, b.EmbedsEnabled)
 	scalar("embeds_mode", a.EmbedsMode, b.EmbedsMode)
 	scalar("tracking_sticker", a.TrackingSticker, b.TrackingSticker)
 	scalar("tracking_sticker_chance", a.TrackingStickerChance, b.TrackingStickerChance)
 	scalar("tracking_sticker_cooldown", a.TrackingStickerCooldown, b.TrackingStickerCooldown)
-	lines = append(lines, embedFixChanges(old.EmbedFixes, l.settings.EmbedFixes)...)
+	entries(embedFixChanges(old.EmbedFixes, l.settings.EmbedFixes))
 	if !sameWords(old.Words, l.settings.Words) {
 		key := func(words []store.Word) []string {
 			words = byMode(words)
 			out := make([]string, len(words))
 			for i, w := range words {
-				out[i] = string(w.Mode) + ":" + strings.ToLower(w.Text)
+				out[i] = string(w.Mode) + ":" + store.FoldWord(w.Text)
 			}
 			return out
 		}
@@ -760,28 +820,21 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 		for _, t := range oldTallies {
 			was[t.Name] = t
 		}
-		kept := map[string]bool{}
 		for _, t := range l.tallies {
-			kept[t.Name] = true
 			if old, ok := was[t.Name]; !ok {
 				lines = append(lines, fmt.Sprintf("New tally **%s**", escapeMarkdown(t.Name)))
 			} else if !sameTally(old, t) {
 				lines = append(lines, fmt.Sprintf("Changed tally **%s** (its counts stay)", escapeMarkdown(t.Name)))
 			}
 		}
-		for _, t := range oldTallies {
-			if !kept[t.Name] {
-				lines = append(lines, fmt.Sprintf("Deleted tally **%s**, with its counts", escapeMarkdown(t.Name)))
-			}
-		}
 	}
-	return lines
+	return append(deleted, lines...)
 }
 
 func sameTally(a, b store.Tally) bool {
 	return a.Name == b.Name && sameWords(a.Words, b.Words) && a.Reaction == b.Reaction &&
 		a.Header == b.Header && a.Cooldown == b.Cooldown && a.SkipURLs == b.SkipURLs &&
-		slices.Equal(a.Topic, b.Topic) && a.TopicThreshold == b.TopicThreshold
+		slices.Equal(a.Topic, b.Topic) && topicThreshold(a) == topicThreshold(b)
 }
 
 func showValue(v any) string {
@@ -834,28 +887,51 @@ func channelSummary(s store.Settings) string {
 	return "all but " + pluralCount(len(s.Channels), "channel")
 }
 
-func embedFixChanges(before, after []store.EmbedFix) []string {
-	var lines []string
-	was := map[string]store.EmbedFix{}
-	for _, f := range before {
-		was[f.Site] = f
+// entryTexts say how a list's entry changed.
+type entryTexts[E any] struct {
+	added, removed func(E) string
+	changed        func(old, now E) string
+	// order is said when only the order did.
+	order string
+}
+
+// entryChanges lists what differs between two lists of entries that key tells apart: the entries
+// that are gone, and the new and changed ones.
+func entryChanges[E any, K comparable](before, after []E, key func(E) K, same func(a, b E) bool, say entryTexts[E]) (gone, changed []string) {
+	was := make(map[K]E, len(before))
+	for _, e := range before {
+		was[key(e)] = e
 	}
-	now := map[string]bool{}
-	for _, f := range after {
-		now[f.Site] = true
-		if old, ok := was[f.Site]; !ok {
-			lines = append(lines, "New embed fix "+embedFixText(f))
-		} else if old != f {
-			lines = append(lines, fmt.Sprintf("Embed fix for `%s`: %s", f.Site, embedFixChange(old, f)))
+	now := make(map[K]bool, len(after))
+	for _, e := range after {
+		now[key(e)] = true
+		if old, ok := was[key(e)]; !ok {
+			changed = append(changed, say.added(e))
+		} else if !same(old, e) {
+			changed = append(changed, say.changed(old, e))
 		}
 	}
-	for _, f := range before {
-		if !now[f.Site] {
-			lines = append(lines, fmt.Sprintf("No more embed fix for `%s`", f.Site))
+	for _, e := range before {
+		if !now[key(e)] {
+			gone = append(gone, say.removed(e))
 		}
 	}
-	if len(lines) == 0 && !slices.Equal(before, after) {
-		lines = append(lines, "Embed fixes: new order")
+	if len(gone)+len(changed) == 0 && !slices.EqualFunc(before, after, same) {
+		changed = append(changed, say.order)
 	}
-	return lines
+	return gone, changed
+}
+
+func embedFixChanges(before, after []store.EmbedFix) (gone, changed []string) {
+	return entryChanges(before, after,
+		func(f store.EmbedFix) string { return f.Site },
+		func(a, b store.EmbedFix) bool { return a == b },
+		entryTexts[store.EmbedFix]{
+			added:   func(f store.EmbedFix) string { return "New embed fix " + embedFixText(f) },
+			removed: func(f store.EmbedFix) string { return fmt.Sprintf("No more embed fix for `%s`", f.Site) },
+			changed: func(old, f store.EmbedFix) string {
+				return fmt.Sprintf("Embed fix for `%s`: %s", f.Site, embedFixChange(old, f))
+			},
+			order: "Embed fixes: new order",
+		})
 }
