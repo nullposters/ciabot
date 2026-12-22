@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"embed"
 	"errors"
@@ -115,7 +116,7 @@ func run() int {
 	}
 	log.Info("starting ciabot", slog.String("version", version), slog.String("disgo", disgo.Version), slog.Any("config", cfg))
 	if cfg.DossierGuildsIgnored {
-		log.Warn(config.EnvDossierGuilds + " does nothing now that " + config.EnvDossiers + " is set; remove it")
+		log.Warn(config.EnvDossierGuilds+" does nothing any more: "+config.EnvDossiers+" turns dossiers on or off", slog.String("dossiers", cmp.Or(cfg.Dossiers, config.DossiersOff)))
 	}
 
 	st, err := store.Open(context.Background(), cfg.DBPath)

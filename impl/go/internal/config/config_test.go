@@ -72,6 +72,11 @@ func TestLoad(t *testing.T) {
 			want: Config{Token: testToken, DBPath: "./ciabot.db", Dossiers: DossiersRoster, DossierGuildsIgnored: true},
 		},
 		{
+			name: "the old dossier server list turns nothing on",
+			vars: map[string]string{EnvToken: testToken, EnvDossierGuilds: "1"},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", DossierGuildsIgnored: true},
+		},
+		{
 			name: "yt-dlp path is trimmed",
 			vars: map[string]string{EnvToken: testToken, EnvYtDlp: " /opt/side/ciabot/yt-dlp\n"},
 			want: Config{Token: testToken, DBPath: "./ciabot.db", YtDlp: "/opt/side/ciabot/yt-dlp"},
@@ -139,11 +144,6 @@ func TestLoadErrors(t *testing.T) {
 			name:    "unknown dossiers mode",
 			vars:    map[string]string{EnvToken: testToken, EnvDossiers: "enlist"},
 			wantErr: []string{`CIABOT_DOSSIERS must be off or roster, got "enlist"`},
-		},
-		{
-			name:    "old dossier server list alone",
-			vars:    map[string]string{EnvToken: testToken, EnvDossierGuilds: "1"},
-			wantErr: []string{"CIABOT_DOSSIER_GUILDS was replaced by CIABOT_DOSSIERS: set CIABOT_DOSSIERS=roster"},
 		},
 		{
 			name:    "all errors reported together",

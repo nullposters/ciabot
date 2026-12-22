@@ -252,10 +252,11 @@ Discord's REST roster endpoint. The gateway continues using its normal intents.
 - `/cia-admin dossier deactivate` stops collection and viewing. Daily totals expire after 90
   UTC calendar days. The bot stores aggregate activity and IDs for message deduplication.
 
-`CIABOT_DOSSIERS` replaced the server list in `CIABOT_DOSSIER_GUILDS`. The bot refuses to start with
-only the old one set. To upgrade without a gap, set `CIABOT_DOSSIERS=roster` before updating and
-remove the old one after. A server taken off the list while its dossiers were active starts
-recording again: use `/cia-admin dossier deactivate` there.
+`CIABOT_DOSSIERS` replaced the server list in `CIABOT_DOSSIER_GUILDS`. The old one does nothing now:
+the bot logs a warning, and dossiers stay off unless `CIABOT_DOSSIERS=roster` is set. Turning
+them off keeps rosters and topics, but daily totals still expire after 90 days. A server taken off
+the old list while its dossiers were active starts recording again in `roster`: use
+`/cia-admin dossier deactivate` there.
 
 Go uses server activation and a roster. Python continues to use its own per-member enlistment.
 Dossier data and activation are outside the generic settings and data transfer files.
