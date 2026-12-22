@@ -19,7 +19,7 @@ import (
 
 func (d *dossierCommands) view(e *handler.CommandEvent) error {
 	guild := e.GuildID()
-	if guild == nil || !slices.Contains(d.allowed, *guild) || e.Member() == nil || e.Member().Pending {
+	if guild == nil || e.Member() == nil || e.Member().Pending {
 		return e.CreateMessage(reply("Dossiers are unavailable in this server."))
 	}
 	if err := e.DeferCreateMessage(true); err != nil {

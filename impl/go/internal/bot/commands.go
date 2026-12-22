@@ -9,8 +9,8 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
-	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -23,20 +23,35 @@ type slashCommand struct {
 	routes func(r handler.Router)
 }
 
+// with is the command with one more option and its routes.
+func (c slashCommand) with(option discord.ApplicationCommandOption, routes func(handler.Router)) slashCommand {
+	base := c.routes
+	c.create.Options = append(c.create.Options, option)
+	c.routes = func(r handler.Router) {
+		base(r)
+		routes(r)
+	}
+	return c
+}
+
 // commandSet is every command the bot serves. A new feature adds its commands
 // here. st and log may be nil when only the definitions are needed.
 // synced is the server sync is running in, if any; nil when sync isn't set up.
-func commandSet(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced *syncedGuild, model *topicModel) []slashCommand {
-	dossiers := &dossierCommands{st: st, log: log, allowed: allowed}
-	return []slashCommand{
-		ciaCommand(st, log, dossiers, model),
-		adminCommand(st, log, dossiers, synced, model),
+func commandSet(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel) []slashCommand {
+	cia := ciaCommand(st, log, model)
+	admin := adminCommand(st, log, synced, model)
+	if dossiers == config.DossiersRoster {
+		d := &dossierCommands{st: st, log: log}
+		cia = cia.with(dossierViewOptions(), func(r handler.Router) { r.Command("/dossier/view", d.view) })
+		admin = admin.with(dossierAdminOptions(), func(r handler.Router) { r.Route("/dossier", d.adminRoutes) })
 	}
+	return []slashCommand{cia, admin}
 }
 
-// Commands is every application command the bot registers.
-func Commands() []discord.ApplicationCommandCreate {
-	set := commandSet(nil, nil, nil, nil, nil)
+// Commands is every application command the bot registers, with the commands of its kind of
+// dossiers (config.Config.Dossiers).
+func Commands(dossiers string) []discord.ApplicationCommandCreate {
+	set := commandSet(nil, nil, dossiers, nil, nil)
 	cmds := make([]discord.ApplicationCommandCreate, len(set))
 	for i, c := range set {
 		cmds[i] = c.create
@@ -45,18 +60,9 @@ func Commands() []discord.ApplicationCommandCreate {
 }
 
 // router maps slash command paths to their handlers.
-func router(st *store.Store, log *slog.Logger, dossierGuilds ...[]snowflake.ID) *handler.Mux {
-	var allowed []snowflake.ID
-	if len(dossierGuilds) != 0 {
-		allowed = dossierGuilds[0]
-	}
-	return routerFor(st, log, allowed, nil, nil)
-}
-
-// routerFor is router with the server sync is running in, for /cia-admin sync.
-func routerFor(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced *syncedGuild, model *topicModel) *handler.Mux {
+func router(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel) *handler.Mux {
 	r := handler.New()
-	for _, c := range commandSet(st, log, allowed, synced, model) {
+	for _, c := range commandSet(st, log, dossiers, synced, model) {
 		r.Route("/"+c.create.Name, c.routes)
 	}
 	return r
@@ -66,7 +72,7 @@ func routerFor(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced
 // nothing to do in DMs.
 var guildOnly = []discord.InteractionContextType{discord.InteractionContextTypeGuild}
 
-func ciaCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, model *topicModel) slashCommand {
+func ciaCommand(st *store.Store, log *slog.Logger, model *topicModel) slashCommand {
 	return slashCommand{
 		create: discord.SlashCommandCreate{
 			Name:        "cia",
@@ -82,14 +88,12 @@ func ciaCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, mo
 					Description: "Show a tally's leaderboard",
 					Options:     []discord.ApplicationCommandOption{tallyOption("The tally to show")},
 				},
-				dossierViewOptions(),
 			},
 		},
 		routes: func(r handler.Router) {
 			r.Command("/status", statusHandler(st, log, model))
 			r.Command("/leaderboard", leaderboardHandler(st, log))
 			r.Autocomplete("/leaderboard", tallyAutocomplete(st, log))
-			r.Command("/dossier/view", dossiers.view)
 		},
 	}
 }

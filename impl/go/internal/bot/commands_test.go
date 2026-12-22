@@ -12,6 +12,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/gateway"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -22,8 +23,32 @@ func TestIntents(t *testing.T) {
 	}
 }
 
+// Without dossiers their commands aren't registered or handled.
+func TestDossierCommandsFollowMode(t *testing.T) {
+	slash := int(discord.ApplicationCommandTypeSlash)
+	for mode, want := range map[string]bool{config.DossiersRoster: true, "": false} {
+		r := router(nil, slog.New(slog.DiscardHandler), mode, nil, nil)
+		for _, path := range []string{"/cia/dossier/view", "/cia-admin/dossier/activate"} {
+			if got := r.Match(path, discord.InteractionTypeApplicationCommand, slash); got != want {
+				t.Errorf("dossiers %q: %s handled = %t, want %t", mode, path, got, want)
+			}
+		}
+		for _, c := range Commands(mode) {
+			has := slices.ContainsFunc(c.(discord.SlashCommandCreate).Options, func(o discord.ApplicationCommandOption) bool {
+				return o.OptionName() == "dossier"
+			})
+			if has != want {
+				t.Errorf("dossiers %q: /%s has a dossier group = %t, want %t", mode, c.CommandName(), has, want)
+			}
+		}
+		if !r.Match("/cia/status", discord.InteractionTypeApplicationCommand, slash) {
+			t.Errorf("dossiers %q: /cia/status isn't handled", mode)
+		}
+	}
+}
+
 func TestCommands(t *testing.T) {
-	cmds := Commands()
+	cmds := Commands(config.DossiersRoster)
 	var names []string
 	for _, c := range cmds {
 		names = append(names, c.CommandName())
@@ -136,7 +161,7 @@ func TestErrorMessageIsEphemeral(t *testing.T) {
 }
 
 func TestRouterHandlesStatus(t *testing.T) {
-	r := router(nil, slog.New(slog.DiscardHandler))
+	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil)
 	slash := int(discord.ApplicationCommandTypeSlash)
 	if !r.Match("/cia/status", discord.InteractionTypeApplicationCommand, slash) {
 		t.Error("router has no handler for /cia/status")

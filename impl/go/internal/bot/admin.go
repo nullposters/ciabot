@@ -38,12 +38,11 @@ var channelTypes = []discord.ChannelType{
 	discord.ChannelTypeGuildMedia,
 }
 
-func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, synced *syncedGuild, model *topicModel) slashCommand {
+func adminCommand(st *store.Store, log *slog.Logger, synced *syncedGuild, model *topicModel) slashCommand {
 	a := admin{st: st, log: log, now: time.Now, pending: &pendingImports{}, fetch: fetchAttachment}
 	return slashCommand{
 		create: adminCommandCreate(),
 		routes: func(r handler.Router) {
-			r.Route("/dossier", dossiers.adminRoutes)
 			r.Command("/sync/push", syncPushHandler(synced))
 			r.Command("/pause", a.mutate("pause", func(d discord.SlashCommandInteractionData, now time.Time) settingsChange {
 				return pauseChange(d.String("duration"), now)
@@ -137,7 +136,6 @@ func adminCommandCreate() discord.SlashCommandCreate {
 		// in Server Settings > Integrations.
 		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageMessages),
 		Options: []discord.ApplicationCommandOption{
-			dossierAdminOptions(),
 			tallyAdminOptions(),
 			reactionOptions(),
 			exclusionOptions(),

@@ -16,6 +16,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -45,7 +46,7 @@ func wantUserError(t *testing.T, err error, want string) {
 }
 
 func TestAdminCommandCreate(t *testing.T) {
-	c := adminCommandCreate()
+	c := Commands(config.DossiersRoster)[1].(discord.SlashCommandCreate)
 	if c.Name != "cia-admin" {
 		t.Errorf("Name = %q", c.Name)
 	}
@@ -87,7 +88,7 @@ func TestAdminCommandCreate(t *testing.T) {
 }
 
 func TestRouterHandlesAdminCommands(t *testing.T) {
-	r := router(nil, slog.New(slog.DiscardHandler))
+	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil)
 	slash := int(discord.ApplicationCommandTypeSlash)
 	for _, p := range []string{
 		"/cia-admin/pause", "/cia-admin/resume", "/cia-admin/set",

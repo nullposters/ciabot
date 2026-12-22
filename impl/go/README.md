@@ -28,7 +28,7 @@ runs (`.env` is gitignored).
 |---|---|---|
 | `DISCORD_TOKEN` | yes | Bot token. Never logged. |
 | `CIABOT_DB` | no | SQLite database file. Default `$STATE_DIRECTORY/ciabot.db` when systemd sets `STATE_DIRECTORY`, else `./ciabot.db`. |
-| `CIABOT_DOSSIER_GUILDS` | no | Comma-separated server IDs that may activate Go dossiers. Empty leaves dossiers unavailable. |
+| `CIABOT_DOSSIERS` | no | `roster` for Go's own [dossiers](#dossiers), `off` (the default) for none. It covers every server the bot is in. |
 | `CIABOT_DOSSIER_SOCKET` | no | Absolute Unix socket path for the local dossier topic worker. Without it, activity still counts. |
 | `CIABOT_TOPIC_SOCKET` | no | Absolute path of a local topic worker's Unix socket, for tally topics and key word redaction. Must differ from `CIABOT_DOSSIER_SOCKET`. |
 | `CIABOT_DOSSIER_THRESHOLD` | no | Minimum topic cosine score, from 0 to 1. Defaults to 0.35. |
@@ -230,9 +230,11 @@ those bots to the existing message election. It defaults to `CIABOT_SYNC_PEERS`.
 
 ## Dossiers
 
-Dossiers are off by default. To pilot them, add the test server ID to `CIABOT_DOSSIER_GUILDS` and
-enable **Server Members Intent** for the application in the Discord Developer Portal. Initial
-activation uses Discord's REST roster endpoint. The gateway continues using its normal intents.
+Dossiers are off by default, and their commands aren't registered. To have them, set
+`CIABOT_DOSSIERS=roster` and enable **Server Members Intent** for the application in the Discord
+Developer Portal. Nothing is recorded in a server until someone with Manage Server activates them
+there. For servers that need different dossiers, run a second bot. Initial activation uses
+Discord's REST roster endpoint. The gateway continues using its normal intents.
 
 - `/cia-admin dossier activate share_channel:#channel` announces collection and enrolls the
   eligible human members who are already in the server. The sharing channel collects activity,
@@ -249,6 +251,11 @@ activation uses Discord's REST roster endpoint. The gateway continues using its 
   person and `share:true` to post activity from the designated sharing channel there.
 - `/cia-admin dossier deactivate` stops collection and viewing. Daily totals expire after 90
   UTC calendar days. The bot stores aggregate activity and IDs for message deduplication.
+
+`CIABOT_DOSSIERS` replaced the server list in `CIABOT_DOSSIER_GUILDS`. The bot refuses to start with
+only the old one set. To upgrade without a gap, set `CIABOT_DOSSIERS=roster` before updating and
+remove the old one after. A server taken off the list while its dossiers were active starts
+recording again: use `/cia-admin dossier deactivate` there.
 
 Go uses server activation and a roster. Python continues to use its own per-member enlistment.
 Dossier data and activation are outside the generic settings and data transfer files.

@@ -114,6 +114,9 @@ func run() int {
 		return 2
 	}
 	log.Info("starting ciabot", slog.String("version", version), slog.String("disgo", disgo.Version), slog.Any("config", cfg))
+	if cfg.DossierGuildsIgnored {
+		log.Warn(config.EnvDossierGuilds + " does nothing now that " + config.EnvDossiers + " is set; remove it")
+	}
 
 	st, err := store.Open(context.Background(), cfg.DBPath)
 	if err != nil {
