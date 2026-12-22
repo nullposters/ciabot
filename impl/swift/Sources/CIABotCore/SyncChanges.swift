@@ -158,14 +158,24 @@ extension GuildStore {
             bytes = overhead
         }
 
-        // Definitions and consent must reach peers before the first dependent delta.
-        // Other replacements go after the deltas they already include.
         let deltaKeys = Set(current.deltas.map(\.key))
         let declaresTally = deltaKeys.contains { $0.hasPrefix("counts:") }
+        var beforeSettings = [SyncChange]()
+        var afterDeclarations = current.deltas
         var declarations = [SyncChange](), remaining = [SyncChange]()
         for change in current.replacements.values.sorted(by: { $0.key < $1.key }) {
             switch change {
-            case .settings where declaresTally: declarations.append(change)
+            case .settings where declaresTally:
+                // One settings file can delete a tally and introduce another. Peers must
+                // see the old sources before deletion and the new definition before credit.
+                let names = Set(try await storedTallies(for: guild).all.map(\.name))
+                afterDeclarations = []
+                for delta in current.deltas {
+                    if case let .delta(.count(name, _, _, _)) = delta, !names.contains(name) {
+                        beforeSettings.append(delta)
+                    } else { afterDeclarations.append(delta) }
+                }
+                declarations.append(change)
             case .settings: remaining.insert(change, at: 0)
             case let .dossier(user, includeDays) where deltaKeys.contains(change.key):
                 // Peers must remember each record's source before installing the imported totals.
@@ -174,9 +184,9 @@ extension GuildStore {
             default: remaining.append(change)
             }
         }
-        let ordered = declarations + current.deltas + remaining
+        let ordered = beforeSettings + declarations + afterDeclarations + remaining
         for (index, change) in ordered.enumerated() {
-            if index == declarations.count { try finish() }
+            if index == beforeSettings.count + declarations.count { try finish() }
             try Task.checkCancellation()
             let event: SyncEvent
             do {

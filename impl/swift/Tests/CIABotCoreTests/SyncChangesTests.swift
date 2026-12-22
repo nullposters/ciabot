@@ -340,6 +340,41 @@ struct SyncChangesTests {
         }
     }
 
+    @Test("A deleted tally's queued count stays deduplicated after recreation", arguments: [false, true])
+    func countBeforeDeletion(addNewTally: Bool) async throws {
+        try await withSync { sender in
+            try await withSync { peer in
+                try await sender.recordMatch("js", for: 1, originalAuthorID: 8, at: now, messageID: source)
+                try await sender.deleteTally("js", for: 1)
+                if addNewTally {
+                    try await sender.createTally(.init(name: "new", words: [.init(text: "new")], reaction: "👀"), for: 1)
+                    try await sender.recordMatch("new", for: 1, originalAuthorID: 8, at: now, messageID: source)
+                }
+
+                var message: UInt64 = 1
+                while let batch = try await sender.nextSyncBatch(guild: 1, now: now) {
+                    let post = try #require(SyncEnvelope.decode(batch.data, guild: 1))
+                    await sender.acknowledgeSync(batch, message: message)
+                    for store in [sender, peer] {
+                        let invalid = try await store.applySync(post, guild: 1, channel: 2, message: message,
+                                                                now: now, isSelf: store === sender)
+                        #expect(invalid.isEmpty)
+                    }
+                    message += 1
+                }
+                try await sender.createTally(.init(name: "js", words: [.init(text: "js")], reaction: "👀"), for: 1)
+                let recreated = SyncEnvelope(events: try await take(sender))
+                let replay = SyncEnvelope(events: [.count(tally: "js", user: 8, message: source, at: now)])
+                for store in [sender, peer] {
+                    try await store.applySync(recreated, guild: 1, channel: 2, message: message, now: now, isSelf: store === sender)
+                    try await store.applySync(replay, guild: 1, channel: 2, message: message + 1, now: now)
+                    #expect(try await store.leaderboard("js", for: 1).entries.isEmpty)
+                    if addNewTally { #expect(try await store.leaderboard("new", for: 1).entries.map(\.count) == [1]) }
+                }
+            }
+        }
+    }
+
     @Test("Deleting and recreating a tally in one flush cannot retain the peer's old counts")
     func recreate() async throws {
         try await withSync { store in
