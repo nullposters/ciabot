@@ -81,7 +81,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 	client, err := disgo.New(cfg.Token,
 		// disgo logs REST endpoint URLs, which hold webhook tokens: redact them.
 		disgobot.WithLogger(redactSecrets(log)),
-		disgobot.WithRestClientConfigOpts(rest.WithHTTPClient(restHTTPClient())),
+		disgobot.WithRestClientConfigOpts(restClientOpts(redactSecrets(log))...),
 		disgobot.WithGatewayConfigOpts(append(gatewayOpts,
 			gateway.WithIntents(intents...),
 			// disgo calls this when it won't reconnect: a non-resumable close code,

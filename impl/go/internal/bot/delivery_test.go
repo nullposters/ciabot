@@ -107,7 +107,7 @@ func TestDeleteWithoutAnAnswer(t *testing.T) {
 		{
 			name:      "never works: the replay is taken back",
 			onDelete:  func(ctx context.Context, _ int) error { return lost(ctx) },
-			wantCalls: []string{"DeleteMessage", "DeleteMessage", "GetMessage", "DeleteReplay"},
+			wantCalls: []string{"DeleteMessage", "DeleteMessage", "GetMessage", "DeleteReplay", "GetMessage"},
 		},
 		{
 			name: "second try works",
@@ -139,7 +139,7 @@ func TestDeleteWithoutAnAnswer(t *testing.T) {
 				}
 				return forbidden
 			},
-			wantCalls: []string{"DeleteMessage", "DeleteMessage", "GetMessage", "DeleteReplay"},
+			wantCalls: []string{"DeleteMessage", "DeleteMessage", "GetMessage", "DeleteReplay", "GetMessage"},
 		},
 		{
 			name: "second try is refused, but the first had worked",

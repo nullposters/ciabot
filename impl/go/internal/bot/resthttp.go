@@ -2,10 +2,39 @@ package bot
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/disgoorg/disgo/rest"
 )
+
+// errNotSent marks a request that never went out, because its time ended (or would have) while it
+// waited for a rate limit. Discord hasn't done it.
+var errNotSent = errors.New("not sent, rate limited")
+
+// restClientOpts sets up disgo's REST client: the bot's HTTP client, and a rate limiter that says so
+// when a request wasn't sent. log should redact secrets, since disgo logs URLs.
+func restClientOpts(log *slog.Logger) []rest.ClientConfigOpt {
+	return []rest.ClientConfigOpt{
+		rest.WithHTTPClient(restHTTPClient()),
+		rest.WithRateLimiter(sendLimiter{rest.NewRateLimiter(rest.WithRateLimiterLogger(log))}),
+	}
+}
+
+// sendLimiter is disgo's rate limiter, with errNotSent on the errors of its wait. disgo returns those
+// before it sends anything; after a 429 it waits again, and that answer was a refusal too.
+type sendLimiter struct{ rest.RateLimiter }
+
+func (l sendLimiter) Wait(ctx context.Context, endpoint *rest.CompiledEndpoint) error {
+	if err := l.RateLimiter.Wait(ctx, endpoint); err != nil {
+		return fmt.Errorf("%w: %w", errNotSent, err)
+	}
+	return nil
+}
 
 // restTimeout is how long a request to Discord's REST API gets, from sending it to the end of the
 // answer. It's what disgo's own HTTP client gives every request.

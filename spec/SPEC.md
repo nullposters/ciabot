@@ -446,8 +446,12 @@ replay again, so the channel ends up as it was.
 
 When Discord's answer never comes (a timeout, a lost connection, a server error), the request may
 have worked all the same. A replay without an answer MUST NOT be posted again, with this text or
-another. After a delete without an answer, the bot MUST NOT delete the replay unless it knows that the
-original is still there.
+another, unless the original is gone. After a delete without an answer, the bot MUST NOT delete the
+replay unless it has looked and found the original still there. Discord may carry out such a delete
+later on, so once it has deleted the replay the bot MUST wait a few seconds and look again, and post the
+replay again if the original is gone or can't be looked up. When in doubt, the channel ends up with
+both messages, never with neither. A request that was never sent, for example because of a rate limit,
+counts as refused.
 
 **Webhook name.** Discord refuses a webhook message whose username contains `discord` or `clyde` in
 any case, so both words are removed from the author's name, whatever their case, again and again until
@@ -478,7 +482,8 @@ first use and reused. The bot caches each channel's webhook (ID and token). When
 cached, it reuses a webhook of its own named `CIABot` in that channel if there is one, else it
 creates one. A webhook that someone else made is never its own, whatever its name. If Discord reports
 the cached webhook gone, the bot forgets it, sets up another and retries the replay once. It does the
-same when the replay came out in another channel, because the webhook was moved there, once it has
+same when Discord refuses the replay because the webhook was moved to a forum or media channel, and
+when the replay came out in another channel, because the webhook was moved there, once it has
 deleted that replay; if it can't, it posts nothing more and leaves the original alone. The webhook token is a secret and MUST NOT be logged.
 
 **Permissions.** If the bot lacks Manage Messages or Manage Webhooks in the channel (a thread's

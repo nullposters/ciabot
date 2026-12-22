@@ -158,8 +158,10 @@ func (p *pipeline) replay(ctx context.Context, log *slog.Logger, ch channelInfo,
 				return nil, store.Webhook{}, fmt.Errorf("execute webhook: %w: %w", errReplayLost, err)
 			}
 			stale = hook.ID
-		case rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownWebhook, rest.JSONErrorCodeInvalidWebhookToken):
-			log.Info("cached webhook is gone, replacing it", slog.String("webhook_id", hook.ID.String()))
+		case rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownWebhook, rest.JSONErrorCodeInvalidWebhookToken,
+			// It was moved to a forum or media channel, which only takes posts in a thread.
+			rest.JSONErrorCodeWebhooksPostedToForumChannelsMustHaveThreadNameOrID):
+			log.Info("cached webhook is gone or was moved, replacing it", slog.String("webhook_id", hook.ID.String()))
 			stale = hook.ID
 		case ch.ThreadID != 0 && rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownChannel):
 			// Either the thread is gone, or the webhook was moved: then it doesn't know this channel's
@@ -191,9 +193,13 @@ func wrongChannel(ch channelInfo, sent *discord.Message) bool {
 	return ch.ThreadID == 0 && sent.ChannelID != 0 && sent.ChannelID != ch.WebhookChannelID
 }
 
-// refused reports whether err is Discord's own answer that it didn't do what was asked. With any
-// other error (a timeout, a lost connection, a server error) it may have done it.
+// refused reports whether err says that Discord didn't do what was asked: its own answer, or that the
+// request was never sent. With any other error (a timeout, a lost connection, a server error) it may
+// have done it.
 func refused(err error) bool {
+	if errors.Is(err, errNotSent) {
+		return true
+	}
 	var re *rest.Error
 	if !errors.As(err, &re) {
 		return false
