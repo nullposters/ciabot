@@ -33,6 +33,7 @@ struct StoreContract {
             Scenario("multi-batch tally replacement persists every count") { try await $0.batchedTallyImport() },
             Scenario("multi-batch dossier and score import preserves omitted records") { try await $0.batchedDossierAndScoreImport() },
             Scenario("sync retry, displaced credits and snapshot edits across restart") { try await $0.syncRestart() },
+            Scenario("only sync restores words when random_mode is omitted") { try await $0.syncRandomMode() },
             Scenario("sync applies a replacement across batches without losing a later credit") { try await $0.syncReplacement() },
             Scenario("queued and sent replacements survive earlier peer data") { try await $0.pendingReplacements() },
             Scenario("dossier records follow channel consent through restart") { try await $0.syncDossierConsent() },
@@ -60,6 +61,30 @@ struct StoreContract {
 
     private func tally(_ name: String, cooldown: Int = 0) throws -> TallyDefinition {
         try TallyDefinition(name: name, words: [MatchTerm(text: name)], reaction: "👀", cooldownSeconds: cooldown)
+    }
+
+    private func syncRandomMode() async throws {
+        try await withStore { store in
+            try await store.observe(guild)
+            try await store.updateSettings(for: guild) { $0.randomMode = .keywords }
+            let omitted = "format = 1\nenabled = false\n"
+            let file = try SettingsImport(Data(omitted.utf8))
+            let inventory = GuildInventory(channels: [], roles: [], stickers: [])
+            _ = try await file.process(store: store, guild: guild, inventory: inventory, apply: true)
+            let imported = try await store.settings(for: guild)
+            #expect(!imported.enabled && imported.randomMode == .keywords)
+
+            try await store.startSync(guild: guild, channel: 3, startingAfter: 0)
+            try await store.applySync(.init(events: [.settings(omitted)]), guild: guild, channel: 3, message: 1, now: now)
+            #expect(try await store.settings(for: guild).randomMode == .words)
+            try await store.applySync(.init(events: [.settings(omitted + "random_mode = 'keywords'")]),
+                                      guild: guild, channel: 3, message: 2, now: now)
+            #expect(try await store.settings(for: guild).randomMode == .keywords)
+            try await store.applySync(.init(events: [.state(settings: omitted, data: .init())]),
+                                      guild: guild, channel: 3, message: 3, now: now)
+            #expect(try await store.settings(for: guild).randomMode == .words)
+            #expect(try await store.nextSyncBatch(guild: guild, now: now) == nil)
+        }
     }
 
     private func syncReplacement() async throws {

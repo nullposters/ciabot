@@ -2,6 +2,12 @@
 
 [Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
+## PR #212 omitted random mode · 2026-12-22
+
+One writer worked from `2dbf3bf` on `features/CIA-193-swift-sync` in `/Users/emily/Projects/shitposts/ciabot/impl/swift`, editing `SyncStore.swift`, `StoreContract.swift` and this note. The [Python export case](https://github.com/nullposters/ciabot/pull/212#discussion_r5024752160) failed on both SQLite and PostgreSQL before the fix. Both `settings` and `state` kept `keywords` when the peer omitted `random_mode`.
+
+The new store scenario confirms that sync restores `words`, an explicit `keywords` still applies and an ordinary import preserves an omitted mode. All 43 store scenarios passed on each engine. The full macOS Swift 6.4.2 run passed 323 core and 138 adapter tests.
+
 ## PR #212 catch-up and PostgreSQL contention · 2026-12-22
 
 One writer worked from `9276bd5` on `features/CIA-193-swift-sync` in `/Users/emily/Projects/shitposts/ciabot/impl/swift`. The local patch covers `DiscordSync.swift`, `SyncDeliveryTests.swift`, `PostgresMigrationTests.swift` and this note.

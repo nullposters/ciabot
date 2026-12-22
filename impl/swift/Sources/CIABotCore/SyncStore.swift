@@ -383,6 +383,8 @@ extension GuildStore {
         let previous = try await requireSettings(for: guild)
         let oldTallies = try await storedTallies(for: guild)
         var settings = previous
+        // Sync carries an export. Section 2.3 allows it to omit random_mode only for words.
+        settings.randomMode = .words
         // Unlike a selective settings import, absence of the list deletes all tallies.
         var tallies = try TallyDefinitions([])
         _ = try file.project(guild: guild, inventory: inventory.current, settings: &settings, tallies: &tallies)
