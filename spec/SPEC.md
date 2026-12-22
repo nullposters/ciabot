@@ -478,8 +478,8 @@ first use and reused. The bot caches each channel's webhook (ID and token). When
 cached, it reuses a webhook of its own named `CIABot` in that channel if there is one, else it
 creates one. A webhook that someone else made is never its own, whatever its name. If Discord reports
 the cached webhook gone, the bot forgets it, sets up another and retries the replay once. It does the
-same when the replay came out in another channel, because the webhook was moved there, after deleting
-that replay. The webhook token is a secret and MUST NOT be logged.
+same when the replay came out in another channel, because the webhook was moved there, once it has
+deleted that replay; if it can't, it posts nothing more and leaves the original alone. The webhook token is a secret and MUST NOT be logged.
 
 **Permissions.** If the bot lacks Manage Messages or Manage Webhooks in the channel (a thread's
 parent for threads), it leaves the message alone and logs which permission is missing. Errors

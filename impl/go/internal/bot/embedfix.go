@@ -320,30 +320,24 @@ func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, c
 	defer stopTyping()
 
 	for _, u := range fixes.Uploads {
-		release, ok := f.takeTurn(ctx, guildID)
-		if !ok {
-			log.Info("embed fixes: no time left for the server's videos, posting links", slog.Any("err", ctx.Err()))
-			return uploaded
-		}
-		if f.uploadOne(ctx, base, log.With(slog.String("source", u.Source)), channelID, ref, u.Source, limit) {
-			uploaded[u.Index] = true
-		}
-		release()
+		uploaded[u.Index] = f.inTurn(ctx, guildID, func() bool {
+			return f.uploadOne(ctx, base, log.With(slog.String("source", u.Source)), channelID, ref, u.Source, limit)
+		})
 	}
 	return uploaded
 }
 
-// takeTurn waits until no other video of the server is being fetched or posted. ok is false when ctx
-// ended first; else release lets the server's next one go.
-func (f *embedFixer) takeTurn(ctx context.Context, guildID snowflake.ID) (release func(), ok bool) {
+// inTurn runs upload once no other video of the server is being fetched or posted. When ctx ends
+// first, upload runs all the same: it sees that there's no time left, and says so.
+func (f *embedFixer) inTurn(ctx context.Context, guildID snowflake.ID, upload func() bool) bool {
 	v, _ := f.guildSlots.LoadOrStore(guildID, make(chan struct{}, 1))
 	turn := v.(chan struct{})
 	select {
 	case turn <- struct{}{}:
-		return func() { <-turn }, true
+		defer func() { <-turn }()
 	case <-ctx.Done():
-		return nil, false
 	}
+	return upload()
 }
 
 // uploadOne fetches and posts one video while holding the upload slot, and reports whether it went

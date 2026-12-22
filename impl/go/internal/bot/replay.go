@@ -108,7 +108,6 @@ func webhookUsername(name string) string {
 		name = refusedNames.ReplaceAllString(name, "")
 	}
 	name = strings.TrimSpace(truncateRunes(strings.TrimSpace(name), maxWebhookUsername))
-	visible := func(r rune) bool { return unicode.IsGraphic(r) && !unicode.IsSpace(r) }
 	if !strings.ContainsFunc(name, visible) {
 		return fallbackUsername
 	}
@@ -122,16 +121,27 @@ func truncateRunes(s string, n int) string {
 	return string([]rune(s)[:n])
 }
 
+// visible reports whether r shows on its own: not a space, a control or format character, a mark that
+// needs another character, or one of the fillers that look like nothing.
+func visible(r rune) bool {
+	return unicode.IsGraphic(r) && !unicode.IsSpace(r) && !unicode.IsMark(r) &&
+		!unicode.Is(unicode.Other_Default_Ignorable_Code_Point, r) && r != '\u2800' // blank braille
+}
+
 // replay posts msg through the channel's webhook, into the thread when the message was in one. A
 // webhook that Discord no longer knows, or that was moved to another channel, is forgotten,
 // replaced and tried once more. The error is errReplayLost when the replay may be out anyway.
 func (p *pipeline) replay(ctx context.Context, log *slog.Logger, ch channelInfo, msg discord.WebhookMessageCreate) (*discord.Message, store.Webhook, error) {
 	params := rest.CreateWebhookMessageParams{Wait: true, ThreadID: ch.ThreadID}
-	var stale snowflake.ID
+	var stale, tried snowflake.ID
+	var failed error
 	for {
 		hook, err := p.webhook(ctx, ch.WebhookChannelID, stale)
 		if err != nil {
 			return nil, store.Webhook{}, err
+		}
+		if hook.ID == tried {
+			return nil, store.Webhook{}, failed // it's the right webhook, so trying again won't help
 		}
 		sent, err := p.api.CreateWebhookMessage(hook.ID, hook.Token, msg, params, rest.WithCtx(ctx))
 		switch {
@@ -142,25 +152,36 @@ func (p *pipeline) replay(ctx context.Context, log *slog.Logger, ch channelInfo,
 		case err == nil:
 			log.Warn("webhook was moved to another channel, taking the replay back and replacing the webhook",
 				slog.String("webhook_id", hook.ID.String()), slog.String("moved_to", sent.ChannelID.String()))
-			p.takeBack(ctx, log, hook, sent.ID, 0)
 			err = errors.New("the webhook is in another channel")
+			if !p.takeBack(ctx, log, hook, sent.ID, 0) {
+				p.forgetWebhook(ctx, log, ch.WebhookChannelID)
+				return nil, store.Webhook{}, fmt.Errorf("execute webhook: %w: %w", errReplayLost, err)
+			}
+			stale = hook.ID
 		case rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownWebhook, rest.JSONErrorCodeInvalidWebhookToken):
 			log.Info("cached webhook is gone, replacing it", slog.String("webhook_id", hook.ID.String()))
+			stale = hook.ID
+		case ch.ThreadID != 0 && rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownChannel):
+			// Either the thread is gone, or the webhook was moved: then it doesn't know this channel's
+			// threads. Looking for the channel's webhook again tells.
+			p.forgetWebhook(ctx, log, ch.WebhookChannelID)
 		case !refused(err):
 			return nil, store.Webhook{}, fmt.Errorf("execute webhook: %w: %w", errReplayLost, err)
 		default:
-			if ch.ThreadID != 0 && rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownChannel) {
-				// A moved webhook doesn't know this channel's threads. Look for one again next time.
-				if err := p.webhooks.DeleteWebhook(ctx, ch.WebhookChannelID); err != nil {
-					log.Error("forget webhook", slog.Any("err", err))
-				}
-			}
 			return nil, store.Webhook{}, fmt.Errorf("execute webhook: %w", err)
 		}
-		if stale != 0 {
-			return nil, store.Webhook{}, fmt.Errorf("execute webhook: %w", err)
+		failed = fmt.Errorf("execute webhook: %w", err)
+		if tried != 0 {
+			return nil, store.Webhook{}, failed
 		}
-		stale = hook.ID
+		tried = hook.ID
+	}
+}
+
+// forgetWebhook drops a channel's cached webhook, so the next replay looks for one again.
+func (p *pipeline) forgetWebhook(ctx context.Context, log *slog.Logger, channelID snowflake.ID) {
+	if err := p.webhooks.DeleteWebhook(context.WithoutCancel(ctx), channelID); err != nil {
+		log.Error("forget webhook", slog.Any("err", err))
 	}
 }
 

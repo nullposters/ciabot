@@ -540,6 +540,10 @@ func TestIncrementCooldownCountsFractions(t *testing.T) {
 			t.Errorf("%v after the first: counted = %v, want %v", st.after, counted, st.want)
 		}
 	}
+	// Data files and sync keep whole seconds.
+	if got, err := s.TallyCounts(ctx, guild, "dotnet"); err != nil || len(got) != 1 || !got[0].Last.Equal(t0.Add(2*time.Second)) {
+		t.Errorf("counts = %+v, %v; want the last at %v", got, err, t0.Add(2*time.Second))
+	}
 }
 
 // A count from another bot sets the time the cooldown runs from, fractions included.

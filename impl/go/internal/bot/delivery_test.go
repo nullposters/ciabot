@@ -2,20 +2,29 @@ package bot
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
+	"github.com/disgoorg/disgo"
+	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/media"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
@@ -34,6 +43,7 @@ func TestWebhookUsername(t *testing.T) {
 		{"DI\u017fCORD fan", "fan"}, // long s folds to s
 		{"D\u0130SCORD d\u0131scord fan", "fan"},
 		{"\u200bdiscord", "Citizen"}, // nothing anyone could see
+		{"\u3164\u2800clyde\u0301", "Citizen"},
 		{strings.Repeat("a", 79) + " b", strings.Repeat("a", 79)},
 		{"discord" + strings.Repeat("ü", 90), strings.Repeat("ü", 80)},
 		{strings.Repeat("a", 75) + "discord" + "b", strings.Repeat("a", 75) + "b"},
@@ -122,14 +132,26 @@ func TestDeleteWithoutAnAnswer(t *testing.T) {
 			wantReplay: true,
 		},
 		{
-			name: "second try is refused",
+			name: "second try is refused, still there",
 			onDelete: func(ctx context.Context, try int) error {
 				if try == 1 {
 					return lost(ctx)
 				}
 				return forbidden
 			},
-			wantCalls: []string{"DeleteMessage", "DeleteMessage", "DeleteReplay"},
+			wantCalls: []string{"DeleteMessage", "DeleteMessage", "GetMessage", "DeleteReplay"},
+		},
+		{
+			name: "second try is refused, but the first had worked",
+			onDelete: func(ctx context.Context, try int) error {
+				if try == 1 {
+					return lost(ctx)
+				}
+				return forbidden
+			},
+			getMsgErr:  unknownMessage,
+			wantCalls:  []string{"DeleteMessage", "DeleteMessage", "GetMessage"},
+			wantReplay: true,
 		},
 		{
 			name:       "gone when looked up",
@@ -270,16 +292,110 @@ func TestReplayInTheWrongChannelTwiceLeavesTheOriginal(t *testing.T) {
 	}
 }
 
-func TestMovedWebhookIsForgottenInAThread(t *testing.T) {
-	ch := allPerms()
-	ch.ID, ch.ThreadID = testThread, testThread
-	h := newHarness(t, ch)
+// A stray replay that can't be removed is out already: posting again would put the text there twice.
+func TestStrayReplayThatStaysIsNotPostedAgain(t *testing.T) {
+	h := newHarness(t, allPerms())
 	h.webhooks.m[testChannel] = store.Webhook{ChannelID: testChannel, ID: 77, Token: "moved-token"}
-	h.api.executeErrs = []error{discordErr(rest.JSONErrorCodeUnknownChannel)}
+	h.api.postsIn = map[snowflake.ID]snowflake.ID{77: 999}
+	h.api.takeBackErr = errors.New("connection reset")
 
 	h.run(message("a bomb"))
-	if out := h.run(message("a bomb")); out.Replay == nil || h.api.executes[1].WebhookID != 501 {
-		t.Errorf("outcome %+v; want the next message to get a new webhook", out)
+
+	if len(h.api.executes) != 1 || len(h.api.deleted) != 0 {
+		t.Errorf("replays %d, deleted %v; want one replay and the original kept", len(h.api.executes), h.api.deleted)
+	}
+	if w, ok := h.webhooks.m[testChannel]; ok {
+		t.Errorf("still cached: %v", w)
+	}
+}
+
+func TestUnknownThreadLooksForTheWebhookAgain(t *testing.T) {
+	ch := allPerms()
+	ch.ID, ch.ThreadID = testThread, testThread
+	cached := store.Webhook{ChannelID: testChannel, ID: 77, Token: "cached-token"}
+
+	t.Run("moved: replaced", func(t *testing.T) {
+		h := newHarness(t, ch)
+		h.webhooks.m[testChannel] = cached
+		h.api.executeErrs = []error{discordErr(rest.JSONErrorCodeUnknownChannel)}
+		if out := h.run(message("a bomb")); out.Replay == nil || h.api.executes[1].WebhookID != 501 {
+			t.Errorf("outcome %+v; want a replay through a new webhook", out)
+		}
+	})
+	t.Run("thread gone: the webhook stays", func(t *testing.T) {
+		h := newHarness(t, ch)
+		h.webhooks.m[testChannel] = cached
+		h.api.existing = []discord.Webhook{incomingWebhook(77, webhookName, "cached-token")}
+		h.api.executeErrs = []error{discordErr(rest.JSONErrorCodeUnknownChannel)}
+		h.run(message("a bomb"))
+		if len(h.api.executes) != 1 || len(h.api.created) != 0 || h.webhooks.m[testChannel] != cached {
+			t.Errorf("replays %d, created %v, cached %v", len(h.api.executes), h.api.created, h.webhooks.m[testChannel])
+		}
+	})
+}
+
+// The take-back has time even when the message's own is up.
+func TestTakeBackAfterTheMessagesTimeIsUp(t *testing.T) {
+	h := newHarness(t, allPerms())
+	ctx, cancel := context.WithCancel(context.Background())
+	h.api.onDelete = func(context.Context, int) error {
+		cancel()
+		return discordErr(rest.JSONErrorCodeMissingAccess)
+	}
+
+	h.p.handle(ctx, incoming{GuildID: testGuild, Message: message("a bomb")})
+
+	if len(h.api.takeBack) != 1 {
+		t.Errorf("replays taken back = %v, want 1\n%s", h.api.takeBack, h.logs)
+	}
+}
+
+// The pipeline as the bot starts it, against a stand-in for Discord: it knows its own webhook.
+func TestStartedPipelineReusesItsWebhook(t *testing.T) {
+	const botID = "5000"
+	var mu sync.Mutex
+	var requests []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		requests = append(requests, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/webhooks"):
+			fmt.Fprintf(w, `[{"type":1,"id":"42","name":"CIABot","token":"tok","application_id":%q}]`, botID)
+		case r.Method == http.MethodGet:
+			fmt.Fprint(w, `{"id":"2000","type":0,"guild_id":"1000","name":"general"}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/webhooks/42/tok":
+			fmt.Fprint(w, `{"id":"9001","channel_id":"2000","author":{"id":"42","username":"x"}}`)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SaveSettings(t.Context(), testGuild, testSettings()); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.DiscardHandler)
+	token := base64.RawStdEncoding.EncodeToString([]byte(botID)) + ".a.b"
+	client, err := disgo.New(token, disgobot.WithLogger(log), disgobot.WithRestClientConfigOpts(rest.WithURL(srv.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := startPipeline(t.Context(), client, st, nil, log, config.Config{}, nil, nil)
+	client.EventManager.DispatchEvent(&events.GuildMessageCreate{GenericGuildMessage: &events.GenericGuildMessage{
+		GenericEvent: events.NewGenericEvent(client, 0, 0), GuildID: testGuild, Message: message("a bomb"),
+	}})
+	stop()
+
+	want := []string{"GET /channels/2000", "GET /channels/2000/webhooks", "POST /webhooks/42/tok", "DELETE /channels/2000/messages/3000"}
+	if !slices.Equal(requests, want) {
+		t.Errorf("requests = %q, want %q", requests, want)
 	}
 }
 
@@ -425,6 +541,28 @@ func TestSlowServerLeavesAnUploadSlot(t *testing.T) {
 			t.Errorf("%d videos of one server at once, want 1", most)
 		}
 	})
+}
+
+func TestPanicInAnUploadFreesTheServersTurn(t *testing.T) {
+	h, _ := newUploadHarness(uploadPerms())
+	h.f.slot = make(chan struct{}, maxUploads)
+	p := &pipeline{log: h.f.log}
+	fetches := 0
+	h.f.videos = videosFunc(func(context.Context, string) (*media.Video, error) {
+		if fetches++; fetches == 1 {
+			panic("fetch bug")
+		}
+		return nil, errors.New("no video")
+	})
+	h.f.uploadFor = 50 * time.Millisecond
+
+	for range 2 {
+		p.runHook(t.Context(), h.f.hook, incoming{GuildID: testGuild, Message: message("https://instagram.com/reel/A")}, outcome{})
+	}
+
+	if fetches != 2 {
+		t.Errorf("fetches = %d, want the second message's too", fetches)
+	}
 }
 
 // --- topics ---

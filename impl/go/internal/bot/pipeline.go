@@ -429,8 +429,8 @@ func (p *pipeline) deleteOriginal(ctx context.Context, m discord.Message) (delet
 			return true, true, nil
 		case try > 0 && rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMessage):
 			return true, true, nil // the first try worked after all
-		case refused(err):
-			return false, true, err
+		case try == 0 && refused(err):
+			return false, true, err // once an answer is lost, a refusal doesn't say what the first try did
 		}
 	}
 	lookup := timed(func(opt rest.RequestOpt) error {
