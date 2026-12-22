@@ -18,7 +18,7 @@ import (
 const limiterName = "ciabot-tool"
 
 func init() {
-	if len(os.Args) > 4 && os.Args[0] == limiterName {
+	if len(os.Args) >= 4 && os.Args[0] == limiterName {
 		fmt.Fprintln(os.Stderr, becomeTool(os.Args[1], os.Args[2], os.Args[3], os.Args[3:]))
 		os.Exit(126)
 	}

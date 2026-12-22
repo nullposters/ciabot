@@ -69,14 +69,14 @@ func siteFor(host string) (s site, ok bool) {
 	return site{}, false
 }
 
-var instagramPath = regexp.MustCompile(`^(?:/[A-Za-z0-9_.]+)?/(p|tv|reel)s?/([A-Za-z0-9_-]{1,64})/?$`)
+var instagramPath = regexp.MustCompile(`^(?:/([A-Za-z0-9_.]+))?/(p|tv|reel)s?/([A-Za-z0-9_-]{1,64})(?:/.*)?$`)
 
 func instagramPage(path string, _ url.Values) string {
 	m := instagramPath.FindStringSubmatch(path)
-	if m == nil {
+	if m == nil || m[1] == "share" || m[3] == "audio" { // a code that's no post's id; a sound's page
 		return ""
 	}
-	return "https://www.instagram.com/" + m[1] + "/" + m[2] + "/"
+	return "https://www.instagram.com/" + m[2] + "/" + m[3] + "/"
 }
 
 var (
@@ -109,7 +109,9 @@ func tiktokShort(host, path string) string {
 
 var (
 	facebookPath      = regexp.MustCompile(`^/(?:(reel)|([A-Za-z0-9_.%-]+)/(videos|posts)(?:/[^/]+)?|groups/([A-Za-z0-9_.-]+)/(permalink|posts)(?:/[0-9a-f]+)?)/(pfbid[A-Za-z0-9]{1,128}|[0-9]{1,32})/?$`)
-	facebookWatch     = regexp.MustCompile(`^/(?:watch(?:/live)?/?|video\.php|video/video\.php)$`)
+	facebookWatch     = regexp.MustCompile(`^/(?:watch(?:/live)?/?|video\.php|photo\.php|video/video\.php)$`)
+	facebookStory     = regexp.MustCompile(`^/(?:story|permalink)\.php$`)
+	facebookPost      = regexp.MustCompile(`^(?:pfbid[A-Za-z0-9]{1,128}|[0-9]{1,32})$`)
 	facebookSharePath = regexp.MustCompile(`^/share/(?:([rv])/)?([A-Za-z0-9_-]{1,64})/?$`)
 	fbWatchPath       = regexp.MustCompile(`^/([A-Za-z0-9_-]{1,64})/?$`)
 	videoID           = regexp.MustCompile(`^[0-9]{1,32}$`)
@@ -120,6 +122,13 @@ func facebookPage(path string, query url.Values) string {
 	if facebookWatch.MatchString(path) {
 		if v := query.Get("v"); videoID.MatchString(v) {
 			return www + "watch/?v=" + v
+		}
+		return ""
+	}
+	if facebookStory.MatchString(path) {
+		post, by := query.Get("story_fbid"), query.Get("id")
+		if facebookPost.MatchString(post) && videoID.MatchString(by) {
+			return www + "permalink.php?story_fbid=" + post + "&id=" + by
 		}
 		return ""
 	}

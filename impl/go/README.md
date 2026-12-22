@@ -55,8 +55,8 @@ Without yt-dlp the bot logs a warning at startup and only posts links.
 
 - Uploads work for links to a video on Instagram, TikTok, Facebook, Reddit and Twitter/X. A rule with
   `upload` on for any other site, Bluesky included, posts its link, and so does a link to anything else
-  (a profile, a photo post, a live stream). On Twitter/X that goes for a post whose first attachment is
-  a photo too, unless the link names the video (`/video/2`).
+  (a profile, a photo post, a live stream). On Twitter/X that goes for GIFs too, and for a post whose
+  first attachment is a photo, unless the link names the video (`/video/2`).
 - The video is held in memory, not kept anywhere, and dropped once it's posted (the smaller-version
   case below also writes temp files, deleted right after). One video at a time is fetched and posted;
   at most 50 MiB, or less when the server's upload limit is lower (20 MiB, 50 MiB at boost level 2,
@@ -69,10 +69,10 @@ Without yt-dlp the bot logs a warning at startup and only posts links.
   to the limit (480p, or 360p when that leaves too little bitrate). Without them, such a video gets the
   link. A VP9, AV1 or HEVC rendition is never stream-copied: recent Instagram reels list only VP9 below
   the full file, so a reel too big to post whole is re-encoded.
-- A re-encode runs one at a time, with one decoder and one encoder thread, on the
-  video as the bot downloads it, and gets 3 minutes. It isn't tried for a video over 4 and a half minutes, a source known to be
-  over 150 MiB or more than 1920 pixels on a side, or one that would need under 300 kbit/s of video to
-  fit: those get the link. Other videos wait for it as for any upload, and get their link after 90 seconds.
+- A re-encode runs one at a time, with one decoder and one encoder thread, on the video as the bot
+  downloads it, and gets 3 minutes. It isn't tried for a video over 4 and a half minutes, a source known
+  to be over 150 MiB (50 MiB when its header comes last) or more than 1920 pixels on a side, or one that
+  would need under 300 kbit/s of video to fit: those get the link. Other videos wait for it as for any upload, and get their link after 90 seconds.
 - `ciabot video [-limit MiB] <link>` fetches one video the way an upload would and reports what it got,
   without Discord. Use it to check a host: `ciabot video -limit 1 <link>` makes it pick a smaller version,
   or re-encode when the site has none in H.264. It also says which format it used and whether it

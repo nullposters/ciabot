@@ -129,7 +129,15 @@ func (f *Fetcher) spool(ctx context.Context, in *inputs, fm format) (string, err
 	}
 	defer tmp.Close()
 	in.files = append(in.files, tmp.Name())
-	n, err := io.Copy(tmp, io.LimitReader(resp.Body, maxSpool+1))
+	body := bufio.NewReaderSize(resp.Body, sourceHead)
+	head, err := body.Peek(sourceHead)
+	if err != nil && err != io.EOF {
+		return "", fmt.Errorf("download: %w", withoutURL(err))
+	}
+	if _, ok := headerFirst(head); !ok {
+		return "", errNotVideo
+	}
+	n, err := io.Copy(tmp, io.LimitReader(body, maxSpool+1))
 	if err != nil {
 		return "", fmt.Errorf("download: %w", withoutURL(err))
 	}

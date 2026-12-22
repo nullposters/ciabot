@@ -105,7 +105,7 @@ func encodeTarget(cause error, secs float64, measured bool, limit int64) (target
 // Not the watermarked copy, not a file known to be over maxEncodeSource, not a picture known to be
 // over maxEncodeSide. A file's size is yt-dlp's, else what sizes has for its id (Fetch learnt it
 // asking for the file), else its bitrate times secs, the video's length if it's known (0 if not). A
-// size nobody knows is let through: the length cap, the time budget and sourceStall bound what
+// size nobody knows is let through: the length cap, the time budget and the limits in source.go bound what
 // is read. H.264 and unnamed codecs go first, being the cheapest to decode, then progressive's order.
 //
 // Only when the answer has no whole file at all is the source a video rendition with the audio

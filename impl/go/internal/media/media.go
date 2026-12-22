@@ -329,6 +329,14 @@ func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, e
 		}
 		data, err := f.remux(ctx, rung, audio, limit)
 		if err == nil {
+			codec, ok := videoCodec(data)
+			if !ok {
+				return nil, errNotVideo
+			}
+			if !isH264(codec) {
+				cause = ErrNoH264 // whatever yt-dlp called the rendition
+				break
+			}
 			v := &Video{Name: name, Data: data, How: fmt.Sprintf("dash %dx%d %.0f kbps", rung.Width, rung.Height, rung.TBR), Format: formatName(rung.ID)}
 			if audio != nil {
 				v.How += " + audio"
@@ -395,8 +403,8 @@ func (f format) known() bool    { return f.VCodec != nil && f.ACodec != nil }
 func (f format) videoOnly() bool { return f.known() && f.hasVideo() && !f.hasAudio() }
 
 // direct: the format is a file at an https address. An address with white space or a control byte
-// in it isn't one: Go's request would send it mended, and a tool's error would quote it with only its
-// start recognized as an address (lastLine).
+// in it isn't one: Go's request would send it mended, and an error could quote it with only its
+// start recognized as an address.
 func (f format) direct() bool {
 	return f.Protocol == "https" && strings.HasPrefix(f.URL, "https://") &&
 		!strings.ContainsFunc(f.URL, func(r rune) bool { return r <= ' ' || r == 0x7f })

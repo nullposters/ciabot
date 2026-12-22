@@ -61,37 +61,38 @@ func execRunner(ctx context.Context, t tool, args ...string) ([]byte, error) {
 
 // runTool runs cmd, feeding it t's stdin, and stops what it leaves behind.
 func runTool(cmd *exec.Cmd, t tool) error {
-	fed := make(chan struct{})
-	close(fed)
-	if t.stdin != nil {
-		defer t.stdin.Close()
-		// A pipe of our own: with cmd.Stdin a plain reader, Wait would wait for the source, also
-		// when the tool is done with it.
-		r, w, err := os.Pipe()
+	if t.stdin == nil {
+		release, err := startLimited(cmd, t)
 		if err != nil {
 			return err
 		}
-		defer r.Close()
-		cmd.Stdin = r
-		fed = make(chan struct{})
-		defer func() {
-			t.stdin.Close()
-			<-fed
-		}()
-		defer w.Close()
-		go func() {
-			defer close(fed)
-			defer w.Close()
-			_, _ = io.Copy(w, t.stdin) // the tool says when it's short of input; stream knows why
-		}()
+		defer release()
+		return cmd.Wait()
 	}
-	release, err := startLimited(cmd, t)
+	defer t.stdin.Close()
+	// A pipe of our own: with cmd.Stdin a plain reader, Wait would wait for the source, also when the
+	// tool is done with it.
+	r, w, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	defer release()
-	if r, ok := cmd.Stdin.(*os.File); ok && r != nil {
-		r.Close() // the tool has its own; writing has to fail once the tool is gone
+	cmd.Stdin = r
+	release, err := startLimited(cmd, t)
+	r.Close() // the tool has its own; writing has to fail once the tool is gone
+	if err != nil {
+		w.Close()
+		return err
 	}
-	return cmd.Wait()
+	// Only now: with nobody to read it, a write could hold up closing the pipe.
+	fed := make(chan struct{})
+	go func() {
+		defer close(fed)
+		defer w.Close()
+		_, _ = io.Copy(w, t.stdin) // the tool says when it's short of input; stream knows why
+	}()
+	err = cmd.Wait()
+	release()
+	t.stdin.Close()
+	<-fed
+	return err
 }

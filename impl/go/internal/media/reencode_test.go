@@ -1002,7 +1002,7 @@ func TestVideoFormat(t *testing.T) {
 	t.Run("a rendition and its audio track", func(t *testing.T) {
 		limit := int64(2_000_000)
 		srv := newServer(t, map[string][]byte{"/prog.mp4": append(mp4("avc1"), make([]byte, limit)...), "/hi.mp4": mp4("avc1"), "/mid.mp4": mp4("avc1"), "/a.mp4": mp4("mp4a")})
-		f := newTestFetcher(t, &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: []byte("remuxed")}, true)
+		f := newTestFetcher(t, &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: file("avc1", "remuxed")}, true)
 		if v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/AbC_1-x/", limit); err != nil || v.Format != "dash-mid+dash-a" {
 			t.Errorf("Fetch() = %+v, %v; want format dash-mid+dash-a", v, err)
 		}

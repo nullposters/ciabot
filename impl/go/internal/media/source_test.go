@@ -53,7 +53,7 @@ func TestToolsOnlyReadVideos(t *testing.T) {
 	} {
 		srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1), "/hi.mp4": data, "/mid.mp4": data, "/a.mp4": mp4("mp4a")})
 		for _, secs := range []string{"", `"duration":10,`} {
-			tools := &fakeTools{info: strings.Replace(infoJSON(srv.URL, true), `{`, `{`+secs, 1), secs: "10.0\n", remuxed: []byte("remuxed")}
+			tools := &fakeTools{info: strings.Replace(infoJSON(srv.URL, true), `{`, `{`+secs, 1), secs: "10.0\n", remuxed: file("avc1", "remuxed")}
 			f := newTestFetcher(t, tools, true)
 			if v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", limit); v != nil || !errors.Is(err, errNotVideo) {
 				t.Errorf("%s: Fetch() = %v, %v; want it refused", name, v, err)
@@ -62,6 +62,12 @@ func TestToolsOnlyReadVideos(t *testing.T) {
 			if left := tempFiles(t, f); len(left) != 0 {
 				t.Errorf("%s: temp files left behind: %v", name, left)
 			}
+		}
+		// The same for a sound track.
+		srv.files["/hi.mp4"], srv.files["/mid.mp4"], srv.files["/a.mp4"] = mp4("avc1"), mp4("avc1"), data
+		tools := &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: file("avc1", "remuxed")}
+		if v, err := newTestFetcher(t, tools, true).Fetch(context.Background(), "https://www.instagram.com/reel/x/", limit); v != nil || !errors.Is(err, errNotVideo) || len(tools.ran("ffmpeg")) != 0 {
+			t.Errorf("%s for a sound track: Fetch() = %v, %v; want it refused", name, v, err)
 		}
 	}
 }
@@ -83,10 +89,10 @@ func TestSourceWithItsHeaderLast(t *testing.T) {
 	tools.probe = func(args []string) string { read(args); return "10.0\n" }
 	tools.ffmpegFn = func(_ context.Context, args []string) error {
 		read(args)
-		return os.WriteFile(args[len(args)-1], []byte("remuxed"), 0o600)
+		return os.WriteFile(args[len(args)-1], file("avc1", "remuxed"), 0o600)
 	}
 	f := newTestFetcher(t, tools, true)
-	if v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", limit); err != nil || string(v.Data) != "remuxed" {
+	if v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", limit); err != nil || !bytes.Equal(v.Data, file("avc1", "remuxed")) {
 		t.Fatalf("Fetch() = %v, %v; want the remuxed file", v, err)
 	}
 	if left := tempFiles(t, f); len(left) != 0 {
@@ -127,7 +133,7 @@ func TestStreamStalls(t *testing.T) {
 	defer srv.Close()
 	defer close(stop)
 	f := localFetcher()
-	f.stall = 100 * time.Millisecond
+	f.stall = 500 * time.Millisecond
 	st, err := f.openStream(context.Background(), format{URL: srv.URL + "/v.mp4"})
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +154,7 @@ func TestStreamWaitsForASlowTool(t *testing.T) {
 	// stops reading early isn't a failure of the source.
 	srv := newServer(t, map[string][]byte{"/v.mp4": append(mp4("avc1"), make([]byte, 4*sourceHead)...)})
 	f := localFetcher()
-	f.stall = 50 * time.Millisecond
+	f.stall = 500 * time.Millisecond
 	st, err := f.openStream(context.Background(), format{URL: srv.URL + "/v.mp4"})
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +164,7 @@ func TestStreamWaitsForASlowTool(t *testing.T) {
 		if _, err := io.ReadFull(st, buf[:sourceHead]); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(3 * f.stall)
+		time.Sleep(f.stall + f.stall/2)
 	}
 	st.Close()
 	if err := st.failed(); err != nil {

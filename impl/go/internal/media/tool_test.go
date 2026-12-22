@@ -96,6 +96,15 @@ func TestToolStdin(t *testing.T) {
 	if took := time.Since(start); took > stopGrace || in.closed == 0 {
 		t.Errorf("it took %v, and stdin was closed %d times", took, in.closed)
 	}
+	// One that never starts.
+	for range 50 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		in = &closeCounter{Reader: zeros{}}
+		if _, err := execRunner(ctx, tool{path: os.Args[0], memory: 1 << 40, stdin: in}, "-test.run=^TestToolProcess$"); err == nil || in.closed == 0 {
+			t.Fatalf("a cancelled run = %v, and stdin was closed %d times", err, in.closed)
+		}
+	}
 	if out, err := asTool(t, "count", tool{}); err != nil || out != "0 <nil>" {
 		t.Errorf("without stdin the tool read %q, %v; want nothing", out, err)
 	}
