@@ -142,7 +142,9 @@ if the token ever leaks.
 |---|---|---|
 | `/cia status` | anyone | What the agency is up to in this server. |
 | `/leaderboard tally:` | anyone | A tally's top 10, under its header. Visible to the channel. |
-| `/cia-admin pause\|resume\|words\|styles\|set\|channels` | mods | Redaction settings. |
+| `/cia-admin pause\|resume\|words\|styles\|set\|channels` | mods | Redaction settings, and switches for tallies and reactions to people. |
+| `/cia-admin reactions add\|remove\|list` | mods | React to a person's messages some of the time. |
+| `/cia-admin exclude add\|remove\|list` | mods | Leave users or roles out of features. |
 | `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds:` | mods | Embed fixes: the bot replies to Instagram, Twitter/X, TikTok, Reddit and Bluesky links with a fixer link that previews, and hides the original's preview. Instagram videos are uploaded as files instead (TikTok and Facebook can be too, see Video uploads); `embeds add upload:` turns that on or off per site. |
 | `/tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
 | `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause and tally counts, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
@@ -151,6 +153,19 @@ if the token ever leaks.
 Mods are members with Manage Messages; server admins can change who may use `/cia-admin` and
 `/tally` in Server Settings > Integrations. Every server starts with the `js` tally. Exact
 behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6 and 8.
+
+## Message rules
+
+- `/cia-admin words add-bulk` adds comma-separated trigger words in one save. A server can have
+  1,000 of them.
+- A message starting with the bypass prefix is left alone entirely: no redaction, tally, embed fix,
+  reaction or dossier entry. `/cia-admin channels scope covers:everything` does the same outside the
+  channel list.
+- New servers redact 0.5% of messages without a trigger word. Servers set up before that existed
+  keep it off until a mod sets `/cia-admin set random_chance:`.
+- `/cia-admin exclude` leaves a user or role out of `redaction`, `tallies`, `embeds`, `reactions`,
+  `dossiers` or everything. With `dossiers`, new messages aren't recorded; an existing file stays
+  until `/cia-admin dossier remove-user`.
 
 ## Sync
 
@@ -183,6 +198,9 @@ spec:
   from another bot.
 - A tally's `topic` and `topic_threshold`, which other bots count by, are kept and sent on
   unchanged, but this bot only counts by words.
+- A server this bot already had keeps `random_chance` 0 and has no reaction rules or exclusions
+  until they are set, and its settings events carry those values. When joining bots that already use
+  these settings, run `sync push` from one of them before changing any setting here.
 - Its own dossier recording (below) is gated like everything else: it records a message only when
   it is the bot acting on it.
 

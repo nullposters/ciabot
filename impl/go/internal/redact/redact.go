@@ -90,14 +90,19 @@ func RedactWith(text string, m *match.Matcher, c Chances, styles []string, rng R
 	if len(found) == 0 {
 		return res
 	}
+	return replace(text, found, len(found), styles, rng, func(n int) bool { return rng.IntN(100) < c.For(n) })
+}
+
+func replace(text string, spans []match.Match, found int, styles []string, rng Rand, pick func(int) bool) Result {
+	res := Result{Text: text, Found: found}
 	if len(styles) == 0 {
 		styles = DefaultStyles
 	}
 
 	var b []byte
 	last := 0
-	for n, f := range found {
-		if rng.IntN(100) >= c.For(n) {
+	for n, f := range spans {
+		if pick != nil && !pick(n) {
 			continue
 		}
 		b = append(b, text[last:f.Start]...)

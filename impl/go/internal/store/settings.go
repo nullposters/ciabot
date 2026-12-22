@@ -115,7 +115,7 @@ const (
 // Limits enforced by Validate, in characters (runes). They keep one server from
 // storing unbounded data and keep replays under Discord's message length.
 const (
-	MaxWords        = 200
+	MaxWords        = 1000
 	MaxWordLen      = 100
 	MaxStyles       = 50
 	MaxStyleLen     = 100
@@ -147,6 +147,14 @@ func DefaultStyles() []string {
 // Settings are one server's redaction settings, stored as JSON in guild_settings.
 // Chances are whole percentages (0-100).
 type Settings struct {
+	RandomChance     int            `json:"random_chance"`
+	RandomWordChance int            `json:"random_word_chance"`
+	ChannelsCover    string         `json:"channels_cover"`
+	TalliesEnabled   bool           `json:"tallies_enabled"`
+	ReactionsEnabled bool           `json:"reactions_enabled"`
+	Reactions        []ReactionRule `json:"reactions,omitempty"`
+	Exclusions       []Exclusion    `json:"exclusions,omitempty"`
+
 	// Enabled turns redaction on or off for the server.
 	Enabled bool `json:"enabled"`
 	// BaseChance is the chance the first trigger word in a message is redacted.
@@ -181,13 +189,18 @@ type Settings struct {
 // There are no default trigger words: mods add their own.
 func DefaultSettings() Settings {
 	return Settings{
-		Enabled:      true,
-		BaseChance:   DefaultBaseChance,
-		Escalation:   DefaultEscalation,
-		MaxChance:    DefaultMaxChance,
-		BypassPrefix: DefaultBypassPrefix,
-		Words:        []Word{},
-		Styles:       DefaultStyles(),
+		Enabled:          true,
+		RandomChance:     50,
+		RandomWordChance: 800,
+		ChannelsCover:    "redaction",
+		TalliesEnabled:   true,
+		ReactionsEnabled: true,
+		BaseChance:       DefaultBaseChance,
+		Escalation:       DefaultEscalation,
+		MaxChance:        DefaultMaxChance,
+		BypassPrefix:     DefaultBypassPrefix,
+		Words:            []Word{},
+		Styles:           DefaultStyles(),
 		// Embed fixes are independent of redaction and on by default.
 		EmbedsEnabled: true,
 		EmbedFixes:    DefaultEmbedFixes(),
@@ -201,7 +214,7 @@ func (s Settings) Paused(now time.Time) bool {
 
 // Validate reports every problem with s, joined.
 func (s Settings) Validate() error {
-	var errs []error
+	errs := s.validateMessageSettings()
 	percent := func(name string, v int) {
 		if v < 0 || v > 100 {
 			errs = append(errs, fmt.Errorf("%s must be between 0 and 100, got %d", name, v))
@@ -309,6 +322,9 @@ func (s *Store) Settings(ctx context.Context, guildID snowflake.ID) (Settings, e
 // written start at their default value.
 func decodeSettings(raw string, guildID snowflake.ID) (Settings, error) {
 	st := DefaultSettings()
+	// Stored Go settings from before random redaction preserve trigger-only behavior.
+	// New servers save their explicit default through EnsureGuild.
+	st.RandomChance = 0
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
 		return Settings{}, fmt.Errorf("decode settings for guild %s: %w", guildID, err)
 	}
@@ -381,6 +397,11 @@ func cloneSettings(st Settings) Settings {
 	st.Styles = slices.Clone(st.Styles)
 	st.Channels = slices.Clone(st.Channels)
 	st.EmbedFixes = slices.Clone(st.EmbedFixes)
+	st.Reactions = slices.Clone(st.Reactions)
+	st.Exclusions = slices.Clone(st.Exclusions)
+	for i := range st.Exclusions {
+		st.Exclusions[i].Features = slices.Clone(st.Exclusions[i].Features)
+	}
 	return st
 }
 

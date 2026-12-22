@@ -274,3 +274,36 @@ func TestTallyKeepsItsTopic(t *testing.T) {
 		}
 	}
 }
+
+func TestApplySyncStateRollsBackOnInvalidCounts(t *testing.T) {
+	s := openTemp(t)
+	ctx := t.Context()
+	const guild snowflake.ID = 1
+	if err := s.CreateTally(ctx, guild, dotnet()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Settings(ctx, guild)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := heard(s)
+	version := SyncVersion{Message: 7}
+	repeated := TallyCount{UserID: 1, Count: 2, Last: t0}
+	err = s.ApplySyncState(ctx, guild, version, func(st *Settings, tallies *[]Tally) error {
+		st.BaseChance = 33
+		return nil
+	}, DataImport{Pause: &Pause{Forever: true}, Counts: map[string][]TallyCount{"dotnet": {repeated, repeated}}, Exact: true})
+	if err == nil {
+		t.Fatal("invalid counts applied")
+	}
+	got, err := s.Settings(ctx, guild)
+	if err != nil || !reflect.DeepEqual(got, before) {
+		t.Fatalf("settings changed: %+v, %v", got, err)
+	}
+	if _, known, err := s.SyncVersionOf(ctx, guild, SyncFloor); err != nil || known {
+		t.Fatalf("failed push marked applied: %t %v", known, err)
+	}
+	if len(*changes) != 0 {
+		t.Fatalf("failed push produced changes: %v", *changes)
+	}
+}

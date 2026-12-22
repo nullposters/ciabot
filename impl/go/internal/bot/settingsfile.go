@@ -63,6 +63,14 @@ type fileTally struct {
 // settingsData is what a settings file holds, in the order it's written. Slices are never nil,
 // so an empty list is written as [] and replaces the server's on import.
 type settingsData struct {
+	RandomChance     int             `toml:"random_chance"`
+	RandomWordChance int             `toml:"random_word_chance"`
+	ChannelsCover    string          `toml:"channels_cover"`
+	TalliesEnabled   bool            `toml:"tallies_enabled"`
+	ReactionsEnabled bool            `toml:"reactions_enabled"`
+	Reactions        []fileReaction  `toml:"reactions"`
+	Exclusions       []fileExclusion `toml:"exclusions"`
+
 	Format        int            `toml:"format"`
 	Enabled       bool           `toml:"enabled"`
 	BaseChance    int            `toml:"base_chance"`
@@ -107,7 +115,11 @@ func asFileWords(words []store.Word) fileWords {
 // asSettingsData is a server's settings and tallies as a settings file's keys.
 func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 	d := settingsData{
-		Format:        settingsFormat,
+		Format:       settingsFormat,
+		RandomChance: s.RandomChance, RandomWordChance: s.RandomWordChance,
+		ChannelsCover:  cmp.Or(s.ChannelsCover, "redaction"),
+		TalliesEnabled: s.TalliesEnabled, ReactionsEnabled: s.ReactionsEnabled,
+		Reactions: []fileReaction{}, Exclusions: []fileExclusion{},
 		Enabled:       s.Enabled,
 		BaseChance:    s.BaseChance,
 		Escalation:    s.Escalation,
@@ -120,6 +132,19 @@ func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 		EmbedFixes:    []fileEmbedFix{},
 		Words:         asFileWords(s.Words),
 		Tallies:       []fileTally{},
+	}
+	for _, r := range s.Reactions {
+		d.Reactions = append(d.Reactions, fileReaction{User: int64(r.User), Reaction: r.Reaction, Chance: r.Chance})
+	}
+	for _, e := range s.Exclusions {
+		entry := fileExclusion{Features: e.Features}
+		if e.User != 0 {
+			entry.User = ptr(int64(e.User))
+		}
+		if e.Role != 0 {
+			entry.Role = ptr(int64(e.Role))
+		}
+		d.Exclusions = append(d.Exclusions, entry)
 	}
 	for _, id := range s.Channels {
 		d.Channels = append(d.Channels, int64(id))
@@ -220,6 +245,22 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 		case "format", "tallies":
 		case "enabled":
 			r.boolean(key, v, &s.Enabled)
+		case "random_chance":
+			r.integer(key, v, &s.RandomChance, "an integer in hundredths of a percent")
+		case "random_word_chance":
+			r.integer(key, v, &s.RandomWordChance, "an integer in hundredths of a percent")
+		case "channels_cover":
+			if value, ok := r.text(key, v); ok && r.want(key, value == "redaction" || value == "everything", "redaction or everything") {
+				s.ChannelsCover = value
+			}
+		case "tallies_enabled":
+			r.boolean(key, v, &s.TalliesEnabled)
+		case "reactions_enabled":
+			r.boolean(key, v, &s.ReactionsEnabled)
+		case "reactions":
+			s.Reactions = r.reactions(v)
+		case "exclusions":
+			s.Exclusions = r.exclusions(v)
 		case "embeds_enabled":
 			r.boolean(key, v, &s.EmbedsEnabled)
 		case "base_chance":
@@ -623,6 +664,19 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 	scalar("base_chance", a.BaseChance, b.BaseChance)
 	scalar("escalation", a.Escalation, b.Escalation)
 	scalar("max_chance", a.MaxChance, b.MaxChance)
+	scalar("random_chance", a.RandomChance, b.RandomChance)
+	scalar("random_word_chance", a.RandomWordChance, b.RandomWordChance)
+	scalar("channels_cover", a.ChannelsCover, b.ChannelsCover)
+	scalar("tallies_enabled", a.TalliesEnabled, b.TalliesEnabled)
+	scalar("reactions_enabled", a.ReactionsEnabled, b.ReactionsEnabled)
+	if !slices.Equal(a.Reactions, b.Reactions) {
+		lines = append(lines, "Reaction rules change.")
+	}
+	if !slices.EqualFunc(a.Exclusions, b.Exclusions, func(a, b fileExclusion) bool {
+		return sameOptionalID(a.User, b.User) && sameOptionalID(a.Role, b.Role) && slices.Equal(a.Features, b.Features)
+	}) {
+		lines = append(lines, "Exclusions change.")
+	}
 	scalar("bypass_prefix", a.BypassPrefix, b.BypassPrefix)
 	if !slices.Equal(a.Styles, b.Styles) {
 		lines = append(lines, listChange("Styles", a.Styles, b.Styles))

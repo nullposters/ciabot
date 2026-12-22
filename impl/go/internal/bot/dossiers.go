@@ -49,6 +49,9 @@ func (c *dossierCollector) hook(ctx context.Context, in incoming, out outcome) {
 		return
 	}
 	m := in.Message
+	if excluded(in.settings, m, store.FeatureDossiers) {
+		return
+	}
 	ch, err := c.channels.channel(ctx, in.GuildID, m.ChannelID)
 	if err != nil || ch.PrivateThread {
 		return

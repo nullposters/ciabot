@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -52,6 +53,16 @@ func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, 
 			r.Command("/words/add", a.mutate("words add", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
 				return addWord(d.String("text"), d.String("match"))
 			}))
+			r.Command("/words/add-bulk", a.mutate("words add-bulk", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return addBulkWords(d.String("words"), d.String("match"))
+			}))
+			r.Command("/channels/scope", a.mutate("channels scope", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
+				return func(s *store.Settings) (string, error) {
+					s.ChannelsCover = d.String("covers")
+					return scopeReply(*s), nil
+				}
+			}))
+			a.messageRuleRoutes(r)
 			r.Command("/words/remove", a.mutate("words remove", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
 				return removeWord(d.String("text"))
 			}))
@@ -121,6 +132,8 @@ func adminCommandCreate() discord.SlashCommandCreate {
 		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageMessages),
 		Options: []discord.ApplicationCommandOption{
 			dossierAdminOptions(),
+			reactionOptions(),
+			exclusionOptions(),
 			sub("export", "Send this server's settings and tallies as a file to edit or import",
 				discord.ApplicationCommandOptionBool{Name: "data", Description: "Also send the pause and tally counts, to move the server to another bot account"}),
 			sub("import", "Load settings and tallies, or data, after showing what changes",
@@ -149,6 +162,8 @@ func adminCommandCreate() discord.SlashCommandCreate {
 								{Name: "substring", Value: string(store.MatchSubstring)},
 							},
 						}),
+					sub("add-bulk", "Add comma-separated trigger words or phrases",
+						str("words", "Comma-separated words or phrases", true, maxBulkInput), choice("match", "How to match", "word", "substring")),
 					sub("remove", "Remove a trigger word or phrase",
 						str("text", "The word or phrase", true, store.MaxWordLen)),
 					sub("list", "List the trigger words"),
@@ -166,6 +181,10 @@ func adminCommandCreate() discord.SlashCommandCreate {
 				},
 			},
 			sub("set", "Change chances, the bypass prefix, or switch redaction or embed fixes on or off",
+				discord.ApplicationCommandOptionFloat{Name: "random_chance", Description: "Chance (%) to randomly redact a message without a trigger", MinValue: ptr(0.0), MaxValue: ptr(100.0)},
+				discord.ApplicationCommandOptionFloat{Name: "random_word_chance", Description: "Chance (%) to redact each word in a randomly picked message", MinValue: ptr(0.0), MaxValue: ptr(100.0)},
+				discord.ApplicationCommandOptionBool{Name: "tallies", Description: "Switch tally counting and reactions on or off"},
+				discord.ApplicationCommandOptionBool{Name: "reactions", Description: "Switch reactions to people on or off"},
 				percent("base_chance", "Chance (%) the first trigger word in a message is redacted"),
 				percent("escalation", "Added to the chance (%) for each further trigger word"),
 				percent("max_chance", "Highest chance (%) for any one word"),
@@ -183,6 +202,7 @@ func adminCommandCreate() discord.SlashCommandCreate {
 					sub("clear", "Remove one channel from the list, or empty it",
 						channel("Channel to remove; leave out to empty the list", false)),
 					sub("list", "Show where the agency works"),
+					sub("scope", "Set what the channel list covers", requiredChoice("covers", "Features covered by this list", "redaction", "everything")),
 				},
 			},
 			discord.ApplicationCommandOptionSubCommandGroup{
@@ -407,6 +427,8 @@ type setOptions struct {
 	BaseChance, Escalation, MaxChance *int
 	BypassPrefix                      *string
 	Enabled, Embeds                   *bool
+	Tallies, Reactions                *bool
+	RandomChance, RandomWordChance    *float64
 }
 
 func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
@@ -428,6 +450,18 @@ func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
 	}
 	if v, ok := d.OptBool("embeds"); ok {
 		o.Embeds = &v
+	}
+	if v, ok := d.OptBool("tallies"); ok {
+		o.Tallies = &v
+	}
+	if v, ok := d.OptBool("reactions"); ok {
+		o.Reactions = &v
+	}
+	if v, ok := d.OptFloat("random_chance"); ok {
+		o.RandomChance = &v
+	}
+	if v, ok := d.OptFloat("random_word_chance"); ok {
+		o.RandomWordChance = &v
 	}
 	return o
 }
@@ -461,6 +495,36 @@ func setChange(o setOptions) settingsChange {
 		if o.Embeds != nil {
 			lines = append(lines, fmt.Sprintf("Embed fixes: %s → %s", onOffText(s.EmbedsEnabled), onOffText(*o.Embeds)))
 			s.EmbedsEnabled = *o.Embeds
+		}
+		for _, opt := range []struct {
+			name  string
+			value *float64
+			field *int
+		}{
+			{"Random chance", o.RandomChance, &s.RandomChance},
+			{"Random word chance", o.RandomWordChance, &s.RandomWordChance},
+		} {
+			if opt.value == nil {
+				continue
+			}
+			v := *opt.value * 100
+			if math.IsNaN(v) || v < 0 || v > 10000 || math.Abs(v-math.Round(v)) > 1e-8 {
+				return "", userErrorf("%s must be a percent from 0 to 100 with at most two decimal places.", opt.name)
+			}
+			lines = append(lines, fmt.Sprintf("%s: %g%% → %g%%", opt.name, float64(*opt.field)/100, math.Round(v)/100))
+			*opt.field = int(math.Round(v))
+		}
+		for _, opt := range []struct {
+			name  string
+			value *bool
+			field *bool
+		}{
+			{"Tallies", o.Tallies, &s.TalliesEnabled}, {"Reactions to people", o.Reactions, &s.ReactionsEnabled},
+		} {
+			if opt.value != nil {
+				lines = append(lines, fmt.Sprintf("%s: %s → %s", opt.name, onOffText(*opt.field), onOffText(*opt.value)))
+				*opt.field = *opt.value
+			}
 		}
 		if len(lines) == 0 {
 			return "", userErrorf("Nothing to change: pick at least one option.")

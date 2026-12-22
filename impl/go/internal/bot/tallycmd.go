@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/omit"
 	"github.com/disgoorg/snowflake/v2"
 
@@ -489,16 +491,66 @@ func leaderboardHandler(st *store.Store, log *slog.Logger) handler.CommandHandle
 		if guildID == nil {
 			return e.CreateMessage(errorMessage())
 		}
-		msg, err := leaderboard(e.Ctx, st, *guildID, tallyName(e.SlashCommandInteractionData().String("tally")))
+		name := tallyName(e.SlashCommandInteractionData().String("tally"))
+		settings, err := st.Settings(e.Ctx, *guildID)
+		if err == nil {
+			// Check the name first: once the reply is deferred, errors show in the channel.
+			_, err = st.Tally(e.Ctx, *guildID, name)
+			if errors.Is(err, store.ErrNotFound) {
+				err = noSuchTally(name)
+			}
+		}
 		if err != nil {
 			return e.CreateMessage(failureReply(log, "/leaderboard", guildID.String(), err))
 		}
-		return e.CreateMessage(msg)
+		if !excludesRoles(settings, store.FeatureTallies) {
+			msg, err := leaderboard(e.Ctx, st, *guildID, name, nil)
+			if err != nil {
+				return e.CreateMessage(failureReply(log, "/leaderboard", guildID.String(), err))
+			}
+			return e.CreateMessage(msg)
+		}
+		// Looking up members' roles can take longer than Discord waits for a reply.
+		if err := e.DeferCreateMessage(false); err != nil {
+			return err
+		}
+		msg, err := leaderboard(e.Ctx, st, *guildID, name, func(ctx context.Context, id snowflake.ID) ([]snowflake.ID, error) {
+			ctx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
+			defer cancel()
+			member, err := e.Client().Rest.GetMember(*guildID, id, rest.WithCtx(ctx))
+			if rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMember) {
+				return nil, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			return member.RoleIDs, nil
+		})
+		if err != nil {
+			msg = failureReply(log, "/leaderboard", guildID.String(), err)
+		}
+		_, err = e.UpdateInteractionResponse(discord.MessageUpdate{Content: &msg.Content, AllowedMentions: noMentions()})
+		return err
 	}
 }
 
-// leaderboard loads and renders a tally's leaderboard.
-func leaderboard(ctx context.Context, st *store.Store, guildID snowflake.ID, name string) (discord.MessageCreate, error) {
+// excludesRoles reports whether some role is excluded from a feature.
+func excludesRoles(s store.Settings, f store.Feature) bool {
+	return slices.ContainsFunc(s.Exclusions, func(e store.Exclusion) bool {
+		return e.Role != 0 && slices.Contains(e.Features, f)
+	})
+}
+
+// roleLookup finds a member's roles; someone who left the server has none.
+type roleLookup func(context.Context, snowflake.ID) ([]snowflake.ID, error)
+
+// extraLookups is how many places after the top ones are looked at when roles are excluded, so one
+// leaderboard makes at most leaderboardSize+extraLookups requests (spec section 5.4).
+const extraLookups = 20
+
+// leaderboard loads and renders a tally's leaderboard, leaving out users excluded from tallies.
+// lookup may be nil when no role is excluded.
+func leaderboard(ctx context.Context, st *store.Store, guildID snowflake.ID, name string, lookup roleLookup) (discord.MessageCreate, error) {
 	t, err := st.Tally(ctx, guildID, name)
 	if errors.Is(err, store.ErrNotFound) {
 		return discord.MessageCreate{}, noSuchTally(name)
@@ -506,11 +558,46 @@ func leaderboard(ctx context.Context, st *store.Store, guildID snowflake.ID, nam
 	if err != nil {
 		return discord.MessageCreate{}, err
 	}
-	entries, err := st.Leaderboard(ctx, guildID, name, leaderboardSize)
+	settings, err := st.Settings(ctx, guildID)
 	if err != nil {
 		return discord.MessageCreate{}, err
 	}
-	return leaderboardMessage(t, entries), nil
+	limit := leaderboardSize
+	for _, x := range settings.Exclusions {
+		if x.User != 0 && slices.Contains(x.Features, store.FeatureTallies) {
+			limit++
+		}
+	}
+	byRole := lookup != nil && excludesRoles(settings, store.FeatureTallies)
+	if byRole {
+		limit += extraLookups
+	}
+	entries, err := st.Leaderboard(ctx, guildID, name, limit)
+	if err != nil {
+		return discord.MessageCreate{}, err
+	}
+	filtered := entries[:0]
+	lookedUp := 0
+	for _, entry := range entries {
+		if settings.Excludes(entry.UserID, nil, store.FeatureTallies) {
+			continue
+		}
+		if byRole {
+			if lookedUp == leaderboardSize+extraLookups {
+				break
+			}
+			lookedUp++
+			roles, err := lookup(ctx, entry.UserID)
+			if err != nil || settings.Excludes(entry.UserID, roles, store.FeatureTallies) {
+				continue
+			}
+		}
+		filtered = append(filtered, entry)
+		if len(filtered) == leaderboardSize {
+			break
+		}
+	}
+	return leaderboardMessage(t, filtered), nil
 }
 
 // leaderboardMessage shows a tally's top users under its header (or "<name> leaderboard" when

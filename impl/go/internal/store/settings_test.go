@@ -18,6 +18,7 @@ const guild = snowflake.ID(111111111111111111)
 func TestDefaultSettings(t *testing.T) {
 	want := Settings{
 		Enabled:      true,
+		RandomChance: 50, RandomWordChance: 800, ChannelsCover: "redaction", TalliesEnabled: true, ReactionsEnabled: true,
 		BaseChance:   20,
 		Escalation:   15,
 		MaxChance:    90,
@@ -86,7 +87,7 @@ func TestSettingsValidate(t *testing.T) {
 			for i := range s.Words {
 				s.Words[i] = Word{Text: fmt.Sprintf("w%d", i)}
 			}
-		}, "at most 200 words"},
+		}, "at most 1000 words"},
 		{"no styles", func(s *Settings) { s.Styles = nil }, "at least one redaction style"},
 		{"blank style", func(s *Settings) { s.Styles = []string{" "} }, "redaction style is empty"},
 		{"style with backtick", func(s *Settings) { s.Styles = []string{"[RE`DACTED]"} }, "can't contain a backtick"},
@@ -277,6 +278,7 @@ func TestSettingsMissingFieldsGetDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := DefaultSettings()
+	want.RandomChance = 0
 	want.Enabled = false
 	want.BaseChance = 33
 	if !reflect.DeepEqual(got, want) {
@@ -514,5 +516,19 @@ func TestUpdateSettingsConcurrentEditsAreNotLost(t *testing.T) {
 	}
 	if len(got.Words) != n {
 		t.Errorf("%d words stored, want %d (an update was lost)", len(got.Words), n)
+	}
+}
+
+func TestLegacySettingsKeepRandomRedactionOff(t *testing.T) {
+	st, err := decodeSettings(`{"base_chance":25}`, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.RandomChance != 0 || st.RandomWordChance != 800 || !st.TalliesEnabled || !st.ReactionsEnabled || st.BaseChance != 25 {
+		t.Fatalf("legacy settings decoded as %+v", st)
+	}
+	st, err = decodeSettings(`{"random_chance":50}`, 1)
+	if err != nil || st.RandomChance != 50 {
+		t.Fatalf("explicit settings decoded as %+v (%v)", st, err)
 	}
 }
