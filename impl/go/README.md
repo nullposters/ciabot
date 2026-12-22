@@ -155,7 +155,7 @@ if the token ever leaks.
 | `/cia-admin tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
 | `/cia-admin tally topic\|test` | mods | Count messages by what they're about, see [Topics](#topics). |
 | `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause, tally counts and RAADS-R scores, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
-| `/cia-admin sync push` | mods | Refused by this bot, see [Sync](#sync). |
+| `/cia-admin sync push` | mods | Make every synced bot exactly like this one, see [Sync](#sync). |
 
 Mods are members with Manage Messages; server admins can change who may use `/cia-admin` in
 Server Settings > Integrations. Permissions set there for the old `/tally` don't carry over to it.
@@ -210,21 +210,18 @@ does without sync. If the channel fails a check at startup (it isn't a text chan
 can see it, or the bot is missing a permission), the bot logs an error and doesn't sync until it
 is restarted.
 
-What this bot syncs: settings and tallies, the pause, and tally counts. Where it differs from the
-spec:
+Everything in the spec syncs: settings and tallies, the pause, tally counts, dossiers and RAADS-R
+scores. Things to know:
 
-- It sends and applies no `record`, `dossier` or `raads` events yet: RAADS-R scores stay on the bot
-  they were saved on. In `enlist` mode, a person's file here holds only the messages this bot acted
-  on, and enlisting or forgetting here does nothing on the other bots. The dossier settings do sync,
-  in every mode.
-- `/cia-admin sync push` is refused, because the other bots would delete what it leaves out. This bot
-  does apply a push from another bot, and keeps its own scores and dossiers.
+- Dossiers sync only with `CIABOT_DOSSIERS=enlist`. Without it, this bot keeps no opt-in dossiers, so
+  it skips the other bots' and refuses `/cia-admin sync push`: a push without dossiers would delete
+  theirs. `roster` dossiers never sync. The dossier settings do, in every mode.
 - Without a topic worker, a tally's topic is kept and sent on, but this bot counts by words only.
 - A server this bot already had keeps `random_chance` 0 and `embeds_mode` `reply`, and has no reaction rules or exclusions
   until they are set, and its settings events carry those values. When joining bots that already use
   these settings, run `sync push` from one of them before changing any setting here.
-- Its own dossier recording (below) is gated like everything else: it records a message only when
-  it is the bot acting on it.
+- `roster` dossier recording (below) is gated like everything else: this bot records a message only
+  when it is the one acting on it.
 
 ### Role handshake proof of concept
 

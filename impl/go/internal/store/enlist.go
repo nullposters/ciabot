@@ -15,8 +15,6 @@ import (
 
 // The files of the spec's opt-in dossiers (spec section 10), in the enlist_* tables. Roster
 // dossiers (dossiers.go) are a different feature with tables of their own.
-//
-// None of these methods tells the store's listener about the change: sync doesn't carry files yet.
 
 // EnlistWindowDays is how many days a file covers, today included. Older ones are deleted.
 const EnlistWindowDays = 90
@@ -96,6 +94,9 @@ func (s *Store) Enlist(ctx context.Context, guildID, userID snowflake.ID, at tim
 	if err != nil {
 		return false, fmt.Errorf("enlist: %w", err)
 	}
+	if opened {
+		s.notify(ctx, guildID, Change{Kind: ChangeDossier, User: userID})
+	}
 	return opened, nil
 }
 
@@ -105,6 +106,9 @@ func (s *Store) DeleteEnlistFile(ctx context.Context, guildID, userID snowflake.
 		"DELETE FROM enlist_files WHERE guild_id = ? AND user_id = ?", int64(guildID), int64(userID)))
 	if err != nil {
 		return false, fmt.Errorf("delete dossier: %w", err)
+	}
+	if deleted {
+		s.notify(ctx, guildID, Change{Kind: ChangeDossier, User: userID, Days: true})
 	}
 	return deleted, nil
 }
@@ -116,6 +120,7 @@ func (s *Store) SetEnlistFile(ctx context.Context, guildID snowflake.ID, f Enlis
 	if err != nil {
 		return fmt.Errorf("set dossier: %w", err)
 	}
+	s.notify(ctx, guildID, Change{Kind: ChangeDossier, User: f.User, Days: f.Days != nil})
 	return nil
 }
 
@@ -135,15 +140,6 @@ func setEnlistFile(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, f Enli
 		if err := writeEnlistDay(ctx, tx, guildID, f.User, day, totals); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// ReplaceEnlistFiles makes the server's files exactly these: everyone else's are deleted.
-func (s *Store) ReplaceEnlistFiles(ctx context.Context, guildID snowflake.ID, files []EnlistFile) error {
-	err := s.inTx(ctx, func(tx *sql.Tx) error { return importEnlistFiles(ctx, tx, guildID, files, true) })
-	if err != nil {
-		return fmt.Errorf("replace dossiers: %w", err)
 	}
 	return nil
 }
@@ -211,6 +207,9 @@ func (s *Store) RecordEnlisted(ctx context.Context, guildID snowflake.ID, r Enli
 	})
 	if err != nil {
 		return false, fmt.Errorf("record message in dossier: %w", err)
+	}
+	if recorded {
+		s.notify(ctx, guildID, Change{Kind: ChangeRecord, Record: &r})
 	}
 	return recorded, nil
 }

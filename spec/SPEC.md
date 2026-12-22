@@ -50,9 +50,9 @@ Process-wide configuration comes only from the environment.
 | `CIABOT_DEV_GUILD_ID` | no | A server ID. When set, slash commands are registered in that one server only (appears instantly) instead of globally. When unset, once per run for each server the bot is in or joins, remove any server-only slash commands the bot still has there (left over from running with this set), so commands don't show twice; servers with none are not written to. Not a valid non-zero ID: refuse to start. |
 
 | `CIABOT_COMMAND_NAME` | no | **planned (#94)**. The name of the bot's own commands (section 6): `/<name>` for anyone and `/<name>-admin` for mods. Default: `cia`. Surrounding whitespace is trimmed and the value is lowercased; it MUST then be 1 to 26 of `a-z`, `0-9`, `-`, `_` (Discord's 32-character limit, leaving room for `-admin`), and MUST NOT be `tally` or `leaderboard`. One name for every server the bot is in. |
-| `CIABOT_SYNC_CHANNEL` | no | **planned (#193)**. The ID of a private text channel in the server to sync with other bots (section 13). Set with `CIABOT_SYNC_PEERS`, or neither: one without the other, or a value that isn't a valid non-zero ID, refuses to start. |
-| `CIABOT_SYNC_PEERS` | no | **planned (#193)**. The user IDs of the other bots to sync with (section 13), comma-separated, with whitespace around each trimmed. At least one, each a valid non-zero ID, at most 25. |
-| `CIABOT_SYNC_ACT` | no | **planned (#193)**. Whether this bot takes turns acting on messages in the synced server (section 13.6): `true` (the default) or `false`, any case, with surrounding whitespace trimmed. Anything else refuses to start. Ignored without `CIABOT_SYNC_CHANNEL`. |
+| `CIABOT_SYNC_CHANNEL` | no | The ID of a private text channel in the server to sync with other bots (section 13). Set with `CIABOT_SYNC_PEERS`, or neither: one without the other, or a value that isn't a valid non-zero ID, refuses to start. |
+| `CIABOT_SYNC_PEERS` | no | The user IDs of the other bots to sync with (section 13), comma-separated, with whitespace around each trimmed. At least one, each a valid non-zero ID, at most 25. |
+| `CIABOT_SYNC_ACT` | no | Whether this bot takes turns acting on messages in the synced server (section 13.6): `true` (the default) or `false`, any case, with surrounding whitespace trimmed. Anything else refuses to start. Ignored without `CIABOT_SYNC_CHANNEL`. |
 | `CIABOT_SYNC_ROLE_GUILD` | no | Expected server ID for the opt-in role handshake (section 13.7). The configured sync channel must belong to this server. |
 | `CIABOT_SYNC_ROLE_PEERS` | no | Optional comma-separated bot user IDs trusted for role announcements. Defaults to `CIABOT_SYNC_PEERS`. |
 | `CIABOT_SYNC_ROLES` | no | Comma-separated role names to announce in the sync channel, or `none` to observe. Set with `CIABOT_SYNC_ROLE_GUILD` and the existing sync channel and peer settings. |
@@ -657,7 +657,7 @@ short friendly message (details go to the log, never to the user).
 | `/cia raads forget` | anyone | built | Delete your score in this server (section 12). |
 | `/cia raads take` | anyone | built | Link to a page where you can take the RAADS-R (section 12). |
 | `/cia raads leaderboard` | anyone | built | Show this server's RAADS-R leaderboard privately (section 12.1). |
-| `/cia-admin sync push` | mods | planned (#193) | Make every synced bot exactly like this one (section 13.5). |
+| `/cia-admin sync push` | mods | built | Make every synced bot exactly like this one (section 13.5). |
 | `/cia dossier enlist\|forget` | anyone | built | Open or delete your own file (section 10.1). |
 | `/cia dossier view [agent:] [share:]` | anyone | built | Show your file or someone's (section 10.4), visible to the channel with `share:true`. |
 
@@ -1350,8 +1350,6 @@ per entry in the form `1. <@ID> — N`, using the member's ID and score. If nobo
 score, reply `Nobody has saved a RAADS-R score in this server yet.`
 
 ## 13. Sync
-
-**planned (#193)**
 
 Several bots, each run by its own operator, can share a server. Sync keeps everything they save for
 that one server the same on every bot: the settings and tallies (section 2.3), and everything a data

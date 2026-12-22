@@ -568,7 +568,7 @@ func TestDataFileDossiersFollowMode(t *testing.T) {
 		today:      {Messages: 1, Channels: map[snowflake.ID]int{20: 1}},
 		today - 90: {Messages: 5},
 	}}}
-	if err := st.ReplaceEnlistFiles(ctx, 1, files); err != nil {
+	if _, err := st.ImportData(ctx, 1, store.DataImport{Files: files, ExactFiles: true}); err != nil {
 		t.Fatal(err)
 	}
 	keys := dataKeys(config.DossiersEnlist)
