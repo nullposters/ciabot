@@ -28,7 +28,7 @@ a signature: only the secret key can.
 | [`ciabot-updater.service`](ciabot-updater.service) | Runs `ciabot-updater` once: no root, read-only system except `/var/lib/ciabot-updater`, outbound to the public internet only. |
 | [`ciabot-updater.timer`](ciabot-updater.timer) | Every 10 minutes, and shortly after boot. |
 | [`ciabot-updater.sysusers.conf`](ciabot-updater.sysusers.conf) | The `ciabot-updater` system user (no home, no shell). |
-| [`ciabot-restart.service`](ciabot-restart.service) + [`ciabot-restart-if-new.sh`](ciabot-restart-if-new.sh) | Started after each updater run: restarts `ciabot.service` if the binary it runs isn't `current/ciabot`, and starts it if it failed before `current` was switched. Leaves a bot you stopped alone. |
+| [`ciabot-restart.service`](ciabot-restart.service) + [`ciabot-restart-if-new.sh`](ciabot-restart-if-new.sh) | Started after each updater run: restarts `ciabot.service` if the binary it runs isn't `current/ciabot`, and starts it if it failed before `current` was switched. Leaves a bot you stopped alone (one that had already failed: see "Day to day"). |
 | [`ciabot.service.d/pull-deploy.conf`](ciabot.service.d/pull-deploy.conf) | Drop-in: run `/var/lib/ciabot-updater/current/ciabot` instead of `/usr/local/bin/ciabot`. |
 | [`ciabot.service.example`](ciabot.service.example) | The bot's own unit, with or without pull deploy. |
 | [`ciabot.service.d/egress.conf`](ciabot.service.d/egress.conf) | Drop-in for a bot unit of your own: block loopback, link-local and private ranges (DNS via the local resolver only). The example unit has this already. |
@@ -119,8 +119,10 @@ journalctl -u ciabot-updater -n 20 --no-pager
 sudo systemctl enable --now ciabot-updater.timer ciabot.service
 ```
 
-`ciabot.service` itself and its env file are set up as in "Run under systemd" in the README; with
-pull deploy you skip installing `/usr/local/bin/ciabot`.
+Before that last command, set up `ciabot.service` and its env file as in "Run under systemd" in the
+README, without installing `/usr/local/bin/ciabot` or starting the unit yet. If you use a bot unit of
+your own instead of the example, install the `egress.conf` drop-in next to `pull-deploy.conf` and set
+`OOMPolicy=continue`, or a video tool that runs out of memory stops the bot.
 
 Needs systemd 249 or newer (`OnSuccess=`/`OnFailure=` start the restart check after each run;
 older systemd ignores them with only a warning, and the bot would never be restarted).
@@ -137,8 +139,8 @@ signed-build check.
 The updater doesn't update itself: rebuild and reinstall it by hand when it changes.
 
 **Upgrading the restart check.** A `ciabot-restart-if-new` that doesn't know about failed bots only
-needs the script reinstalled as above. If your bot unit isn't the example one, also give it
-`OOMPolicy=continue` and install the `egress.conf` drop-in.
+needs the script reinstalled as above. For a bot unit of your own, see
+the note on `egress.conf` and `OOMPolicy=` above too.
 
 **DNS.** The bot's and the updater's units block loopback except `127.0.0.53`, the systemd-resolved stub. If the host
 resolves names some other way (e.g. a resolver on the local network), add that address to

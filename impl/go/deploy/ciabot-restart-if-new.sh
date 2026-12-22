@@ -3,7 +3,8 @@
 #   - restarts it if it runs another release;
 #   - starts it if it failed and the release was installed after its last start, so a fixed release
 #     brings back a bot that a bad one took down.
-# A bot stopped by hand stays stopped, and one that failed on the installed release stays failed.
+# A bot stopped by hand stays stopped, and one that failed on the installed release stays failed. To
+# keep a bot that already failed down, run "systemctl reset-failed ciabot": it then counts as stopped.
 # Run by ciabot-restart.service, which ciabot-updater.service starts after every run. Install as
 # /usr/local/libexec/ciabot-restart-if-new (see PULL-DEPLOY.md).
 # Usage: ciabot-restart-if-new [updater state directory]

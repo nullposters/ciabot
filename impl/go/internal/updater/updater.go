@@ -43,7 +43,7 @@ const (
 	maxListSize   = 16 << 20
 
 	perPage = 100 // the most GitHub gives
-	// maxPages keeps one run within the 60 API requests an hour GitHub allows without a login.
+	// maxPages ends a run before it uses up the 60 API requests an hour GitHub allows without a login.
 	maxPages = 50
 )
 
@@ -128,8 +128,11 @@ func (u *Updater) Update(ctx context.Context) (Result, error) {
 		if err != nil {
 			return res, errors.Join(append(refused, err)...)
 		}
-		tag, errs := u.installNewest(ctx, rels, floor)
+		tag, errs, err := u.installNewest(ctx, rels, floor)
 		refused = append(refused, errs...)
+		if err != nil {
+			return res, errors.Join(append(refused, err)...)
+		}
 		if tag != "" {
 			if held != "" {
 				_ = os.Remove(filepath.Join(u.StateDir, holdFile))
@@ -153,8 +156,9 @@ func (u *Updater) Update(ctx context.Context) (Result, error) {
 // installNewest installs the newest of rels that is newer than floor, signed and valid, and returns
 // its tag, or "" if there is none. One that fails verification is refused and reported, but doesn't
 // block an older, valid signed release that is still newer than floor (each signature names its own
-// tag, so falling back can't mix releases up).
-func (u *Updater) installNewest(ctx context.Context, rels []release, floor int) (tag string, refused []error) {
+// tag, so falling back can't mix releases up). err means a valid one couldn't be written: that is
+// this host's problem, so an older release isn't tried instead.
+func (u *Updater) installNewest(ctx context.Context, rels []release, floor int) (tag string, refused []error, err error) {
 	for _, r := range rels {
 		if r.Draft || r.num <= floor {
 			continue
@@ -178,11 +182,11 @@ func (u *Updater) installNewest(ctx context.Context, rels []release, floor int) 
 			continue
 		}
 		if err := u.install(r.TagName, bin, sig); err != nil {
-			return "", append(refused, fmt.Errorf("install %s: %w", r.TagName, err))
+			return "", refused, fmt.Errorf("install %s: %w", r.TagName, err)
 		}
-		return r.TagName, refused
+		return r.TagName, refused, nil
 	}
-	return "", refused
+	return "", refused, nil
 }
 
 // highestInstalled returns the number of the highest release ever installed here, 0 if none was.

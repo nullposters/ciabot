@@ -3,6 +3,7 @@ package updater
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,4 +169,40 @@ func TestDeletingTheHoldReinstallsTheHeldRelease(t *testing.T) {
 	if err != nil || res != (Result{Updated: true, Tag: "r2", Previous: "r1"}) {
 		t.Fatalf("Update = %+v, %v", res, err)
 	}
+}
+
+// A release that can't be written is this host's problem: an older one on a later page isn't the answer.
+func TestUpdateStopsWhenAnInstallFails(t *testing.T) {
+	k := newTestKey(t)
+	g := newFakeGitHub(t)
+	dir := t.TempDir()
+	u := newUpdater(t, g, k, dir)
+	install(t, u, g, signedRelease(k, "r50", "bin-50"))
+	g.releases = append(append([]fakeRelease{signedRelease(k, "r60", "bin-60")}, otherReleases(perPage)...), signedRelease(k, "r55", "bin-55"))
+	// A directory where the highest record goes makes the install fail, also for root.
+	path := filepath.Join(dir, highestFile)
+	u.Client.Transport = beforeRequest{u.Client.Transport, func() {
+		_ = os.Remove(path)
+		_ = os.MkdirAll(filepath.Join(path, "x"), 0o755)
+	}}
+
+	res, err := u.Update(context.Background())
+
+	if err == nil || !strings.Contains(err.Error(), "install r60") || res != (Result{Tag: "r50"}) || g.pages != 1 {
+		t.Fatalf("Update = %+v, %v after %d pages", res, err, g.pages)
+	}
+	if s := readState(t, dir); s.current != rel("r50") {
+		t.Fatalf("current = %q, want r50", s.current)
+	}
+}
+
+// beforeRequest calls do before every request, so after Update has read its state directory.
+type beforeRequest struct {
+	http.RoundTripper
+	do func()
+}
+
+func (a beforeRequest) RoundTrip(r *http.Request) (*http.Response, error) {
+	a.do()
+	return a.RoundTripper.RoundTrip(r)
 }

@@ -195,7 +195,8 @@ are examples; if you change them, change them in the unit too.
    ```
 
    To have the host install new releases by itself, follow
-   [deploy/PULL-DEPLOY.md](deploy/PULL-DEPLOY.md) and skip step 2.
+   [deploy/PULL-DEPLOY.md](deploy/PULL-DEPLOY.md) instead of steps 1 and 2, and leave `--now` out of
+   step 4: that guide starts the bot once there is a release to run.
 2. **Install it:** `sudo install -m 0755 bin/ciabot /usr/local/bin/ciabot`
 3. **Fill in the env file:**
 
@@ -220,10 +221,9 @@ are examples; if you change them, change them in the unit too.
 
 Things to know:
 
-- **When it exits.** `invalid configuration` (exit code 2) isn't restarted: fix the env file and run
-  `sudo systemctl restart ciabot`. Any other error restarts after 30 seconds, at most 5 times in 10
-  minutes, so that a wrong token doesn't log in to Discord over and over. After that the unit is
-  `failed`: fix the cause, then `sudo systemctl reset-failed ciabot && sudo systemctl start ciabot`.
+- **When it exits.** After an error or a crash it is started again 30 seconds later. After 5 starts in
+  10 minutes the unit gives up and is `failed`, so that a wrong token doesn't log in to Discord over
+  and over: fix the cause, then `sudo systemctl reset-failed ciabot && sudo systemctl start ciabot`.
 - **Memory.** `MemoryMax` covers the bot and the video tools it runs. When they reach it, the kernel
   kills the biggest process, normally the tool, and `OOMPolicy=continue` keeps the bot running; that
   video goes out as a link. In a unit of your own, set `OOMPolicy=continue` too: systemd's default

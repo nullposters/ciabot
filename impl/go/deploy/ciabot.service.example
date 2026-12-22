@@ -33,15 +33,14 @@ UMask=0077
 # For a topic worker (dossier-worker/README.md): the group that may use its socket.
 #SupplementaryGroups=
 
-# The bot reconnects to Discord on its own; it only exits when it can't go on.
-# Exit code 2 means invalid configuration (e.g. no token): restarting won't fix it.
-# Exit code 1 can also be permanent (a wrong token, or an intent switched off), and every
-# start logs in to Discord again, which Discord rate-limits. So restarts are spaced out and
-# capped by the start limit above; after that the unit stays failed until you fix it, or
-# until ciabot-updater installs another release.
+# The bot reconnects to Discord on its own; it only exits when it can't go on. That can be
+# permanent (bad configuration, a wrong token, an intent switched off), and every start logs
+# in to Discord again, which Discord rate-limits. So restarts are spaced out and capped by the
+# start limit above; after that the unit stays failed until you fix it, or until
+# ciabot-updater installs another release. Don't exempt exit code 2 (bad configuration) with
+# RestartPreventExitStatus=: a Go program that crashes exits with 2 as well.
 Restart=on-failure
 RestartSec=30s
-RestartPreventExitStatus=2
 # Shutdown stops a running video tool, posts what was in flight and closes the gateway.
 TimeoutStopSec=45s
 

@@ -29,6 +29,10 @@ func TestBotUnitHasItsLimits(t *testing.T) {
 			t.Errorf("%s = %q, want one value", key, v)
 		}
 	}
+	// A Go program that crashes exits with 2, as the bot does for a bad configuration.
+	if v := directives(t, "ciabot.service.example", "RestartPreventExitStatus"); len(v) != 0 {
+		t.Errorf("RestartPreventExitStatus = %q, want none: it would leave a crashed bot down", v)
+	}
 	for key, want := range map[string]string{
 		"PrivateTmp":  "yes",
 		"DynamicUser": "yes",
