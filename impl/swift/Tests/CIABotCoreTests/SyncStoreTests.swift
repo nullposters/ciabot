@@ -136,6 +136,36 @@ struct SyncStoreTests {
         }
     }
 
+    @Test("A peer count received during local tally deletion stays deduplicated after recreation", arguments: [false, true])
+    func pendingTallyDeletion(prepared: Bool) async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let count = SyncEnvelope(events: [
+            .count(tally: "js", user: 8, message: SyncRoleProtocol.firstID(at: now), at: now)
+        ])
+        try await db.withStore { store in
+            try await store.observe(1)
+            let settings = try await SettingsFile.export(store: store, guild: 1)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
+            try await store.deleteTally("js", for: 1)
+            if prepared {
+                _ = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+            }
+
+            #expect(try await store.applySync(count, guild: 1, channel: 2, message: 1, now: now).isEmpty)
+            let batch = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+            let deletion = try #require(SyncEnvelope.decode(batch.data, guild: 1))
+            await store.acknowledgeSync(batch, message: 2)
+            try await store.applySync(deletion, guild: 1, channel: 2, message: 2, now: now, isSelf: true)
+            #expect(try await store.applySync(count, guild: 1, channel: 2, message: 3, now: now) == [0])
+
+            try await store.applySync(.init(events: [.settings(String(decoding: settings, as: UTF8.self))]),
+                                      guild: 1, channel: 2, message: 4, now: now)
+            #expect(try await store.applySync(count, guild: 1, channel: 2, message: 5, now: now).isEmpty)
+            #expect(try await store.leaderboard("js", for: 1).entries.isEmpty)
+        }
+    }
+
     @Test("The source ID sets the inclusive 14-day cutoff independently of the 90-day dossier window")
     func cutoff() async throws {
         let db = try TemporaryGuildDatabase()

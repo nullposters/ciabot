@@ -307,7 +307,8 @@ extension GuildStore {
                 file.pause = pause
                 try await applyActivity(file, for: guild, now: now, apply: true, local: false)
             case let .counts(name, counts):
-                try await checkTally(name, guild: guild)
+                try await checkChannelTally(name, guild: guild)
+                guard try await session.tally(name, for: guild) != nil else { throw InvalidSyncEvent.invalid }
                 try await session.replaceCounts(counts, for: name, guild: guild)
                 try await session.displaceLocalCredits(guild: guild, item: key)
             case let .raads(user, score):
@@ -354,17 +355,16 @@ extension GuildStore {
         SyncRoleProtocol.timestamp(of: message) >= now.addingTimeInterval(-14 * 86_400)
     }
 
-    private func checkTally(_ name: String, guild: UInt64) async throws {
+    private func checkChannelTally(_ name: String, guild: UInt64) async throws {
         guard try await session.channelHas("counts:" + name, guild: guild) else { throw InvalidSyncEvent.invalid }
-        do { _ = try await requireTally(name, for: guild) }
-        catch StoreError.unknownTally { throw InvalidSyncEvent.invalid }
     }
 
     private func addPeerCount(guild: UInt64, name: String, user: UInt64, message: UInt64, at: Date, now: Date,
                               masked: Bool) async throws {
-        try await checkTally(name, guild: guild)
+        try await checkChannelTally(name, guild: guild)
         guard fresh(message, now: now) else { return }
-        if masked {
+        // A local deletion can remove the live tally before its settings reach the channel.
+        guard !masked, try await session.tally(name, for: guild) != nil else {
             try await session.finishCredit(guild: guild, tally: name, message: message, now: now)
             return
         }
