@@ -50,7 +50,7 @@ func adminCommand(st *store.Store, log *slog.Logger, dossiers string, synced *sy
 	return slashCommand{
 		create: adminCommandCreate(),
 		routes: func(r handler.Router) {
-			r.Command("/sync/push", syncPushHandler(synced))
+			r.Command("/sync/push", syncPushHandler(synced, log))
 			r.Command("/pause", a.mutate("pause", func(d discord.SlashCommandInteractionData, now time.Time) settingsChange {
 				return pauseChange(d.String("duration"), now)
 			}))

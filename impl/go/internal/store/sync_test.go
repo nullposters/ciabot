@@ -127,6 +127,30 @@ func TestChangesAreReported(t *testing.T) {
 	step("imported settings", settings, func() error {
 		return s.ImportSettings(ctx, guild, func(*Settings, *[]Tally) error { return nil })
 	})
+	step("a score", []Change{{Kind: ChangeRaads, User: 7}}, func() error { return s.SetRaads(ctx, guild, 7, 50) })
+	step("a deleted score", []Change{{Kind: ChangeRaads, User: 7}}, func() error { return s.DeleteRaads(ctx, guild, 7) })
+	step("no score to delete", nil, func() error {
+		if err := s.DeleteRaads(ctx, guild, 7); !errors.Is(err, ErrNotFound) {
+			t.Errorf("err = %v", err)
+		}
+		return nil
+	})
+	opened := Change{Kind: ChangeDossier, User: 7}
+	for _, want := range [][]Change{{opened}, nil} { // the second time, they have a file
+		step("enlisting", want, func() error { _, err := s.Enlist(ctx, guild, 7, enlistNow); return err })
+	}
+	record := EnlistRecord{User: 7, Message: 500, Day: EnlistDay(enlistNow), Totals: EnlistTotals{Messages: 1}}
+	for _, want := range [][]Change{{{Kind: ChangeRecord, Record: &record}}, nil} { // once per message
+		step("a recorded message", want, func() error { _, err := s.RecordEnlisted(ctx, guild, record, enlistNow); return err })
+	}
+	deleted := Change{Kind: ChangeDossier, User: 7, Days: true}
+	for _, want := range [][]Change{{deleted}, nil} {
+		step("a deleted dossier", want, func() error { _, err := s.DeleteEnlistFile(ctx, guild, 7); return err })
+	}
+	step("imported people", []Change{deleted, {Kind: ChangeRaads, User: 8}}, func() error {
+		_, err := s.ImportData(ctx, guild, DataImport{Files: []EnlistFile{{User: 7, Enlisted: enlistNow}}, Raads: []RaadsScore{{8, 1}}})
+		return err
+	})
 	step("a quiet change", nil, func() error {
 		_, err := s.UpdateSettings(Quiet(ctx), guild, func(st *Settings) error { st.BaseChance = 40; return nil })
 		return err

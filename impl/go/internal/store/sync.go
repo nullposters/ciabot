@@ -25,6 +25,12 @@ const (
 	ChangeCount ChangeKind = "count"
 	// ChangeCounts: a tally's counts were replaced or reset.
 	ChangeCounts ChangeKind = "counts"
+	// ChangeRecord: a message was recorded in a dossier (enlist.go).
+	ChangeRecord ChangeKind = "record"
+	// ChangeDossier: a person's dossier was opened, replaced or deleted.
+	ChangeDossier ChangeKind = "dossier"
+	// ChangeRaads: a person's RAADS-R score was saved or deleted.
+	ChangeRaads ChangeKind = "raads"
 )
 
 // Change is one change to a server's records.
@@ -33,9 +39,14 @@ type Change struct {
 	// Tally is set for ChangeCount and ChangeCounts.
 	Tally string
 	// User, Message and At are set for ChangeCount: who was counted, for which message, sent when.
+	// User is also whose dossier or score it is, for ChangeDossier and ChangeRaads.
 	User    snowflake.ID
 	Message snowflake.ID
 	At      time.Time
+	// Record is set for ChangeRecord.
+	Record *EnlistRecord
+	// Days is set for ChangeDossier when the file's days changed too: replaced, or deleted with it.
+	Days bool
 }
 
 // SyncFloor is the thing a state event sets (spec section 13.5): its version is older than nothing
@@ -244,8 +255,8 @@ func (s *Store) SetSyncCursor(ctx context.Context, guildID, messageID snowflake.
 	return nil
 }
 
-// ApplySyncState applies a peer snapshot's supported records and its version together.
-// It does not notify the sender queue or touch native Go dossier tables.
+// ApplySyncState applies a peer's snapshot and its version together. It doesn't tell the
+// listener, and roster dossiers aren't part of a snapshot.
 func (s *Store) ApplySyncState(ctx context.Context, guildID snowflake.ID, v SyncVersion, settings func(*Settings, *[]Tally) error, data DataImport) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		var pauseChanged bool

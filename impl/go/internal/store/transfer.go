@@ -145,10 +145,11 @@ type DataImport struct {
 	// Counts replace the counts of each tally named, if the server has it. A tally it doesn't
 	// have is skipped.
 	Counts map[string][]TallyCount
-	// Raads replace the RAADS-R score of each person in it. Everyone else keeps theirs, even with
-	// Exact.
+	// Raads replace the RAADS-R score of each person in it.
 	Raads []RaadsScore
-	// Exact also clears the counts of every tally not in Counts (spec section 13.5).
+	// Exact also clears the counts of every tally not in Counts, and the scores of everyone not in
+	// Raads (spec section 13.5). It is for ApplySyncState: the listener isn't told whose scores and
+	// files were cleared.
 	Exact bool
 	// Files replace the dossiers of the people in them, days included (enlist.go). ExactFiles also
 	// deletes everyone else's; Exact alone leaves them.
@@ -222,11 +223,21 @@ func importData(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, d DataImp
 			}
 		}
 	}
-	if err := putRaads(ctx, tx, guildID, d.Raads); err != nil {
+	saveRaads := putRaads
+	if d.Exact {
+		saveRaads = replaceRaads
+	}
+	if err := saveRaads(ctx, tx, guildID, d.Raads); err != nil {
 		return nil, nil, err
 	}
 	if err := importEnlistFiles(ctx, tx, guildID, d.Files, d.ExactFiles); err != nil {
 		return nil, nil, fmt.Errorf("dossiers: %w", err)
+	}
+	for _, f := range d.Files {
+		changes = append(changes, Change{Kind: ChangeDossier, User: f.User, Days: true})
+	}
+	for _, r := range d.Raads {
+		changes = append(changes, Change{Kind: ChangeRaads, User: r.UserID})
 	}
 	return skipped, changes, nil
 }

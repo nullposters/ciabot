@@ -65,15 +65,15 @@ func TestReplaceRaads(t *testing.T) {
 		}
 	}
 	// One bad score saves nothing and deletes nothing.
-	if err := s.ReplaceRaads(ctx, 1, []RaadsScore{{8, 1}, {9, 241}}); !errors.Is(err, ErrRaadsScore) {
+	if _, err := s.ImportData(ctx, 1, DataImport{Raads: []RaadsScore{{8, 1}, {9, 241}}, Exact: true}); !errors.Is(err, ErrRaadsScore) {
 		t.Errorf("err = %v, want ErrRaadsScore", err)
 	}
 	wantRaads(t, s, 1, RaadsScore{7, 50})
-	if err := s.ReplaceRaads(ctx, 1, []RaadsScore{{9, 240}, {8, 0}}); err != nil {
+	if _, err := s.ImportData(ctx, 1, DataImport{Raads: []RaadsScore{{9, 240}, {8, 0}}, Exact: true}); err != nil {
 		t.Fatal(err)
 	}
 	wantRaads(t, s, 1, RaadsScore{8, 0}, RaadsScore{9, 240})
-	if err := s.ReplaceRaads(ctx, 1, nil); err != nil {
+	if _, err := s.ImportData(ctx, 1, DataImport{Raads: nil, Exact: true}); err != nil {
 		t.Fatal(err)
 	}
 	wantRaads(t, s, 1)
@@ -83,7 +83,7 @@ func TestReplaceRaads(t *testing.T) {
 func TestImportDataRaads(t *testing.T) {
 	ctx := context.Background()
 	s := openTemp(t)
-	if err := s.ReplaceRaads(ctx, 1, []RaadsScore{{7, 50}, {8, 60}}); err != nil {
+	if _, err := s.ImportData(ctx, 1, DataImport{Raads: []RaadsScore{{7, 50}, {8, 60}}, Exact: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ImportData(ctx, 1, DataImport{Raads: []RaadsScore{{8, 0}, {9, 70}}}); err != nil {
@@ -95,10 +95,6 @@ func TestImportDataRaads(t *testing.T) {
 	}
 	if st, _ := s.Settings(ctx, 1); st.PausedForever {
 		t.Error("a failed import paused the server")
-	}
-	// Another bot's push (Exact) doesn't carry scores here yet, so it must not delete them.
-	if _, err := s.ImportData(ctx, 1, DataImport{Exact: true}); err != nil {
-		t.Fatal(err)
 	}
 	wantRaads(t, s, 1, RaadsScore{7, 50}, RaadsScore{8, 0}, RaadsScore{9, 70})
 }
