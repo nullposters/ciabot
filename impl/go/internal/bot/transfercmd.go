@@ -288,6 +288,13 @@ func (p *pendingImports) take(id string, userID snowflake.ID, now time.Time) (pe
 	return imp, true
 }
 
+// putBack undoes take, for a press that Discord didn't let the bot answer: the buttons still work.
+func (p *pendingImports) putBack(id string, imp pendingImport) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.m[id] = imp
+}
+
 // used reports whether a button of the import with this ID was pressed before.
 func (p *pendingImports) used(id string) bool {
 	p.mu.Lock()
@@ -432,6 +439,7 @@ func (a admin) confirmImport(e *handler.ComponentEvent) error {
 	}
 	// A big data file can take longer to save than Discord waits for a reply.
 	if err := e.DeferUpdateMessage(); err != nil {
+		a.pending.putBack(e.Vars["id"], p)
 		return err
 	}
 	done = func(content string) error {
@@ -463,9 +471,14 @@ func (a admin) confirmImport(e *handler.ComponentEvent) error {
 }
 
 func (a admin) cancelImport(e *handler.ComponentEvent) error {
-	if _, ok := a.pending.take(e.Vars["id"], e.User().ID, a.now()); !ok && a.pending.used(e.Vars["id"]) {
+	p, ok := a.pending.take(e.Vars["id"], e.User().ID, a.now())
+	if !ok && a.pending.used(e.Vars["id"]) {
 		return e.DeferUpdateMessage() // it may be importing: the first press says how it went
 	}
 	content := "Not imported. Nothing changed."
-	return e.UpdateMessage(discord.MessageUpdate{Content: &content, Components: &[]discord.LayoutComponent{}})
+	err := e.UpdateMessage(discord.MessageUpdate{Content: &content, Components: &[]discord.LayoutComponent{}})
+	if err != nil && ok {
+		a.pending.putBack(e.Vars["id"], p)
+	}
+	return err
 }

@@ -3,6 +3,7 @@ package bot
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -226,6 +227,32 @@ func TestHandlersAreBoundedInAll(t *testing.T) {
 	})
 }
 
+// A command that finds the bot's slots taken gives its server's slot back.
+func TestCommandsTurnedAwayHoldNoSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		r := handler.New()
+		r.Command("/slow", func(*handler.CommandEvent) error { <-release; return nil })
+		d := newInteractions(r, slog.New(slog.DiscardHandler))
+		var a answers
+		for i := range maxHandlers + 5 {
+			d.OnEvent(interaction(t, nil, &a, typeCommand, snowflake.ID(i+1), command("slow")))
+		}
+		time.Sleep(2 * handlerWait)
+		if n := len(a.all()); n != 5 {
+			t.Errorf("%d commands were told the bot is busy, want 5", n)
+		}
+		if n := len(d.servers.m); n != maxHandlers {
+			t.Errorf("%d servers hold a slot, want the %d whose command runs", n, maxHandlers)
+		}
+		close(release)
+		d.stop()
+		if n := len(d.servers.m); n != 0 {
+			t.Errorf("%d servers still hold a slot", n)
+		}
+	})
+}
+
 // A panic is logged, and leaves nothing locked: not the server's slot, nor the only database
 // connection.
 func TestPanicInHandler(t *testing.T) {
@@ -247,6 +274,11 @@ func TestPanicInHandler(t *testing.T) {
 	for range serverHandlers + 1 {
 		d.OnEvent(interaction(t, nil, &a, typeCommand, 1, command("panic")))
 	}
+	// All of them first: /fine can overtake the one that waits for a slot, and stop would then turn
+	// that one away.
+	panicked := make(chan struct{})
+	go func() { d.wg.Wait(); close(panicked) }()
+	soon(t, "a command after a panic never got its turn", panicked)
 	d.OnEvent(interaction(t, nil, &a, typeCommand, 1, command("fine")))
 	select {
 	case err := <-fine:
@@ -298,8 +330,6 @@ func TestStopWaitsForHandlers(t *testing.T) {
 				if got := time.Since(start); got != tt.want {
 					t.Errorf("stop took %v, want %v", got, tt.want)
 				}
-				d.OnEvent(interaction(t, nil, &a, typeCommand, 2, command("count")))
-				synctest.Wait()
 				if n := ran.Load(); n != 0 {
 					t.Errorf("%d handlers started while stopping", n)
 				}
@@ -316,6 +346,53 @@ func TestStopWaitsForHandlers(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Until the gateway closes, commands that come too late to run are answered, and nothing stops those
+// answers halfway.
+func TestCommandsWhileStoppingAreAnswered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var ran atomic.Int32
+		r := handler.New()
+		r.Command("/slow", func(*handler.CommandEvent) error { time.Sleep(20 * time.Second); return nil })
+		r.Command("/count", func(*handler.CommandEvent) error { ran.Add(1); return nil })
+		d := newInteractions(r, slog.New(slog.DiscardHandler))
+		var a answers
+		late := func() {
+			e := interaction(t, nil, &a, typeCommand, 2, command("count"))
+			e.Respond = func(kind discord.InteractionResponseType, data discord.InteractionResponseData, opts ...rest.RequestOpt) error {
+				ctx := requestCtx(opts)
+				select {
+				case <-time.After(time.Second):
+					return a.respond(kind, data)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			d.OnEvent(e)
+		}
+		d.OnEvent(interaction(t, nil, &a, typeCommand, 1, command("slow")))
+		stopped := make(chan struct{})
+		go func() { d.stop(); close(stopped) }()
+		synctest.Wait()
+		late() // while a handler is still running
+		time.Sleep(19500 * time.Millisecond)
+		late() // stop returns before this one is answered
+		<-stopped
+		late() // while sync sends what's left
+		d.close()
+		if got := a.all(); len(got) != 3 || slices.ContainsFunc(got, func(s string) bool { return !strings.Contains(s, "busy") }) {
+			t.Errorf("answers = %q, want all 3 to say the bot is busy", got)
+		}
+		if n := ran.Load(); n != 0 {
+			t.Errorf("%d handlers started while stopping", n)
+		}
+		late() // the client is closing: there's nothing to answer with
+		time.Sleep(time.Minute)
+		if got := a.all(); len(got) != 3 {
+			t.Errorf("answers = %q, want none after close", got)
+		}
+	})
 }
 
 // Mods who change one server's settings and tallies at the same time all get their change.
@@ -406,6 +483,53 @@ func TestImportButtonsPressedWhileImporting(t *testing.T) {
 	}
 	if s, err := st.Settings(t.Context(), testGuild); err != nil || s.Enabled {
 		t.Errorf("enabled = %t, %v; want the file's", s.Enabled, err)
+	}
+}
+
+// If Discord refuses the answer to a press, nothing was done and the buttons work again.
+func TestImportButtonsWorkAfterAFailedAnswer(t *testing.T) {
+	for _, tt := range []struct{ first, second, want string }{
+		{"confirm", "confirm", "Imported **f**"},
+		{"confirm", "cancel", "Not imported"},
+		{"cancel", "confirm", "Imported **f**"},
+	} {
+		t.Run(tt.first+" then "+tt.second, func(t *testing.T) {
+			st := openTestStore(t)
+			var got answers
+			client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				var m discord.MessageUpdate
+				if err := json.NewDecoder(r.Body).Decode(&m); err != nil || m.Content == nil {
+					t.Errorf("edit = %+v, %v", m, err)
+				} else {
+					got.respond(0, m)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, `{"id":"6","channel_id":"5"}`)
+			})
+			a := newAdmin(st, slog.New(slog.DiscardHandler), "")
+			id := a.pending.add(pendingImport{userID: 7, expires: time.Now().Add(time.Hour), im: importer{
+				st: st, guildID: testGuild, name: "f", content: []byte("format = 1\nenabled = false\n"),
+			}}, time.Now())
+			r := handler.New()
+			r.Component("/import-confirm/{id}", a.confirmImport)
+			r.Component("/import-cancel/{id}", a.cancelImport)
+
+			first := interaction(t, client, &got, typeComponent, testGuild, button("/import-"+tt.first+"/"+id))
+			first.Respond = func(discord.InteractionResponseType, discord.InteractionResponseData, ...rest.RequestOpt) error {
+				return errors.New("unknown interaction")
+			}
+			r.OnEvent(first)
+			if s, err := st.Settings(t.Context(), testGuild); err != nil || !s.Enabled {
+				t.Errorf("after the failed answer: enabled = %t, %v; want it unchanged", s.Enabled, err)
+			}
+			r.OnEvent(interaction(t, client, &got, typeComponent, testGuild, button("/import-"+tt.second+"/"+id)))
+			if texts := got.all(); len(texts) != 1 || !strings.Contains(texts[0], tt.want) {
+				t.Errorf("answers = %q, want one with %q", texts, tt.want)
+			}
+			if s, err := st.Settings(t.Context(), testGuild); err != nil || s.Enabled != (tt.second == "cancel") {
+				t.Errorf("after the second press: enabled = %t, %v", s.Enabled, err)
+			}
+		})
 	}
 }
 

@@ -46,9 +46,13 @@ type interactions struct {
 	ctx, waiting        context.Context
 	cancel, stopWaiting context.CancelFunc
 
-	mu      sync.Mutex
-	stopped bool
-	wg      sync.WaitGroup
+	mu sync.Mutex
+	// stopped: new interactions are only told that the bot is busy. closed: not even that.
+	stopped, closed bool
+	wg              sync.WaitGroup
+	// late has the answers sent while stopped. They come while stop waits for wg, which can't be
+	// added to then.
+	late sync.WaitGroup
 }
 
 func newInteractions(router *handler.Mux, log *slog.Logger) *interactions {
@@ -73,7 +77,7 @@ func newInteractions(router *handler.Mux, log *slog.Logger) *interactions {
 	return d
 }
 
-// OnEvent starts an interaction's handler and returns at once.
+// OnEvent starts an interaction's handler, or once stopped its busy answer, and returns at once.
 func (d *interactions) OnEvent(event disgobot.Event) {
 	e, ok := event.(*events.InteractionCreate)
 	if !ok {
@@ -81,19 +85,27 @@ func (d *interactions) OnEvent(event disgobot.Event) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.stopped {
-		return
+	switch {
+	case d.closed:
+	case d.stopped:
+		d.late.Go(func() { d.busy(e, guildOf(e)) })
+	default:
+		d.wg.Go(func() { d.run(e) })
 	}
-	d.wg.Go(func() { d.run(e) })
+}
+
+// guildOf is the server an interaction comes from, or 0 outside servers.
+func guildOf(e *events.InteractionCreate) snowflake.ID {
+	if id := e.GuildID(); id != nil {
+		return *id
+	}
+	return 0
 }
 
 // run runs an interaction's handler when it's its turn; a panic in it is logged instead of taking
 // the bot down.
 func (d *interactions) run(e *events.InteractionCreate) {
-	var guild snowflake.ID
-	if id := e.GuildID(); id != nil {
-		guild = *id
-	}
+	guild := guildOf(e)
 	defer func() {
 		if r := recover(); r != nil {
 			d.log.Error("command handler panicked", slog.String("guild_id", guild.String()),
@@ -127,11 +139,12 @@ func (d *interactions) turn(guild snowflake.ID) (free func(), ok bool) {
 
 // busy answers an interaction whose handler didn't get to run.
 func (d *interactions) busy(e *events.InteractionCreate, guild snowflake.ID) {
-	d.log.Warn("too many commands at once, one wasn't run", slog.String("guild_id", guild.String()))
+	d.log.Warn("too many commands at once or shutting down, one wasn't run", slog.String("guild_id", guild.String()))
 	if e.Type() == discord.InteractionTypeAutocomplete {
 		return // it can't show a message
 	}
-	ctx, cancel := context.WithTimeout(d.ctx, handlerWait)
+	// Not a child of d.ctx, which stop cancels while late answers may still be on their way.
+	ctx, cancel := context.WithTimeout(context.Background(), handlerWait)
 	defer cancel()
 	err := e.Respond(discord.InteractionResponseTypeCreateMessage, reply("The agency is busy right now. Try again in a moment."), rest.WithCtx(ctx))
 	if err != nil {
@@ -139,8 +152,9 @@ func (d *interactions) busy(e *events.InteractionCreate, guild snowflake.ID) {
 	}
 }
 
-// stop takes no new interactions and waits for the running handlers, at most coverUpTimeout. Call
-// it before stopping sync, so what they changed still goes out, and before closing the client.
+// stop runs no new interactions and waits for the running handlers, at most coverUpTimeout. Call it
+// before stopping sync, so what they changed still goes out. New ones are told that the bot is busy
+// until close.
 func (d *interactions) stop() {
 	d.mu.Lock()
 	d.stopped = true
@@ -165,6 +179,15 @@ func (d *interactions) stop() {
 	case <-time.After(coverUpTimeout - handlerStopTime):
 		d.log.Error("shutting down without waiting any longer for a command")
 	}
+}
+
+// close waits for the last busy answers, which take handlerWait at most. Call it after stop, right
+// before closing the client.
+func (d *interactions) close() {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+	d.late.Wait()
 }
 
 // guildSlots lets a number of things run at once per server.

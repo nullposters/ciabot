@@ -177,6 +177,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 		stopPipeline()
 		running.Wait()
 		stopSync()
+		commands.close()
 		closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
 		client.Close(closeCtx)
