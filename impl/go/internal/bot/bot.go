@@ -105,7 +105,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 				return slices.Contains(cfg.SyncPeers, p.PresenceUser.ID)
 			}),
 		),
-		disgobot.WithEventListeners(router(st, log, cfg.Dossiers, synced, model)),
+		disgobot.WithEventListeners(router(st, log, cfg.Dossiers, synced, model, cfg.RaadsURL)),
 		// Set up new servers (default settings and tallies) as the bot sees them.
 		disgobot.WithEventListenerFunc(func(e *events.GuildReady) { ensureGuild(ctx, st, e.GuildID, log) }),
 		disgobot.WithEventListenerFunc(func(e *events.GuildJoin) { ensureGuild(ctx, st, e.GuildID, log) }),

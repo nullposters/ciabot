@@ -319,6 +319,14 @@ func TestDataFileRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for user, score := range map[snowflake.ID]int{300: 240, 100: 0} {
+		if err := st.SetRaads(ctx, 1, user, score); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.SetRaads(ctx, 2, 100, 50); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.UpdateSettings(ctx, 1, func(s *store.Settings) error {
 		s.PausedForever = true
 		return nil
@@ -333,6 +341,10 @@ func TestDataFileRoundTrip(t *testing.T) {
   "tallies": [
     {"name":"food","counts":[]},
     {"name":"js","counts":[{"user":"100","count":1,"last":1796126400},{"user":"300","count":1,"last":1796126400}]}
+  ],
+  "raads": [
+    {"user":"100","score":0},
+    {"user":"300","score":240}
   ]
 }
 `
@@ -348,7 +360,7 @@ func TestDataFileRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantChanges := []string{"Pause: none → until resumed", "Tally `js`: counts for 2 people replace the counts for 0 people"}
+	wantChanges := []string{"Pause: none → until resumed", "Tally `js`: counts for 2 people replace the counts for 0 people", "RAADS-R scores: 1 added, 1 replaced"}
 	if !slices.Equal(changes, wantChanges) || len(notes) != 0 {
 		t.Errorf("preview = %q, %q; want %q", changes, notes, wantChanges)
 	}
@@ -384,7 +396,7 @@ func TestExportWithDataSays(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(m.Content, "import the settings file there first, then the data file") {
+	if !strings.Contains(m.Content, "import the settings file there first, then the data file") || !strings.Contains(m.Content, "activity and scores") {
 		t.Errorf("content = %q", m.Content)
 	}
 	var raw map[string]any

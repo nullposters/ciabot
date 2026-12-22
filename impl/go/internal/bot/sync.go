@@ -32,8 +32,8 @@ import (
 //   - a state event, sent by another bot's /cia-admin sync push, makes this server exactly like
 //     the sender's.
 //
-// This bot keeps no dossiers as spec section 10 describes them and no RAADS-R scores, so it
-// applies none of the record, dossier and raads events, and never sends a state event: one
+// This bot keeps no dossiers as spec section 10 describes them, and doesn't sync its RAADS-R
+// scores yet, so it applies none of the record, dossier and raads events, and never sends a state event: one
 // without them would delete them on every other bot.
 //
 // The syncer knows nothing about Discord: syncrun.go reads and sends the messages.
@@ -417,7 +417,7 @@ func (s *syncer) applyEvent(ctx context.Context, raw any, v store.SyncVersion, n
 	case "state":
 		return s.applyState(ctx, event, v)
 	}
-	// record, dossier and raads: this bot keeps neither. Anything else is from a newer version
+	// record, dossier and raads: this bot doesn't sync those. Anything else is from a newer version
 	// of the spec. Both are skipped quietly.
 	return nil
 }

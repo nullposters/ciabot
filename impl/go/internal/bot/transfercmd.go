@@ -47,8 +47,8 @@ func exportMessage(ctx context.Context, st *store.Store, guildID snowflake.ID, s
 	header := fmt.Sprintf(`CIABot settings for %s, exported %s UTC.
 Load them with /%s import, in this server or another. A key you leave out keeps its
 current value; a key that's here replaces it whole (all trigger words, all tallies...).
-Chances are whole percents, cooldowns seconds, tracking_sticker 0 none. Tally counts
-and the pause aren't in this file: export data:true sends them in a data file.`,
+Chances are whole percents, cooldowns seconds, tracking_sticker 0 none. Tally counts, RAADS-R
+scores and the pause aren't in this file: export data:true sends them in a data file.`,
 		strings.ReplaceAll(server, "\n", " "), now.UTC().Format("2006-01-02 15:04"), adminCommandName)
 	settings, err := dumpSettings(s, tallies, header)
 	if err != nil {
@@ -66,8 +66,9 @@ and the pause aren't in this file: export data:true sends them in a data file.`,
 	if len(content) > maxDataFile {
 		return discord.MessageCreate{}, userErrorf("The data file would be over %d MB, more than an import takes.", maxDataFile/(1024*1024))
 	}
-	m.Content = fmt.Sprintf("This server's settings and tallies, and its data: the pause and tally counts. "+
-		"To move the server to another bot account, import the settings file there first, then the data file, each with `/%s import`.",
+	m.Content = fmt.Sprintf("This server's settings and tallies, and its data: the pause, tally counts and RAADS-R scores. "+
+		"To move the server to another bot account, import the settings file there first, then the data file, each with `/%s import`. "+
+		"The data file holds people's activity and scores: only give it to whoever runs the bot for this server.",
 		adminCommandName)
 	m.Files = append(m.Files, discord.NewFile(dataFileName, "", bytes.NewReader(content)))
 	return m, nil

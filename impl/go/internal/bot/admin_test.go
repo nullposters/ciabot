@@ -88,7 +88,7 @@ func TestAdminCommandCreate(t *testing.T) {
 }
 
 func TestRouterHandlesAdminCommands(t *testing.T) {
-	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil)
+	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil, "")
 	slash := int(discord.ApplicationCommandTypeSlash)
 	for _, p := range []string{
 		"/cia-admin/pause", "/cia-admin/resume", "/cia-admin/set",

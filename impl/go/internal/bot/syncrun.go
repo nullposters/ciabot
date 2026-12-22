@@ -404,9 +404,9 @@ var errPresenceRefused = fmt.Errorf("discord refused the Presence Intent")
 // Replies of /cia-admin sync push (spec section 13.5).
 const (
 	syncOffReply = "Sync isn't set up for this server."
-	// This bot's data file has no dossiers and no RAADS-R scores, and a state event deletes what
-	// its data leaves out: a push from here would delete them on every other bot.
-	syncPushRefusedReply = "This bot can't push: it keeps no dossiers or RAADS-R scores, so the other bots would delete theirs to match it. " +
+	// This bot's data file has no dossiers, and the other bots' RAADS-R scores never reach it. A
+	// state event deletes what its data leaves out: a push from here would delete them everywhere.
+	syncPushRefusedReply = "This bot can't push: it doesn't sync dossiers or RAADS-R scores, so the other bots would delete theirs to match it. " +
 		"Push from one of the other bots instead. This bot applies their pushes."
 )
 

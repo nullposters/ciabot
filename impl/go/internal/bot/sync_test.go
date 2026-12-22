@@ -263,7 +263,7 @@ func TestSyncStateFromAnotherBot(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// The sender's state has dossiers and scores this bot doesn't keep, a tally counted by topic,
+	// The sender's state has dossiers and scores this bot doesn't sync, a tally counted by topic,
 	// and no "old" tally.
 	state := map[string]any{
 		"type": "state",
@@ -274,7 +274,7 @@ func TestSyncStateFromAnotherBot(t *testing.T) {
 			"pause":       "forever",
 			"tallies":     []any{map[string]any{"name": "vibes", "counts": []any{map[string]any{"user": "7", "count": 4, "last": 1700000000}}}},
 			"dossiers":    []any{map[string]any{"user": "7", "enlisted": 1700000000, "days": []any{}}},
-			"raads":       map[string]any{"7": 120},
+			"raads":       []any{map[string]any{"user": "7", "score": 120}},
 		},
 	}
 	events, _ := s.read(syncFile(t, state))

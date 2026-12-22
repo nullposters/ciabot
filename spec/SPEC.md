@@ -56,7 +56,7 @@ Process-wide configuration comes only from the environment.
 | `CIABOT_SYNC_ROLE_GUILD` | no | Expected server ID for the opt-in role handshake (section 13.7). The configured sync channel must belong to this server. |
 | `CIABOT_SYNC_ROLE_PEERS` | no | Optional comma-separated bot user IDs trusted for role announcements. Defaults to `CIABOT_SYNC_PEERS`. |
 | `CIABOT_SYNC_ROLES` | no | Comma-separated role names to announce in the sync channel, or `none` to observe. Set with `CIABOT_SYNC_ROLE_GUILD` and the existing sync channel and peer settings. |
-| `CIABOT_RAADS_URL` | no | **planned (#181)**. A web page where people can take the RAADS-R, which `/cia raads take` links to (section 12). Surrounding whitespace is trimmed. Empty or unset: no link. Otherwise it MUST start with `https://` (any case) followed by at least one rune, have no whitespace, `<` or `>`, and be at most 500 runes. One link for every server the bot is in. |
+| `CIABOT_RAADS_URL` | no | A web page where people can take the RAADS-R, which `/cia raads take` links to (section 12). Surrounding whitespace is trimmed. Empty or unset: no link. Otherwise it MUST start with `https://` (any case) followed by at least one rune, have no whitespace, `<` or `>`, and be at most 500 runes. One link for every server the bot is in. |
 
 Invalid configuration MUST stop the bot at startup with a clear message naming the bad variable.
 
@@ -205,7 +205,7 @@ a **data file**: a UTF-8 JSON object of at most 8 MiB. Its keys:
 | `pause` | `null`, `"forever"` or number | The pause: none, until resumed (`paused_forever`), or `paused_until` in Unix seconds. |
 | `tallies` | array of objects | Each with `name` (string, a tally name as in section 5.1) and `counts`: an array of objects with `user` (a user ID as a decimal string), `count` (an integer, at least 1) and `last` (the time of their last counted message, section 5.3, in Unix seconds). |
 | `dossiers` | array of objects | Each with `user` (a user ID as a decimal string), `enlisted` (when they enlisted, in Unix seconds) and `days`: an array of objects with `day` (an integer, section 10.2) and `totals`. |
-| `raads` | array of objects | **planned (#181)**. Each with `user` (a user ID as a decimal string) and `score` (an integer from 0 through 240): the member's saved RAADS-R score (section 12). |
+| `raads` | array of objects | Each with `user` (a user ID as a decimal string) and `score` (an integer from 0 through 240): the member's saved RAADS-R score (section 12). |
 
 A day's `totals` is an object with `messages`, `scored` and `redactions` (integers, at least 0),
 `hours` (24 integers, at least 0, hour 0 first), and `interests`, `channels` and `replies` (objects
@@ -655,11 +655,11 @@ short friendly message (details go to the log, never to the user).
 | `/cia-admin tally reset` | mods | built | Clear counts, keep configuration. |
 | `/cia-admin tally list` | mods | built | List the server's tallies. |
 | `/cia leaderboard tally:` | anyone | built | Show the leaderboard (section 5.4), visible to the channel. |
-| `/cia raads set score:` | anyone | planned (#181) | Save or replace your RAADS-R total in this server (section 12). |
-| `/cia raads view` | anyone | planned (#181) | Show your current score privately (section 12). |
-| `/cia raads forget` | anyone | planned (#181) | Delete your score in this server (section 12). |
-| `/cia raads take` | anyone | planned (#181) | Link to a page where you can take the RAADS-R (section 12). |
-| `/cia raads leaderboard` | anyone | planned (#187) | Show this server's RAADS-R leaderboard privately (section 12.1). |
+| `/cia raads set score:` | anyone | built | Save or replace your RAADS-R total in this server (section 12). |
+| `/cia raads view` | anyone | built | Show your current score privately (section 12). |
+| `/cia raads forget` | anyone | built | Delete your score in this server (section 12). |
+| `/cia raads take` | anyone | built | Link to a page where you can take the RAADS-R (section 12). |
+| `/cia raads leaderboard` | anyone | built | Show this server's RAADS-R leaderboard privately (section 12.1). |
 | `/cia-admin sync push` | mods | planned (#193) | Make every synced bot exactly like this one (section 13.5). |
 | `/cia dossier enlist\|forget` | anyone | planned (#146) | Open or delete your own file (section 10.1). |
 | `/cia dossier view [agent:] [share:]` | anyone | planned (#146) | Show your file or someone's (section 10.4), visible to the channel with `share:true`. |
@@ -1319,8 +1319,6 @@ tomorrow yesterday tonight time day week year im ive dont cant wont didnt doesnt
 
 ## 12. RAADS-R tracker
 
-**planned (#181)**
-
 A member can save one self-reported RAADS-R total per server. The bot stores it across restarts.
 It keeps no history, asks no questionnaire questions and offers no interpretation of the score. It
 can link to a page elsewhere where people take the questionnaire; the bot never sees their answers.
@@ -1346,8 +1344,6 @@ target user, even for mods. Scores MUST stay out of logs, dossiers and tally lea
 files carry them (section 2.5); importing a settings file leaves them unchanged.
 
 ### 12.1 Leaderboard
-
-**planned (#187)**
 
 Anyone in the server can use `/cia raads leaderboard`, even without a saved score. It takes no
 options and changes nothing. It lists every member with a saved score in this server: there is no

@@ -25,15 +25,15 @@ get censored, and what the censored message looks like).
 | [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, which server interests are refused, and the examples, reactions and channels of settings files. **planned (#146)**: Go runs it once section 10 is built. |
 | [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
 | [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. |
-| [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. **planned (#181)** for section 12. |
+| [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. |
 | [`sync.json`](sync.json) | Sync with other bots: which sync messages a bot applies, what each event does to the server (`cases`), and which bot acts on a message (`acting`). **planned (#193)** for section 13. |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
 file is a test failure, not a skip. The Go runners are `impl/go/internal/match/cases_test.go`,
 `impl/go/internal/match/url_cases_test.go`, `impl/go/internal/redact/cases_test.go`,
 `impl/go/internal/bot/cases_test.go` (replay), `impl/go/internal/bot/tally_cases_test.go`,
-`impl/go/internal/bot/transfer_cases_test.go` (settings and data files) and
-`impl/go/internal/embed/cases_test.go`; use them as a reference.
+`impl/go/internal/bot/transfer_cases_test.go` (settings and data files),
+`impl/go/internal/bot/raads_cases_test.go` and `impl/go/internal/embed/cases_test.go`; use them as a reference.
 
 **Add a case here when you change matching or redaction behavior.** Language-specific tests (seeded
 random generators, statistics, internal APIs) stay in the implementation's own test suite.
@@ -670,15 +670,15 @@ without one, the variable is unset.
 `links` checks reading `CIABOT_RAADS_URL`: each entry's raw `value` either gives the link `want`
 (`""` for no link) or, with `"invalid": true`, stops the bot at startup.
 
-A `leaderboard` step (section 12.1, **planned (#187)**) passes no options. Its replies are
+A `leaderboard` step (section 12.1) passes no options. Its replies are
 ephemeral like the others, and their mentions MUST NOT ping anyone.
 
 `data_files` checks the `raads` key of a data file (section 2.5). The server starts with the
 scores in `before`, a map from user ID to score (none when left out), in server `1`. Then `file` is
 imported, and the server MUST end up with exactly the scores in `want`, which an export MUST also
 write as `raads` (in any order). `ignored` lists the ignored key paths (none when left out). With
-`"invalid": true` the file MUST be refused and no score changes. Go's data file runner
-(`data_file.json`) doesn't know `raads` yet, which is why these cases live here.
+`"invalid": true` the file MUST be refused and no score changes. They're here, not in
+`data_file.json`, so that an implementation without RAADS-R scores can still run all of that file.
 
 ## `sync.json`
 
