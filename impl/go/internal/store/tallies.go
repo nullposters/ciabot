@@ -48,8 +48,7 @@ type Tally struct {
 	Cooldown time.Duration
 	// SkipURLs makes messages that contain a URL not count.
 	SkipURLs bool
-	// Topic is the tally's topic examples (spec section 5.1). This bot doesn't count by topic:
-	// it keeps the topic so settings files and sync carry it to bots that do.
+	// Topic is the tally's topic examples (spec section 5.1).
 	Topic []string
 	// TopicThreshold is how close a message must be to the topic, in percent. Zero means the
 	// default.

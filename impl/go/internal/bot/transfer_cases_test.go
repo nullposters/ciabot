@@ -34,7 +34,6 @@ var plannedSettings = map[string]string{
 	"tracking_sticker_cooldown": "#123",
 	"dossiers_enabled":          "#146",
 	"dossier_interests":         "#146",
-	"random_mode":               "#156",
 }
 
 func readCases(t *testing.T, path string, v any) {

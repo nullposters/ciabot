@@ -149,6 +149,7 @@ func DefaultStyles() []string {
 type Settings struct {
 	RandomChance     int            `json:"random_chance"`
 	RandomWordChance int            `json:"random_word_chance"`
+	RandomMode       string         `json:"random_mode"`
 	ChannelsCover    string         `json:"channels_cover"`
 	TalliesEnabled   bool           `json:"tallies_enabled"`
 	ReactionsEnabled bool           `json:"reactions_enabled"`
@@ -192,6 +193,7 @@ func DefaultSettings() Settings {
 		Enabled:          true,
 		RandomChance:     50,
 		RandomWordChance: 800,
+		RandomMode:       "words",
 		ChannelsCover:    "redaction",
 		TalliesEnabled:   true,
 		ReactionsEnabled: true,

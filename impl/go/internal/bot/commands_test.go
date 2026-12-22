@@ -28,8 +28,8 @@ func TestCommands(t *testing.T) {
 	for _, c := range cmds {
 		names = append(names, c.CommandName())
 	}
-	if !slices.Equal(names, []string{"cia", "cia-admin", "tally", "leaderboard"}) {
-		t.Fatalf("commands = %v, want [cia cia-admin tally leaderboard]", names)
+	if !slices.Equal(names, []string{"cia", "cia-admin"}) {
+		t.Fatalf("commands = %v, want [cia cia-admin]", names)
 	}
 	cia, ok := cmds[0].(discord.SlashCommandCreate)
 	if !ok {
@@ -55,8 +55,8 @@ func TestCommands(t *testing.T) {
 			t.Fatalf("option %v is %T, want a subcommand or group", opt, opt)
 		}
 	}
-	if !slices.Equal(subs, []string{"status", "dossier/view"}) {
-		t.Errorf("subcommands = %v, want [status dossier/view]", subs)
+	if !slices.Equal(subs, []string{"status", "leaderboard", "dossier/view"}) {
+		t.Errorf("subcommands = %v, want [status leaderboard dossier/view]", subs)
 	}
 	// /cia is for everyone: no default_member_permissions.
 	if !cia.DefaultMemberPermissions.IsZero() {

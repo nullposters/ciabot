@@ -30,6 +30,7 @@ runs (`.env` is gitignored).
 | `CIABOT_DB` | no | SQLite database file. Default `$STATE_DIRECTORY/ciabot.db` when systemd sets `STATE_DIRECTORY`, else `./ciabot.db`. |
 | `CIABOT_DOSSIER_GUILDS` | no | Comma-separated server IDs that may activate Go dossiers. Empty leaves dossiers unavailable. |
 | `CIABOT_DOSSIER_SOCKET` | no | Absolute Unix socket path for the local dossier topic worker. Without it, activity still counts. |
+| `CIABOT_TOPIC_SOCKET` | no | Absolute path of a local topic worker's Unix socket, for tally topics and key word redaction. Must differ from `CIABOT_DOSSIER_SOCKET`. |
 | `CIABOT_DOSSIER_THRESHOLD` | no | Minimum topic cosine score, from 0 to 1. Defaults to 0.35. |
 | `CIABOT_DEV_GUILD_ID` | no | Register slash commands in this one server (instant) instead of globally (can take a while to appear). For development. Without it, the bot removes any server-only commands left over from dev mode in each server it is in, so commands don't show twice. |
 | `CIABOT_YTDLP` | no | Path to yt-dlp for video uploads, or `off` to switch uploads off. Default: `yt-dlp` next to the binary, then on `PATH`. |
@@ -141,18 +142,20 @@ if the token ever leaks.
 | Command | Who | What |
 |---|---|---|
 | `/cia status` | anyone | What the agency is up to in this server. |
-| `/leaderboard tally:` | anyone | A tally's top 10, under its header. Visible to the channel. |
+| `/cia leaderboard tally:` | anyone | A tally's top 10, under its header. Visible to the channel. |
 | `/cia-admin pause\|resume\|words\|styles\|set\|channels` | mods | Redaction settings, and switches for tallies and reactions to people. |
 | `/cia-admin reactions add\|remove\|list` | mods | React to a person's messages some of the time. |
 | `/cia-admin exclude add\|remove\|list` | mods | Leave users or roles out of features. |
 | `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds:` | mods | Embed fixes: the bot replies to Instagram, Twitter/X, TikTok, Reddit and Bluesky links with a fixer link that previews, and hides the original's preview. Instagram videos are uploaded as files instead (TikTok and Facebook can be too, see Video uploads); `embeds add upload:` turns that on or off per site. |
-| `/tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
+| `/cia-admin tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
+| `/cia-admin tally topic\|test` | mods | Count messages by what they're about, see [Topics](#topics). |
 | `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause and tally counts, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
 | `/cia-admin sync push` | mods | Refused by this bot, see [Sync](#sync). |
 
-Mods are members with Manage Messages; server admins can change who may use `/cia-admin` and
-`/tally` in Server Settings > Integrations. Every server starts with the `js` tally. Exact
-behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6 and 8.
+Mods are members with Manage Messages; server admins can change who may use `/cia-admin` in
+Server Settings > Integrations. Permissions set there for the old `/tally` don't carry over to it.
+Every server starts with the `js` tally. Exact
+behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6, 8 and 11.
 
 ## Message rules
 
@@ -166,6 +169,19 @@ behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6 and 8.
 - `/cia-admin exclude` leaves a user or role out of `redaction`, `tallies`, `embeds`, `reactions`,
   `dossiers` or everything. With `dossiers`, new messages aren't recorded; an existing file stays
   until `/cia-admin dossier remove-user`.
+
+## Topics
+
+Off by default. With a [local topic worker](dossier-worker/README.md) running, set
+`CIABOT_TOPIC_SOCKET` to its socket. Messages never leave the machine. Then:
+
+- `/cia-admin tally create topic:` or `/cia-admin tally topic` makes a tally count messages close to
+  its examples, and `/cia-admin tally test` shows how a message scores.
+- `/cia-admin set random_mode:keywords` makes random redaction pick a message's key words.
+
+Run a separate worker from the dossiers' one, so neither waits for the other. `/cia status` shows
+the model's state. While it isn't ready, tallies count by words and random redaction picks random
+words.
 
 ## Sync
 
@@ -196,8 +212,7 @@ spec:
 - `/cia-admin sync push` is refused. A push makes the other bots exactly like the sender, and
   this bot's data has no dossiers or scores, so they would delete theirs. It does apply a push
   from another bot.
-- A tally's `topic` and `topic_threshold`, which other bots count by, are kept and sent on
-  unchanged, but this bot only counts by words.
+- Without a topic worker, a tally's topic is kept and sent on, but this bot counts by words only.
 - A server this bot already had keeps `random_chance` 0 and has no reaction rules or exclusions
   until they are set, and its settings events carry those values. When joining bots that already use
   these settings, run `sync push` from one of them before changing any setting here.

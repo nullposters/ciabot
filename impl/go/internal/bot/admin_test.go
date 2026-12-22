@@ -77,6 +77,7 @@ func TestAdminCommandCreate(t *testing.T) {
 		"sync":      {"push"},
 		"channels":  {"allow", "deny", "clear", "list", "scope"},
 		"reactions": {"add", "remove", "list"}, "exclude": {"add", "remove", "list"},
+		"tally":   {"create", "topic", "test", "delete", "reset", "list", "words-add", "words-remove", "reaction", "header", "cooldown", "skip-urls"},
 		"embeds":  {"add", "remove", "list"},
 		"dossier": {"activate", "deactivate", "add-user", "remove-user", "set-topic", "topic-emoji", "remove-topic", "topics"},
 	}

@@ -54,7 +54,6 @@ type fileTally struct {
 	Cooldown int64  `toml:"cooldown"`
 	SkipURLs bool   `toml:"skip_urls"`
 	// Topic and TopicThreshold (spec section 5.1) are written only for a tally that has a topic.
-	// This bot doesn't count by topic; it carries them for the bots that do.
 	Topic          []string  `toml:"topic,omitempty"`
 	TopicThreshold int       `toml:"topic_threshold,omitzero"`
 	Words          fileWords `toml:"words"`
@@ -65,6 +64,7 @@ type fileTally struct {
 type settingsData struct {
 	RandomChance     int             `toml:"random_chance"`
 	RandomWordChance int             `toml:"random_word_chance"`
+	RandomMode       string          `toml:"random_mode"`
 	ChannelsCover    string          `toml:"channels_cover"`
 	TalliesEnabled   bool            `toml:"tallies_enabled"`
 	ReactionsEnabled bool            `toml:"reactions_enabled"`
@@ -117,6 +117,7 @@ func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 	d := settingsData{
 		Format:       settingsFormat,
 		RandomChance: s.RandomChance, RandomWordChance: s.RandomWordChance,
+		RandomMode:     cmp.Or(s.RandomMode, "words"),
 		ChannelsCover:  cmp.Or(s.ChannelsCover, "redaction"),
 		TalliesEnabled: s.TalliesEnabled, ReactionsEnabled: s.ReactionsEnabled,
 		Reactions: []fileReaction{}, Exclusions: []fileExclusion{},
@@ -249,6 +250,10 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 			r.integer(key, v, &s.RandomChance, "an integer in hundredths of a percent")
 		case "random_word_chance":
 			r.integer(key, v, &s.RandomWordChance, "an integer in hundredths of a percent")
+		case "random_mode":
+			if value, ok := r.text(key, v); ok && r.want(key, value == "words" || value == "keywords", "words or keywords") {
+				s.RandomMode = value
+			}
 		case "channels_cover":
 			if value, ok := r.text(key, v); ok && r.want(key, value == "redaction" || value == "everything", "redaction or everything") {
 				s.ChannelsCover = value
@@ -539,7 +544,7 @@ func (r *fileReader) tallies(v any) ([]store.Tally, bool) {
 		"cooldown":  {isInt, "whole seconds"},
 		"skip_urls": {isBool, "true or false"},
 		"words":     {isTable, "a table with `word` and `substring` lists"},
-		// Kept, not used: this bot doesn't count by topic (spec section 11).
+		// Spec section 11.
 		"topic":           {isList, "a list of texts"},
 		"topic_threshold": {isInt, "a whole percent"},
 	}, "name", "reaction")
@@ -584,8 +589,11 @@ func (r *fileReader) tallies(v any) ([]store.Tally, bool) {
 				ok = false
 				continue
 			}
-			if len(topic) > 0 {
-				tally.Topic = topic
+			// Read like typed examples (spec section 6.2), but a blank one stays and refuses the file.
+			for _, example := range topic {
+				if example = normalizeWord(example); !slices.Contains(tally.Topic, example) {
+					tally.Topic = append(tally.Topic, example)
+				}
 			}
 		}
 		if threshold, has := t["topic_threshold"].(int64); has {
@@ -666,6 +674,7 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 	scalar("max_chance", a.MaxChance, b.MaxChance)
 	scalar("random_chance", a.RandomChance, b.RandomChance)
 	scalar("random_word_chance", a.RandomWordChance, b.RandomWordChance)
+	scalar("random_mode", a.RandomMode, b.RandomMode)
 	scalar("channels_cover", a.ChannelsCover, b.ChannelsCover)
 	scalar("tallies_enabled", a.TalliesEnabled, b.TalliesEnabled)
 	scalar("reactions_enabled", a.ReactionsEnabled, b.ReactionsEnabled)
