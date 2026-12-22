@@ -124,7 +124,7 @@ func TestStatusMessage(t *testing.T) {
 			"**Bypass:** messages starting with \">>\"\n" +
 			"**Random redaction:** 0.5% of messages; 8% per word\n" +
 			"**Tallies:** on · **Reactions to people:** on\n" +
-			"**Embed fixes:** 6 sites, on"},
+			"**Embed fixes:** 6 sites, on (replace)"},
 		{name: "words and no bypass", s: withWords, tallies: 3, want: "**Redaction:** watching\n" +
 			"**Chances:** 20% for the first trigger word, +15 per extra word, at most 90%\n" +
 			"**Trigger words:** 2 · **Styles:** 15 · **Tallies:** 3\n" +

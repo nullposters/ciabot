@@ -59,6 +59,7 @@ func (g *syncedGuild) is(id snowflake.ID) bool {
 type syncAPI interface {
 	GetMessages(channelID snowflake.ID, around snowflake.ID, before snowflake.ID, after snowflake.ID, limit int, opts ...rest.RequestOpt) ([]discord.Message, error)
 	CreateMessage(channelID snowflake.ID, messageCreate discord.MessageCreate, opts ...rest.RequestOpt) (*discord.Message, error)
+	stickerAPI
 }
 
 // syncGuildInfo is what sync needs to know about the sync channel's server.
@@ -181,6 +182,14 @@ func (r *syncRunner) run(ctx context.Context) {
 				return found
 			}
 			return true
+		},
+		hasSticker: func(ctx context.Context, id snowflake.ID) bool {
+			has, err := stickerCheck(ctx, r.api, guildID)
+			if err != nil {
+				r.log.Warn("sync: list the server's stickers, keeping the event's", slog.Any("err", safeErr(err)))
+				return true
+			}
+			return has(id)
 		},
 		send: func(ctx context.Context, text string, body []byte) error {
 			_, err := r.api.CreateMessage(r.channel, discord.MessageCreate{

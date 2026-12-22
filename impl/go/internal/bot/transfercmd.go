@@ -47,8 +47,8 @@ func exportMessage(ctx context.Context, st *store.Store, guildID snowflake.ID, s
 	header := fmt.Sprintf(`CIABot settings for %s, exported %s UTC.
 Load them with /%s import, in this server or another. A key you leave out keeps its
 current value; a key that's here replaces it whole (all trigger words, all tallies...).
-Chances are whole percents, cooldowns seconds. Tally counts and the pause aren't in
-this file: export data:true sends them in a data file.`,
+Chances are whole percents, cooldowns seconds, tracking_sticker 0 none. Tally counts
+and the pause aren't in this file: export data:true sends them in a data file.`,
 		strings.ReplaceAll(server, "\n", " "), now.UTC().Format("2006-01-02 15:04"), adminCommandName)
 	settings, err := dumpSettings(s, tallies, header)
 	if err != nil {
@@ -83,6 +83,8 @@ type importer struct {
 	// hasChannel reports whether the server has a channel.
 	hasChannel func(snowflake.ID) bool
 	hasRole    func(snowflake.ID) bool
+	// hasSticker reports whether the server has a sticker; nil when that isn't known.
+	hasSticker func(snowflake.ID) bool
 }
 
 // what the file holds, for the replies.
@@ -123,7 +125,7 @@ func (im importer) preview(ctx context.Context, now time.Time) (changes, notes [
 	return describeSettingsImport(s, tallies, loaded), notes, nil
 }
 
-// load applies a settings file over the server's settings, leaving out channels it doesn't have.
+// load applies a settings file over the server's settings, leaving out what the server doesn't have.
 func (im importer) load(raw map[string]any, s store.Settings, tallies []store.Tally) (loadedSettings, []string, error) {
 	loaded, err := loadSettingsFile(raw, s, tallies)
 	if err != nil {
@@ -140,6 +142,11 @@ func (im importer) load(raw map[string]any, s store.Settings, tallies []store.Ta
 	}
 	if _, ok := raw["channels"]; ok && im.hasChannel != nil {
 		if note := dropMissingChannels(&loaded.settings, im.hasChannel); note != "" {
+			notes = append(notes, note)
+		}
+	}
+	if _, ok := raw["tracking_sticker"]; ok && im.hasSticker != nil {
+		if note := dropMissingSticker(&loaded.settings, im.hasSticker); note != "" {
 			notes = append(notes, note)
 		}
 	}
@@ -339,6 +346,11 @@ func (a admin) importFile(e *handler.CommandEvent) error {
 			c, ok := e.Client().Caches.Channel(id)
 			return ok && c.GuildID() == *guildID
 		},
+	}
+	if !isDataFile(content) {
+		if im.hasSticker, err = stickerCheck(e.Ctx, e.Client().Rest, *guildID); err != nil {
+			a.log.Warn("import: list the server's stickers, keeping the file's", slog.Any("err", safeErr(err)))
+		}
 	}
 	now := a.now()
 	changes, notes, err := im.preview(e.Ctx, now)

@@ -1,6 +1,7 @@
 package embed
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -78,7 +79,7 @@ func TestFindRepeatPastLimitStillHides(t *testing.T) {
 	// A repeat of a link already in the reply is fixed, even once the reply is full.
 	text := strings.Repeat("https://instagram.com/p/A ", 1) +
 		"https://instagram.com/p/B https://instagram.com/p/C https://instagram.com/p/D https://instagram.com/p/E https://instagram.com/p/A"
-	got := Find(text, DefaultRules())
+	got := Find(text, DefaultRules(), nil)
 	if len(got.Links) != MaxLinks || !got.HidePreviews {
 		t.Errorf("Find = %+v, want %d links and hidden previews", got, MaxLinks)
 	}
@@ -126,5 +127,38 @@ func TestDefaultRulesAreValid(t *testing.T) {
 	a[0].Host = "changed.test"
 	if DefaultRules()[0].Host == "changed.test" {
 		t.Error("DefaultRules shares its slice")
+	}
+}
+
+func TestFakeQueryDraws(t *testing.T) {
+	// Every character of a kind comes up, and no two long fakes are the same.
+	seen, fakes := map[rune]bool{}, map[string]bool{}
+	for range 200 {
+		fake := FakeQuery("?k=" + strings.Repeat("aA0", 20))
+		fakes[fake] = true
+		for _, r := range fake[3:] {
+			seen[r] = true
+		}
+	}
+	if len(seen) != 26+26+10 || len(fakes) != 200 {
+		t.Errorf("%d characters and %d different fakes, want 62 and 200", len(seen), len(fakes))
+	}
+	// An escape takes the two characters after the %, whatever they are.
+	checkMask(t, "?a=%é9b&c=%&d=1", FakeQuery("?a=%é9b&c=%&d=1"), "------a-------0")
+}
+
+func TestFindFakesAfterDroppingRepeats(t *testing.T) {
+	calls := 0
+	fake := func(query string) string { calls++; return fmt.Sprintf("%s#%d", query, calls) }
+	text := "https://x.com/a/status/1?s=20 https://x.com/a/status/1?s=21 https://x.com/a/status/2"
+	got := Find(text, DefaultRules(), fake)
+	if want := []string{"https://fxtwitter.com/a/status/1?s=20#1", "https://fxtwitter.com/a/status/2"}; !slices.Equal(got.Links, want) || !got.HidePreviews {
+		t.Errorf("Find = %+v, want %q", got, want)
+	}
+	// In the text, every link gets its own draws.
+	calls = 0
+	fixed, _ := FixText(text, DefaultRules(), fake)
+	if want := "https://fxtwitter.com/a/status/1?s=20#1 https://fxtwitter.com/a/status/1?s=21#2 https://fxtwitter.com/a/status/2"; fixed != want {
+		t.Errorf("FixText = %q, want %q", fixed, want)
 	}
 }

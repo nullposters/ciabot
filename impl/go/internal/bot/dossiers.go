@@ -53,7 +53,7 @@ func (c *dossierCollector) hook(ctx context.Context, in incoming, out outcome) {
 	}
 	activity := store.DossierActivity{
 		Guild: in.GuildID, User: m.Author.ID, Message: m.ID,
-		Channel: ch.WebhookChannelID, Sent: m.ID.Time(), Redacted: out.Replay != nil,
+		Channel: ch.WebhookChannelID, Sent: m.ID.Time(), Redacted: out.Redacted,
 	}
 	if reply := replyTo(in.GuildID, m); reply != nil && reply.GuildID == in.GuildID && reply.ChannelID == m.ChannelID {
 		activity.ReplyTo = reply.AuthorID

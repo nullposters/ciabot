@@ -20,6 +20,7 @@ import (
 
 	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/dossiertopics"
+	"github.com/nullposters/ciabot/impl/go/internal/embed"
 	"github.com/nullposters/ciabot/impl/go/internal/match"
 	"github.com/nullposters/ciabot/impl/go/internal/redact"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
@@ -65,9 +66,13 @@ type incoming struct {
 // outcome is what the cover-up did with a message. Hooks get it so they can act on whichever
 // message is still visible.
 type outcome struct {
-	// Replay is the censored copy posted through the webhook. Nil when the message was left
-	// alone (not redacted, skipped, or the cover-up failed); the original is then still there.
+	// Replay is the copy posted through the webhook, censored, with its links fixed, or both. Nil
+	// when the message was left alone (nothing to change, skipped, or the replay failed); the
+	// original is then still there.
 	Replay *discord.Message
+	// Redacted and Fixed say what the replay changed: words redacted, links fixed (spec section
+	// 8.5).
+	Redacted, Fixed bool
 	// ThreadID is the thread the replay is in, or zero when it isn't in a thread.
 	ThreadID snowflake.ID
 }
@@ -190,14 +195,22 @@ func skipReason(s store.Settings, m discord.Message, ch channelInfo, now time.Ti
 	switch {
 	case bypassed(s, m):
 		return "bypass prefix"
-	case len(m.Attachments) > 0 || len(m.StickerItems) > 0 || m.Poll != nil:
-		return "attachments, stickers or poll"
 	case !s.Enabled:
 		return "disabled"
 	case s.Paused(now):
 		return "paused"
 	case !channelAllowed(s, ch):
 		return "channel list"
+	}
+	return irreplaceable(m, ch)
+}
+
+// irreplaceable says why a message can't be replaced by a replay at all, whether to redact it or to
+// fix its links (spec sections 4.1, items 4 and 7, and 8.5). Empty means it can.
+func irreplaceable(m discord.Message, ch channelInfo) string {
+	switch {
+	case len(m.Attachments) > 0 || len(m.StickerItems) > 0 || m.Poll != nil:
+		return "attachments, stickers or poll"
 	case ch.ThreadID != 0 && ch.ForumPost && m.ID == ch.ThreadID:
 		return "forum post opener"
 	}
@@ -225,9 +238,9 @@ func channelAllowed(s store.Settings, ch channelInfo) bool {
 	return true
 }
 
-// coverUp redacts a message and, when anything was redacted, replays the censored copy and
-// deletes the original. The replay goes out first: the original is only deleted once its
-// replacement exists, and if the delete fails the replay is taken back.
+// coverUp redacts a message and, with embeds_mode replace, fixes its links. When either changed the
+// text, one replay with both replaces the message. If that replay can't go out, a redacted message is
+// replayed with the censored text alone, and the embed fixer replies with the links.
 func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
 	m := in.Message
 	log := p.log.With(
@@ -245,7 +258,13 @@ func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
 		}
 		settings = &loaded
 	}
-	if excluded(settings, m, store.FeatureRedaction) || (len(settings.Words) == 0 && settings.RandomChance == 0) {
+	redacts := !excluded(settings, m, store.FeatureRedaction) && (len(settings.Words) > 0 || settings.RandomChance > 0)
+	rules := store.EmbedRules(settings.EmbedFixes)
+	fixed, fixes := "", false
+	if settings.EmbedsEnabled && settings.EmbedsMode == store.EmbedsReplace && !excluded(settings, m, store.FeatureEmbeds) {
+		fixed, fixes = embed.FixText(m.Content, rules, embed.FakeQuery)
+	}
+	if !redacts && !fixes {
 		return outcome{}
 	}
 
@@ -254,33 +273,72 @@ func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
 		log.Error("cover-up: look up channel", slog.Any("err", err))
 		return outcome{}
 	}
-	if reason := skipReason(*settings, m, ch, p.now()); reason != "" {
-		log.Debug("cover-up: skipped", slog.String("reason", reason))
-		return outcome{}
+	res := redact.Result{}
+	if redacts {
+		if reason := skipReason(*settings, m, ch, p.now()); reason != "" {
+			log.Debug("cover-up: skipped", slog.String("reason", reason))
+		} else {
+			res = p.censor(ctx, m.Content, *settings)
+		}
 	}
-
-	var rank func() [][]match.Match
-	if settings.RandomMode == "keywords" && p.model != nil {
-		rank = func() [][]match.Match { return p.model.rank(ctx, m.Content) }
+	if fixes && irreplaceable(m, ch) == "" {
+		if res.Changed {
+			fixed, fixes = embed.FixText(res.Text, rules, embed.FakeQuery)
+		}
+		if fixes {
+			replay, retry := p.replace(ctx, log, in, ch, fixed)
+			if replay != nil {
+				log.Info("cover-up: message replaced with its links fixed",
+					slog.Int("found", res.Found), slog.Int("redacted", res.Redacted),
+					slog.String("replay_id", replay.ID.String()))
+				return outcome{Replay: replay, ThreadID: ch.ThreadID, Redacted: res.Changed, Fixed: true}
+			}
+			if !retry {
+				return outcome{}
+			}
+		}
 	}
-	res := redact.WithRandom(m.Content, match.New(terms(settings.Words)), redact.Chances{
-		Base: settings.BaseChance, Escalation: settings.Escalation, Max: settings.MaxChance,
-	}, settings.RandomChance, settings.RandomWordChance, settings.Styles, p.rng, rank)
 	if !res.Changed {
 		return outcome{}
 	}
-
-	content, ok := buildReplay(res.Text, replyTo(in.GuildID, m))
-	if !ok {
-		log.Info("cover-up: censored message too long to replay, left alone")
+	replay, _ := p.replace(ctx, log, in, ch, res.Text)
+	if replay == nil {
 		return outcome{}
+	}
+	log.Info("cover-up: message redacted",
+		slog.Int("found", res.Found), slog.Int("redacted", res.Redacted),
+		slog.String("replay_id", replay.ID.String()))
+	return outcome{Replay: replay, ThreadID: ch.ThreadID, Redacted: true}
+}
+
+// censor redacts a message's text with the server's settings.
+func (p *pipeline) censor(ctx context.Context, content string, settings store.Settings) redact.Result {
+	var rank func() [][]match.Match
+	if settings.RandomMode == "keywords" && p.model != nil {
+		rank = func() [][]match.Match { return p.model.rank(ctx, content) }
+	}
+	return redact.WithRandom(content, match.New(terms(settings.Words)), redact.Chances{
+		Base: settings.BaseChance, Escalation: settings.Escalation, Max: settings.MaxChance,
+	}, settings.RandomChance, settings.RandomWordChance, settings.Styles, p.rng, rank)
+}
+
+// replace replays text in place of the message and deletes the original (spec section 4.5). The
+// replay goes out first: the original is only deleted once its replacement exists, and if the delete
+// fails the replay is taken back. It returns nil when the message was left alone; retry says whether
+// another text could still work, because this one was too long or couldn't be posted.
+func (p *pipeline) replace(ctx context.Context, log *slog.Logger, in incoming, ch channelInfo, text string) (replay *discord.Message, retry bool) {
+	m := in.Message
+	content, ok := buildReplay(text, replyTo(in.GuildID, m))
+	if !ok {
+		log.Info("cover-up: message too long to replay, left alone")
+		return nil, true
 	}
 
 	if missing := ch.missing(discord.PermissionManageMessages, discord.PermissionManageWebhooks); len(missing) > 0 {
 		log.Warn("cover-up: missing permissions, message left alone",
 			slog.String("missing", strings.Join(missing, ", ")),
 			slog.String("webhook_channel_id", ch.WebhookChannelID.String()))
-		return outcome{}
+		return nil, false
 	}
 
 	name, avatar := replayIdentity(in.GuildID, m)
@@ -295,7 +353,7 @@ func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
 			slog.String("webhook_channel_id", ch.WebhookChannelID.String()),
 			slog.String("missing", permissionHint(err, "Manage Webhooks")),
 			slog.Any("err", safeErr(err)))
-		return outcome{}
+		return nil, true
 	}
 
 	// The replay is out: finish the job (delete, or take the replay back) even if ctx ran out
@@ -309,12 +367,9 @@ func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
 		if err := p.api.DeleteWebhookMessage(hook.ID, hook.Token, replay.ID, ch.ThreadID, rest.WithCtx(ctx)); err != nil {
 			log.Error("cover-up: take back replay", slog.String("replay_id", replay.ID.String()), slog.Any("err", safeErr(err)))
 		}
-		return outcome{}
+		return nil, false
 	}
-	log.Info("cover-up: message redacted",
-		slog.Int("found", res.Found), slog.Int("redacted", res.Redacted),
-		slog.String("replay_id", replay.ID.String()))
-	return outcome{Replay: replay, ThreadID: ch.ThreadID}
+	return replay, false
 }
 
 // terms converts stored trigger words to matcher terms.
@@ -363,7 +418,7 @@ func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store
 	p.model = model
 	tallies := &tallyCounter{tallies: st, api: client.Rest, now: time.Now, log: p.log, model: model}
 	fixer := &embedFixer{
-		settings: st, channels: p.channels, api: client.Rest, log: p.log,
+		settings: st, channels: p.channels, api: client.Rest, rng: p.rng, log: p.log,
 		videos: videos, slot: make(chan struct{}, 1), stopping: ctx,
 		limit: func(guildID snowflake.ID) int64 {
 			if g, ok := client.Caches.Guild(guildID); ok {

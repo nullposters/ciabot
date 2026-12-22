@@ -28,12 +28,8 @@ const (
 // issues. A settings file's key for one is ignored here, so a case whose file sets one is
 // skipped, and their values in a case's want aren't checked. Remove a key when it's built.
 var plannedSettings = map[string]string{
-	"embeds_mode":               "#110",
-	"tracking_sticker":          "#114",
-	"tracking_sticker_chance":   "#123",
-	"tracking_sticker_cooldown": "#123",
-	"dossiers_enabled":          "#146",
-	"dossier_interests":         "#146",
+	"dossiers_enabled":  "#146",
+	"dossier_interests": "#146",
 }
 
 func readCases(t *testing.T, path string, v any) {

@@ -28,7 +28,8 @@ func customServer(t *testing.T, st *store.Store, guild snowflake.ID) {
 		s.Words = []store.Word{{Text: "nuke"}, {Text: "dirty bomb"}, {Text: "js", Mode: store.MatchSubstring}}
 		s.Styles = []string{"[GONE]", "█"}
 		s.ChannelMode, s.Channels = store.ChannelsDeny, []snowflake.ID{30, 10}
-		s.EmbedsEnabled = false
+		s.EmbedsEnabled, s.EmbedsMode = false, store.EmbedsReply
+		s.TrackingSticker, s.TrackingStickerChance, s.TrackingStickerCooldown = 70, 25, 3600
 		s.EmbedFixes = []store.EmbedFix{{Site: "x.com", Host: "fixupx.com", KeepQuery: true, Upload: true}}
 		*ts = []store.Tally{
 			{Name: "food", Words: []store.Word{{Text: "pizza"}}, Reaction: "🍕", Header: "Hungry", Cooldown: time.Hour},
@@ -222,7 +223,7 @@ word = ["nuke"]
 		"Styles: 15 → 1 (1 added, 15 removed)",
 		"Channel list: every channel → only 2 channels",
 		"Embed fix for `x.com`: `fxtwitter.com` → `fixupx.com`",
-		"New embed fix `example.com` → `fixexample.com` (drops the query)",
+		"New embed fix `example.com` → `fixexample.com` (fakes the query)",
 		"No more embed fix for `instagram.com`",
 	}
 	if len(changes) < len(want) || !slices.Equal(changes[:len(want)], want) {
@@ -433,5 +434,36 @@ func mapKeys[V any](m map[string]V) func(func(string) bool) {
 				return
 			}
 		}
+	}
+}
+
+func TestSettingsImportDropsMissingSticker(t *testing.T) {
+	st := openTestStore(t)
+	file := []byte("format = 1\ntracking_sticker = 70\ntracking_sticker_chance = 50\n")
+	const note = "Left out the tracking sticker: it isn't one of this server's stickers."
+	for _, tt := range []struct {
+		has  func(snowflake.ID) bool
+		want snowflake.ID
+	}{
+		{func(snowflake.ID) bool { return false }, 0},
+		{func(id snowflake.ID) bool { return id == 70 }, 70},
+		{nil, 70}, // not known
+	} {
+		im := importer{st: st, guildID: 1, content: file, hasSticker: tt.has}
+		_, notes, err := im.apply(context.Background(), transferNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s, _ := serverState(t, st, 1); s.TrackingSticker != tt.want || s.TrackingStickerChance != 50 || slices.Contains(notes, note) != (tt.want == 0) {
+			t.Errorf("sticker %d, chance %d, notes %q; want sticker %d", s.TrackingSticker, s.TrackingStickerChance, notes, tt.want)
+		}
+	}
+	// A file without the key leaves the server's sticker alone, whatever the server has.
+	im := importer{st: st, guildID: 1, content: []byte("format = 1\nenabled = false\n"), hasSticker: func(snowflake.ID) bool { return false }}
+	if _, notes, err := im.apply(context.Background(), transferNow); err != nil || len(notes) != 0 {
+		t.Errorf("notes %q, %v; want none", notes, err)
+	}
+	if s, _ := serverState(t, st, 1); s.TrackingSticker != 70 {
+		t.Errorf("sticker = %d, want 70 kept", s.TrackingSticker)
 	}
 }
