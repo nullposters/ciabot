@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -153,7 +154,9 @@ func newEmbedHarness(ch channelInfo) *embedHarness {
 		channels: fakeChannels{info: ch},
 		api:      h.api,
 		log:      slog.New(slog.NewTextHandler(h.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		rng:      constRand(0),
 	}
+	h.settings.s.EmbedsMode = store.EmbedsReply
 	return h
 }
 
@@ -170,8 +173,9 @@ func TestEmbedFixRepliesAndHidesPreviews(t *testing.T) {
 		t.Fatalf("replies = %d, want 1", len(h.api.replies))
 	}
 	r := h.api.replies[0]
-	if want := "https://kkinstagram.com/reel/AbC/\nhttps://fxtwitter.com/a/status/1"; r.create.Content != want {
-		t.Errorf("reply = %q, want %q", r.create.Content, want)
+	// The tracking query is swapped for a fake one.
+	if want := regexp.MustCompile(`^https://kkinstagram\.com/reel/AbC/\?igsh=[a-z]\nhttps://fxtwitter\.com/a/status/1$`); !want.MatchString(r.create.Content) {
+		t.Errorf("reply = %q, want it to match %s", r.create.Content, want)
 	}
 	ref := r.create.MessageReference
 	if r.channel != testChannel || ref == nil || *ref.MessageID != testMessage || *ref.ChannelID != testChannel || *ref.GuildID != testGuild {
@@ -880,7 +884,8 @@ func pipelineWithFixer(t *testing.T) (*harness, *fakeEmbedAPI) {
 	ch.Perms |= discord.PermissionSendMessages | discord.PermissionEmbedLinks
 	h := newHarness(t, ch)
 	api := &fakeEmbedAPI{}
-	fixer := &embedFixer{settings: h.settings, channels: fakeChannels{info: ch}, api: api, log: h.p.log}
+	fixer := &embedFixer{settings: h.settings, channels: fakeChannels{info: ch}, api: api, rng: h.p.rng, log: h.p.log}
+	h.settings.s.EmbedsMode = store.EmbedsReply
 	h.p.hooks = append(h.p.hooks, fixer.hook)
 	return h, api
 }

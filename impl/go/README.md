@@ -28,9 +28,9 @@ runs (`.env` is gitignored).
 |---|---|---|
 | `DISCORD_TOKEN` | yes | Bot token. Never logged. |
 | `CIABOT_DB` | no | SQLite database file. Default `$STATE_DIRECTORY/ciabot.db` when systemd sets `STATE_DIRECTORY`, else `./ciabot.db`. |
-| `CIABOT_DOSSIER_GUILDS` | no | Comma-separated server IDs that may activate Go dossiers. Empty leaves dossiers unavailable. |
+| `CIABOT_DOSSIERS` | no | `enlist` for the spec's [dossiers](#dossiers), which people opt into, `roster` for Go's own, `off` (the default) for none. It covers every server the bot is in. |
 | `CIABOT_DOSSIER_SOCKET` | no | Absolute Unix socket path for the local dossier topic worker. Without it, activity still counts. |
-| `CIABOT_TOPIC_SOCKET` | no | Absolute path of a local topic worker's Unix socket, for tally topics and key word redaction. Must differ from `CIABOT_DOSSIER_SOCKET`. |
+| `CIABOT_TOPIC_SOCKET` | no | Absolute path of a local topic worker's Unix socket, for tally topics, key word redaction and the interests of `enlist` dossiers. Must differ from `CIABOT_DOSSIER_SOCKET`. |
 | `CIABOT_DOSSIER_THRESHOLD` | no | Minimum topic cosine score, from 0 to 1. Defaults to 0.35. |
 | `CIABOT_DEV_GUILD_ID` | no | Register slash commands in this one server (instant) instead of globally (can take a while to appear). For development. Without it, the bot removes any server-only commands left over from dev mode in each server it is in, so commands don't show twice. |
 | `CIABOT_YTDLP` | no | Path to yt-dlp for video uploads, or `off` to switch uploads off. Default: `yt-dlp` next to the binary, then on `PATH`. |
@@ -38,13 +38,16 @@ runs (`.env` is gitignored).
 | `CIABOT_SYNC_CHANNEL` | no | The ID of a private text channel in a server this bot shares with other CIABots. Set it together with `CIABOT_SYNC_PEERS`, or neither. See [Sync](#sync). |
 | `CIABOT_SYNC_PEERS` | no | The user IDs of the other bots to sync with, comma-separated, at most 25. |
 | `CIABOT_SYNC_ACT` | no | `true` (the default) or `false`. With `false` the bot keeps syncing but acts on no message in the synced server, and shows as Idle. |
+| `CIABOT_COMMAND_NAME` | no | The name of the bot's commands: `/<name>` and `/<name>-admin`, in every server. Default: `cia`. 1 to 26 of `a-z`, `0-9`, `-` and `_`, and not `tally` or `leaderboard`. |
+| `CIABOT_RAADS_URL` | no | An `https://` page where people can take the RAADS-R, which `/cia raads take` links to. At most 500 characters. A bad link stops the bot at startup. |
 
 Per-server settings (trigger words, chances, tallies, pause) live in the database and are changed with
 slash commands, not env vars.
 
 ## Video uploads
 
-For embed-fix rules with `upload` on (Instagram by default), the bot posts the post's video itself
+Only with `/cia-admin set embeds_mode:reply`: replacing messages, the default for new servers, uploads
+nothing. For embed-fix rules with `upload` on (Instagram by default), the bot posts the post's video itself
 and falls back to the fixer link when it can't ([spec section 8.8](../../spec/SPEC.md)). It needs
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) on the host: the standalone `yt-dlp_linux` release binary
 next to `ciabot` works. Keep it current (`yt-dlp -U`), since sites change and old versions stop working.
@@ -132,7 +135,8 @@ Logs go to stdout. `Ctrl+C` (SIGINT) or SIGTERM shuts it down cleanly.
 ## Inviting the bot
 
 Gateway intents: Guilds, Guild Messages, Message Content, and Guild Presences when sync is set up. Permissions the bot needs: View Channels, Send Messages, Send Messages in Threads, Read Message History,
-Manage Messages, Manage Webhooks, Add Reactions, Use External Emojis, Embed Links, Attach Files. Embed fixes need Embed Links
+Manage Messages, Manage Webhooks, Add Reactions, Use External Emojis, Embed Links, Attach Files. Embed fixes need Manage Messages
+and Manage Webhooks to replace the message, Embed Links
 to reply with a preview, Attach Files to upload videos, and Manage Messages to hide the original's; a bot invited before them needs Embed Links
 and Attach Files (and Send Messages in Threads, for threads) added to its role. Administrator works too but isn't needed, and is a bigger blast radius
 if the token ever leaks.
@@ -143,19 +147,21 @@ if the token ever leaks.
 |---|---|---|
 | `/cia status` | anyone | What the agency is up to in this server. |
 | `/cia leaderboard tally:` | anyone | A tally's top 10, under its header. Visible to the channel. |
+| `/cia raads set\|view\|forget\|take\|leaderboard` | anyone | Save, see or delete your own RAADS-R total (0 to 240) in this server, get a link to take it, or see the server's top 10. Only you see the replies, but every saved score counts for the leaderboard, which anyone in the server can open. |
 | `/cia-admin pause\|resume\|words\|styles\|set\|channels` | mods | Redaction settings, and switches for tallies and reactions to people. |
 | `/cia-admin reactions add\|remove\|list` | mods | React to a person's messages some of the time. |
 | `/cia-admin exclude add\|remove\|list` | mods | Leave users or roles out of features. |
-| `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds:` | mods | Embed fixes: the bot replies to Instagram, Twitter/X, TikTok, Reddit and Bluesky links with a fixer link that previews, and hides the original's preview. Instagram videos are uploaded as files instead (TikTok and Facebook can be too, see Video uploads); `embeds add upload:` turns that on or off per site. |
+| `/cia-admin embeds add\|remove\|list`, `/cia-admin set embeds: embeds_mode:` | mods | Embed fixes for Instagram, Twitter/X, TikTok, Reddit and Bluesky links, with a fixer link that previews and a fake tracking query. With `embeds_mode:replace` (new servers) the bot reposts the message with its links fixed. With `reply` (servers set up before the setting existed), or when it can't repost, it replies with the links and hides the original's preview. With `reply`, Instagram videos are uploaded as files instead (TikTok and Facebook can be too, see Video uploads); `embeds add upload:` turns that on or off per site. |
+| `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | Reply with one of the server's stickers when a link had tracking junk. No options turns it off. Cooldowns are kept in memory, so a restart ends them. |
 | `/cia-admin tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
 | `/cia-admin tally topic\|test` | mods | Count messages by what they're about, see [Topics](#topics). |
-| `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause and tally counts, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
-| `/cia-admin sync push` | mods | Refused by this bot, see [Sync](#sync). |
+| `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause, tally counts and RAADS-R scores, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
+| `/cia-admin sync push` | mods | Make every synced bot exactly like this one, see [Sync](#sync). |
 
 Mods are members with Manage Messages; server admins can change who may use `/cia-admin` in
 Server Settings > Integrations. Permissions set there for the old `/tally` don't carry over to it.
 Every server starts with the `js` tally. Exact
-behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6, 8 and 11.
+behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6, 8, 11 and 12.
 
 ## Message rules
 
@@ -168,7 +174,7 @@ behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6, 8 and
   keep it off until a mod sets `/cia-admin set random_chance:`.
 - `/cia-admin exclude` leaves a user or role out of `redaction`, `tallies`, `embeds`, `reactions`,
   `dossiers` or everything. With `dossiers`, new messages aren't recorded; an existing file stays
-  until `/cia-admin dossier remove-user`.
+  until `/cia-admin dossier remove-user` (`roster`) or `/cia dossier forget` (`enlist`).
 
 ## Topics
 
@@ -178,8 +184,9 @@ Off by default. With a [local topic worker](dossier-worker/README.md) running, s
 - `/cia-admin tally create topic:` or `/cia-admin tally topic` makes a tally count messages close to
   its examples, and `/cia-admin tally test` shows how a message scores.
 - `/cia-admin set random_mode:keywords` makes random redaction pick a message's key words.
+- `enlist` [dossiers](#dossiers) score enlisted people's messages for interests.
 
-Run a separate worker from the dossiers' one, so neither waits for the other. `/cia status` shows
+Run a separate worker from the `roster` dossiers' one, so neither waits for the other. `/cia status` shows
 the model's state. While it isn't ready, tallies count by words and random redaction picks random
 words.
 
@@ -204,20 +211,18 @@ does without sync. If the channel fails a check at startup (it isn't a text chan
 can see it, or the bot is missing a permission), the bot logs an error and doesn't sync until it
 is restarted.
 
-What this bot syncs: settings and tallies, the pause, and tally counts. Where it differs from the
-spec:
+Everything in the spec syncs: settings and tallies, the pause, tally counts, dossiers and RAADS-R
+scores. Things to know:
 
-- It applies no `record`, `dossier` or `raads` events. Its dossiers are a different feature from
-  the spec's, and it has no RAADS-R scores.
-- `/cia-admin sync push` is refused. A push makes the other bots exactly like the sender, and
-  this bot's data has no dossiers or scores, so they would delete theirs. It does apply a push
-  from another bot.
+- Dossiers sync only with `CIABOT_DOSSIERS=enlist`. Without it, this bot keeps no opt-in dossiers, so
+  it skips the other bots' and refuses `/cia-admin sync push`: a push without dossiers would delete
+  theirs. `roster` dossiers never sync. The dossier settings do, in every mode.
 - Without a topic worker, a tally's topic is kept and sent on, but this bot counts by words only.
-- A server this bot already had keeps `random_chance` 0 and has no reaction rules or exclusions
+- A server this bot already had keeps `random_chance` 0 and `embeds_mode` `reply`, and has no reaction rules or exclusions
   until they are set, and its settings events carry those values. When joining bots that already use
   these settings, run `sync push` from one of them before changing any setting here.
-- Its own dossier recording (below) is gated like everything else: it records a message only when
-  it is the bot acting on it.
+- `roster` dossier recording (below) is gated like everything else: this bot records a message only
+  when it is the one acting on it.
 
 ### Role handshake proof of concept
 
@@ -230,9 +235,32 @@ those bots to the existing message election. It defaults to `CIABOT_SYNC_PEERS`.
 
 ## Dossiers
 
-Dossiers are off by default. To pilot them, add the test server ID to `CIABOT_DOSSIER_GUILDS` and
-enable **Server Members Intent** for the application in the Discord Developer Portal. Initial
-activation uses Discord's REST roster endpoint. The gateway continues using its normal intents.
+Dossiers are off by default, and their commands aren't registered. There are two kinds, and a bot
+has at most one. They share no commands or data: switching keeps the other kind's data, though
+days older than 90 are always deleted.
+
+### Enlist
+
+`CIABOT_DOSSIERS=enlist` is the dossiers of [spec section 10](../../spec/SPEC.md), which Python has
+too. It needs no extra intent.
+
+- A mod turns them on with `/cia-admin set dossiers:true`. Then people decide for themselves with
+  `/cia dossier enlist`, and `/cia dossier forget` deletes a file, even while dossiers are off.
+- `/cia dossier view` shows a file to the person asking, or to the channel with `share:true`.
+- `/cia-admin dossiers` edits the server's own interests, their examples and reactions, and the
+  channels to record in.
+- Messages are scored for interests with the worker at `CIABOT_TOPIC_SOCKET`, not
+  `CIABOT_DOSSIER_SOCKET`. A message sent while it isn't ready, or that it takes too long over,
+  counts without an interest.
+- `/cia-admin export data:true` includes the dossiers, and importing them needs `enlist` mode too. The
+  dossier settings are in settings files in every mode.
+
+### Roster
+
+Set `CIABOT_DOSSIERS=roster` and enable **Server Members Intent** for the application in the Discord
+Developer Portal. Nothing is recorded in a server until someone with Manage Server activates them
+there. For servers that need different dossiers, run a second bot. Initial activation uses
+Discord's REST roster endpoint. The gateway continues using its normal intents.
 
 - `/cia-admin dossier activate share_channel:#channel` announces collection and enrolls the
   eligible human members who are already in the server. The sharing channel collects activity,
@@ -250,8 +278,14 @@ activation uses Discord's REST roster endpoint. The gateway continues using its 
 - `/cia-admin dossier deactivate` stops collection and viewing. Daily totals expire after 90
   UTC calendar days. The bot stores aggregate activity and IDs for message deduplication.
 
-Go uses server activation and a roster. Python continues to use its own per-member enlistment.
-Dossier data and activation are outside the generic settings and data transfer files.
+`CIABOT_DOSSIERS` replaced the server list in `CIABOT_DOSSIER_GUILDS`. The old one does nothing now:
+the bot logs a warning, and dossiers stay off unless `CIABOT_DOSSIERS` is set. Turning
+them off keeps rosters and topics, but daily totals still expire after 90 days. A server taken off
+the old list while its dossiers were active starts recording again in `roster`: use
+`/cia-admin dossier deactivate` there.
+
+Roster dossiers are Go's own, not in the spec: a mod activates them and picks who is on file. Their
+data and activation are outside the generic settings and data transfer files.
 
 Before the first rollout, back up the CIABot SQLite database. The dossier migration adds
 schema version 2. Rolling back to a binary that predates that migration requires a database

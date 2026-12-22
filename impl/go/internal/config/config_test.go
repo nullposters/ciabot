@@ -57,6 +57,36 @@ func TestLoad(t *testing.T) {
 			want: Config{Token: testToken, DBPath: "./ciabot.db", DevGuildID: snowflake.ID(123456789012345678)},
 		},
 		{
+			name: "roster dossiers",
+			vars: map[string]string{EnvToken: testToken, EnvDossiers: " Roster "},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", Dossiers: DossiersRoster},
+		},
+		{
+			name: "command name",
+			vars: map[string]string{EnvToken: testToken, EnvCommandName: " My_Agency-2 "},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", CommandName: "my_agency-2"},
+		},
+		{
+			name: "enlist dossiers",
+			vars: map[string]string{EnvToken: testToken, EnvDossiers: "ENLIST"},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", Dossiers: DossiersEnlist},
+		},
+		{
+			name: "dossiers off",
+			vars: map[string]string{EnvToken: testToken, EnvDossiers: "off"},
+			want: Config{Token: testToken, DBPath: "./ciabot.db"},
+		},
+		{
+			name: "both dossier settings, for upgrading without a gap",
+			vars: map[string]string{EnvToken: testToken, EnvDossiers: "roster", EnvDossierGuilds: "1"},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", Dossiers: DossiersRoster, DossierGuildsIgnored: true},
+		},
+		{
+			name: "the old dossier server list turns nothing on",
+			vars: map[string]string{EnvToken: testToken, EnvDossierGuilds: "1"},
+			want: Config{Token: testToken, DBPath: "./ciabot.db", DossierGuildsIgnored: true},
+		},
+		{
 			name: "yt-dlp path is trimmed",
 			vars: map[string]string{EnvToken: testToken, EnvYtDlp: " /opt/side/ciabot/yt-dlp\n"},
 			want: Config{Token: testToken, DBPath: "./ciabot.db", YtDlp: "/opt/side/ciabot/yt-dlp"},
@@ -81,6 +111,9 @@ func TestLoad(t *testing.T) {
 			}
 			if tt.vars[EnvSyncAct] == "" {
 				tt.want.SyncAct = true // the default
+			}
+			if tt.want.CommandName == "" {
+				tt.want.CommandName = "cia" // the default
 			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("Load() = %#v, want %#v (token equal: %t)", got, tt.want, got.Token == tt.want.Token)
@@ -119,6 +152,31 @@ func TestLoadErrors(t *testing.T) {
 			name:    "announce channel not a number",
 			vars:    map[string]string{EnvToken: testToken, EnvAnnounceChannelID: "#bot-updates"},
 			wantErr: []string{"CIABOT_ANNOUNCE_CHANNEL_ID must be a Discord channel ID"},
+		},
+		{
+			name:    "command name too long",
+			vars:    map[string]string{EnvToken: testToken, EnvCommandName: strings.Repeat("a", 27)},
+			wantErr: []string{"CIABOT_COMMAND_NAME must be 1 to 26"},
+		},
+		{
+			name:    "command name with a space",
+			vars:    map[string]string{EnvToken: testToken, EnvCommandName: "the cia"},
+			wantErr: []string{"CIABOT_COMMAND_NAME must be 1 to 26"},
+		},
+		{
+			name:    "command name kept for tallies",
+			vars:    map[string]string{EnvToken: testToken, EnvCommandName: "Tally"},
+			wantErr: []string{"CIABOT_COMMAND_NAME can't be tally or leaderboard"},
+		},
+		{
+			name:    "unknown dossiers mode",
+			vars:    map[string]string{EnvToken: testToken, EnvDossiers: "everyone"},
+			wantErr: []string{`CIABOT_DOSSIERS must be off, roster or enlist, got "everyone"`},
+		},
+		{
+			name:    "raads link without https",
+			vars:    map[string]string{EnvToken: testToken, EnvRaadsURL: "http://raads.example"},
+			wantErr: []string{"CIABOT_RAADS_URL must be a link starting with https://"},
 		},
 		{
 			name:    "all errors reported together",

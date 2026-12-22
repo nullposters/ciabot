@@ -16,6 +16,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -45,7 +46,7 @@ func wantUserError(t *testing.T, err error, want string) {
 }
 
 func TestAdminCommandCreate(t *testing.T) {
-	c := adminCommandCreate()
+	c := Commands(config.DossiersRoster)[1].(discord.SlashCommandCreate)
 	if c.Name != "cia-admin" {
 		t.Errorf("Name = %q", c.Name)
 	}
@@ -78,7 +79,7 @@ func TestAdminCommandCreate(t *testing.T) {
 		"channels":  {"allow", "deny", "clear", "list", "scope"},
 		"reactions": {"add", "remove", "list"}, "exclude": {"add", "remove", "list"},
 		"tally":   {"create", "topic", "test", "delete", "reset", "list", "words-add", "words-remove", "reaction", "header", "cooldown", "skip-urls"},
-		"embeds":  {"add", "remove", "list"},
+		"embeds":  {"add", "remove", "list", "sticker"},
 		"dossier": {"activate", "deactivate", "add-user", "remove-user", "set-topic", "topic-emoji", "remove-topic", "topics"},
 	}
 	if !reflect.DeepEqual(got, want) {
@@ -87,14 +88,14 @@ func TestAdminCommandCreate(t *testing.T) {
 }
 
 func TestRouterHandlesAdminCommands(t *testing.T) {
-	r := router(nil, slog.New(slog.DiscardHandler))
+	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil, "")
 	slash := int(discord.ApplicationCommandTypeSlash)
 	for _, p := range []string{
 		"/cia-admin/pause", "/cia-admin/resume", "/cia-admin/set",
 		"/cia-admin/words/add", "/cia-admin/words/remove", "/cia-admin/words/list",
 		"/cia-admin/styles/add", "/cia-admin/styles/remove", "/cia-admin/styles/list",
 		"/cia-admin/channels/allow", "/cia-admin/channels/deny", "/cia-admin/channels/clear", "/cia-admin/channels/list",
-		"/cia-admin/embeds/add", "/cia-admin/embeds/remove", "/cia-admin/embeds/list",
+		"/cia-admin/embeds/add", "/cia-admin/embeds/remove", "/cia-admin/embeds/list", "/cia-admin/embeds/sticker",
 		"/cia-admin/dossier/activate", "/cia-admin/dossier/deactivate", "/cia-admin/dossier/add-user",
 		"/cia-admin/dossier/remove-user", "/cia-admin/dossier/set-topic", "/cia-admin/dossier/topic-emoji", "/cia-admin/dossier/remove-topic", "/cia-admin/dossier/topics",
 		"/cia-admin/export", "/cia-admin/import",
@@ -110,8 +111,10 @@ func TestRouterHandlesAdminCommands(t *testing.T) {
 			t.Errorf("router has no handler for the button %s", id)
 		}
 	}
-	if !r.Match("/cia-admin/embeds/remove", discord.InteractionTypeAutocomplete, slash) {
-		t.Error("router has no autocomplete for /cia-admin/embeds/remove")
+	for _, p := range []string{"/cia-admin/embeds/remove", "/cia-admin/embeds/sticker"} {
+		if !r.Match(p, discord.InteractionTypeAutocomplete, slash) {
+			t.Errorf("router has no autocomplete for %s", p)
+		}
 	}
 	if r.Match("/cia-admin/words/nope", discord.InteractionTypeApplicationCommand, slash) {
 		t.Error("router matched an unknown subcommand")

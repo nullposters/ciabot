@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"log/slog"
-	"slices"
 	"time"
 
 	"github.com/disgoorg/disgo/rest"
@@ -29,7 +28,6 @@ type dossierCollector struct {
 	store     *store.Store
 	api       reactionAPI
 	channels  channelSource
-	guilds    []snowflake.ID
 	client    *dossiertopics.Client
 	queue     chan dossierScoreTask
 	log       *slog.Logger
@@ -37,9 +35,6 @@ type dossierCollector struct {
 }
 
 func (c *dossierCollector) hook(ctx context.Context, in incoming, out outcome) {
-	if !slices.Contains(c.guilds, in.GuildID) {
-		return
-	}
 	cfg, err := c.store.DossierSettings(ctx, in.GuildID)
 	if err != nil {
 		c.log.Warn("read dossier collection settings", slog.Any("err", err))
@@ -58,7 +53,7 @@ func (c *dossierCollector) hook(ctx context.Context, in incoming, out outcome) {
 	}
 	activity := store.DossierActivity{
 		Guild: in.GuildID, User: m.Author.ID, Message: m.ID,
-		Channel: ch.WebhookChannelID, Sent: m.ID.Time(), Redacted: out.Replay != nil,
+		Channel: ch.WebhookChannelID, Sent: m.ID.Time(), Redacted: out.Redacted,
 	}
 	if reply := replyTo(in.GuildID, m); reply != nil && reply.GuildID == in.GuildID && reply.ChannelID == m.ChannelID {
 		activity.ReplyTo = reply.AuthorID
@@ -134,12 +129,16 @@ func (c *dossierCollector) recordScore(ctx context.Context, task dossierScoreTas
 	}
 }
 
+// prune deletes old days of both kinds of dossiers, in every mode and every server.
 func (c *dossierCollector) prune(ctx context.Context) {
 	ticker := time.NewTicker(dossierPruneInterval)
 	defer ticker.Stop()
 	for {
 		if err := c.store.PruneDossiers(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			c.log.Warn("prune dossiers", slog.Any("err", err))
+		}
+		if err := c.store.PruneEnlistDays(ctx, time.Now()); err != nil && ctx.Err() == nil {
+			c.log.Warn("prune enlisted people's dossiers", slog.Any("err", err))
 		}
 		select {
 		case <-ticker.C:

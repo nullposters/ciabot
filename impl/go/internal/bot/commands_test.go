@@ -12,6 +12,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/gateway"
 
+	"github.com/nullposters/ciabot/impl/go/internal/config"
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
@@ -22,8 +23,47 @@ func TestIntents(t *testing.T) {
 	}
 }
 
+// Without dossiers their commands aren't registered or handled.
+func TestDossierCommandsFollowMode(t *testing.T) {
+	slash := int(discord.ApplicationCommandTypeSlash)
+	for _, mode := range []string{config.DossiersRoster, config.DossiersEnlist, ""} {
+		r := router(nil, slog.New(slog.DiscardHandler), mode, nil, nil, "")
+		for path, modes := range map[string][]string{
+			"/cia/dossier/view":                {config.DossiersRoster, config.DossiersEnlist},
+			"/cia/dossier/enlist":              {config.DossiersEnlist},
+			"/cia/dossier/forget":              {config.DossiersEnlist},
+			"/cia-admin/dossier/activate":      {config.DossiersRoster},
+			"/cia-admin/dossiers/add-interest": {config.DossiersEnlist},
+			"/cia-admin/dossiers/channels":     {config.DossiersEnlist},
+		} {
+			if got, want := r.Match(path, discord.InteractionTypeApplicationCommand, slash), slices.Contains(modes, mode); got != want {
+				t.Errorf("dossiers %q: %s handled = %t, want %t", mode, path, got, want)
+			}
+		}
+		var groups []string
+		hasSet := false
+		for _, c := range Commands(mode) {
+			for _, o := range c.(discord.SlashCommandCreate).Options {
+				if group, ok := o.(discord.ApplicationCommandOptionSubCommandGroup); ok && strings.HasPrefix(group.Name, "dossier") {
+					groups = append(groups, group.Name)
+				}
+				if set, ok := o.(discord.ApplicationCommandOptionSubCommand); ok && set.Name == "set" {
+					hasSet = slices.ContainsFunc(set.Options, func(o discord.ApplicationCommandOption) bool { return o.OptionName() == "dossiers" })
+				}
+			}
+		}
+		want := map[string][]string{config.DossiersRoster: {"dossier", "dossier"}, config.DossiersEnlist: {"dossier", "dossiers"}}[mode]
+		if !slices.Equal(groups, want) || hasSet != (mode == config.DossiersEnlist) {
+			t.Errorf("dossiers %q: groups %q, set has dossiers = %t, want groups %q", mode, groups, hasSet, want)
+		}
+		if !r.Match("/cia/status", discord.InteractionTypeApplicationCommand, slash) {
+			t.Errorf("dossiers %q: /cia/status isn't handled", mode)
+		}
+	}
+}
+
 func TestCommands(t *testing.T) {
-	cmds := Commands()
+	cmds := Commands(config.DossiersRoster)
 	var names []string
 	for _, c := range cmds {
 		names = append(names, c.CommandName())
@@ -55,8 +95,8 @@ func TestCommands(t *testing.T) {
 			t.Fatalf("option %v is %T, want a subcommand or group", opt, opt)
 		}
 	}
-	if !slices.Equal(subs, []string{"status", "leaderboard", "dossier/view"}) {
-		t.Errorf("subcommands = %v, want [status leaderboard dossier/view]", subs)
+	if !slices.Equal(subs, []string{"status", "leaderboard", "raads/set", "raads/view", "raads/forget", "raads/take", "raads/leaderboard", "dossier/view"}) {
+		t.Errorf("subcommands = %v", subs)
 	}
 	// /cia is for everyone: no default_member_permissions.
 	if !cia.DefaultMemberPermissions.IsZero() {
@@ -99,7 +139,7 @@ func TestStatusMessage(t *testing.T) {
 			"**Bypass:** messages starting with \">>\"\n" +
 			"**Random redaction:** 0.5% of messages; 8% per word\n" +
 			"**Tallies:** on · **Reactions to people:** on\n" +
-			"**Embed fixes:** 6 sites, on"},
+			"**Embed fixes:** 6 sites, on (replace)"},
 		{name: "words and no bypass", s: withWords, tallies: 3, want: "**Redaction:** watching\n" +
 			"**Chances:** 20% for the first trigger word, +15 per extra word, at most 90%\n" +
 			"**Trigger words:** 2 · **Styles:** 15 · **Tallies:** 3\n" +
@@ -136,7 +176,7 @@ func TestErrorMessageIsEphemeral(t *testing.T) {
 }
 
 func TestRouterHandlesStatus(t *testing.T) {
-	r := router(nil, slog.New(slog.DiscardHandler))
+	r := router(nil, slog.New(slog.DiscardHandler), config.DossiersRoster, nil, nil, "")
 	slash := int(discord.ApplicationCommandTypeSlash)
 	if !r.Match("/cia/status", discord.InteractionTypeApplicationCommand, slash) {
 		t.Error("router has no handler for /cia/status")
