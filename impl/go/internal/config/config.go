@@ -75,7 +75,7 @@ type Config struct {
 	AnnounceChannelID snowflake.ID
 	// Dossiers is DossiersRoster, or empty when this deployment has no dossiers.
 	Dossiers string
-	// DossierGuildsIgnored is whether the old CIABOT_DOSSIER_GUILDS is still set.
+	// DossierGuildsIgnored is whether the old CIABOT_DOSSIER_GUILDS is still set. It does nothing.
 	DossierGuildsIgnored bool
 	// DossierSocket is the optional local topic worker's Unix socket.
 	DossierSocket string
@@ -132,15 +132,8 @@ func Load(getenv func(string) string) (Config, error) {
 	default:
 		errs = append(errs, fmt.Errorf("%s must be off or roster, got %q", EnvDossiers, raw))
 	}
-	// The old per-server list turned roster dossiers on. Say what replaced it instead of quietly
-	// recording nothing, or recording in servers the list left out.
-	if strings.TrimSpace(getenv(EnvDossierGuilds)) != "" {
-		if strings.TrimSpace(getenv(EnvDossiers)) == "" {
-			errs = append(errs, fmt.Errorf("%s was replaced by %s: set %s=roster (or off) and remove it", EnvDossierGuilds, EnvDossiers, EnvDossiers))
-		} else {
-			cfg.DossierGuildsIgnored = true
-		}
-	}
+	// The old per-server list turns nothing on: only CIABOT_DOSSIERS does, for the whole deployment.
+	cfg.DossierGuildsIgnored = strings.TrimSpace(getenv(EnvDossierGuilds)) != ""
 	cfg.DossierSocket = strings.TrimSpace(getenv(EnvDossierSocket))
 	cfg.TopicSocket = strings.TrimSpace(getenv(EnvTopicSocket))
 	if cfg.TopicSocket != "" && !filepath.IsAbs(cfg.TopicSocket) {
