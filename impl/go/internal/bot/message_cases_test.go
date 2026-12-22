@@ -253,6 +253,9 @@ func TestSharedTopicTextAndKeywordCases(t *testing.T) {
 	}
 	// Decode just the sections exercised here.
 	readTopicCases(t, &file)
+	if file.DefaultThreshold != store.DefaultTopicThreshold {
+		t.Errorf("default threshold is %d, want %d", store.DefaultTopicThreshold, file.DefaultThreshold)
+	}
 	for _, c := range file.Plain {
 		t.Run(c.Name, func(t *testing.T) {
 			spans, plain := textForTopics(c.Text)
