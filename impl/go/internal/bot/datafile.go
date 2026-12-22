@@ -21,12 +21,13 @@ import (
 
 // Data files (spec section 2.5): what a settings file leaves out, for moving a server to a bot
 // account run by someone else. /cia-admin export data:true sends one next to the settings file:
-// JSON with the pause and every tally's counts. Importing it replaces what it holds and nothing
+// JSON with the pause, every tally's counts and every RAADS-R score. Importing it replaces what it holds and nothing
 // else:
 //
 //   - pause, when it's there, replaces the pause;
 //   - each tally in tallies that the server has gets exactly those counts. A tally the server
-//     doesn't have is skipped (import the settings file first), and tallies left out keep theirs.
+//     doesn't have is skipped (import the settings file first), and tallies left out keep theirs;
+//   - each person in raads gets exactly that RAADS-R score, and people left out keep theirs.
 //
 // Webhooks aren't in it: each bot account makes its own, and their tokens shouldn't travel. This
 // bot has no dossiers (spec section 10) yet, so it ignores a file's dossiers and lists them, like
@@ -47,6 +48,8 @@ type dataFile struct {
 	// counts are each tally's counts, by tally name, in names, the file's order.
 	counts map[string][]store.TallyCount
 	names  []string
+	// raads are the RAADS-R scores.
+	raads []store.RaadsScore
 	// ignored are the keys this bot doesn't know, like "tallies[0].colour".
 	ignored []string
 }
@@ -69,6 +72,11 @@ type dataTally struct {
 	Counts []dataCount `json:"counts"`
 }
 
+type dataRaads struct {
+	User  string `json:"user"`
+	Score int    `json:"score"`
+}
+
 // dumpData writes the server's data file at now.
 func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now time.Time) ([]byte, error) {
 	s, err := st.Settings(ctx, guildID)
@@ -86,6 +94,10 @@ func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now ti
 	if err != nil {
 		return nil, err
 	}
+	raads, err := st.RaadsScores(ctx, guildID)
+	if err != nil {
+		return nil, err
+	}
 	var b bytes.Buffer
 	line := func(v any) string {
 		raw, err := json.Marshal(v)
@@ -95,7 +107,7 @@ func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now ti
 		return string(raw)
 	}
 	fmt.Fprintf(&b, "{\n  %q: %d,\n  \"pause\": %s,\n  \"tallies\": [", dataKind, dataFormat, line(pause))
-	// One tally per line: small enough to send, and still readable.
+	// One tally or score per line: small enough to send, and still readable.
 	for i, t := range tallies {
 		counts, err := st.TallyCounts(ctx, guildID, t.Name)
 		if err != nil {
@@ -111,6 +123,16 @@ func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now ti
 		b.WriteString("\n    " + line(dt))
 	}
 	if len(tallies) > 0 {
+		b.WriteString("\n  ")
+	}
+	b.WriteString("],\n  \"raads\": [")
+	for i, r := range raads {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString("\n    " + line(dataRaads{User: r.UserID.String(), Score: r.Score}))
+	}
+	if len(raads) > 0 {
 		b.WriteString("\n  ")
 	}
 	b.WriteString("]\n}\n")
@@ -152,6 +174,8 @@ func loadDataFile(data []byte) (dataFile, error) {
 			out.pause = r.pause(obj[key])
 		case "tallies":
 			r.tallyCounts(obj[key], &out)
+		case "raads":
+			out.raads = r.raads(obj[key])
 		default:
 			r.ignored = append(r.ignored, key)
 		}
@@ -271,6 +295,27 @@ func (r *fileReader) tallyCounts(v any, out *dataFile) {
 	}
 }
 
+// raads reads RAADS-R scores. Problems can end up in the log (sync), so they say where a score is,
+// never whose it is or what it is.
+func (r *fileReader) raads(v any) []store.RaadsScore {
+	var scores []store.RaadsScore
+	users := map[snowflake.ID]bool{}
+	places, objs := r.objects("raads", v, "user", "score")
+	for i, o := range objs {
+		user, userOK := userID(o["user"])
+		r.want(places[i]+".user", userOK, "a user ID, as text")
+		score, scoreOK := wholeNumber(o["score"])
+		scoreOK = scoreOK && score >= 0 && score <= store.MaxRaadsScore
+		r.want(places[i]+".score", scoreOK, fmt.Sprintf("a whole number from 0 to %d", store.MaxRaadsScore))
+		if userOK && users[user] {
+			r.problem("`%s` is a second score for the same person", places[i])
+		}
+		users[user] = true
+		scores = append(scores, store.RaadsScore{UserID: user, Score: int(score)})
+	}
+	return scores
+}
+
 // userID is a user ID written as a decimal string, not zero.
 func userID(v any) (snowflake.ID, bool) {
 	s, ok := v.(string)
@@ -318,6 +363,28 @@ func describeData(ctx context.Context, st *store.Store, guildID snowflake.ID, d 
 			changes = append(changes, fmt.Sprintf("Tally `%s`: its counts for %s are cleared", name, people(len(current))))
 		}
 	}
+	if len(d.raads) > 0 {
+		saved, err := st.RaadsScores(ctx, guildID)
+		if err != nil {
+			return nil, nil, err
+		}
+		current := make(map[snowflake.ID]int, len(saved))
+		for _, r := range saved {
+			current[r.UserID] = r.Score
+		}
+		added, replaced := 0, 0
+		for _, r := range d.raads {
+			switch was, has := current[r.UserID]; {
+			case !has:
+				added++
+			case was != r.Score:
+				replaced++
+			}
+		}
+		if added+replaced > 0 {
+			changes = append(changes, fmt.Sprintf("RAADS-R scores: %d added, %d replaced", added, replaced))
+		}
+	}
 	if len(d.ignored) > 0 {
 		notes = append(notes, ignoredNote(d.ignored))
 	}
@@ -326,7 +393,7 @@ func describeData(ctx context.Context, st *store.Store, guildID snowflake.ID, d 
 
 // applyData imports d into the server, against its latest saved state.
 func applyData(ctx context.Context, st *store.Store, guildID snowflake.ID, d dataFile) error {
-	_, err := st.ImportData(ctx, guildID, store.DataImport{Pause: d.pause, Counts: d.counts})
+	_, err := st.ImportData(ctx, guildID, store.DataImport{Pause: d.pause, Counts: d.counts, Raads: d.raads})
 	return err
 }
 
