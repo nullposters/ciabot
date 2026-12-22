@@ -42,9 +42,9 @@ UMask=0077
 Restart=on-failure
 RestartSec=5min
 # Shutdown first finishes the messages in flight, then closes the gateway. That normally takes
-# a few seconds, but up to 2 minutes when Discord doesn't answer. Killed in between, the bot
-# could leave a message in the channel twice.
-TimeoutStopSec=150s
+# a few seconds, but up to 4 minutes when Discord doesn't answer. Killed in between, the bot
+# could leave a message in the channel twice, or lose it.
+TimeoutStopSec=240s
 
 # Memory and tasks, for the bot and the video tools it runs (yt-dlp, ffmpeg) together. What
 # they write to the private /tmp counts too where /tmp is a tmpfs. The README's "Video uploads"
