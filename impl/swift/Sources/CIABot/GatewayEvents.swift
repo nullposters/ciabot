@@ -101,8 +101,19 @@ actor GatewayEvents {
         }
     }
 
+    private struct PendingElection: Sendable {
+        let validation: Task<UInt64?, Never>
+        let couldAct: Bool
+        let session: UInt64
+    }
+
+    private enum SyncValidation {
+        case pending(Task<UInt64?, Never>)
+        case settled(UInt64?)
+    }
+
     private enum Queued: Sendable {
-        case create(PendingCreate, Task<DossierIntake?, Error>)
+        case create(PendingCreate, Task<DossierIntake?, Error>, PendingElection?)
         case event(Gateway.Event.Payload)
     }
 
@@ -115,22 +126,29 @@ actor GatewayEvents {
     private var delivering: [MessageSnowflake: PendingCreate] = [:]
     private var videoGuilds = Set<GuildSnowflake>()
     private var awaitingSession = false
+    private var sessionVersion: UInt64 = 0
     private let client: any DiscordClient
     private let botID: UserSnowflake
     private let store: GuildStore
     private let commands: DiscordCommands
     private let sync: DiscordSync?
     private let state: SyncStateSettings?
+    private var validation: SyncValidation?
+    private var validationVersion: UInt64 = 0
     private var presence: SyncPresence
+    private let presenceInterval: Duration
     private let messageHandler: Handler
     private let diagnostic: @Sendable (String) -> Void
     private var guilds: [GuildSnowflake: GuildContext] = [:]
 
     init(client: any DiscordClient, botID: UInt64, store: GuildStore, commands: DiscordCommands,
-         sync: DiscordSync? = nil, state: SyncStateSettings? = nil, pendingLimit: Int = 4096, diagnostic: @escaping @Sendable (String) -> Void, messageHandler: @escaping Handler) {
+         sync: DiscordSync? = nil, state: SyncStateSettings? = nil, pendingLimit: Int = 4096,
+         presenceInterval: Duration = .seconds(10), diagnostic: @escaping @Sendable (String) -> Void,
+         messageHandler: @escaping Handler) {
         self.sync = sync
         self.state = state
         self.presence = SyncPresence(peers: state?.peers ?? [])
+        self.presenceInterval = presenceInterval
         self.pendingLimit = pendingLimit
         self.client = client
         self.botID = UserSnowflake(String(botID))
@@ -144,6 +162,8 @@ actor GatewayEvents {
     /// response deadline and can be acknowledged while a webhook or reaction is rate-limited.
     func run<Events: AsyncSequence & Sendable>(_ events: Events, readiness: GatewayReadiness? = nil) async throws
         where Events.Element == Gateway.Event {
+        let presenceProbe = state.map { _ in Task { await reconcilePresence() } }
+        defer { presenceProbe?.cancel() }
         let (ordered, queue) = AsyncStream<Queued>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
@@ -200,16 +220,30 @@ actor GatewayEvents {
         if state != nil { presence.observe(payload) }
         switch payload {
         case .messageCreate(let raw):
+            let online = raw.guild_id.map { presence.onlinePeers(in: $0) } ?? []
+            let checking = validation
+            let session = sessionVersion
             if let state, raw.channel_id == ChannelSnowflake(state.channel) { await sync?.notify() }
             guard pending[raw.id] == nil, let guild = raw.guild_id.flatMap({ UInt64($0.rawValue) }),
                   let author = raw.author, let user = UInt64(author.id.rawValue), author.bot != true,
                   raw.webhook_id == nil, raw.type == .default || raw.type == .reply,
                   raw.message_reference?.type != .forward, raw.flags?.contains(.hasSnapshot) != true,
                   raw.message_snapshots?.isEmpty != false else { return nil }
-            if let state, let sync, let guildID = raw.guild_id, await sync.activeGuild == guild {
-                guard let message = UInt64(raw.id.rawValue), let me = UInt64(botID.rawValue),
-                      SyncElection.winner(message: message, bot: me, act: state.act,
-                                          onlinePeers: presence.onlinePeers(in: guildID)) == me else { return nil }
+            var election: PendingElection?
+            if let state, let sync, state.expectedGuild.map({ $0 == guild }) ?? true,
+               let message = UInt64(raw.id.rawValue), let me = UInt64(botID.rawValue) {
+                func couldAct() -> Bool {
+                    SyncElection.winner(message: message, bot: me, act: state.act, onlinePeers: online) == me
+                }
+                switch checking {
+                case .pending(let task):
+                    if let known = await sync.validatedGuild, known != guild { break }
+                    election = PendingElection(validation: task, couldAct: couldAct(), session: session)
+                case .settled(let validated):
+                    if validated == guild, !couldAct() { return nil }
+                case nil:
+                    if await sync.activeGuild == guild, !couldAct() { return nil }
+                }
             }
             guard pending.count < pendingLimit else {
                 if skipped == 0 { diagnostic("Gateway backlog limit reached. New messages cannot be counted until space opens.") }
@@ -224,7 +258,7 @@ actor GatewayEvents {
             pending[raw.id] = create
             let intake = await store.queueDossierIntake(guild: guild, user: user, roles: create.authorRoles,
                                                         timestamp: raw.timestamp.date, content: raw.content)
-            return .create(create, intake)
+            return .create(create, intake, election)
         case .messageUpdate(let update):
             pending[update.id]?.observe(update)
             for create in delivering.values where create.original.channel_id == update.channel_id {
@@ -238,23 +272,61 @@ actor GatewayEvents {
             for id in deletion.ids { deleted(id, in: deletion.channel_id) }
             return nil
         case .hello, .invalidSession:
-            invalidateSession()
+            await invalidateSession()
             return nil
         case .ready, .resumed:
-            _ = await sync?.ready()
             invalidatePending()
+            sessionVersion &+= 1
             awaitingSession = false
+            await checkSync(payload)
             return .event(payload)
         case .guildCreate, .guildUpdate, .guildDelete, .guildRoleCreate, .guildRoleUpdate, .guildRoleDelete,
-             .guildMemberAdd, .guildMemberUpdate, .channelCreate, .channelUpdate, .channelDelete,
-             .threadCreate, .threadUpdate, .threadDelete, .threadSyncList, .interactionCreate:
+             .guildMemberAdd, .guildMemberUpdate, .guildMemberRemove, .channelCreate, .channelUpdate, .channelDelete:
+            await checkSync(payload)
+            return .event(payload)
+        case .threadCreate, .threadUpdate, .threadDelete, .threadSyncList, .interactionCreate:
             return .event(payload)
         default:
             return nil
         }
     }
 
+    private func checkSync(_ payload: Gateway.Event.Payload) async {
+        guard !awaitingSession, let checking = await sync?.gatewayUpdate(payload), state != nil else { return }
+        validationVersion &+= 1
+        let version = validationVersion
+        validation = .pending(checking)
+        Task {
+            let guild = await checking.value
+            if validationVersion == version { validation = .settled(guild) }
+        }
+    }
+
     func presenceRefused() { presence.refused() }
+
+    private func reconcilePresence() async {
+        while presence.enabled && !Task.isCancelled {
+            do { try await Task.sleep(for: presenceInterval) } catch { return }
+            guard presence.enabled, !awaitingSession else { continue }
+            let session = sessionVersion
+            let scopedGuild: UInt64?
+            switch validation {
+            case .settled(let guild): scopedGuild = guild
+            case nil: scopedGuild = await sync?.activeGuild
+            case .pending: continue
+            }
+            guard let id = scopedGuild else { continue }
+            let guild = GuildSnowflake(id)
+            for (peer, observation) in presence.observations(in: guild) {
+                guard presence.enabled, !Task.isCancelled else { return }
+                guard session == sessionVersion else { break }
+                guard let response = try? await client.getGuildMember(guildId: guild, userId: UserSnowflake(peer)),
+                      !Task.isCancelled, session == sessionVersion, response.httpResponse.status.code == 404,
+                      (try? response.decodeJSONError())?.code == .unknownMember else { continue }
+                presence.removeDepartedPeer(peer, from: guild, observation: observation)
+            }
+        }
+    }
 
     private func deleted(_ id: MessageSnowflake, in channel: ChannelSnowflake) {
         pending[id]?.invalidate()
@@ -264,9 +336,13 @@ actor GatewayEvents {
         }
     }
 
-    private func invalidateSession() {
+    private func invalidateSession() async {
         invalidatePending()
+        guard !awaitingSession else { return }
         awaitingSession = true
+        sessionVersion &+= 1
+        validationVersion &+= 1
+        validation = .settled(await sync?.gatewayDisconnected())
     }
 
     private func invalidatePending() {
@@ -292,7 +368,18 @@ actor GatewayEvents {
         let payload: Gateway.Event.Payload
         switch work {
         case .event(let event): payload = event
-        case .create(let create, let snapshot):
+        case .create(let create, let snapshot, let election):
+            // Wait for sync to start before applying the original election or making any changes.
+            // The read-only dossier snapshot already reserved its place before later commands.
+            if let election {
+                let guild = await election.validation.value
+                // Disconnecting during validation must not promote a queued loss.
+                let applies = guild.map { create.original.guild_id == GuildSnowflake($0) } ?? (election.session != sessionVersion)
+                if !election.couldAct, applies {
+                    finish(create)
+                    return nil
+                }
+            }
             let intake: DossierIntake?
             do { intake = try await snapshot.value }
             catch {
@@ -340,6 +427,8 @@ actor GatewayEvents {
             guilds[change.guild_id]?.roles.removeValue(forKey: change.role_id)
         case .guildMemberAdd(let member), .guildMemberUpdate(let member):
             if member.user.id == botID { guilds[member.guild_id]?.botRoles = Set(member.roles) }
+        case .guildMemberRemove(let member):
+            if member.user.id == botID { guilds[member.guild_id]?.botRoles = nil }
         case .channelCreate(let channel), .channelUpdate(let channel), .threadCreate(let channel), .threadUpdate(let channel):
             if let guild = channel.guild_id { guilds[guild]?.channels[channel.id] = channel }
         case .channelDelete(let channel):

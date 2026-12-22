@@ -71,11 +71,11 @@ struct CIABot {
             exit(EXIT_FAILURE)
         }
         let topics = TopicScoring.local(environment: environment, diagnostic: diagnostic)
+        let observer = settings.syncRoles.map {
+            DiscordSyncRoles(client: bot.client, settings: $0, bot: botID, diagnostic: diagnostic)
+        }
         let sync = DiscordSync(client: bot.client, store: store, settings: settings, bot: botID, handshake: { guild in
-            settings.syncRoles.map { roleSettings in
-                let roles = DiscordSyncRoles(client: bot.client, settings: roleSettings, bot: botID, diagnostic: diagnostic)
-                return Task { await roles.run(validatedGuild: guild) }
-            }
+            observer.map { roles in Task { await roles.run(validatedGuild: guild) } }
         }, diagnostic: diagnostic)
         let commands = DiscordCommands(client: bot.client, settings: settings, store: store, topicModel: topics,
                                        syncPush: { try await sync.push(guild: $0) }, diagnostic: diagnostic)

@@ -10,20 +10,36 @@ import Testing
 @testable import CIABot
 
 /// Small REST channel with an independent attachment store. An accepted POST is visible
-/// to the next 'after' request, including when its response is lost.
+/// to the next 'after' request even when its response is lost and the nonce cache has expired.
 actor TestSyncChannel {
-    let publicChannel: Bool
-    private let peerPost: Int?
-    private var loseFirstUpload: Bool
-    private(set) var uploads: [Data] = []
-    private(set) var reads = 0
-    private var files: [Int: Data] = [:]
+    enum UploadFailure { case notAccepted, responseLost }
 
-    init(publicChannel: Bool = false, loseFirstUpload: Bool = false, peerPost: (id: Int, data: Data)? = nil) {
+    private struct Post {
+        let author: Int
+        let data: Data
+        let content: String
+
+        func message(_ id: Int) -> String { historyMessage(id, author: author, content: content) }
+    }
+
+    let publicChannel: Bool
+    private var firstUploadFailure: UploadFailure?
+    private(set) var uploads: [Data] = []
+    private(set) var uploadNonces: [String] = []
+    private(set) var reads = 0
+    private var posts: [Int: Post] = [:]
+
+    init(publicChannel: Bool = false, firstUploadFailure: UploadFailure? = nil, peerPost: (id: Int, data: Data)? = nil) {
         self.publicChannel = publicChannel
-        self.loseFirstUpload = loseFirstUpload
-        self.peerPost = peerPost?.id
-        if let peerPost { files[peerPost.id] = peerPost.data }
+        self.firstUploadFailure = firstUploadFailure
+        if let peerPost { posts[peerPost.id] = Post(author: 9, data: peerPost.data, content: "") }
+    }
+
+    @discardableResult
+    func appendPeerPost(_ data: Data) -> UInt64 {
+        let id = (posts.keys.max() ?? 100) + 1
+        posts[id] = Post(author: 9, data: data, content: "")
+        return UInt64(id)
     }
 
     func respond(_ call: RecordingDiscordClient.Call) async throws -> RecordingDiscordClient.Reply {
@@ -38,24 +54,31 @@ actor TestSyncChannel {
         case .api(.listGuildChannels), .api(.listGuildRoles), .api(.listGuildStickers): json = "[]"
         case .api(.listMessages):
             let after = call.request.queries.first { $0.0 == "after" }?.1.flatMap(Int.init)
-            let ids = files.keys.sorted()
+            let ids = posts.keys.sorted()
             let page = after.map { start in Array(ids.filter { $0 > start }.prefix(100).reversed()) } ?? Array(ids.suffix(1))
-            json = "[" + page.map { historyMessage($0, author: $0 == peerPost ? 9 : 3) }.joined(separator: ",") + "]"
+            json = "[" + page.compactMap { posts[$0]?.message($0) }.joined(separator: ",") + "]"
         case .api(.createMessage):
-            let id = (files.keys.max() ?? 100) + 1
+            let id = (posts.keys.max() ?? 100) + 1
             #expect(call.files.count == 1)
             let file = try #require(call.files.first)
             #expect(file.filename == "sync.json")
-            let mentions = try #require(try call.json(as: [String: Any].self)["allowed_mentions"] as? [String: Any])
+            let body = try call.json(as: [String: Any].self)
+            let mentions = try #require(body["allowed_mentions"] as? [String: Any])
             #expect(mentions["parse"] as? [String] == [])
+            let nonce = try #require(body["nonce"] as? String)
+            let content = try #require(body["content"] as? String)
+            #expect(nonce.utf8.count <= 25 && SyncUpload.nonce(in: content) == nonce)
+            #expect(body["enforce_nonce"] as? Bool == true)
             let data = Data(file.data.readableBytesView)
-            files[id] = data
             uploads.append(data)
-            if loseFirstUpload {
-                loseFirstUpload = false
-                return .lostResponse
-            }
-            json = historyMessage(id, author: 3)
+            uploadNonces.append(nonce)
+            let failure = firstUploadFailure
+            firstUploadFailure = nil
+            if failure == .notAccepted { return .lostResponse }
+            let post = Post(author: 3, data: data, content: content)
+            posts[id] = post
+            if failure == .responseLost { return .lostResponse }
+            json = post.message(id)
         default:
             Issue.record("Unexpected REST endpoint \(call.request.endpoint)")
             return .init(404)
@@ -65,7 +88,7 @@ actor TestSyncChannel {
 
     func download(_ address: String, limit: Int) async throws -> Data {
         let id = try #require(address.split(separator: "/").last.flatMap { Int($0) })
-        let data = try #require(files[id])
+        let data = try #require(posts[id]?.data)
         #expect(data.count <= limit)
         reads += 1
         return data
@@ -108,7 +131,7 @@ actor TestSyncChannel {
         let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
             "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_SYNC_ACT": "false"])
         let store = try await GuildStore.open(settings: settings)
-        let channel = TestSyncChannel(loseFirstUpload: true)
+        let channel = TestSyncChannel(firstUploadFailure: .notAccepted)
         let client = RecordingDiscordClient(responder: channel.respond)
         let (ticks, clock) = AsyncStream<Void>.makeStream()
         let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3, download: channel.download,
@@ -132,10 +155,12 @@ actor TestSyncChannel {
         let uploads = await channel.uploads
         try #require(uploads.count == 4)
         #expect(uploads[0] == uploads[1])
+        let nonces = await channel.uploadNonces
+        #expect(nonces[0] == nonces[1] && Set(nonces).count == 3)
         let expected = Data(#"{"ciabot_sync":1,"events":[{"score":0,"type":"raads","user":"50"}],"server":"2"}"#.utf8)
         #expect(uploads[0] == expected)
         #expect(try await store.raadsScore(for: 2, user: 50) == 200)
-        #expect(await channel.reads == 4)
+        #expect(await channel.reads == 3)
         let events = try uploads.map {
             let json = try #require(try JSONSerialization.jsonObject(with: $0) as? [String: Any])
             return try #require((json["events"] as? [[String: Any]])?.first)
@@ -145,6 +170,40 @@ actor TestSyncChannel {
         #expect(try await store.nextSyncBatch(guild: 2, now: Date()) == nil)
         await sync.shutdown()
         #expect(try await sync.push(guild: 2) == false)
+        try await store.close()
+    }
+
+    @Test func acceptsLostResetFromHistoryAndKeepsTheFollowingPeerCount() async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_SYNC_ACT": "false"])
+        let store = try await GuildStore.open(settings: settings)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        try await store.observe(2)
+        _ = try await store.recordMatch("js", for: 2, originalAuthorID: 50, at: now)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100, now: { now })
+        try await store.resetTally("js", for: 2)
+        let channel = TestSyncChannel(firstUploadFailure: .responseLost)
+        let client = RecordingDiscordClient(responder: channel.respond)
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3, download: channel.download,
+                               now: { now }, sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { _ in })
+        #expect(await sync.ready() == 2)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await channel.uploads.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(await channel.uploads.count == 1)
+        let source = SyncRoleProtocol.firstID(at: now)
+        let data = Data(#"""
+            {"ciabot_sync":1,"server":"2","events":[
+                {"type":"count","tally":"js","user":"50","message":"\#(source)","at":\#(now.timeIntervalSince1970)}
+            ]}
+            """#.utf8)
+        await channel.appendPeerPost(data)
+        #expect(try await sync.push(guild: 2))
+        let uploads = await channel.uploads
+        #expect(uploads.count == 2)
+        #expect(uploads.last?.range(of: Data(#""type":"state""#.utf8)) != nil)
+        #expect(try await store.leaderboard("js", for: 2).entries.first?.count == 1)
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 103)
+        await sync.shutdown()
         try await store.close()
     }
 }

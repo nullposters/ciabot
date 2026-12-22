@@ -7,13 +7,15 @@ import Testing
 /// Two independent clients see the same ordered private channel. Discord accepts the
 /// first upload but the sender never sees the response.
 private actor SharedChannel {
-    private(set) var posts = [(author: Int, file: Data)]()
+    private(set) var posts = [(author: Int, file: Data, content: String)]()
     private(set) var reactions = [Int]()
     private(set) var downloads = [Int]()
     var head: UInt64 { 100 + UInt64(posts.count) }
 
     var deliveredBothDeltas: Bool {
-        posts.count >= 2 && posts.contains { $0.file.range(of: Data(#""type":"record""#.utf8)) != nil }
+        ["count", "record"].allSatisfy { type in
+            posts.contains { $0.file.range(of: Data(#""type":"\#(type)""#.utf8)) != nil }
+        }
     }
 
     func respond(_ call: RecordingDiscordClient.Call, bot: Int) throws -> RecordingDiscordClient.Reply {
@@ -37,14 +39,20 @@ private actor SharedChannel {
         case .api(.listMessages):
             let after = call.request.queries.first { $0.0 == "after" }?.1.flatMap(Int.init)
             let ids = (100...Int(head)).reversed().filter { $0 > (after ?? (Int(head) - 1)) }
-            let page = ids.map { id in historyMessage(id, author: id == 100 ? 9 : posts[id - 101].author) }
+            let page = ids.map { id in
+                guard id > 100 else { return historyMessage(id) }
+                let post = posts[id - 101]
+                return historyMessage(id, author: post.author, content: post.content)
+            }
             body = "[" + page.joined(separator: ",") + "]"
         case .api(.createMessage):
             let file = try #require(call.files.first)
             try #require(call.files.count == 1 && file.filename == "sync.json")
-            posts.append((bot, Data(file.data.readableBytesView)))
+            let payload = try call.json(as: [String: Any].self)
+            let content = try #require(payload["content"] as? String)
+            posts.append((bot, Data(file.data.readableBytesView), content))
             if posts.count == 1 { return .lostResponse }
-            body = historyMessage(Int(head), author: bot)
+            body = historyMessage(Int(head), author: bot, content: content)
         default:
             Issue.record("Unexpected endpoint \(call.request.endpoint)")
             return .init(404)
@@ -158,10 +166,12 @@ private struct Replica {
             try await Task.sleep(for: .milliseconds(10))
         }
         let posts = await channel.posts
-        try #require(posts.count >= 2)
-        #expect(posts[0].file == posts[1].file)
+        try #require(await channel.deliveredBothDeltas)
         try await first.catchUp(to: channel.head)
         try await second.catchUp(to: channel.head)
+        for type in ["count", "record"] {
+            #expect(posts.filter { $0.file.range(of: Data(#""type":"\#(type)""#.utf8)) != nil }.count == 1)
+        }
         for replica in [first, second] {
             let standings = try await replica.store.leaderboard("js", for: 2)
             #expect(standings.entries.first(where: { $0.userID == 8 })?.count == 1)

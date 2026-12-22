@@ -2,6 +2,27 @@
 
 [Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
+## Nine findings from the [PR #212 review](https://github.com/nullposters/ciabot/pull/212#issuecomment-7966743699) · 2026-12-22
+
+All writers started at `bced303` and worked from `impl/swift/`. The integration checkout took ownership of the combined changes after the parallel assignments finished.
+
+| Checkout | Exclusive files during parallel work |
+| --- | --- |
+| `features/CIA-193-swift-sync` in `/Users/emily/Projects/shitposts/ciabot` | `DiscordSync.swift`, `SyncChanges.swift`, `SyncChangesTests.swift`, `CIABot.swift`, `DiscordSyncRoles.swift`, `SyncModeIntegrationTests.swift`, `README.md`, `.codex/sync-verification.md` |
+| Detached at `/private/tmp/ciabot-212-ledger-bced303` | `ActivityDataStore.swift`, `DossierStore.swift`, `StoreSession.swift`, `SyncStore.swift`, `SQLiteStoreDatabase.swift`, `PostgreSQLDatabase.swift`, `PostgresMigrationTests.swift`, `StoreContract.swift`, `SyncStoreTests.swift` |
+| Detached at `/private/tmp/ciabot-212-delivery-bced303` | `SettingsTransfer.swift`, `SyncHistory.swift`, `SyncUpload.swift`, `DiscordSyncTests.swift`, `SyncHistoryTests.swift`, `SyncDeliveryTests.swift`, `SyncIntegrationTests.swift` |
+| Detached at `/private/tmp/ciabot-212-gateway-bced303` | `GatewayEvents.swift`, `SyncPresence.swift`, `GatewayEventsTests.swift`, `SyncOversizeTests.swift` |
+
+The integrated build passed `swift test --force-resolved-versions` with Swift 6.4.2 on both macOS and Linux arm64. Each ran 320 core tests and 136 adapter tests, including SQLite, PostgreSQL 16, schema upgrades and `realEmbeddings`. Both executables reported `1.0.0-beta.1`. The macOS run selected the installed TestingMacros plugin explicitly. The Linux run used the Swift 6.4.2 Noble image.
+
+| Regression | Coverage |
+| --- | --- |
+| Queued replacements and channel order | The [store contract](../Tests/CIABotCoreTests/StoreContract.swift) runs on both engines. It covers forgotten files, deleted scores, settings changes, tally removal, credits across resets and re-enlistment across restart. The channel's accepted tally names and enlistments survive independently of pending local edits. |
+| Upload retries and pushes | [Delivery tests](../Tests/CIABotAdapterTests/SyncDeliveryTests.swift) simulate a lost response, an extended outage, 404 and 410 attachments and new edits during every upload. [Queue tests](../Tests/CIABotCoreTests/SyncChangesTests.swift) check displaced credits at the snapshot boundary. [Oversize tests](../Tests/CIABotCoreTests/SyncOversizeTests.swift) verify that a later score deletion is still delivered. |
+| Privacy and election | [Gateway tests](../Tests/CIABotAdapterTests/GatewayEventsTests.swift) cover permission changes during startup, fresh sessions, member departure and rejoin, replay before resume and interaction acknowledgement during a blocked lookup. |
+
+Discord requests were simulated with dummy credentials. Live Discord, hosted CI and direct exchanges with Go or Python remain unverified for this revision. Read the [storage and rollback guide](../README.md#storage-and-rollback) before upgrading.
+
 ## PR #212 follow-up · 2026-12-22
 
 Both fixes started at `635d7e1`. The integration checkout owns the final files under `impl/swift/`.

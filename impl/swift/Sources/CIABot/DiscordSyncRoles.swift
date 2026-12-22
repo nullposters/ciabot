@@ -2,11 +2,20 @@ import CIABotCore
 import DiscordBM
 import Foundation
 
-struct DiscordSyncRoles: Sendable {
+actor DiscordSyncRoles {
     let client: any DiscordClient
     let settings: SyncRoleSettings
     let bot: UInt64
     let diagnostic: @Sendable (String) -> Void
+    private var announcement: (id: UInt64, sent: Date)?
+
+    init(client: any DiscordClient, settings: SyncRoleSettings, bot: UInt64,
+         diagnostic: @escaping @Sendable (String) -> Void) {
+        self.client = client
+        self.settings = settings
+        self.bot = bot
+        self.diagnostic = diagnostic
+    }
 
     private var channel: ChannelSnowflake { .init(String(settings.channel)) }
 
@@ -25,16 +34,19 @@ struct DiscordSyncRoles: Sendable {
         }
 
         var registry = SyncRoleRegistry()
-        var sent = Date.distantPast
+        // A permission recheck restarts polling without renewing an existing claim early.
+        if let announcement {
+            registry.observe(author: bot, message: announcement.id, roles: settings.roles)
+        }
         var cursor: UInt64 = 0
         var previous: [SyncRole: UInt64]?
         while !Task.isCancelled {
             let now = Date()
-            if now.timeIntervalSince(sent) >= SyncRoleProtocol.refresh {
+            if now.timeIntervalSince(announcement?.sent ?? .distantPast) >= SyncRoleProtocol.refresh {
                 do {
                     let message = try await announce(body)
                     registry.observe(author: bot, message: message, roles: settings.roles)
-                    sent = now
+                    announcement = (message, now)
                     diagnostic("Sync roles: announced \(settings.roles.map(\.rawValue).joined(separator: ", ")).")
                 } catch {
                     if !Task.isCancelled { diagnostic("Sync roles: could not announce.") }

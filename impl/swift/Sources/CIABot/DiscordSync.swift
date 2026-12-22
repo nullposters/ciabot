@@ -14,7 +14,18 @@ actor DiscordSync {
     private let now: @Sendable () -> Date
     private let sleep: @Sendable () async throws -> Void
     private let diagnostic: @Sendable (String) -> Void
-    private var checked = false
+    private struct Attempt {
+        let batch: SyncBatch
+        let after: UInt64
+        let nonce = SyncUpload.makeNonce()
+        var uncertainSince: Date?
+    }
+
+    private var attempt: Attempt?
+    private var validation: Task<UInt64?, Never>?
+    private var generation: UInt64 = 0
+    private(set) var validatedGuild: UInt64?
+    private var disconnected = true
     private var stopped = false
     private var roles: Task<Void, Never>?
     private var worker: Task<Void, Never>?
@@ -41,36 +52,120 @@ actor DiscordSync {
         self.diagnostic = diagnostic
     }
 
+    /// Intake invalidates the old session synchronously. Only the delivery worker
+    /// waits for the REST checks, so a slow channel lookup cannot stall commands.
+    func gatewayUpdate(_ event: Gateway.Event.Payload) -> Task<UInt64?, Never>? {
+        guard !stopped, let channel = configuredChannel else { return nil }
+        let scope = validatedGuild ?? settings.syncRoles?.guild ?? settings.syncState?.expectedGuild
+        // Before the first channel lookup finishes, any guild may be the configured one.
+        func relevant(_ guild: GuildSnowflake) -> Bool {
+            scope.map { guild == GuildSnowflake($0) } ?? (validation != nil)
+        }
+        switch event {
+        case .ready, .resumed: disconnected = false
+        case .channelCreate(let change), .channelUpdate(let change), .channelDelete(let change):
+            guard change.id == ChannelSnowflake(channel) else { return nil }
+        case .guildUpdate(let change):
+            guard relevant(change.id) else { return nil }
+        case .guildDelete(let change):
+            guard relevant(change.id) else { return nil }
+        case .guildRoleCreate(let change), .guildRoleUpdate(let change):
+            guard relevant(change.guild_id) else { return nil }
+        case .guildRoleDelete(let change):
+            guard relevant(change.guild_id) else { return nil }
+        case .guildMemberAdd(let change), .guildMemberUpdate(let change):
+            guard relevant(change.guild_id), change.user.id == UserSnowflake(bot) else { return nil }
+        case .guildMemberRemove(let change):
+            guard relevant(change.guild_id), change.user.id == UserSnowflake(bot) else { return nil }
+        default: return nil
+        }
+        guard !disconnected else { return nil }
+        return validate(channel: channel)
+    }
+
+    func gatewayDisconnected() -> UInt64? {
+        disconnected = true
+        generation &+= 1
+        suspendDelivery()
+        // Replayed MESSAGE_CREATE events arrive between HELLO and RESUMED.
+        return stopped || settings.syncState == nil ? nil : validatedGuild
+    }
+
+    private var configuredChannel: UInt64? { settings.syncState?.channel ?? settings.syncRoles?.channel }
+
     @discardableResult
     func ready() async -> UInt64? {
-        guard !stopped else { return nil }
-        guard !checked else {
-            notify()
-            return activeGuild
+        guard !stopped, let channel = configuredChannel else { return nil }
+        disconnected = false
+        return await (validation ?? validate(channel: channel)).value
+    }
+
+    private func suspendDelivery() {
+        activeGuild = nil
+        wake?.finish()
+        wake = nil
+        roles?.cancel()
+        timer?.cancel()
+        worker?.cancel()
+        for request in pushes { request.resume(returning: false) }
+        pushes.removeAll()
+    }
+
+    private func validate(channel: UInt64) -> Task<UInt64?, Never> {
+        generation &+= 1
+        suspendDelivery()
+        if let validation { return validation }
+        let task = Task { await self.reopen(channel: channel) }
+        validation = task
+        return task
+    }
+
+    private func reopen(channel: UInt64) async -> UInt64? {
+        defer { validation = nil }
+        await roles?.value
+        await timer?.value
+        await worker?.value
+        while !stopped && !disconnected {
+            let checking = generation
+            let guild: UInt64
+            do {
+                guild = try await SyncChannel.validate(client: client, channel: channel, bot: bot,
+                    expectedGuild: validatedGuild ?? settings.syncRoles?.guild ?? settings.syncState?.expectedGuild)
+            } catch {
+                guard !stopped, !disconnected else { return nil }
+                stopped = true
+                diagnostic("Sync is disabled. \(error.description)")
+                await store.stopSync()
+                return nil
+            }
+            guard !stopped, !disconnected else { return nil }
+            // Discard a successful check if a permission event arrived during it.
+            guard checking == generation else { continue }
+            validatedGuild = guild
+            guard let state = settings.syncState else {
+                roles = handshake(guild)
+                return nil
+            }
+            let history = SyncHistory(client: client, store: store, settings: state, guild: guild, bot: bot,
+                                      download: download, now: now, diagnostic: diagnostic)
+            do {
+                try await history.start()
+                guard !stopped, checking == generation else { continue }
+                activeGuild = guild
+            } catch {
+                guard !stopped, checking == generation else { continue }
+                diagnostic("Could not initialize sync history. Retrying.")
+            }
+            roles = handshake(guild)
+            startWorker(history)
+            // Election begins once privacy is confirmed, even if the first
+            // channel head lookup needs another try. Push requires a cursor.
+            return guild
         }
-        checked = true
-        guard let channel = settings.syncState?.channel ?? settings.syncRoles?.channel else { return nil }
-        let guild: UInt64
-        do {
-            guild = try await SyncChannel.validate(client: client, channel: channel, bot: bot,
-                                                   expectedGuild: settings.syncRoles?.guild ?? settings.syncState?.expectedGuild)
-        } catch {
-            diagnostic("Sync is disabled. \(error.description)")
-            return nil
-        }
-        guard !stopped else { return nil }
-        roles = handshake(guild)
-        guard let state = settings.syncState else { return nil }
-        let history = SyncHistory(client: client, store: store, settings: state, guild: guild, bot: bot,
-                                  download: download, now: now, diagnostic: diagnostic)
-        do {
-            try await history.start()
-            guard !stopped else { await store.stopSync(); return nil }
-            activeGuild = guild
-        } catch {
-            diagnostic("Could not initialize sync history. Retrying.")
-        }
-        guard !stopped else { return nil }
+        return nil
+    }
+
+    private func startWorker(_ history: SyncHistory) {
         let (ticks, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.wake = wake
         worker = Task {
@@ -86,7 +181,6 @@ actor DiscordSync {
             }
         }
         notify()
-        return activeGuild
     }
 
     func notify() { wake?.yield(()) }
@@ -99,9 +193,12 @@ actor DiscordSync {
         }
     }
 
+    private func checkDelivery(_ history: SyncHistory) throws {
+        try Task.checkCancellation()
+        guard !stopped, activeGuild == history.guild else { throw CancellationError() }
+    }
+
     private func service(_ history: SyncHistory) async {
-        // Take the pending commands at the start of the cycle. Arrivals while an HTTP
-        // request is suspended leave another wake buffered for the next cycle.
         let requested = pushes
         pushes.removeAll()
         var finished = 0
@@ -111,69 +208,140 @@ actor DiscordSync {
                 try Task.checkCancellation()
                 activeGuild = history.guild
             }
-            try await read(history)
+            // Reconcile the last POST before any slow attachment downloads. A failed
+            // download, even several pages earlier, cannot hold up the retry.
+            let retrying = attempt != nil
+            if let previous = attempt { try await retry(previous, history: history) }
+            // A gap keeps the inbound cursor in place. Ordinary uploads still have
+            // their own retry schedule. A full replacement needs an up-to-date view.
+            var caughtUp = false
+            do {
+                try await read(history)
+                caughtUp = true
+            } catch {
+                try checkDelivery(history)
+                diagnostic("Sync history is incomplete. Retrying from the saved position.")
+            }
             try await flush(history)
+            // Edits after a failed batch belong to the next pass. Do one such pass
+            // on recovery without chasing the live queue indefinitely.
+            if retrying { try await flush(history) }
+            if caughtUp, receipt != nil { try await read(history) }
             for request in requested {
-                try Task.checkCancellation()
-                // An edit between the last batch and the snapshot makes the store return nil.
-                // Both checking the queue and capturing the snapshot happen in the store.
-                while true {
-                    if let data = try await store.syncPushData(guild: history.guild, now: now()) {
-                        receipt = try await post(data, channel: history.settings.channel)
-                        try await read(history)
-                        break
-                    }
-                    try await flush(history)
-                }
+                try checkDelivery(history)
+                guard caughtUp else { throw TransferError("Sync history is incomplete. Retry the push after catch-up.") }
+                let boundary = try await store.prepareSyncDelivery(guild: history.guild, now: now(), push: true,
+                                                                    diagnostic: diagnostic)
+                try await send(boundary.batches, history: history)
+                guard let data = boundary.snapshot else { throw TransferError("Could not capture the sync snapshot.") }
+                try checkDelivery(history)
+                receipt = try await SyncUpload.post(data, client: client, channel: history.settings.channel,
+                                                    bot: bot, nonce: SyncUpload.makeNonce())
+                try await read(history, requiring: receipt)
                 finished += 1
                 request.resume(returning: true)
+                notify()
             }
         } catch {
-            if !Task.isCancelled { diagnostic("Could not complete sync delivery. Pending channel history and changes will be retried.") }
+            if !Task.isCancelled { diagnostic("Could not complete sync delivery. Pending history and changes will be retried.") }
             for request in requested.dropFirst(finished) { request.resume(throwing: error) }
         }
     }
 
-    private func read(_ history: SyncHistory) async throws {
-        let cursor = try await history.read()
+    /// Leave time for both a receipt lookup and inbound progress between POST
+    /// retries. Cancelling a slow read preserves the last committed cursor.
+    private func boundedRead<Value: Sendable>(_ work: @escaping @Sendable () async throws -> Value) async throws -> Value {
+        try await withThrowingTaskGroup(of: Value.self) { group in
+            group.addTask(operation: work)
+            group.addTask {
+                try await Task.sleep(for: .seconds(20))
+                throw TransferError("Sync history is taking too long. Retrying.")
+            }
+            defer { group.cancelAll() }
+            guard let value = try await group.next() else { throw CancellationError() }
+            return value
+        }
+    }
+
+    private func retry(_ pending: Attempt, history: SyncHistory) async throws {
+        do {
+            if let since = pending.uncertainSince {
+                do {
+                    if let found = try await boundedRead({
+                        try await history.findPost(nonce: pending.nonce, after: pending.after)
+                    }) {
+                        await accept(id: found, nonce: pending.nonce)
+                        return
+                    }
+                    attempt?.uncertainSince = nil
+                } catch {
+                    // Discord's short-lived nonce protects quick retries. After a
+                    // long outage, require a metadata check before replaying a reset.
+                    guard now().timeIntervalSince(since) < 60 else { throw error }
+                }
+            }
+            try await upload(pending, history: history)
+        } catch {
+            try? await boundedRead { try await self.read(history) }
+            throw error
+        }
+    }
+
+    private func read(_ history: SyncHistory, requiring snapshot: UInt64? = nil) async throws {
+        try checkDelivery(history)
+        let cursor = try await history.read(requiring: snapshot) { id, nonce in await self.accept(id: id, nonce: nonce) }
+        await store.finishSyncRead(through: cursor)
         if let receipt, cursor < receipt {
             throw TransferError("The sync message has not appeared in channel history yet.")
         }
         receipt = nil
     }
 
+    private func accept(id: UInt64, nonce: String) async {
+        guard let sent = attempt, sent.nonce == nonce, id > sent.after else { return }
+        attempt = nil
+        receipt = id
+        await store.acknowledgeSync(sent.batch, message: id)
+    }
+
     private func flush(_ history: SyncHistory) async throws {
-        while let batch = try await store.nextSyncBatch(guild: history.guild, now: now()) {
-            try Task.checkCancellation()
-            receipt = try await post(batch.data, channel: history.settings.channel)
-            await store.acknowledgeSync(batch)
-            try await read(history)
+        try checkDelivery(history)
+        let delivery = try await store.prepareSyncDelivery(guild: history.guild, now: now(), diagnostic: diagnostic)
+        try await send(delivery.batches, history: history)
+    }
+
+    private func send(_ batches: [SyncBatch], history: SyncHistory) async throws {
+        for batch in batches {
+            try checkDelivery(history)
+            let cursor = try await store.syncCursor(guild: history.guild, channel: history.settings.channel) ?? 0
+            let pending = Attempt(batch: batch, after: cursor)
+            attempt = pending
+            try await upload(pending, history: history)
         }
     }
 
-    private func post(_ data: Data, channel: UInt64) async throws -> UInt64 {
-        guard data.count <= ActivityDataFile.maxBytes else { throw TransferError("The sync attachment exceeds 8 MiB.") }
-        let file = RawFile(data: .init(bytes: data), filename: "sync.json")
-        let payload = Payloads.CreateMessage(content: "CIABot sync", allowed_mentions: .init(parse: [], replied_user: false),
-                                             files: [file], attachments: [.init(index: 0, filename: "sync.json")])
-        let response = try await client.createMessage(channelId: ChannelSnowflake(channel), payload: payload).decode()
-        guard response.channel_id == ChannelSnowflake(channel), response.author?.id == UserSnowflake(bot),
-              let id = UInt64(response.id.rawValue), id > 0 else { throw TransferError("Invalid sync message receipt.") }
-        return id
+    private func upload(_ pending: Attempt, history: SyncHistory) async throws {
+        try checkDelivery(history)
+        let firstAttempt = attempt?.uncertainSince == nil
+        if firstAttempt { attempt?.uncertainSince = now() }
+        do {
+            let id = try await SyncUpload.post(pending.batch.data, client: client, channel: history.settings.channel,
+                                               bot: bot, nonce: pending.nonce)
+            await accept(id: id, nonce: pending.nonce)
+        } catch let refusal as SyncUpload.Rejected {
+            if firstAttempt { attempt?.uncertainSince = nil }
+            throw refusal
+        }
     }
 
     func shutdown() async {
         stopped = true
-        wake?.finish()
-        roles?.cancel()
-        timer?.cancel()
-        worker?.cancel()
-        for request in pushes { request.resume(returning: false) }
-        pushes.removeAll()
+        suspendDelivery()
+        validation?.cancel()
+        _ = await validation?.value
         await roles?.value
         await timer?.value
         await worker?.value
-        activeGuild = nil
         await store.stopSync()
     }
 }

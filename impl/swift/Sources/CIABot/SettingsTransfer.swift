@@ -9,6 +9,7 @@ import FoundationNetworking
 /// cookies or authorization headers to another origin. Delegate callbacks use one serial queue.
 final class AttachmentDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     enum Invalid: Error { case address, size, redirect }
+    enum Missing: Error { case gone }
     private let maxBytes: Int
     private var buffer = Data()
     private var rejected = false
@@ -28,6 +29,8 @@ final class AttachmentDownload: NSObject, URLSessionDataDelegate, @unchecked Sen
             throw TransferError("The attachment exceeds 8 MiB.")
         } catch is Invalid {
             throw TransferError("Expected a Discord attachment.")
+        } catch Missing.gone {
+            throw TransferError("Could not download the attachment.")
         }
     }
 
@@ -79,6 +82,7 @@ final class AttachmentDownload: NSObject, URLSessionDataDelegate, @unchecked Sen
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard (dataTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
         if data.count > maxBytes - buffer.count {
             rejected = true
             dataTask.cancel()
@@ -90,10 +94,12 @@ final class AttachmentDownload: NSObject, URLSessionDataDelegate, @unchecked Sen
             defer { self.completion = nil; running = nil }
             return self.completion
         }
-        if rejected { completion?.resume(throwing: Invalid.size) }
-        else if let status = (task.response as? HTTPURLResponse)?.statusCode, (300..<400).contains(status) {
+        let status = (task.response as? HTTPURLResponse)?.statusCode
+        if status == 404 || status == 410 { completion?.resume(throwing: Missing.gone) }
+        else if rejected { completion?.resume(throwing: Invalid.size) }
+        else if let status, (300..<400).contains(status) {
             completion?.resume(throwing: Invalid.redirect)
-        } else if error != nil || (task.response as? HTTPURLResponse)?.statusCode != 200 {
+        } else if error != nil || status != 200 {
             completion?.resume(throwing: TransferError("Could not download the attachment."))
         } else { completion?.resume(returning: buffer) }
     }

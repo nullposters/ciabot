@@ -1,0 +1,251 @@
+import CIABotCore
+import DiscordBM
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+import Testing
+
+@testable import CIABot
+
+@Suite struct SyncDeliveryTests {
+    @Test(arguments: [404, 410])
+    func missingSnapshotFailsPushAfterSavingTheCursor(status: Int) async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100)
+        let channel = TestSyncChannel()
+        let client = RecordingDiscordClient(responder: channel.respond)
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
+                               download: { address, maxBytes in
+                                   if !address.hasSuffix("/101") { return try await channel.download(address, limit: maxBytes) }
+                                   let configuration = URLSessionConfiguration.ephemeral
+                                   configuration.protocolClasses = [MissingSyncAttachment.self]
+                                   return try await AttachmentDownload.read("https://cdn.discordapp.com/attachments/1/\(status)",
+                                                                            maxBytes: maxBytes, configuration: configuration)
+                               }, sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { _ in })
+        #expect(await sync.ready() == 2)
+        await #expect(throws: TransferError.self) { try await sync.push(guild: 2) }
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 101)
+        let uploads = await channel.uploads
+        #expect(uploads.count == 1)
+        let first = try #require(uploads.first)
+        #expect(try firstEvent(in: first)["type"] as? String == "state")
+
+        let sibling = Data(#"{"ciabot_sync":1,"server":"2","events":[{"type":"raads","user":"11","score":90}]}"#.utf8)
+        await channel.appendPeerPost(sibling)
+        await sync.notify()
+        let caughtUp = try await eventually { try await store.syncCursor(guild: 2, channel: 1) == 102 }
+        #expect(caughtUp)
+        #expect(try await store.raadsScore(for: 2, user: 11) == 90)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test func anAgedLostResponseReconcilesAcrossPagesWithoutMovingTheGap() async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        let clock = DeliveryClock()
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100, now: clock.now)
+        try await store.setRaadsScore(80, for: 2, user: 50)
+        let channel = TestSyncChannel(firstUploadFailure: .responseLost)
+        let peer = Data(#"{"ciabot_sync":1,"server":"2","events":[]}"#.utf8)
+        for _ in 1...100 { await channel.appendPeerPost(peer) }
+        let client = RecordingDiscordClient(responder: channel.respond)
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
+                               download: { address, _ in
+                                   #expect(address.hasSuffix("/101"))
+                                   throw URLError(.timedOut)
+                               }, now: clock.now, sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { _ in })
+        #expect(await sync.ready() == 2)
+        let attempted = try await eventually { await channel.uploads.count == 1 }
+        #expect(attempted)
+        clock.advance(by: 600)
+        await sync.notify()
+        let acknowledged = try await eventually { try await store.nextSyncBatch(guild: 2, now: clock.now()) == nil }
+        #expect(acknowledged)
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 100)
+        #expect(await channel.uploads.count == 1)
+        #expect(await client.calls.contains { call in
+            call.request.queries.contains { $0.0 == "after" && $0.1 == "200" }
+        })
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test("An expired nonce needs a receipt check after an ambiguous POST, while a refusal can retry immediately",
+          arguments: [true, false])
+    func longMetadataOutage(accepted: Bool) async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        let clock = DeliveryClock()
+        let start = clock.now()
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100, now: clock.now)
+        try await store.setRaadsScore(80, for: 2, user: 50)
+        let channel = TestSyncChannel(firstUploadFailure: accepted ? .responseLost : nil)
+        let client = RecordingDiscordClient { call in
+            switch call.request.endpoint {
+            case .api(.listMessages) where clock.now().timeIntervalSince(start) < 900: return .init(503)
+            case .api(.createMessage) where !accepted && clock.now() == start: return .init(403)
+            default: return try await channel.respond(call)
+            }
+        }
+        let (failures, signal) = AsyncStream<Void>.makeStream()
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3, download: channel.download,
+                               now: clock.now, sleep: { try await Task.sleep(for: .seconds(600)) },
+                               diagnostic: { if $0.contains("Could not complete sync delivery") { signal.finish() } })
+        #expect(await sync.ready() == 2)
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            Issue.record("The failed POST was not observed")
+            signal.finish()
+        }
+        for await _ in failures {}
+        timeout.cancel()
+        clock.advance(by: 600)
+        await #expect(throws: (any Error).self) { try await sync.push(guild: 2) }
+        #expect(await channel.uploads.count == 1)
+        clock.advance(by: 600)
+        await sync.notify()
+        let caughtUp = try await eventually { try await store.syncCursor(guild: 2, channel: 1) == 101 }
+        #expect(caughtUp)
+        #expect(await channel.uploads.count == 1)
+        #expect(try await store.nextSyncBatch(guild: 2, now: clock.now()) == nil)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test func retriesAnOutstandingPostWhileHistoryRemainsUnavailable() async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100)
+        try await store.setRaadsScore(80, for: 2, user: 50)
+        let channel = TestSyncChannel(firstUploadFailure: .notAccepted)
+        let client = RecordingDiscordClient { call in
+            if case .api(.listMessages) = call.request.endpoint { return .init(503) }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3, download: channel.download,
+                               sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { _ in })
+        #expect(await sync.ready() == 2)
+        let attempted = try await eventually { await channel.uploads.count == 1 }
+        #expect(attempted)
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 100)
+        #expect(try await store.nextSyncBatch(guild: 2, now: Date()) != nil)
+
+        await sync.notify()
+        let sent = try await eventually {
+            guard await channel.uploads.count == 2 else { return false }
+            return try await store.nextSyncBatch(guild: 2, now: Date()) == nil
+        }
+        #expect(sent)
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 100)
+        #expect(await channel.reads == 0)
+        let uploads = await channel.uploads
+        let nonces = await channel.uploadNonces
+        #expect(uploads.count == 2 && uploads.first == uploads.last)
+        #expect(nonces.count == 2 && nonces.first == nonces.last)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test func snapshotProceedsWhileOrdinaryUploadsKeepReceivingNewEdits() async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100)
+        try await store.setRaadsScore(1, for: 2, user: 50)
+        let channel = TestSyncChannel()
+        let edits = UploadEdits(store: store)
+        let client = RecordingDiscordClient { call in
+            if let file = call.files.first {
+                let event = try firstEvent(in: Data(file.data.readableBytesView))
+                try await edits.writeDuringUpload(isSnapshot: event["type"] as? String == "state")
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3, download: channel.download,
+                               sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { _ in })
+        #expect(await sync.ready() == 2)
+        let watchdog = Task {
+            do { try await Task.sleep(for: .seconds(8)) } catch { return }
+            await sync.shutdown()
+        }
+        defer { watchdog.cancel() }
+        #expect(try await sync.push(guild: 2))
+        let injected = await edits.ordinaryEdits
+        #expect(injected > 0 && injected < UploadEdits.editLimit)
+
+        await sync.notify()
+        let flushed = try await eventually {
+            guard let last = await channel.uploads.last, try firstEvent(in: last)["score"] as? Int == UploadEdits.lateScore else {
+                return false
+            }
+            return try await store.nextSyncBatch(guild: 2, now: Date()) == nil
+        }
+        #expect(flushed)
+        let events = try await channel.uploads.map { try firstEvent(in: $0) }
+        let state = try #require(events.firstIndex { $0["type"] as? String == "state" })
+        #expect(events[..<state].contains { $0["type"] as? String == "raads" })
+        #expect(events.dropFirst(state + 1).contains { $0["score"] as? Int == UploadEdits.lateScore })
+        #expect(try await store.raadsScore(for: 2, user: 50) == UploadEdits.lateScore)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    private func settings() throws -> StartupSettings {
+        try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_SYNC_ACT": "false"])
+    }
+
+    private func eventually(_ predicate: () async throws -> Bool) async throws -> Bool {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !(try await predicate()) {
+            guard ContinuousClock.now < deadline else { return false }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+}
+
+private final class DeliveryClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var instant = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func now() -> Date { lock.withLock { instant } }
+
+    func advance(by seconds: TimeInterval) {
+        lock.withLock { instant = instant.addingTimeInterval(seconds) }
+    }
+}
+
+private func firstEvent(in data: Data) throws -> [String: Any] {
+    let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    return try #require((json["events"] as? [[String: Any]])?.first)
+}
+
+private actor UploadEdits {
+    static let editLimit = 24
+    static let lateScore = 200
+
+    let store: GuildStore
+    private(set) var ordinaryEdits = 0
+    private var capturedSnapshot = false
+
+    init(store: GuildStore) { self.store = store }
+
+    func writeDuringUpload(isSnapshot: Bool) async throws {
+        guard !capturedSnapshot else { return }
+        if isSnapshot {
+            capturedSnapshot = true
+            try await store.setRaadsScore(Self.lateScore, for: 2, user: 50)
+        } else if ordinaryEdits < Self.editLimit {
+            ordinaryEdits += 1
+            try await store.setRaadsScore(ordinaryEdits + 1, for: 2, user: 50)
+        }
+    }
+}

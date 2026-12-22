@@ -1,21 +1,45 @@
 import CIABotCore
 import DiscordBM
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Testing
 
 @testable import CIABot
 
 /// A Discord message returned by REST. The attachment URL encodes the test's message ID.
 func historyMessage(_ id: Int, author: Int = 9, bot: Bool = true, filename: String = "sync.json",
-                    size: Int = 100, webhook: Bool = false) -> String {
+                    size: Int = 100, webhook: Bool = false, content: String = "") -> String {
     let hook = webhook ? #","webhook_id":"42""# : ""
     return #"""
     {"id":"\#(id)","channel_id":"1","type":0,"author":{"id":"\#(author)","username":"actor","bot":\#(bot),"discriminator":"0"},
-     "content":"","timestamp":"2026-10-01T00:00:00.000000+00:00","tts":false,"mention_everyone":false,"mentions":[],
+     "content":"\#(content)","timestamp":"2026-10-01T00:00:00.000000+00:00","tts":false,"mention_everyone":false,"mentions":[],
      "mention_roles":[],"pinned":false,"embeds":[],"attachments":[{"id":"99","filename":"\#(filename)","size":\#(size),
      "url":"https://cdn.discordapp.com/attachments/1/\#(id)","proxy_url":"dummy"}]\#(hook)}
     """#
 }
+
+final class MissingSyncAttachment: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url, let code = Int(url.lastPathComponent),
+              let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+#if !canImport(FoundationNetworking)
+extension MissingSyncAttachment: @unchecked Sendable {}
+#endif
 
 @Suite struct SyncHistoryTests {
     private actor Downloads {
@@ -93,6 +117,111 @@ func historyMessage(_ id: Int, author: Int = 9, bot: Bool = true, filename: Stri
 }
 
 extension SyncHistoryTests {
+    @Test("A later message cannot confirm a deleted or stripped snapshot", arguments: [true, false])
+    func missingReceipt(deleted: Bool) async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let state = try #require(config.syncState)
+        let post = deleted ? historyMessage(102, author: 99) : historyMessage(101, author: 3, filename: "roles.json")
+        let client = RecordingDiscordClient([.init(json: "[]"), .init(json: "[\(post)]")])
+        let history = SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3,
+                                  download: { _, _ in Issue.record("Unexpected download"); return Data() },
+                                  now: Date.init, diagnostic: { _ in })
+        try await history.start()
+        await #expect(throws: TransferError.self) { try await history.read(requiring: 101) }
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == (deleted ? 102 : 101))
+        try await store.close()
+    }
+
+    @Test(arguments: [404, 410])
+    func logsAndAdvancesPastMissingAttachment(status: Int) async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let state = try #require(config.syncState)
+        let client = RecordingDiscordClient([
+            .init(json: "[]"), .init(json: "[\(historyMessage(status + 1)),\(historyMessage(status))]"), .init(json: "[]")
+        ])
+        let data = Data(#"{"ciabot_sync":1,"server":"2","events":[{"type":"raads","user":"11","score":90}]}"#.utf8)
+        let (diagnostics, report) = AsyncStream<String>.makeStream()
+        let history = SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3,
+                                  download: { address, maxBytes in
+                                      if address.hasSuffix("/\(status + 1)") { return data }
+                                      let configuration = URLSessionConfiguration.ephemeral
+                                      configuration.protocolClasses = [MissingSyncAttachment.self]
+                                      return try await AttachmentDownload.read(address, maxBytes: maxBytes, configuration: configuration)
+                                  }, now: Date.init, diagnostic: { report.yield($0) })
+        try await history.start()
+        #expect(try await history.read() == UInt64(status + 1))
+        #expect(try await history.read() == UInt64(status + 1))
+        #expect(try await store.raadsScore(for: 2, user: 11) == 90)
+        report.finish()
+        var messages: [String] = []
+        for await message in diagnostics { messages.append(message) }
+        #expect(messages == ["Sync skipped missing attachment in message \(status)."])
+        try await store.close()
+    }
+
+    @Test func recognizesSelfPostsBeforeDownloadingAnyAttachmentOnThePage() async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let state = try #require(config.syncState)
+        let nonce = SyncUpload.makeNonce()
+        let content = "CIABot sync \(nonce)"
+        let page = [historyMessage(1, content: content), historyMessage(2, author: 3, webhook: true, content: content),
+                    historyMessage(3, author: 3, content: "CIABot sync malformed!"), historyMessage(4, author: 3, content: content)]
+        let client = RecordingDiscordClient([.init(json: "[]"), .init(json: "[\(page.reversed().joined(separator: ","))]")])
+        let (matches, report) = AsyncStream<UInt64>.makeStream()
+        let history = SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3,
+                                  download: { address, _ in
+                                      #expect(address.hasSuffix("/1"))
+                                      throw URLError(.timedOut)
+                                  }, now: Date.init, diagnostic: { Issue.record("\($0)") })
+        try await history.start()
+        await #expect(throws: URLError.self) {
+            try await history.read { id, observed in
+                #expect(observed == nonce)
+                report.yield(id)
+            }
+        }
+        report.finish()
+        var ids: [UInt64] = []
+        for await id in matches { ids.append(id) }
+        #expect(ids == [4])
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 0)
+        try await store.close()
+    }
+
+    @Test func findsAcceptedPostAcrossHistoryPagesWithoutApplyingEvents() async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let state = try #require(config.syncState)
+        let nonce = SyncUpload.makeNonce()
+        let content = "CIABot sync \(nonce)"
+        let client = RecordingDiscordClient { call in
+            let page: [String]
+            switch call.request.queries.first(where: { $0.0 == "after" })?.1 {
+            case nil: page = []
+            case "0": page = (1...100).reversed().map { historyMessage($0, content: content) }
+            case "100": page = [historyMessage(102, author: 3, content: content), historyMessage(101)]
+            default: Issue.record("Unexpected metadata search cursor"); page = []
+            }
+            return .init(json: "[\(page.joined(separator: ","))]")
+        }
+        let history = SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3,
+                                  download: { _, _ in
+                                      Issue.record("A metadata search should not download attachments")
+                                      throw URLError(.unsupportedURL)
+                                  }, now: Date.init, diagnostic: { Issue.record("\($0)") })
+        try await history.start()
+        #expect(try await history.findPost(nonce: nonce, after: 0) == 102)
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 0)
+        try await store.close()
+    }
+
     @Test func refusesOnlySettingsEventsThatNeedAnInaccessibleChannel() async throws {
         let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
             "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])

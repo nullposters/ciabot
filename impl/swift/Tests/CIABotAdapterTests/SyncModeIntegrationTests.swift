@@ -81,10 +81,11 @@ private final class ObserverMessages: @unchecked Sendable {
 
     private func session(_ settings: StartupSettings, store: GuildStore, channel: ModeChannel,
                          client: RecordingDiscordClient, log: ObserverMessages) -> DiscordSync {
-        DiscordSync(client: client, store: store, settings: settings, bot: 3, handshake: { guild in
-            settings.syncRoles.map { roles in
-                Task { await DiscordSyncRoles(client: client, settings: roles, bot: 3, diagnostic: log.record).run(validatedGuild: guild) }
-            }
+        let observer = settings.syncRoles.map {
+            DiscordSyncRoles(client: client, settings: $0, bot: 3, diagnostic: log.record)
+        }
+        return DiscordSync(client: client, store: store, settings: settings, bot: 3, handshake: { guild in
+            observer.map { roles in Task { await roles.run(validatedGuild: guild) } }
         }, download: channel.download, sleep: { try await Task.sleep(for: .seconds(60)) }, diagnostic: log.record)
     }
 
@@ -130,6 +131,10 @@ private final class ObserverMessages: @unchecked Sendable {
                 #expect(claims.count == 1)
                 #expect(SyncRoleProtocol.decode(announcement, guild: 2, channel: 1) == (configuration == .explicitRoles ? [.video] : []))
                 #expect(await channel.rolePolls == 1)
+                _ = await sync.gatewayUpdate(.resumed)?.value
+                while await channel.rolePolls < 2, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+                #expect(await channel.rolePolls == 2)
+                #expect(await channel.claims.count == 1)
             } else {
                 #expect(await channel.claims.isEmpty)
                 #expect(await channel.rolePolls == 0)

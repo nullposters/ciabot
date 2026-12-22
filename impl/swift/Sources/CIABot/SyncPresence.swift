@@ -2,12 +2,13 @@ import CIABotCore
 import DiscordBM
 import Logging
 
-/// Discord sends guild-scoped presence for members, including members omitted from
-/// a large guild's initial member list. A removal invalidates the last presence.
+/// Discord sends guild-scoped presence for members. Track the observation so a REST
+/// response about an earlier membership cannot erase fresh presence after a rejoin.
 struct SyncPresence {
     let peers: Set<UInt64>
-    private var online: [GuildSnowflake: Set<UInt64>] = [:]
-    private var enabled = true
+    private var online: [GuildSnowflake: [UInt64: UInt64]] = [:]
+    private var version: UInt64 = 0
+    private(set) var enabled = true
 
     init(peers: Set<UInt64>) { self.peers = peers }
 
@@ -16,7 +17,14 @@ struct SyncPresence {
         online.removeAll()
     }
 
-    func onlinePeers(in guild: GuildSnowflake) -> Set<UInt64> { online[guild] ?? [] }
+    func observations(in guild: GuildSnowflake) -> [UInt64: UInt64] { online[guild] ?? [:] }
+
+    func onlinePeers(in guild: GuildSnowflake) -> Set<UInt64> { Set(observations(in: guild).keys) }
+
+    mutating func removeDepartedPeer(_ id: UInt64, from guild: GuildSnowflake, observation: UInt64) {
+        guard online[guild]?[id] == observation else { return }
+        online[guild]?.removeValue(forKey: id)
+    }
 
     mutating func observe(_ payload: Gateway.Event.Payload) {
         guard enabled else { return }
@@ -44,8 +52,12 @@ struct SyncPresence {
 
     private mutating func update(_ guild: GuildSnowflake, _ user: UserSnowflake?, _ status: Gateway.Status?) {
         guard let user, let id = UInt64(user.rawValue), peers.contains(id) else { return }
-        if status == .online { online[guild, default: []].insert(id) }
-        else { online[guild]?.remove(id) }
+        if status == .online {
+            version &+= 1
+            online[guild, default: [:]][id] = version
+        } else {
+            online[guild]?.removeValue(forKey: id)
+        }
     }
 
     static func intents(requestPresence: Bool) -> [Gateway.Intent] {
