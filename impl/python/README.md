@@ -71,7 +71,7 @@ Fixer previews are flaky: sometimes only a thumbnail shows, sometimes nothing. S
 - It needs the **Attach Files** permission; without it, the bot posts links and logs a warning. In `replace` mode nothing is uploaded: the repost's links preview as usual.
 - Turn uploads on or off for a site with `/cia-admin embeds add site:… host:… upload:true` (or `upload:false`). Without yt-dlp (`CIABOT_YTDLP=off`, or not installed), the bot posts links only.
 
-Instagram rate-limits and sometimes asks for a login from cloud servers. When it does, those links fall back to the fixer; nothing breaks. Keep yt-dlp current: the image pins a version that Dependabot updates, and rebuilding picks it up.
+Instagram rate-limits and sometimes asks for a login from cloud servers. When it does, those links fall back to the fixer; nothing breaks. Keep yt-dlp current: the image pins a version that Dependabot checks for daily. Once CI passes on Dependabot's pull request, `.github/workflows/yt-dlp-automerge.yml` merges it, which publishes a release that servers on [release updates](#updates) install. It merges only a pull request that changes nothing but the yt-dlp version, and only with the `CIABOT_AUTOMERGE_TOKEN` secret: a fine-grained token of a repository admin for this repository, with Contents and Pull requests read and write. Without it, such pull requests wait for a person as before.
 
 ##### TikTok and Facebook
 

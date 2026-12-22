@@ -1,0 +1,60 @@
+# Merges Dependabot's updates of the Python bot's yt-dlp pin once CI python passes on them, so a fix
+# for a site that broke reaches the servers the same day: the merge starts python-release.yml.
+#
+# The checks are in impl/python/tools/yt_dlp_automerge.py, run from main (never the pull request's
+# code): Dependabot's own pull request and signed commits, at the head CI ran on, changing nothing
+# but the yt-dlp line of impl/python/requirements.txt to a newer version, with both CI python jobs
+# passed. Anything else is left for a person.
+#
+# The merge needs the CIABOT_AUTOMERGE_TOKEN secret: a fine-grained token of a repository admin
+# for this repository only, with Contents and Pull requests read and write. Main needs a code
+# owner's review, which no workflow can give, and a merge made with the workflow's own token
+# wouldn't start the release. Without the secret, a passing update gets a warning and stays open.
+name: Merge yt-dlp updates
+
+on:
+  workflow_run:
+    workflows: ["CI python"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: yt-dlp-automerge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: merge a passing yt-dlp update
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'dependabot[bot]' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          disable-sudo: true
+          egress-policy: audit
+
+      # main, as workflow_run always checks out: the script that decides comes from there.
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Merge it if it's only a newer yt-dlp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ secrets.CIABOT_AUTOMERGE_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: python3 impl/python/tools/yt_dlp_automerge.py
