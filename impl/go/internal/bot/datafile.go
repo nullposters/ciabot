@@ -27,11 +27,12 @@ import (
 //   - pause, when it's there, replaces the pause;
 //   - each tally in tallies that the server has gets exactly those counts. A tally the server
 //     doesn't have is skipped (import the settings file first), and tallies left out keep theirs;
-//   - each person in raads gets exactly that RAADS-R score, and people left out keep theirs.
+//   - each person in raads gets exactly that RAADS-R score, and people left out keep theirs;
+//   - each person in dossiers gets exactly that file, in enlist mode (enlistdata.go). In the other
+//     modes the key is ignored and listed, like any key this bot doesn't know.
 //
-// Webhooks aren't in it: each bot account makes its own, and their tokens shouldn't travel. This
-// bot has no dossiers (spec section 10) yet, so it ignores a file's dossiers and lists them, like
-// any key it doesn't know. A file with any problem changes nothing.
+// Webhooks aren't in it: each bot account makes its own, and their tokens shouldn't travel. A file
+// with any problem changes nothing.
 
 const (
 	dataKind   = "ciabot_data"
@@ -50,6 +51,8 @@ type dataFile struct {
 	names  []string
 	// raads are the RAADS-R scores.
 	raads []store.RaadsScore
+	// files are the people's dossiers; nil when the file has none.
+	files []store.EnlistFile
 	// ignored are the keys this bot doesn't know, like "tallies[0].colour".
 	ignored []string
 }
@@ -77,8 +80,8 @@ type dataRaads struct {
 	Score int    `json:"score"`
 }
 
-// dumpData writes the server's data file at now.
-func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now time.Time) ([]byte, error) {
+// dumpData writes the server's data file at now, with the extra keys this deployment has.
+func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now time.Time, extra ...dataKey) ([]byte, error) {
 	s, err := st.Settings(ctx, guildID)
 	if err != nil {
 		return nil, err
@@ -135,12 +138,19 @@ func dumpData(ctx context.Context, st *store.Store, guildID snowflake.ID, now ti
 	if len(raads) > 0 {
 		b.WriteString("\n  ")
 	}
-	b.WriteString("]\n}\n")
+	b.WriteString("]")
+	if slices.Contains(extra, dataDossiers) {
+		if err := dumpEnlistFiles(ctx, &b, st, guildID, now); err != nil {
+			return nil, err
+		}
+	}
+	b.WriteString("\n}\n")
 	return b.Bytes(), nil
 }
 
-// loadDataFile parses and checks a data file. It returns fileProblems listing every problem.
-func loadDataFile(data []byte) (dataFile, error) {
+// loadDataFile parses and checks a data file, reading the extra keys this deployment has. It
+// returns fileProblems listing every problem.
+func loadDataFile(data []byte, extra ...dataKey) (dataFile, error) {
 	if len(data) > maxDataFile {
 		return dataFile{}, fileProblems{fmt.Sprintf("the file is over %d MB", maxDataFile/(1024*1024))}
 	}
@@ -176,6 +186,12 @@ func loadDataFile(data []byte) (dataFile, error) {
 			r.tallyCounts(obj[key], &out)
 		case "raads":
 			out.raads = r.raads(obj[key])
+		case string(dataDossiers):
+			if !slices.Contains(extra, dataDossiers) {
+				r.ignored = append(r.ignored, key)
+				continue
+			}
+			out.files = r.enlistFiles(obj[key])
 		default:
 			r.ignored = append(r.ignored, key)
 		}
@@ -385,6 +401,11 @@ func describeData(ctx context.Context, st *store.Store, guildID snowflake.ID, d 
 			changes = append(changes, fmt.Sprintf("RAADS-R scores: %d added, %d replaced", added, replaced))
 		}
 	}
+	if line, err := describeEnlistFiles(ctx, st, guildID, d.files); err != nil {
+		return nil, nil, err
+	} else if line != "" {
+		changes = append(changes, line)
+	}
 	if len(d.ignored) > 0 {
 		notes = append(notes, ignoredNote(d.ignored))
 	}
@@ -393,7 +414,7 @@ func describeData(ctx context.Context, st *store.Store, guildID snowflake.ID, d 
 
 // applyData imports d into the server, against its latest saved state.
 func applyData(ctx context.Context, st *store.Store, guildID snowflake.ID, d dataFile) error {
-	_, err := st.ImportData(ctx, guildID, store.DataImport{Pause: d.pause, Counts: d.counts, Raads: d.raads})
+	_, err := st.ImportData(ctx, guildID, store.DataImport{Pause: d.pause, Counts: d.counts, Raads: d.raads, Files: d.files})
 	return err
 }
 

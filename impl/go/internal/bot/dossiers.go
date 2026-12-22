@@ -129,12 +129,16 @@ func (c *dossierCollector) recordScore(ctx context.Context, task dossierScoreTas
 	}
 }
 
+// prune deletes old days of both kinds of dossiers, in every mode and every server.
 func (c *dossierCollector) prune(ctx context.Context) {
 	ticker := time.NewTicker(dossierPruneInterval)
 	defer ticker.Stop()
 	for {
 		if err := c.store.PruneDossiers(ctx, time.Now()); err != nil && ctx.Err() == nil {
 			c.log.Warn("prune dossiers", slog.Any("err", err))
+		}
+		if err := c.store.PruneEnlistDays(ctx, time.Now()); err != nil && ctx.Err() == nil {
+			c.log.Warn("prune enlisted people's dossiers", slog.Any("err", err))
 		}
 		select {
 		case <-ticker.C:

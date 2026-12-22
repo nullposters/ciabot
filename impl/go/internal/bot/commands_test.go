@@ -26,20 +26,35 @@ func TestIntents(t *testing.T) {
 // Without dossiers their commands aren't registered or handled.
 func TestDossierCommandsFollowMode(t *testing.T) {
 	slash := int(discord.ApplicationCommandTypeSlash)
-	for mode, want := range map[string]bool{config.DossiersRoster: true, "": false} {
+	for _, mode := range []string{config.DossiersRoster, config.DossiersEnlist, ""} {
 		r := router(nil, slog.New(slog.DiscardHandler), mode, nil, nil, "")
-		for _, path := range []string{"/cia/dossier/view", "/cia-admin/dossier/activate"} {
-			if got := r.Match(path, discord.InteractionTypeApplicationCommand, slash); got != want {
+		for path, modes := range map[string][]string{
+			"/cia/dossier/view":                {config.DossiersRoster, config.DossiersEnlist},
+			"/cia/dossier/enlist":              {config.DossiersEnlist},
+			"/cia/dossier/forget":              {config.DossiersEnlist},
+			"/cia-admin/dossier/activate":      {config.DossiersRoster},
+			"/cia-admin/dossiers/add-interest": {config.DossiersEnlist},
+			"/cia-admin/dossiers/channels":     {config.DossiersEnlist},
+		} {
+			if got, want := r.Match(path, discord.InteractionTypeApplicationCommand, slash), slices.Contains(modes, mode); got != want {
 				t.Errorf("dossiers %q: %s handled = %t, want %t", mode, path, got, want)
 			}
 		}
+		var groups []string
+		hasSet := false
 		for _, c := range Commands(mode) {
-			has := slices.ContainsFunc(c.(discord.SlashCommandCreate).Options, func(o discord.ApplicationCommandOption) bool {
-				return o.OptionName() == "dossier"
-			})
-			if has != want {
-				t.Errorf("dossiers %q: /%s has a dossier group = %t, want %t", mode, c.CommandName(), has, want)
+			for _, o := range c.(discord.SlashCommandCreate).Options {
+				if group, ok := o.(discord.ApplicationCommandOptionSubCommandGroup); ok && strings.HasPrefix(group.Name, "dossier") {
+					groups = append(groups, group.Name)
+				}
+				if set, ok := o.(discord.ApplicationCommandOptionSubCommand); ok && set.Name == "set" {
+					hasSet = slices.ContainsFunc(set.Options, func(o discord.ApplicationCommandOption) bool { return o.OptionName() == "dossiers" })
+				}
 			}
+		}
+		want := map[string][]string{config.DossiersRoster: {"dossier", "dossier"}, config.DossiersEnlist: {"dossier", "dossiers"}}[mode]
+		if !slices.Equal(groups, want) || hasSet != (mode == config.DossiersEnlist) {
+			t.Errorf("dossiers %q: groups %q, set has dossiers = %t, want groups %q", mode, groups, hasSet, want)
 		}
 		if !r.Match("/cia/status", discord.InteractionTypeApplicationCommand, slash) {
 			t.Errorf("dossiers %q: /cia/status isn't handled", mode)
