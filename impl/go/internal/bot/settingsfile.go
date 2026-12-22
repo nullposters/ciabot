@@ -77,6 +77,12 @@ type settingsData struct {
 	TrackingStickerChance   int   `toml:"tracking_sticker_chance"`
 	TrackingStickerCooldown int   `toml:"tracking_sticker_cooldown"`
 
+	DossiersEnabled  bool                   `toml:"dossiers_enabled"`
+	DossierInterests []string               `toml:"dossier_interests"`
+	DossierExamples  []fileInterestExamples `toml:"dossier_examples"`
+	DossierReactions []fileInterestReaction `toml:"dossier_reactions"`
+	DossierChannels  []int64                `toml:"dossier_channels"`
+
 	Format        int            `toml:"format"`
 	Enabled       bool           `toml:"enabled"`
 	BaseChance    int            `toml:"base_chance"`
@@ -177,6 +183,7 @@ func asSettingsData(s store.Settings, tallies []store.Tally) settingsData {
 		}
 		d.Tallies = append(d.Tallies, ft)
 	}
+	d.addDossierSettings(s)
 	return d
 }
 
@@ -234,6 +241,8 @@ type loadedSettings struct {
 	hasTallies bool
 	// ignored are the keys this bot doesn't know, like "tallies[2].colour".
 	ignored []string
+	// leftOut are the dossier keys with entries for interests the server won't have.
+	leftOut []string
 }
 
 // loadSettingsFile applies a parsed settings file over a copy of the server's settings. It
@@ -274,6 +283,8 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 			s.Reactions = r.reactions(v)
 		case "exclusions":
 			s.Exclusions = r.exclusions(v)
+		case "dossiers_enabled", "dossier_interests", "dossier_examples", "dossier_reactions", "dossier_channels":
+			r.dossierSetting(key, v, &s)
 		case "embeds_enabled":
 			r.boolean(key, v, &s.EmbedsEnabled)
 		case "embeds_mode":
@@ -342,6 +353,7 @@ func loadSettingsFile(raw map[string]any, cur store.Settings, tallies []store.Ta
 	if v, ok := raw["tallies"]; ok {
 		out.tallies, out.hasTallies = r.tallies(v)
 	}
+	out.leftOut = r.matchInterests(&s)
 	if len(r.problems) == 0 {
 		r.validation("", s.Validate())
 	}
@@ -724,6 +736,8 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 	if a.ChannelMode != b.ChannelMode || !slices.Equal(a.Channels, b.Channels) {
 		lines = append(lines, fmt.Sprintf("Channel list: %s → %s", channelSummary(old), channelSummary(l.settings)))
 	}
+	scalar("dossiers_enabled", a.DossiersEnabled, b.DossiersEnabled)
+	lines = append(lines, dossierSettingChanges(a, b)...)
 	scalar("embeds_enabled", a.EmbedsEnabled, b.EmbedsEnabled)
 	scalar("embeds_mode", a.EmbedsMode, b.EmbedsMode)
 	scalar("tracking_sticker", a.TrackingSticker, b.TrackingSticker)

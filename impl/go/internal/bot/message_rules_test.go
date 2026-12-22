@@ -186,7 +186,7 @@ func TestSetShowsOldAndNewValues(t *testing.T) {
 // Discord refuses a command whose names, descriptions and choice values add up to over 8000
 // characters, and one with more than 25 options at any level. Refusing one fails them all.
 func TestCommandsFitDiscordLimits(t *testing.T) {
-	for _, c := range Commands(config.DossiersRoster) {
+	for _, c := range slices.Concat(Commands(config.DossiersRoster), Commands(config.DossiersEnlist)) {
 		raw, err := json.Marshal(c)
 		if err != nil {
 			t.Fatal(err)

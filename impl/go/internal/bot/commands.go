@@ -34,18 +34,36 @@ func (c slashCommand) with(option discord.ApplicationCommandOption, routes func(
 	return c
 }
 
+// withSetOption is the /cia-admin command with one more option on its set subcommand.
+func (c slashCommand) withSetOption(option discord.ApplicationCommandOption) slashCommand {
+	for i, o := range c.create.Options {
+		if set, ok := o.(discord.ApplicationCommandOptionSubCommand); ok && set.Name == "set" {
+			set.Options = append(set.Options, option)
+			c.create.Options[i] = set
+		}
+	}
+	return c
+}
+
 // commandSet is every command the bot serves. A new feature adds its commands
 // here. st and log may be nil when only the definitions are needed.
 // synced is the server sync is running in, if any; nil when sync isn't set up. raadsURL is
 // config.Config.RaadsURL.
 func commandSet(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel, raadsURL string) []slashCommand {
 	raads := raadsCommands{st: st, log: log, link: raadsURL}
-	cia := ciaCommand(st, log, model).with(raadsOptions(), func(r handler.Router) { r.Route("/raads", raads.routes) })
-	admin := adminCommand(st, log, synced, model)
-	if dossiers == config.DossiersRoster {
+	cia := ciaCommand(st, log, dossiers, model).with(raadsOptions(), func(r handler.Router) { r.Route("/raads", raads.routes) })
+	admin := adminCommand(st, log, dossiers, synced, model)
+	switch dossiers {
+	case config.DossiersRoster:
 		d := &dossierCommands{st: st, log: log}
 		cia = cia.with(dossierViewOptions(), func(r handler.Router) { r.Command("/dossier/view", d.view) })
 		admin = admin.with(dossierAdminOptions(), func(r handler.Router) { r.Route("/dossier", d.adminRoutes) })
+	case config.DossiersEnlist:
+		d := &enlistCommands{st: st, log: log, model: model, now: time.Now}
+		cia = cia.with(enlistOptions(), func(r handler.Router) { r.Route("/dossier", d.routes) })
+		admin = admin.with(enlistAdminOptions(), func(r handler.Router) {
+			r.Route("/dossiers", newAdmin(st, log, dossiers).enlistRoutes)
+		}).withSetOption(discord.ApplicationCommandOptionBool{Name: "dossiers", Description: "Switch dossiers on or off (off keeps the files)"})
 	}
 	return []slashCommand{cia, admin}
 }
@@ -74,7 +92,7 @@ func router(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGu
 // nothing to do in DMs.
 var guildOnly = []discord.InteractionContextType{discord.InteractionContextTypeGuild}
 
-func ciaCommand(st *store.Store, log *slog.Logger, model *topicModel) slashCommand {
+func ciaCommand(st *store.Store, log *slog.Logger, dossiers string, model *topicModel) slashCommand {
 	return slashCommand{
 		create: discord.SlashCommandCreate{
 			Name:        "cia",
@@ -93,7 +111,7 @@ func ciaCommand(st *store.Store, log *slog.Logger, model *topicModel) slashComma
 			},
 		},
 		routes: func(r handler.Router) {
-			r.Command("/status", statusHandler(st, log, model))
+			r.Command("/status", statusHandler(st, log, dossiers, model))
 			r.Command("/leaderboard", leaderboardHandler(st, log))
 			r.Autocomplete("/leaderboard", tallyAutocomplete(st, log))
 		},
@@ -140,7 +158,7 @@ func failureReply(log *slog.Logger, what, guildID string, err error) discord.Mes
 	return errorMessage()
 }
 
-func statusHandler(st *store.Store, log *slog.Logger, model *topicModel) handler.CommandHandler {
+func statusHandler(st *store.Store, log *slog.Logger, dossiers string, model *topicModel) handler.CommandHandler {
 	return func(e *handler.CommandEvent) error {
 		guildID := e.GuildID()
 		if guildID == nil {
@@ -157,6 +175,13 @@ func statusHandler(st *store.Store, log *slog.Logger, model *topicModel) handler
 			return e.CreateMessage(errorMessage())
 		}
 		msg := statusMessage(settings, len(tallies), time.Now())
+		if dossiers == config.DossiersEnlist {
+			enlisted, err := st.EnlistedCount(e.Ctx, *guildID)
+			if err != nil {
+				return e.CreateMessage(failureReply(log, "/cia status: count dossiers", guildID.String(), err))
+			}
+			msg.Content += fmt.Sprintf("\n**Dossiers:** %s, %d enlisted", onOffText(settings.DossiersEnabled), enlisted)
+		}
 		if model != nil || settings.RandomMode == "keywords" {
 			msg.Content += "\n**Topic model:** " + model.state(e.Ctx)
 		}

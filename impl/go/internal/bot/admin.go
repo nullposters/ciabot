@@ -38,8 +38,15 @@ var channelTypes = []discord.ChannelType{
 	discord.ChannelTypeGuildMedia,
 }
 
-func adminCommand(st *store.Store, log *slog.Logger, synced *syncedGuild, model *topicModel) slashCommand {
-	a := admin{st: st, log: log, now: time.Now, pending: &pendingImports{}, fetch: fetchAttachment}
+func newAdmin(st *store.Store, log *slog.Logger, dossiers string) admin {
+	return admin{
+		st: st, log: log, now: time.Now, pending: &pendingImports{}, fetch: fetchAttachment,
+		dataKeys: dataKeys(dossiers),
+	}
+}
+
+func adminCommand(st *store.Store, log *slog.Logger, dossiers string, synced *syncedGuild, model *topicModel) slashCommand {
+	a := newAdmin(st, log, dossiers)
 	return slashCommand{
 		create: adminCommandCreate(),
 		routes: func(r handler.Router) {
@@ -142,7 +149,7 @@ func adminCommandCreate() discord.SlashCommandCreate {
 			reactionOptions(),
 			exclusionOptions(),
 			sub("export", "Send this server's settings and tallies as a file to edit or import",
-				discord.ApplicationCommandOptionBool{Name: "data", Description: "Also send the pause, tally counts and RAADS-R scores, to move the server to another bot account"}),
+				discord.ApplicationCommandOptionBool{Name: "data", Description: "Also send the data file, to move the server to another bot account"}),
 			sub("import", "Load settings and tallies, or data, after showing what changes",
 				discord.ApplicationCommandOptionAttachment{Name: "file", Description: "A settings (.toml) or data (.json) file from /cia-admin export", Required: true}),
 			sub("pause", "Pause redaction for a while, or forever",
@@ -250,6 +257,8 @@ type admin struct {
 	pending *pendingImports
 	// fetch downloads an attached file of at most max bytes.
 	fetch func(ctx context.Context, url string, max int) ([]byte, error)
+	// dataKeys are the data file keys this deployment has besides the ones every bot does.
+	dataKeys []dataKey
 }
 
 // settingsChange edits a server's settings in place and returns the reply for
@@ -447,7 +456,7 @@ type setOptions struct {
 	BaseChance, Escalation, MaxChance *int
 	BypassPrefix                      *string
 	Enabled, Embeds                   *bool
-	Tallies, Reactions                *bool
+	Tallies, Reactions, Dossiers      *bool
 	RandomChance, RandomWordChance    *float64
 	RandomMode, EmbedsMode            *string
 	// ModelState is the topic model's state, read when RandomMode is keywords.
@@ -479,6 +488,9 @@ func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
 	}
 	if v, ok := d.OptBool("reactions"); ok {
 		o.Reactions = &v
+	}
+	if v, ok := d.OptBool("dossiers"); ok {
+		o.Dossiers = &v
 	}
 	if v, ok := d.OptFloat("random_chance"); ok {
 		o.RandomChance = &v
@@ -553,6 +565,7 @@ func setChange(o setOptions) settingsChange {
 			field *bool
 		}{
 			{"Tallies", o.Tallies, &s.TalliesEnabled}, {"Reactions to people", o.Reactions, &s.ReactionsEnabled},
+			{"Dossiers", o.Dossiers, &s.DossiersEnabled},
 		} {
 			if opt.value != nil {
 				lines = append(lines, fmt.Sprintf("%s: %s → %s", opt.name, onOffText(*opt.field), onOffText(*opt.value)))
