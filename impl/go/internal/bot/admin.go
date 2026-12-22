@@ -19,11 +19,6 @@ import (
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
-// adminCommandName is the mod-only command. It is separate from /cia because
-// Discord applies default_member_permissions to a whole top-level command, and
-// /cia status is for everyone.
-const adminCommandName = "cia-admin"
-
 // maxReplyLen is Discord's message content limit. Longer lists go in a file.
 const maxReplyLen = 2000
 
@@ -50,7 +45,7 @@ func adminCommand(st *store.Store, log *slog.Logger, dossiers string, synced *sy
 	return slashCommand{
 		create: adminCommandCreate(),
 		routes: func(r handler.Router) {
-			r.Command("/sync/push", syncPushHandler(synced))
+			r.Command("/sync/push", syncPushHandler(synced, log))
 			r.Command("/pause", a.mutate("pause", func(d discord.SlashCommandInteractionData, now time.Time) settingsChange {
 				return pauseChange(d.String("duration"), now)
 			}))
@@ -151,7 +146,7 @@ func adminCommandCreate() discord.SlashCommandCreate {
 			sub("export", "Send this server's settings and tallies as a file to edit or import",
 				discord.ApplicationCommandOptionBool{Name: "data", Description: "Also send the data file, to move the server to another bot account"}),
 			sub("import", "Load settings and tallies, or data, after showing what changes",
-				discord.ApplicationCommandOptionAttachment{Name: "file", Description: "A settings (.toml) or data (.json) file from /cia-admin export", Required: true}),
+				discord.ApplicationCommandOptionAttachment{Name: "file", Description: "A settings (.toml) or data (.json) file from " + adminCmd + " export", Required: true}),
 			sub("pause", "Pause redaction for a while, or forever",
 				str("duration", "How long: 30m, 2h, 1d12h, 2w, or forever", true, 50)),
 			sub("resume", "End a pause"),
@@ -313,7 +308,7 @@ func (a admin) mutate(what string, mk func(discord.SlashCommandInteractionData, 
 func (a admin) change(e *handler.CommandEvent, what string, guildID snowflake.ID, change settingsChange) error {
 	msg, err := applyChange(e.Ctx, a.st, guildID, change)
 	if err != nil {
-		return e.CreateMessage(failureReply(a.log, "/cia-admin "+what, guildID.String(), err))
+		return e.CreateMessage(failureReply(a.log, adminCmd+" "+what, guildID.String(), err))
 	}
 	a.log.Info("settings changed",
 		slog.String("command", what),
@@ -332,7 +327,7 @@ func (a admin) view(what string, render func(store.Settings) discord.MessageCrea
 		}
 		s, err := a.st.Settings(e.Ctx, *guildID)
 		if err != nil {
-			return e.CreateMessage(failureReply(a.log, "/cia-admin "+what, guildID.String(), err))
+			return e.CreateMessage(failureReply(a.log, adminCmd+" "+what, guildID.String(), err))
 		}
 		return e.CreateMessage(render(s))
 	}
@@ -348,7 +343,7 @@ func pauseChange(arg string, now time.Time) settingsChange {
 		var msg string
 		if forever {
 			s.PausedForever, s.PausedUntil = true, time.Time{}
-			msg = "Redaction paused until someone runs `/cia-admin resume`."
+			msg = "Redaction paused until someone runs `" + adminCmd + " resume`."
 		} else {
 			until := now.Add(d)
 			s.PausedForever, s.PausedUntil = false, until
@@ -375,7 +370,7 @@ func offNote(s store.Settings) string {
 	if s.Enabled {
 		return ""
 	}
-	return " Note: redaction is switched off (`/cia-admin set enabled:True` turns it on)."
+	return " Note: redaction is switched off (`" + adminCmd + " set enabled:True` turns it on)."
 }
 
 // normalizeWord trims a word and collapses inner whitespace, as matching does.
@@ -411,7 +406,7 @@ func removeWord(text string) settingsChange {
 	return func(s *store.Settings) (string, error) {
 		i := findWord(s.Words, normalizeWord(text))
 		if i < 0 {
-			return "", userErrorf("**%s** isn't a trigger word. `/cia-admin words list` shows them.", escapeMarkdown(normalizeWord(text)))
+			return "", userErrorf("**%s** isn't a trigger word. `"+adminCmd+" words list` shows them.", escapeMarkdown(normalizeWord(text)))
 		}
 		removed := s.Words[i].Text
 		s.Words = slices.Delete(s.Words, i, i+1)
@@ -441,7 +436,7 @@ func removeStyle(text string) settingsChange {
 		text = strings.TrimSpace(text)
 		i := slices.Index(s.Styles, text)
 		if i < 0 {
-			return "", userErrorf("%s isn't a style. `/cia-admin styles list` shows them.", styleSpan(text))
+			return "", userErrorf("%s isn't a style. `"+adminCmd+" styles list` shows them.", styleSpan(text))
 		}
 		if len(s.Styles) == 1 {
 			return "", userErrorf("That's the last style, and at least one is needed. Add another first.")
@@ -610,7 +605,7 @@ func listChannel(mode store.ChannelMode, id snowflake.ID) settingsChange {
 			return "", userErrorf("Pick a channel.")
 		}
 		if s.ChannelMode != mode && len(s.Channels) > 0 {
-			return "", userErrorf("The channel list is %s list right now. Empty it with `/cia-admin channels clear` first.", modeName(s.ChannelMode))
+			return "", userErrorf("The channel list is %s list right now. Empty it with `"+adminCmd+" channels clear` first.", modeName(s.ChannelMode))
 		}
 		if slices.Contains(s.Channels, id) {
 			return "", userErrorf("<#%s> is already on the list.", id)
@@ -662,7 +657,7 @@ func wordsList(s store.Settings) discord.MessageCreate {
 			plain[i] += " (substring)"
 		}
 	}
-	return listMessage(pluralCount(len(s.Words), "trigger word"), items, plain, "No trigger words yet. Add one with `/cia-admin words add`.", "trigger-words.txt")
+	return listMessage(pluralCount(len(s.Words), "trigger word"), items, plain, "No trigger words yet. Add one with `"+adminCmd+" words add`.", "trigger-words.txt")
 }
 
 func stylesList(s store.Settings) discord.MessageCreate {

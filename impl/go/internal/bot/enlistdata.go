@@ -43,6 +43,19 @@ type dataEnlistFile struct {
 	Days     []dataEnlistDay `json:"days"`
 }
 
+// dataFileOf is a person's file as data files and sync events write it, with its days in the window
+// at now.
+func dataFileOf(f store.EnlistFile, now time.Time) dataEnlistFile {
+	f.DropOldDays(now)
+	out := dataEnlistFile{User: f.User.String(), Enlisted: f.Enlisted.Unix(), Days: []dataEnlistDay{}}
+	for _, day := range slices.Sorted(maps.Keys(f.Days)) {
+		if day <= store.EnlistDay(now) {
+			out.Days = append(out.Days, dataEnlistDay{day, f.Days[day]})
+		}
+	}
+	return out
+}
+
 // dumpEnlistFiles writes the dossiers key: everyone enlisted, one person a line, with their days in
 // the window at now.
 func dumpEnlistFiles(ctx context.Context, b *bytes.Buffer, st *store.Store, guildID snowflake.ID, now time.Time) error {
@@ -52,14 +65,7 @@ func dumpEnlistFiles(ctx context.Context, b *bytes.Buffer, st *store.Store, guil
 	}
 	b.WriteString(",\n  \"dossiers\": [")
 	for i, f := range files {
-		f.DropOldDays(now)
-		out := dataEnlistFile{User: f.User.String(), Enlisted: f.Enlisted.Unix(), Days: []dataEnlistDay{}}
-		for _, day := range slices.Sorted(maps.Keys(f.Days)) {
-			if day <= store.EnlistDay(now) {
-				out.Days = append(out.Days, dataEnlistDay{day, f.Days[day]})
-			}
-		}
-		raw, err := json.Marshal(out)
+		raw, err := json.Marshal(dataFileOf(f, now))
 		if err != nil {
 			return err
 		}

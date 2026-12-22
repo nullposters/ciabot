@@ -149,7 +149,7 @@ func TestSetAndReplaceEnlistFiles(t *testing.T) {
 	if f := readFile(t, s, 1, 10); len(f.Days) != 0 {
 		t.Errorf("days = %v, want none", f.Days)
 	}
-	if err := s.ReplaceEnlistFiles(ctx, 1, []EnlistFile{file(12, 8)}); err != nil {
+	if _, err := s.ImportData(ctx, 1, DataImport{Files: []EnlistFile{file(12, 8)}, ExactFiles: true}); err != nil {
 		t.Fatal(err)
 	}
 	files, err := s.EnlistFiles(ctx, 1)

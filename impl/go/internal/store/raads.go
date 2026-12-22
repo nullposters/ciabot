@@ -26,7 +26,12 @@ type RaadsScore struct {
 
 // SetRaads saves someone's score in a server, replacing the one before.
 func (s *Store) SetRaads(ctx context.Context, guildID, userID snowflake.ID, score int) error {
-	return putRaads(ctx, s.db, guildID, []RaadsScore{{UserID: userID, Score: score}})
+	defer s.changing(ctx)()
+	if err := putRaads(ctx, s.db, guildID, []RaadsScore{{UserID: userID, Score: score}}); err != nil {
+		return err
+	}
+	s.notify(ctx, guildID, Change{Kind: ChangeRaads, User: userID})
+	return nil
 }
 
 // Raads returns someone's score in a server, or ErrNotFound.
@@ -45,11 +50,16 @@ func (s *Store) Raads(ctx context.Context, guildID, userID snowflake.ID) (int, e
 
 // DeleteRaads deletes someone's score in a server, or returns ErrNotFound if they had none.
 func (s *Store) DeleteRaads(ctx context.Context, guildID, userID snowflake.ID) error {
+	defer s.changing(ctx)()
 	res, err := s.db.ExecContext(ctx, "DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ?", int64(guildID), int64(userID))
 	if err != nil {
 		return fmt.Errorf("delete RAADS-R score: %w", err)
 	}
-	return requireRow(res, "delete RAADS-R score")
+	if err := requireRow(res, "delete RAADS-R score"); err != nil {
+		return err
+	}
+	s.notify(ctx, guildID, Change{Kind: ChangeRaads, User: userID})
+	return nil
 }
 
 // RaadsScores returns every score in a server, ordered by user ID.
@@ -65,13 +75,8 @@ func (s *Store) RaadsLeaderboard(ctx context.Context, guildID snowflake.ID, n in
 		ORDER BY score DESC, user_id ASC LIMIT ?`, int64(guildID), n)
 }
 
-// ReplaceRaads makes the server's scores exactly these, deleting everyone else's, in one
-// transaction.
-func (s *Store) ReplaceRaads(ctx context.Context, guildID snowflake.ID, scores []RaadsScore) error {
-	return s.inTx(ctx, func(tx *sql.Tx) error { return replaceRaads(ctx, tx, guildID, scores) })
-}
-
-func replaceRaads(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, scores []RaadsScore) error {
+// replaceRaads makes the server's scores exactly these, deleting everyone else's.
+func replaceRaads(ctx context.Context, tx execer, guildID snowflake.ID, scores []RaadsScore) error {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM raads_scores WHERE guild_id = ?", int64(guildID)); err != nil {
 		return fmt.Errorf("replace RAADS-R scores: %w", err)
 	}

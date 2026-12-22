@@ -80,7 +80,7 @@ func (c *enlistCommands) handle(what string, run func(*handler.CommandEvent, sno
 		}
 		text, err := run(e, *guild, personOf(member.Member))
 		if err != nil {
-			return e.CreateMessage(failureReply(c.log, "/cia dossier "+what, guild.String(), err))
+			return e.CreateMessage(failureReply(c.log, userCmd+" dossier "+what, guild.String(), err))
 		}
 		msg := reply(text)
 		if e.SlashCommandInteractionData().Bool("share") {
@@ -112,16 +112,16 @@ func (c *enlistCommands) enlist(ctx context.Context, guild snowflake.ID, who enl
 		return "", err
 	}
 	if !opened {
-		return "", userErrorf("You're already enlisted. `/cia dossier view` shows your file, and `/cia dossier forget` deletes it.")
+		return "", userErrorf("%s", "You're already enlisted. `"+userCmd+" dossier view` shows your file, and `"+userCmd+" dossier forget` deletes it.")
 	}
 	return "You're enlisted. From now on the agency keeps a file on you in this server.\n" +
 		"- **What's kept:** totals for each day: how many messages you sent, at which hours (UTC), in which channels, " +
 		"whose messages you replied to, how many were redacted, how many were compared with the interests " +
-		"(`/cia-admin dossiers interests`), and how many were about each.\n" +
+		"(`" + adminCmd + " dossiers interests`), and how many were about each.\n" +
 		"- **What isn't:** the text of your messages is never kept. Days older than 90 are deleted.\n" +
-		"- **Who sees it:** anyone in this server can read your file with `/cia dossier view`. If the server moves " +
+		"- **Who sees it:** anyone in this server can read your file with `" + userCmd + " dossier view`. If the server moves " +
 		"to another bot account, the mods can move your file with it.\n" +
-		"- **Changed your mind?** `/cia dossier forget` deletes your file and everything in it.", nil
+		"- **Changed your mind?** `" + userCmd + " dossier forget` deletes your file and everything in it.", nil
 }
 
 func (c *enlistCommands) forget(ctx context.Context, guild, user snowflake.ID) (string, error) {
@@ -146,7 +146,7 @@ func (c *enlistCommands) view(ctx context.Context, guild snowflake.ID, agent enl
 	}
 	if err != nil || s.Excludes(agent.ID, agent.Roles, store.FeatureDossiers) {
 		// One reply for both, so it doesn't tell who is excluded.
-		return "", userErrorf("There's no file to show on <@%s>. People open their own with `/cia dossier enlist`.", agent.ID)
+		return "", userErrorf("There's no file to show on <@%s>. People open their own with `"+userCmd+" dossier enlist`.", agent.ID)
 	}
 	now := c.now()
 	v := enlistFileView{
@@ -279,7 +279,7 @@ func serverInterest(s *store.Settings, name string) (interest string, builtIn bo
 	interests := s.Interests()
 	i := store.FindInterest(interests, strings.TrimSpace(name))
 	if i < 0 {
-		return "", false, userErrorf("**%s** isn't an interest here. `/cia-admin dossiers interests` lists them.", escapeMarkdown(strings.TrimSpace(name)))
+		return "", false, userErrorf("**%s** isn't an interest here. `"+adminCmd+" dossiers interests` lists them.", escapeMarkdown(strings.TrimSpace(name)))
 	}
 	return interests[i].Name, i < len(interests)-len(s.DossierInterests), nil
 }

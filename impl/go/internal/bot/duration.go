@@ -80,7 +80,7 @@ func parsePause(s string) (d time.Duration, forever bool, err error) {
 	case !ok:
 		return 0, false, userErrorf("I couldn't read \"%s\" as a duration. Use something like `30m`, `2h`, `1d12h`, `2w`, or `forever`.", escapeMarkdown(s))
 	case total <= 0:
-		return 0, false, userErrorf("A pause has to be longer than zero. To end a pause, use `/cia-admin resume`.")
+		return 0, false, userErrorf("%s", "A pause has to be longer than zero. To end a pause, use `"+adminCmd+" resume`.")
 	}
 	return total, false, nil
 }

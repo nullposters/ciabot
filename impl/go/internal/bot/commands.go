@@ -95,7 +95,7 @@ var guildOnly = []discord.InteractionContextType{discord.InteractionContextTypeG
 func ciaCommand(st *store.Store, log *slog.Logger, dossiers string, model *topicModel) slashCommand {
 	return slashCommand{
 		create: discord.SlashCommandCreate{
-			Name:        "cia",
+			Name:        userCommandName,
 			Description: "Agency business",
 			Contexts:    guildOnly,
 			Options: []discord.ApplicationCommandOption{
@@ -166,19 +166,19 @@ func statusHandler(st *store.Store, log *slog.Logger, dossiers string, model *to
 		}
 		settings, err := st.Settings(e.Ctx, *guildID)
 		if err != nil {
-			log.Error("/cia status: load settings", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+			log.Error(userCmd+" status: load settings", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 			return e.CreateMessage(errorMessage())
 		}
 		tallies, err := st.Tallies(e.Ctx, *guildID)
 		if err != nil {
-			log.Error("/cia status: load tallies", slog.String("guild_id", guildID.String()), slog.Any("err", err))
+			log.Error(userCmd+" status: load tallies", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 			return e.CreateMessage(errorMessage())
 		}
 		msg := statusMessage(settings, len(tallies), time.Now())
 		if dossiers == config.DossiersEnlist {
 			enlisted, err := st.EnlistedCount(e.Ctx, *guildID)
 			if err != nil {
-				return e.CreateMessage(failureReply(log, "/cia status: count dossiers", guildID.String(), err))
+				return e.CreateMessage(failureReply(log, userCmd+" status: count dossiers", guildID.String(), err))
 			}
 			msg.Content += fmt.Sprintf("\n**Dossiers:** %s, %d enlisted", onOffText(settings.DossiersEnabled), enlisted)
 		}
