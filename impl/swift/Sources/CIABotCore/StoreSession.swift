@@ -222,6 +222,17 @@ struct StoreSession: Sendable {
         return !rows.isEmpty
     }
 
+    /// An enlistment without days keeps existing activity. A changed timestamp invalidates queued consent.
+    func syncEnlistment(_ person: DossierEnlistment) async throws {
+        _ = try await database.query("""
+            INSERT INTO dossier_people (guild_id,user_id,enlisted,generation) VALUES ($1,$2,$3,$4)
+            ON CONFLICT (guild_id,user_id) DO UPDATE
+            SET enlisted = excluded.enlisted, generation = excluded.generation
+            WHERE dossier_people.enlisted != excluded.enlisted
+            """, [.id(person.guild), .id(person.user), .float(person.enlistedAt.timeIntervalSince1970),
+                  .text(person.generation)])
+    }
+
     func deletePerson(guild: UInt64, user: UInt64) async throws -> Bool {
         try await !database.query("DELETE FROM dossier_people WHERE guild_id = $1 AND user_id = $2 RETURNING user_id",
                                   [.id(guild), .id(user)]).isEmpty
@@ -430,6 +441,37 @@ struct StoreSession: Sendable {
         _ = try await database.query("DELETE FROM dossier_days WHERE day < $1", [.integer(oldest)])
     }
 
+    func displaceLocalCredits(guild: UInt64, item: String) async throws {
+        _ = try await database.query("UPDATE sync_seen SET displaced = 1 WHERE guild = $1 AND pending_item = $2",
+                                     [.id(guild), .text(item)])
+    }
+
+    func pruneSyncSources(now: Date) async throws {
+        _ = try await database.query("DELETE FROM sync_seen WHERE seen_at < $1", [
+            .float(now.timeIntervalSince1970 - 14 * 86_400)
+        ])
+    }
+
+    /// An authoritative snapshot can omit an entire server's worth of scores or dossiers.
+    /// Only read IDs and keep the deletes within the same binding budget as activity imports.
+    func deleteOmittedActivity(for guild: UInt64, keepingDossier: @Sendable (UInt64) -> Bool,
+                               keepingScore: @Sendable (UInt64) -> Bool) async throws {
+        for table in ["dossier_people", "raads_scores"] {
+            let rows = try await database.query("SELECT user_id FROM \(table) WHERE guild_id = $1", [.id(guild)])
+            let omitted = try rows.compactMap { row -> UInt64? in
+                let id = try row.id("user_id")
+                let keep = table == "dossier_people" ? keepingDossier(id) : keepingScore(id)
+                return keep ? nil : id
+            }
+            for batch in Self.importBatches(omitted) {
+                let (placeholders, bindings) = Self.userBatch(Array(batch), guild: guild)
+                _ = try await database.query("""
+                    DELETE FROM \(table) WHERE guild_id = $1 AND user_id IN (\(placeholders))
+                    """, bindings)
+            }
+        }
+    }
+
     func raadsScore(for guild: UInt64, user: UInt64) async throws -> Int? {
         let rows = try await database.query("SELECT score FROM raads_scores WHERE guild_id = $1 AND user_id = $2",
                                             [.id(guild), .id(user)])
@@ -492,10 +534,10 @@ struct StoreSession: Sendable {
     }
 }
 
-private extension StoreValue {
+extension StoreValue {
     static func id(_ value: UInt64) -> StoreValue { .text(String(value)) }
 
-    static func json(_ value: some Encodable) throws -> StoreValue {
+    fileprivate static func json(_ value: some Encodable) throws -> StoreValue {
         .text(String(decoding: try JSONEncoder().encode(value), as: UTF8.self))
     }
 }

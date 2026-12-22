@@ -1,0 +1,140 @@
+import Foundation
+import SQLiteNIO
+import Testing
+
+@testable import CIABotCore
+
+struct SyncStoreTests {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    @Test("A failed cursor write rolls back every event, its version and both levels of deduplication")
+    func rollbackAndReopen() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let envelope = SyncEnvelope(events: [
+            .count(tally: "js", user: 8, message: SyncRoleProtocol.firstID(at: now), at: now),
+            .raads(user: 8, score: 0),
+        ])
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 9)
+            try await db.withSQL { sql in
+                _ = try await sql.query("""
+                    CREATE TRIGGER reject_cursor BEFORE UPDATE ON sync_cursor
+                    BEGIN SELECT RAISE(ABORT, 'write failed'); END
+                    """)
+            }
+            await #expect(throws: (any Error).self) {
+                try await store.applySync(envelope, guild: 1, channel: 2, message: 10, now: now)
+            }
+        }
+        try await db.withSQL { sql in
+            _ = try await sql.query("DROP TRIGGER reject_cursor")
+            for table in ["sync_versions", "sync_seen", "tally_counts", "raads_scores"] {
+                #expect(try await sql.query("SELECT * FROM \(table)").isEmpty)
+            }
+        }
+        try await db.withStore { store in
+            #expect(try await store.startSync(guild: 1, channel: 2, startingAfter: 100) == 9)
+            try await store.applySync(envelope, guild: 1, channel: 2, message: 10, now: now)
+        }
+        try await db.withStore { store in
+            #expect(try await store.startSync(guild: 1, channel: 2, startingAfter: 100) == 10)
+            try await store.applySync(envelope, guild: 1, channel: 2, message: 10, now: now)
+            try await store.applySync(envelope, guild: 1, channel: 2, message: 11, now: now)
+            let result = try await store.activityData(for: 1, includeDossiers: true, now: now)
+            #expect(result.tallies?["js"]?[8]?.total == 1)
+            #expect(result.raads == [8: 0])
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+            #expect(try await store.syncCursor(guild: 1, channel: 3) == nil)
+            try await store.observe(4)
+            await #expect(throws: GuildStore.StoreError.unknownGuild(4)) {
+                try await store.applySync(envelope, guild: 4, channel: 2, message: 12, now: now)
+            }
+            #expect(try await store.syncCursor(guild: 4, channel: 2) == nil)
+        }
+    }
+
+    @Test("A late snapshot preserves newer values and tombstones, including numeric ID and array order")
+    func reverseOrder() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        try await db.withStore { store in
+            try await store.observe(1)
+            let file = try await SettingsFile.export(store: store, guild: 1)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
+            try await store.applySync(.init(events: [
+                .raads(user: 4, score: 99), .raads(user: 4, score: nil), .raads(user: 5, score: 0),
+                .dossier(user: 6, enlisted: nil, days: nil), .pause(.forever),
+                .counts(tally: "js", counts: [6: .init(total: 5, lastCountedAt: now)]),
+            ]), guild: 1, channel: 2, message: UInt64.max, now: now)
+            var data = ActivityDataFile()
+            data.raads = [4: 77, 7: 10]
+            data.dossiers = [6: .init(enlistedAt: now, days: [:])]
+            data.pause = .cleared
+            try await store.applySync(.init(events: [
+                .state(settings: String(decoding: file, as: UTF8.self), data: data), .raads(user: 7, score: 11)
+            ]), guild: 1, channel: 2, message: 100, now: now)
+            try await store.applySync(.init(events: [
+                .raads(user: 8, score: 3), .settings("format = 1\n"), .dossier(user: 9, enlisted: now, days: nil),
+                .count(tally: "js", user: 6, message: SyncRoleProtocol.firstID(at: now), at: now.addingTimeInterval(-10)),
+            ]), guild: 1, channel: 2, message: 99, now: now)
+            let result = try await store.activityData(for: 1, includeDossiers: true, now: now)
+            #expect(result.raads == [5: 0, 7: 11])
+            #expect(result.dossiers?.isEmpty == true)
+            #expect(result.pause == .forever)
+            #expect(result.tallies?["js"]?[6] == .init(total: 6, lastCountedAt: now))
+            #expect(try await store.syncCursor(guild: 1, channel: 2) == UInt64.max)
+        }
+    }
+
+    @Test("Neither malformed half of a push can erase records or advance a replacement version")
+    func invalidSnapshot() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let input = Data(#"""
+            {"ciabot_sync":1,"server":"1","events":[
+              {"type":"state","settings":"format=1\nenabled=false","data":{"ciabot_data":2}},
+              {"type":"state","settings":"format=1\nenabled=0","data":{"ciabot_data":1}},
+              {"type":"future"},{"type":"raads","user":"42","score":0}]}
+            """#.utf8)
+        let envelope = try #require(SyncEnvelope.decode(input, guild: 1))
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.setRaadsScore(20, for: 1, user: 5)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
+            let skipped = try await store.applySync(envelope, guild: 1, channel: 2, message: 10, now: now)
+            #expect(skipped == [0, 1])
+            #expect(try await store.settings(for: 1).enabled)
+            #expect(try await store.tallies(for: 1).all.map(\.name) == ["js"])
+            #expect(try await store.raadsScore(for: 1, user: 5) == 20)
+            #expect(try await store.raadsScore(for: 1, user: 42) == 0)
+            try await store.applySync(.init(events: [.pause(.forever)]), guild: 1, channel: 2, message: 9, now: now)
+            #expect(try await store.settings(for: 1).pausedForever)
+        }
+    }
+
+    @Test("The source ID sets the inclusive 14-day cutoff independently of the 90-day dossier window")
+    func cutoff() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let boundary = SyncRoleProtocol.firstID(at: now.addingTimeInterval(-14 * 86_400))
+        let today = try GuildStore.day(at: now)
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
+            try await store.applySync(.init(events: [
+                .dossier(user: 8, enlisted: now, days: nil),
+                .count(tally: "js", user: 8, message: boundary - 1, at: now),
+                .count(tally: "js", user: 8, message: boundary, at: now),
+                .record(user: 8, message: boundary - 1, day: today, totals: .init(messages: 1)),
+                .record(user: 8, message: boundary, day: today - 89, totals: .init(messages: 1)),
+                .record(user: 8, message: boundary + 1, day: today - 90, totals: .init(messages: 2)),
+                .record(user: 8, message: boundary + 2, day: today + 1, totals: .init(messages: 2)),
+            ]), guild: 1, channel: 2, message: 1, now: now)
+            let data = try await store.activityData(for: 1, includeDossiers: true, now: now)
+            #expect(data.tallies?["js"]?[8]?.total == 1)
+            #expect(data.dossiers?[8]?.days == [today - 89: .init(messages: 1)])
+        }
+    }
+}

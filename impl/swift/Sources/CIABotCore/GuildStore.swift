@@ -15,6 +15,9 @@ package actor GuildStore {
     }
 
     let session: StoreSession
+    var syncSession: SyncSession?
+    // Held under the same reservation as the transaction. Publish only on confirmed commit.
+    var stagedChanges: [SyncChange] = []
     private var isRetired = false
     private var inUse = false
     private var waiters: [() -> Void] = []
@@ -91,10 +94,19 @@ package actor GuildStore {
         for guildID: UInt64, _ edit: @Sendable (inout GuildSettings) throws -> Result
     ) async throws -> Result {
         try await transaction {
-            var settings = try await requireSettings(for: guildID)
+            let previous = try await requireSettings(for: guildID)
+            var settings = previous
             let result = try edit(&settings)
             try settings.validate(guildID: guildID)
             try await saveSettings(settings, for: guildID)
+            if syncSession?.guild == guildID {
+                if settings.pausedUntil != previous.pausedUntil || settings.pausedForever != previous.pausedForever {
+                    stage(.pause, guild: guildID)
+                }
+                settings.pausedUntil = previous.pausedUntil
+                settings.pausedForever = previous.pausedForever
+                if try Self.different(settings, previous) { stage(.settings, guild: guildID) }
+            }
             return result
         }
     }
@@ -138,23 +150,39 @@ package actor GuildStore {
             settings.pausedForever = previous.pausedForever
             try settings.validate(guildID: guildID)
             guard apply else { return result }
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = .sortedKeys
-            if try encoder.encode(previous) != encoder.encode(settings) {
-                try await saveSettings(settings, for: guildID)
-            }
-            if try encoder.encode(oldTallies.all) != encoder.encode(tallies.all) {
-                let names = Set(tallies.all.map(\.name))
-                for removed in oldTallies.all where !names.contains(removed.name) {
-                    try await session.deleteTally(removed.name, for: guildID)
-                }
-                // Reorder retained tallies without replacing their generation or counts.
-                for tally in tallies.all {
-                    try await session.reorderTally(tally, for: guildID)
-                }
-            }
+            try await saveConfiguration(settings, tallies, previous: previous, oldTallies: oldTallies,
+                                        guildID: guildID, local: true)
             return result
         }
+    }
+
+    private static func different<T: Encodable>(_ first: T, _ second: T) throws -> Bool {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try encoder.encode(first) != encoder.encode(second)
+    }
+
+    func saveConfiguration(_ settings: GuildSettings, _ tallies: TallyDefinitions, previous: GuildSettings,
+                           oldTallies: TallyDefinitions, guildID: UInt64, local: Bool) async throws {
+        let changeSettings = try Self.different(previous, settings)
+        let changeTallies = try Self.different(oldTallies.all, tallies.all)
+        if changeSettings { try await saveSettings(settings, for: guildID) }
+        if changeTallies {
+            let names = Set(tallies.all.map(\.name))
+            for removed in oldTallies.all where !names.contains(removed.name) {
+                try await session.deleteTally(removed.name, for: guildID)
+                if local {
+                    stage(.counts(removed.name), guild: guildID)
+                } else {
+                    // Deletion cascades to the counts. A later definition can reuse this name
+                    // before a locally credited message reaches its place in channel history.
+                    try await session.displaceLocalCredits(guild: guildID, item: "counts:" + removed.name)
+                }
+            }
+            // Reorder retained tallies without replacing their generation or counts.
+            for tally in tallies.all { try await session.reorderTally(tally, for: guildID) }
+        }
+        if local && (changeSettings || changeTallies) { stage(.settings, guild: guildID) }
     }
 
     func saveSettings(_ settings: GuildSettings, for guildID: UInt64) async throws {
@@ -173,10 +201,10 @@ package actor GuildStore {
     }
 
     func transaction<Result: Sendable>(
-        writing: Bool = true, _ operation: () async throws -> Result
+        writing: Bool = true, afterCommit: () -> Void = {}, _ operation: () async throws -> Result
     ) async throws -> Result {
         await acquireConnection()
-        return try await runTransaction(writing: writing, operation)
+        return try await runTransaction(writing: writing, afterCommit: afterCommit, operation)
     }
 
     private final class ReadTurn {
@@ -210,9 +238,12 @@ package actor GuildStore {
     }
 
     private func runTransaction<Result: Sendable>(
-        writing: Bool, _ operation: () async throws -> Result
+        writing: Bool, afterCommit: () -> Void = {}, _ operation: () async throws -> Result
     ) async throws -> Result {
-        defer { releaseConnection() }
+        defer {
+            stagedChanges.removeAll(keepingCapacity: true)
+            releaseConnection()
+        }
         guard !isRetired else { throw StoreError.closed }
         try Task.checkCancellation()
         try await session.database.begin(writing: writing)
@@ -220,6 +251,8 @@ package actor GuildStore {
             let result = try await operation()
             try Task.checkCancellation()
             try await session.database.commit()
+            afterCommit()
+            for change in stagedChanges { syncSession?.append(change) }
             return result
         } catch {
             // The adapters wait for rollback or discard the connection before returning.
@@ -233,7 +266,7 @@ package actor GuildStore {
 
     // An actor can run another request at each await. Hold this connection until the whole
     // transaction finishes, including COMMIT or ROLLBACK.
-    private func acquireConnection() async {
+    func acquireConnection() async {
         await withCheckedContinuation { continuation in
             reserveConnection { continuation.resume() }
         }
@@ -248,7 +281,7 @@ package actor GuildStore {
         }
     }
 
-    private func releaseConnection() {
+    func releaseConnection() {
         if waiters.isEmpty {
             inUse = false
         } else {
@@ -264,6 +297,7 @@ extension GuildStore {
             let previous = try await storedTallies(for: guildID)
             _ = try TallyDefinitions(previous.all + [tally])
             try await session.insertTally(tally, for: guildID)
+            stage(.settings, guild: guildID)
         }
     }
 
@@ -285,6 +319,7 @@ extension GuildStore {
             let (updated, result) = try edit(previous)
             guard updated.name == name else { throw StoreError.cannotRenameTally }
             try await session.updateTally(updated, for: guildID)
+            if try Self.different(updated, previous) { stage(.settings, guild: guildID) }
             return result
         }
     }
@@ -293,16 +328,20 @@ extension GuildStore {
         try await transaction {
             _ = try await requireTally(name, for: guildID)
             try await session.resetTally(name, for: guildID)
+            stage(.counts(name), guild: guildID)
         }
     }
 
     package func deleteTally(_ name: String, for guildID: UInt64) async throws {
         try await transaction {
             guard try await session.deleteTally(name, for: guildID) else { throw StoreError.unknownTally(name) }
+            stage(.settings, guild: guildID)
+            // A tally recreated before the next send must lose the old counts on peers.
+            stage(.counts(name), guild: guildID)
         }
     }
 
-    private func requireTally(
+    func requireTally(
         _ name: String, for guildID: UInt64, matchedIn snapshot: TallySnapshot? = nil
     ) async throws -> TallyDefinition {
         guard let tally = try await session.tally(name, for: guildID) else { throw StoreError.unknownTally(name) }
@@ -316,7 +355,7 @@ extension GuildStore {
     @discardableResult
     package func recordMatch(
         _ name: String, for guildID: UInt64, originalAuthorID: UInt64, at timestamp: Date,
-        matchedIn snapshot: TallySnapshot? = nil
+        matchedIn snapshot: TallySnapshot? = nil, messageID: UInt64? = nil
     ) async throws -> (count: TallyCount?, reaction: ReactionValue) {
         guard timestamp.timeIntervalSince1970.isFinite, timestamp.timeIntervalSince1970 >= 0 else { throw StoreError.invalidTimestamp }
         guard originalAuthorID != 0 else { throw StoreError.invalidStoredValue }
@@ -326,8 +365,16 @@ extension GuildStore {
                 tally: tally, guildID: guildID, originalAuthorID: originalAuthorID, messageTimestamp: timestamp
             )
             let previous = try await session.count(for: update.key)
-            let next = try update.countToSave(after: previous)
-            if let next { try await session.saveCount(next, for: update.key) }
+            guard var next = try update.countToSave(after: previous) else { return (nil, update.reaction) }
+            if let messageID, syncSession?.guild == guildID {
+                guard try await rememberSyncSource(guild: guildID, tally: name, message: messageID,
+                                                   pending: "counts:" + name) else { return (nil, update.reaction) }
+                if let previous, previous.lastCountedAt > timestamp {
+                    next = TallyCount(total: next.total, lastCountedAt: previous.lastCountedAt)
+                }
+                stage(.delta(.count(tally: name, user: originalAuthorID, message: messageID, at: timestamp)), guild: guildID)
+            }
+            try await session.saveCount(next, for: update.key)
             return (next, update.reaction)
         }
     }

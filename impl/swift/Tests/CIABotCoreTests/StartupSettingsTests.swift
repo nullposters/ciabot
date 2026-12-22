@@ -156,3 +156,63 @@ func rejectsReservedCommandNames(value: String) {
         }
     }
 }
+
+@Test func startupSyncModeSelection() throws {
+    var env = ["DISCORD_TOKEN": dummyToken, "CIABOT_SYNC_ACT": "unused"]
+    let disabled = try StartupSettings(environment: env)
+    #expect(disabled.syncState == nil && disabled.syncRoles == nil)
+    env["CIABOT_SYNC_CHANNEL"] = "12"
+    env["CIABOT_SYNC_PEERS"] = " 3, 4 "
+    env["CIABOT_SYNC_ACT"] = nil
+    for mode in [nil, "state"] {
+        env["CIABOT_SYNC_MODE"] = mode
+        let result = try StartupSettings(environment: env)
+        let state = try #require(result.syncState)
+        #expect(result.syncRoles == nil)
+        #expect(state.channel == 12 && state.peers == [3, 4] && state.act && state.expectedGuild == nil)
+    }
+    env["CIABOT_SYNC_ROLE_GUILD"] = "1"
+    env["CIABOT_SYNC_ROLES"] = "none"
+    env["CIABOT_SYNC_ACT"] = " False "
+    env["CIABOT_SYNC_MODE"] = "both"
+    let both = try StartupSettings(environment: env)
+    #expect(both.syncRoles?.roles == [])
+    #expect(both.syncState?.act == false && both.syncState?.expectedGuild == 1)
+    for mode in [nil, "roles"] {
+        env["CIABOT_SYNC_MODE"] = mode
+        let observer = try StartupSettings(environment: env)
+        #expect(observer.syncState == nil && observer.syncRoles?.roles == [])
+    }
+}
+
+@Test func startupRejectsInvalidSyncVariables() {
+    let channel = "CIABOT_SYNC_CHANNEL", peers = "CIABOT_SYNC_PEERS", guild = "CIABOT_SYNC_ROLE_GUILD"
+    let roles = "CIABOT_SYNC_ROLES", mode = "CIABOT_SYNC_MODE", act = "CIABOT_SYNC_ACT"
+    let invalid: [([String: String], String)] = [
+        ([mode: "other"], mode), ([channel: "1"], peers), ([peers: "2"], channel),
+        ([channel: "0", peers: "1"], channel), ([channel: "1", peers: "0"], peers),
+        ([channel: "1", peers: "1,"], peers), ([channel: "1", peers: "2", act: "yes"], act),
+        ([channel: "1", peers: (1...26).map(String.init).joined(separator: ",")], peers),
+        ([channel: "1", peers: "2", mode: "state", guild: "1"], guild),
+        ([channel: "1", peers: "2", mode: "state", roles: "none"], roles),
+        ([channel: "1", peers: "2", mode: "both", roles: "none"], guild),
+        ([channel: "1", peers: "2", mode: "roles", guild: "3"], roles),
+        ([channel: "1", peers: "2", guild: "1"], roles),
+    ]
+    for (env, key) in invalid {
+        do {
+            _ = try StartupSettings(environment: env.merging(["DISCORD_TOKEN": dummyToken]) { $1 })
+            Issue.record("Accepted invalid configuration for \(key)")
+        } catch { #expect(error.description.contains(key)) }
+    }
+}
+
+@Test func startupSyncUsesUnsignedSnowflakesInBothProtocols() throws {
+    let max = String(UInt64.max)
+    let settings = try StartupSettings(environment: [
+        "DISCORD_TOKEN": dummyToken, "CIABOT_SYNC_MODE": "both", "CIABOT_SYNC_CHANNEL": max,
+        "CIABOT_SYNC_ROLE_GUILD": max, "CIABOT_SYNC_PEERS": max, "CIABOT_SYNC_ROLES": "none",
+    ])
+    #expect(settings.syncRoles?.peers == [UInt64.max])
+    #expect(settings.syncState?.expectedGuild == UInt64.max && settings.syncState?.channel == UInt64.max)
+}

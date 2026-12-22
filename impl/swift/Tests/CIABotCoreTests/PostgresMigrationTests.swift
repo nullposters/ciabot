@@ -49,9 +49,9 @@ struct PostgresIntegrationTestsMigrations {
             async let first: Void = openAndClose(location, schema)
             async let second: Void = openAndClose(location, schema)
             _ = try await (first, second)
-            #expect(try await versions(admin) == [1, 2])
+            #expect(try await versions(admin) == [1, 2, 3])
             try await openAndClose(location, schema)
-            #expect(try await versions(admin) == [1, 2])
+            #expect(try await versions(admin) == [1, 2, 3])
         }
     }
 
@@ -60,7 +60,8 @@ struct PostgresIntegrationTestsMigrations {
             try await openAndClose(location, schema)
             try await admin.query("INSERT INTO raads_scores VALUES ('123', '456', 100)")
             try await admin.query("DROP INDEX tally_ranking, dossier_expiry, raads_ranking")
-            try await admin.query("DELETE FROM schema_migrations WHERE version = 2")
+            try await admin.query("DROP TABLE sync_cursor, sync_seen, sync_versions")
+            try await admin.query("DELETE FROM schema_migrations WHERE version >= 2")
             // Conflict on the second v2 statement after the first index has been built.
             try await admin.query("CREATE INDEX dossier_expiry ON raads_scores (score)")
             await #expect(throws: PostgreSQLStoreError.schema) { try await openAndClose(location, schema) }
@@ -71,9 +72,33 @@ struct PostgresIntegrationTestsMigrations {
             #expect(scores.first?.column("score")?.integer == 100)
             try await admin.query("DROP INDEX dossier_expiry")
             try await openAndClose(location, schema)
-            #expect(try await versions(admin) == [1, 2])
+            #expect(try await versions(admin) == [1, 2, 3])
             let upgraded = try await admin.query("SELECT score FROM raads_scores WHERE user_id = '456'")
             #expect(upgraded.first?.column("score")?.integer == 100)
+        }
+    }
+
+    @Test func upgradeFromV2RollsBackIncompleteSyncSchema() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            let store = try await GuildStore.open(postgresql: location, schema: schema)
+            try await store.observe(1)
+            try await store.setRaadsScore(0, for: 1, user: 5)
+            try await store.close()
+            try await admin.query("DROP TABLE sync_cursor, sync_seen, sync_versions")
+            try await admin.query("DELETE FROM schema_migrations WHERE version = 3")
+            try await admin.query("CREATE TABLE sync_versions (conflict integer)")
+            await #expect(throws: PostgreSQLStoreError.schema) { try await openAndClose(location, schema) }
+            #expect(try await versions(admin) == [1, 2])
+            let partial = try await admin.query("""
+                SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename IN ('sync_cursor', 'sync_seen')
+                """, [.text(schema)])
+            #expect(partial.isEmpty)
+            try await admin.query("DROP TABLE sync_versions")
+            let upgraded = try await GuildStore.open(postgresql: location, schema: schema)
+            #expect(try await versions(admin) == [1, 2, 3])
+            #expect(try await upgraded.raadsScore(for: 1, user: 5) == 0)
+            #expect(try await upgraded.startSync(guild: 1, channel: 2, startingAfter: .max) == .max)
+            try await upgraded.close()
         }
     }
 
@@ -85,9 +110,9 @@ struct PostgresIntegrationTestsMigrations {
             #expect(ledger.isEmpty)
             try await admin.query("DROP TABLE unrelated")
             try await openAndClose(location, schema)
-            try await admin.query("INSERT INTO schema_migrations (version) VALUES (3)")
+            try await admin.query("INSERT INTO schema_migrations (version) VALUES (4)")
             await #expect(throws: PostgreSQLStoreError.schema) { try await openAndClose(location, schema) }
-            #expect(try await versions(admin) == [1, 2, 3])
+            #expect(try await versions(admin) == [1, 2, 3, 4])
         }
     }
 

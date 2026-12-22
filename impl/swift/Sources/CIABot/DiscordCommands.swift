@@ -18,11 +18,13 @@ actor DiscordCommands {
     init(
         client: any DiscordClient, settings: StartupSettings, store: GuildStore, topicModel: TopicScoring = .off,
         download: @escaping SettingsTransfer.Download = AttachmentDownload.read,
+        syncPush: @escaping @Sendable (UInt64) async throws -> Bool = { _ in false },
         diagnostic: @escaping @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
     ) {
         self.client = client
         transfer = SettingsTransfer(client: client, store: store, download: download, diagnostic: diagnostic)
-        dispatch = CommandDispatch(commandName: settings.commandName, store: store, topicModel: topicModel, raadsURL: settings.raadsURL)
+        dispatch = CommandDispatch(commandName: settings.commandName, store: store, topicModel: topicModel, raadsURL: settings.raadsURL,
+                                   syncPush: syncPush)
         devGuildID = settings.devGuildID
         self.diagnostic = diagnostic
     }

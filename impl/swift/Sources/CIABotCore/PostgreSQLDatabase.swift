@@ -326,5 +326,26 @@ actor PostgreSQLDatabase: StoreDatabase {
         """,
         "CREATE INDEX dossier_expiry ON dossier_days (day)",
         "CREATE INDEX raads_ranking ON raads_scores (guild_id, score DESC, length(user_id), user_id)",
+    ], [
+        """
+        CREATE TABLE sync_cursor (
+            guild text COLLATE "C" NOT NULL, channel text COLLATE "C" NOT NULL,
+            message text COLLATE "C" NOT NULL, PRIMARY KEY (guild, channel))
+        """,
+        """
+        CREATE TABLE sync_seen (
+            guild text COLLATE "C" NOT NULL, kind text COLLATE "C" NOT NULL,
+            message text COLLATE "C" NOT NULL, seen_at double precision NOT NULL,
+            pending_item text COLLATE "C", displaced integer NOT NULL DEFAULT 0,
+            PRIMARY KEY (guild, kind, message))
+        """,
+        "CREATE INDEX sync_pending ON sync_seen (guild, pending_item) WHERE pending_item IS NOT NULL",
+        "CREATE INDEX sync_expiry ON sync_seen (seen_at)",
+        """
+        CREATE TABLE sync_versions (
+            guild text COLLATE "C" NOT NULL, item text COLLATE "C" NOT NULL,
+            message text COLLATE "C" NOT NULL, position integer NOT NULL,
+            PRIMARY KEY (guild, item))
+        """,
     ]]
 }

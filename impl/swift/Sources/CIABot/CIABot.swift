@@ -1,10 +1,11 @@
 import CIABotCore
 import DiscordBM
 import Foundation
+import Logging
 
 @main
 struct CIABot {
-    static let version = "1.0.0-beta"
+    static let version = "1.0.0-beta.1"
 
     static func main() async {
         let diagnostic: @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
@@ -45,24 +46,39 @@ struct CIABot {
         }
 
         // The HTTP client can include webhook and interaction tokens in endpoint metadata on warnings.
+        let (refusals, signal) = AsyncStream<UInt>.makeStream()
         let makeLogger = DiscordGlobalConfiguration.makeLogger
         DiscordGlobalConfiguration.makeLogger = { label in
             var logger = makeLogger(label)
             if label == "DefaultDiscordClient" { logger.logLevel = max(logger.logLevel, .error) }
+            if label == "GatewayManager", settings.syncState != nil {
+                logger.handler = MultiplexLogHandler([logger.handler, GatewayCloseMonitor { signal.yield($0) }])
+            }
             return logger
         }
-        let bot = await BotGatewayManager(
-            // A 5xx response to a webhook POST is ambiguous. Repeating it can send a second replay.
-            clientConfiguration: .init(retryPolicy: .init(statuses: [.tooManyRequests])),
-            token: settings.token, intents: [.guilds, .guildMessages, .messageContent]
-        )
+        func connectWithPresence(_ requested: Bool) async -> BotGatewayManager {
+            await BotGatewayManager(
+                // A 5xx response to a webhook POST is ambiguous. Repeating it can send a second replay.
+                clientConfiguration: .init(retryPolicy: .init(statuses: [.tooManyRequests])),
+                token: settings.token, presence: SyncPresence.advertised(settings.syncState),
+                intents: SyncPresence.intents(requestPresence: requested)
+            )
+        }
+        let bot = await connectWithPresence(settings.syncState != nil)
         guard let botID = bot.client.appId.flatMap({ UInt64($0.rawValue) }), botID != 0 else {
             diagnostic("Could not identify the bot application from DISCORD_TOKEN.")
             try? await store.close()
             exit(EXIT_FAILURE)
         }
         let topics = TopicScoring.local(environment: environment, diagnostic: diagnostic)
-        let commands = DiscordCommands(client: bot.client, settings: settings, store: store, topicModel: topics, diagnostic: diagnostic)
+        let sync = DiscordSync(client: bot.client, store: store, settings: settings, bot: botID, handshake: { guild in
+            settings.syncRoles.map { roleSettings in
+                let roles = DiscordSyncRoles(client: bot.client, settings: roleSettings, bot: botID, diagnostic: diagnostic)
+                return Task { await roles.run(validatedGuild: guild) }
+            }
+        }, diagnostic: diagnostic)
+        let commands = DiscordCommands(client: bot.client, settings: settings, store: store, topicModel: topics,
+                                       syncPush: { try await sync.push(guild: $0) }, diagnostic: diagnostic)
         do {
             try await commands.register()
         } catch {
@@ -76,9 +92,48 @@ struct CIABot {
         let pipeline = GatewayEvents.makePipeline(
             client: bot.client, replayWrites: replayWrites, store: store, botUserID: botID, topicModel: topics, diagnostic: diagnostic
         )
-        let gateway = GatewayEvents(client: bot.client, botID: botID, store: store, commands: commands, diagnostic: diagnostic) {
+        let gateway = GatewayEvents(client: bot.client, botID: botID, store: store, commands: commands,
+                                    sync: sync, state: settings.syncState, diagnostic: diagnostic) {
             await pipeline.handle($0, settings: $1, eligibility: $2)
         }
+        let expiry = Task {
+            await store.runDossierPruning { _ in diagnostic("Daily dossier pruning failed.") }
+        }
+        var manager = bot
+        var failed = false
+        do {
+            var denied = try await run(manager, gateway: gateway, readiness: readiness,
+                                       refusals: settings.syncState == nil ? nil : refusals, diagnostic: diagnostic)
+            if denied {
+                // Discord's 4014 covers all privileged intents. Retry only once, dropping only
+                // GuildPresences. Other fatal closes never trigger this recovery.
+                await manager.disconnect()
+                await gateway.presenceRefused()
+                diagnostic("Discord refused a privileged intent. Enable Presence Intent to see online peers. Retrying without it.")
+                manager = await connectWithPresence(false)
+                denied = try await run(manager, gateway: gateway, readiness: readiness,
+                                       refusals: refusals, diagnostic: diagnostic)
+                if denied {
+                    diagnostic("Discord refused a required intent. Check Message Content Intent before restarting.")
+                    failed = true
+                }
+            }
+        } catch {
+            diagnostic("Could not process gateway state.")
+            failed = true
+        }
+        expiry.cancel()
+        await expiry.value
+        await sync.shutdown()
+        await manager.disconnect()
+        do { try await store.close() }
+        catch { diagnostic("Could not close the guild store."); failed = true }
+        if failed { exit(EXIT_FAILURE) }
+    }
+
+    /// Race intake against DiscordBM's close notification. Its event stream stays open on 4014.
+    private static func run(_ bot: BotGatewayManager, gateway: GatewayEvents, readiness: GatewayReadiness?,
+                            refusals: AsyncStream<UInt>?, diagnostic: @escaping @Sendable (String) -> Void) async throws -> Bool {
         let incoming = await bot.events
         #if DEBUG
         let events = incoming.map { event in
@@ -96,28 +151,9 @@ struct CIABot {
         #else
         let events = incoming
         #endif
-        let expiry = Task {
-            await store.runDossierPruning { _ in diagnostic("Daily dossier pruning failed.") }
-        }
         await bot.connect()
-        let handshake = settings.syncRoles.map { roleSettings in
-            let roles = DiscordSyncRoles(client: bot.client, settings: roleSettings, bot: botID, diagnostic: diagnostic)
-            return Task { await roles.run() }
-        }
-        defer { handshake?.cancel() }
-        do {
+        return try await GatewayCloseMonitor.run(manager: bot.id, refusals: refusals) {
             try await gateway.run(events, readiness: readiness)
-            expiry.cancel()
-            await expiry.value
-            await bot.disconnect()
-            try await store.close()
-        } catch {
-            expiry.cancel()
-            await expiry.value
-            diagnostic("Could not process gateway state or close the guild store.")
-            await bot.disconnect()
-            try? await store.close()
-            exit(EXIT_FAILURE)
         }
     }
 

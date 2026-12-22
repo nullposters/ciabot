@@ -158,11 +158,12 @@ package struct CommandDefinitions: Sendable {
             CommandRootDefinition(kind: .admin, name: commandName + "-admin", description: "Manage server settings", groupDescriptions: [
                 "words": "Manage trigger words", "styles": "Manage redaction styles", "channels": "Manage channel selection",
                 "tally": "Manage server tallies", "embeds": "Manage embed fixes", "reactions": "Manage reactions to members",
-                "exclude": "Manage feature exclusions",
+                "exclude": "Manage feature exclusions", "sync": "Synchronize trusted bots in this server",
                 "dossiers": "Manage the server's dossier interests",
             ], routes: [
                 route("pause", "Pause redaction", Option("duration", "Duration such as 1h30m, or forever")),
                 route("resume", "Resume redaction"),
+                route("sync push", "Replace the synced bots’ settings and data with this bot’s copy"),
                 route("export", "Download this server's settings and optionally its data",
                       Option("data", "Include pause state, tally counts and RAADS-R scores", .boolean, required: false),
                       Option("dossiers", "Include dossiers in the data file", .boolean, required: false)),

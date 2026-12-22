@@ -119,12 +119,18 @@ actor GatewayEvents {
     private let botID: UserSnowflake
     private let store: GuildStore
     private let commands: DiscordCommands
+    private let sync: DiscordSync?
+    private let state: SyncStateSettings?
+    private var presence: SyncPresence
     private let messageHandler: Handler
     private let diagnostic: @Sendable (String) -> Void
     private var guilds: [GuildSnowflake: GuildContext] = [:]
 
     init(client: any DiscordClient, botID: UInt64, store: GuildStore, commands: DiscordCommands,
-         pendingLimit: Int = 4096, diagnostic: @escaping @Sendable (String) -> Void, messageHandler: @escaping Handler) {
+         sync: DiscordSync? = nil, state: SyncStateSettings? = nil, pendingLimit: Int = 4096, diagnostic: @escaping @Sendable (String) -> Void, messageHandler: @escaping Handler) {
+        self.sync = sync
+        self.state = state
+        self.presence = SyncPresence(peers: state?.peers ?? [])
         self.pendingLimit = pendingLimit
         self.client = client
         self.botID = UserSnowflake(String(botID))
@@ -191,13 +197,20 @@ actor GatewayEvents {
 
     /// Invalidate at intake while delivery of an unrelated message may still be suspended.
     private func enqueue(_ payload: Gateway.Event.Payload) async -> Queued? {
+        if state != nil { presence.observe(payload) }
         switch payload {
         case .messageCreate(let raw):
+            if let state, raw.channel_id == ChannelSnowflake(state.channel) { await sync?.notify() }
             guard pending[raw.id] == nil, let guild = raw.guild_id.flatMap({ UInt64($0.rawValue) }),
                   let author = raw.author, let user = UInt64(author.id.rawValue), author.bot != true,
                   raw.webhook_id == nil, raw.type == .default || raw.type == .reply,
                   raw.message_reference?.type != .forward, raw.flags?.contains(.hasSnapshot) != true,
                   raw.message_snapshots?.isEmpty != false else { return nil }
+            if let state, let sync, let guildID = raw.guild_id, await sync.activeGuild == guild {
+                guard let message = UInt64(raw.id.rawValue), let me = UInt64(botID.rawValue),
+                      SyncElection.winner(message: message, bot: me, act: state.act,
+                                          onlinePeers: presence.onlinePeers(in: guildID)) == me else { return nil }
+            }
             guard pending.count < pendingLimit else {
                 if skipped == 0 { diagnostic("Gateway backlog limit reached. New messages cannot be counted until space opens.") }
                 skipped += 1
@@ -228,6 +241,7 @@ actor GatewayEvents {
             invalidateSession()
             return nil
         case .ready, .resumed:
+            _ = await sync?.ready()
             invalidatePending()
             awaitingSession = false
             return .event(payload)
@@ -239,6 +253,8 @@ actor GatewayEvents {
             return nil
         }
     }
+
+    func presenceRefused() { presence.refused() }
 
     private func deleted(_ id: MessageSnowflake, in channel: ChannelSnowflake) {
         pending[id]?.invalidate()

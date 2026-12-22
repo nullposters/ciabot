@@ -204,11 +204,38 @@ final class SQLiteStoreDatabase: StoreDatabase {
                 """)
             try await createDossierTables()
             try await createRaadsTable()
+            try await createSyncTables()
             try await commit()
         } catch {
             try? await rollback()
             throw error
         }
+    }
+
+    private func createSyncTables() async throws {
+        _ = try await database.query("""
+            CREATE TABLE IF NOT EXISTS sync_cursor (
+                guild TEXT NOT NULL, channel TEXT NOT NULL, message TEXT NOT NULL,
+                PRIMARY KEY (guild, channel)
+            )
+            """)
+        _ = try await database.query("""
+            CREATE TABLE IF NOT EXISTS sync_seen (
+                guild TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, seen_at REAL NOT NULL,
+                pending_item TEXT, displaced INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (guild, kind, message)
+            )
+            """)
+        _ = try await database.query("""
+            CREATE INDEX IF NOT EXISTS sync_pending ON sync_seen (guild,pending_item) WHERE pending_item IS NOT NULL
+            """)
+        _ = try await database.query("CREATE INDEX IF NOT EXISTS sync_expiry ON sync_seen (seen_at)")
+        _ = try await database.query("""
+            CREATE TABLE IF NOT EXISTS sync_versions (
+                guild TEXT NOT NULL, item TEXT NOT NULL, message TEXT NOT NULL, position INTEGER NOT NULL,
+                PRIMARY KEY (guild, item)
+            )
+            """)
     }
 
     private func createDossierTables() async throws {

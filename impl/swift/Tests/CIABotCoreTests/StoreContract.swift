@@ -32,6 +32,8 @@ struct StoreContract {
             Scenario("export during a configuration change sees a complete snapshot") { try await $0.concurrentExport() },
             Scenario("multi-batch tally replacement persists every count") { try await $0.batchedTallyImport() },
             Scenario("multi-batch dossier and score import preserves omitted records") { try await $0.batchedDossierAndScoreImport() },
+            Scenario("sync retry, displaced credits and snapshot edits across restart") { try await $0.syncRestart() },
+            Scenario("sync applies a replacement across batches without losing a later credit") { try await $0.syncReplacement() },
         ]
         return try storeScenarios + imports.map(activityImport) + scores.map(scoreImport)
     }
@@ -53,6 +55,104 @@ struct StoreContract {
 
     private func tally(_ name: String, cooldown: Int = 0) throws -> TallyDefinition {
         try TallyDefinition(name: name, words: [MatchTerm(text: name)], reaction: "👀", cooldownSeconds: cooldown)
+    }
+
+    private func syncReplacement() async throws {
+        try await withStore { store in
+            let day = try GuildStore.day(at: now)
+            let person = DossierSnapshot(enlistedAt: now, days: [day: .init(messages: 1)])
+            let users = (1...602).map(UInt64.init)
+            let data = ActivityDataFile(
+                dossiers: Dictionary(uniqueKeysWithValues: users.map { ($0, person) }),
+                raads: Dictionary(uniqueKeysWithValues: users.map { ($0, 42) })
+            )
+            try await store.observe(guild)
+            _ = try await store.importActivity(data, for: guild, now: now, apply: true)
+            try await store.observe(2)
+            try await store.setRaadsScore(42, for: 2, user: 1)
+            let settings = try await SettingsFile.export(store: store, guild: guild)
+            try await store.startSync(guild: guild, channel: 3, startingAfter: 0, now: { now })
+            let snapshot = ActivityDataFile(dossiers: [602: person], raads: [602: 0])
+            try await store.applySync(.init(events: [.state(settings: String(decoding: settings, as: UTF8.self),
+                                                           data: snapshot)]),
+                                      guild: guild, channel: 3, message: 1, now: now)
+            let saved = try await store.activityData(for: guild, includeDossiers: true, now: now)
+            #expect(saved.raads == snapshot.raads)
+            #expect(saved.dossiers == snapshot.dossiers)
+            #expect(try await store.raadsScore(for: 2, user: 1) == 42)
+
+            let source = SyncRoleProtocol.firstID(at: now)
+            try await store.recordMatch("js", for: guild, originalAuthorID: 5, at: now, messageID: source)
+            let batch = try #require(try await store.nextSyncBatch(guild: guild, now: now))
+            let receipt = try #require(SyncEnvelope.decode(batch.data, guild: guild))
+            await store.acknowledgeSync(batch)
+            // The channel placed a peer's deletion and recreation before our own count.
+            try await store.applySync(.init(events: [
+                .settings("format = 1\ntallies = []"), .settings(String(decoding: settings, as: UTF8.self))
+            ]), guild: guild, channel: 3, message: 2, now: now)
+            #expect(try await store.leaderboard("js", for: guild).entries.isEmpty)
+            for id: UInt64 in [3, 4] {
+                try await store.applySync(receipt, guild: guild, channel: 3, message: id, now: now, isSelf: true)
+            }
+            #expect(try await store.leaderboard("js", for: guild).entries.first?.count == 1)
+            #expect(try await store.nextSyncBatch(guild: guild, now: now) == nil)
+        }
+    }
+
+    private func syncRestart() async throws {
+        let channel: UInt64 = 2, user: UInt64 = 9
+        let source = SyncRoleProtocol.firstID(at: now)
+        let today = try GuildStore.day(at: now)
+        let sent = try await withStore { store in
+            try await store.observe(guild)
+            try await store.updateSettings(for: guild) { $0.dossiersEnabled = true }
+            try await store.enlist(for: guild, user: user, at: now) { _ in true }
+            let consent = try #require(try await store.enlistment(for: guild, user: user))
+            try await store.startSync(guild: guild, channel: channel, startingAfter: 9, now: { now })
+            try await store.recordMatch("js", for: guild, originalAuthorID: user, at: now, messageID: source)
+            try await store.recordDossier(consent, at: now, channel: 7, replyAuthor: nil, redacted: true,
+                                          scored: false, interest: nil, messageID: source) { _ in true }
+            let batch = try #require(try await store.nextSyncBatch(guild: guild, now: now))
+            #expect(try await store.nextSyncBatch(guild: guild, now: now)?.data == batch.data)
+            // A peer reset arrived before our post, whose HTTP response was lost.
+            try await store.applySync(.init(events: [
+                .counts(tally: "js", counts: [:]), .dossier(user: user, enlisted: now, days: [:]),
+                .raads(user: user, score: 0)
+            ]), guild: guild, channel: channel, message: 10, now: now)
+            return try #require(SyncEnvelope.decode(batch.data, guild: guild))
+        }
+        try await withStore { store in
+            #expect(try await store.startSync(guild: guild, channel: channel, startingAfter: 99, now: { now }) == 10)
+            for id: UInt64 in [11, 11, 12] {
+                try await store.applySync(sent, guild: guild, channel: channel, message: id, now: now, isSelf: true)
+            }
+            let push = try #require(try await store.syncPushData(guild: guild, now: now))
+            let snapshot = try #require(SyncEnvelope.decode(push, guild: guild))
+            // A local message and a command both land while the snapshot is in transit.
+            let consent = try #require(try await store.enlistment(for: guild, user: user))
+            try await store.recordMatch("js", for: guild, originalAuthorID: user, at: now, messageID: source + 1)
+            try await store.recordDossier(consent, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                          scored: false, interest: nil, messageID: source + 1) { _ in true }
+            try await store.forgetRaadsScore(for: guild, user: user)
+            try await store.applySync(snapshot, guild: guild, channel: channel, message: 13, now: now, isSelf: true)
+            let later = try #require(try await store.nextSyncBatch(guild: guild, now: now))
+            let changes = try #require(SyncEnvelope.decode(later.data, guild: guild))
+            #expect(changes.events.count == 3)
+            await store.acknowledgeSync(later)
+            try await store.applySync(changes, guild: guild, channel: channel, message: .max, now: now, isSelf: true)
+        }
+        try await withStore { store in
+            #expect(try await store.startSync(guild: guild, channel: channel, startingAfter: 0, now: { now }) == .max)
+            try await store.applySync(.init(events: [.raads(user: user, score: 77)]),
+                                      guild: guild, channel: channel, message: 100, now: now)
+            let data = try await store.activityData(for: guild, includeDossiers: true, now: now)
+            #expect(data.tallies?["js"]?[user]?.total == 2)
+            #expect(data.dossiers?[user]?.days[today]?.messages == 2)
+            #expect(data.dossiers?[user]?.days[today]?.redactions == 1)
+            #expect(data.raads?.isEmpty == true)
+            #expect(try await store.nextSyncBatch(guild: guild, now: now) == nil)
+            try await store.pruneDossiers(now: now)
+        }
     }
 
     private func concurrentEdits() async throws {

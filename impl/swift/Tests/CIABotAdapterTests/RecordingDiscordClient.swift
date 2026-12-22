@@ -27,27 +27,35 @@ actor RecordingDiscordClient: DiscordClient {
     }
 
     nonisolated let appId: ApplicationSnowflake? = "100"
+    typealias Responder = @Sendable (Call) async throws -> Reply
+    private let responder: Responder?
     private var replies: [Reply]
     private(set) var calls: [Call] = []
 
     init(_ replies: [Reply] = []) {
         self.replies = replies
+        responder = nil
+    }
+
+    init(responder: @escaping Responder) {
+        replies = []
+        self.responder = responder
     }
 
     func send(request: DiscordHTTPRequest) async throws -> DiscordHTTPResponse {
-        try record(Call(request: request, body: .none, payload: nil, files: []))
+        try await record(Call(request: request, body: .none, payload: nil, files: []))
     }
 
     func send<E: Sendable & Encodable & ValidatablePayload>(
         request: DiscordHTTPRequest, payload: E
     ) async throws -> DiscordHTTPResponse {
-        try record(Call(request: request, body: .json, payload: encode(payload), files: []))
+        try await record(Call(request: request, body: .json, payload: encode(payload), files: []))
     }
 
     func sendMultipart<E: Sendable & MultipartEncodable & ValidatablePayload>(
         request: DiscordHTTPRequest, payload: E
     ) async throws -> DiscordHTTPResponse {
-        try record(Call(
+        try await record(Call(
             request: request, body: .multipart, payload: encode(payload), files: payload.files ?? []
         ))
     }
@@ -57,11 +65,15 @@ actor RecordingDiscordClient: DiscordClient {
         return try DiscordGlobalConfiguration.encoder.encode(payload)
     }
 
-    private func record(_ call: Call) throws -> DiscordHTTPResponse {
+    private func record(_ call: Call) async throws -> DiscordHTTPResponse {
         calls.append(call)
         // Unexpected requests fail the test even if the caller handles the error.
-        _ = try #require(replies.first, "Received another Discord request after exhausting the scripted replies")
-        let reply = replies.removeFirst()
+        let reply: Reply
+        if let responder { reply = try await responder(call) }
+        else {
+            _ = try #require(replies.first, "Received another Discord request after exhausting the scripted replies")
+            reply = replies.removeFirst()
+        }
         guard case let .response(status, json) = reply else { throw URLError(.networkConnectionLost) }
         return DiscordHTTPResponse(
             host: "discord.invalid", status: .init(statusCode: status), version: .http1_1,

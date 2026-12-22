@@ -110,6 +110,7 @@ package struct MessageEligibility: Sendable {
 
     package mutating func constrainRecording(to intake: DossierIntake?, for message: GatewayMessage) {
         guard canRecord, let intake,
+              Self.allowsDossierChannel(message, channels: intake.dossierChannels),
               Self.allowsChannel(message.channelID, parent: message.parentID, known: message.channelKnown,
                                  mode: intake.channelMode, channels: intake.channels) else {
             canRecord = false
@@ -137,6 +138,10 @@ package struct MessageEligibility: Sendable {
         }
     }
 
+    private static func allowsDossierChannel(_ message: GatewayMessage, channels: [UInt64]) -> Bool {
+        channels.isEmpty || channels.contains(message.parentID ?? message.channelID)
+    }
+
     package static func evaluate(_ message: GatewayMessage, settings: GuildSettings, now: Date) -> Self? {
         guard !bypasses(message.content, prefix: settings.bypassPrefix) else { return nil }
         let allowed = allowsChannel(message.channelID, parent: message.parentID, known: message.channelKnown, settings: settings)
@@ -155,6 +160,7 @@ package struct MessageEligibility: Sendable {
             canFixEmbeds: settings.embedsEnabled && !excluded.contains(.embeds),
             canReact: settings.reactionsEnabled && !excluded.contains(.reactions),
             canRecord: settings.dossiersEnabled && message.channelKnown && !excluded.contains(.dossiers)
+                && allowsDossierChannel(message, channels: settings.dossierChannels)
         )
     }
 }
