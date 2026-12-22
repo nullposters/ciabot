@@ -239,16 +239,23 @@ func TestImportListsDeletionsFirst(t *testing.T) {
 	old.DossierReactions = []store.InterestReaction{{Interest: "cheese", Reaction: "🧀"}}
 	old.EmbedFixes, now.EmbedFixes = old.EmbedFixes[:1], nil
 	now.Enabled = false
+	old.ChannelMode, old.Channels = store.ChannelsDeny, []snowflake.ID{7}
+	old.DossierChannels, now.DossierChannels = []snowflake.ID{8, 9}, []snowflake.ID{8}
+	old.Words, now.Styles = []store.Word{{Text: "nuke"}}, append(store.DefaultStyles(), "[NEW]")
 	got := describeSettingsImport(old, store.DefaultTallies(), loadedSettings{settings: now, hasTallies: true})
 	want := []string{
 		"Deleted tally **js**, with its counts",
 		"No more reaction to <@1> with 🧀",
 		"No more exclusion of <@3> from tallies",
+		"Channel list: all but 1 channel → every channel",
 		"No more reaction for interest **cheese** (🧀)",
+		"Dossiers record in: only 2 channels → only 1 channel",
 		"No more embed fix for `instagram.com`",
+		"Trigger words: 1 → 0 (1 removed)",
 		"`enabled`: on → off",
 		"Reaction to <@2> with 🍕: 50% → 60%",
 		"New exclusion: <@&4> is left out of redaction",
+		"Styles: 15 → 16 (1 added)",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("changes =\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -354,6 +361,45 @@ reaction = "🎉"
 	}
 	if t.Failed() {
 		t.Logf("problems:\n%s", got)
+	}
+}
+
+// A repeat is found next to an entry's own problem, and that problem makes no other.
+func TestSettingsFileFindsRepeatsOfBrokenEntries(t *testing.T) {
+	for name, tt := range map[string]struct {
+		file string
+		want []string
+	}{
+		"reactions": {`reactions = [{ user = 1, reaction = "🎉" }, { user = 1, reaction = "🎉", chance = 0 }]`,
+			[]string{"reactions[2]: chance must be 1 through 100", "a user's reaction is listed twice"}},
+		"exclusions": {`exclusions = [{ user = 1 }, { user = 1, features = ["bogus"] }]`,
+			[]string{"`exclusions[2].features` has \"bogus\", which isn't a feature", "an exclusion is listed twice"}},
+		"embed fixes": {`embed_fixes = [{ site = "a.com", host = "b.com" }, { site = "a.com" }]`,
+			[]string{"`embed_fixes[2]` needs `host`", "embed-fix site a.com is listed twice"}},
+		"interest reactions": {"dossier_interests = ['tea']\ndossier_reactions = [{ interest = 'tea', reaction = '🎉' }, { interest = 'tea' }]",
+			[]string{"`dossier_reactions[2]` needs `reaction`", `dossier interest "tea" has two reactions`}},
+		"interest examples": {"dossier_interests = ['tea']\ndossier_examples = [{ interest = 'tea', examples = ['a'] }, { interest = 'tea', examples = 3 }]",
+			[]string{"`dossier_examples[2].examples` must be a list of text", `dossier interest "tea" has examples twice`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := readSettingsFile([]byte("format = 1\n" + tt.file))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = loadSettingsFile(raw, store.DefaultSettings(), nil)
+			var problems fileProblems
+			if !errors.As(err, &problems) || !slices.Equal(problems, tt.want) {
+				t.Errorf("problems = %q, want %q", problems, tt.want)
+			}
+		})
+	}
+}
+
+func TestAttachedListFitsInAnUpload(t *testing.T) {
+	problems := slices.Repeat(fileProblems{strings.Repeat("ж", 1000)}, 2*maxListFile/2000)
+	all := attached(t, importFailure(slog.New(slog.DiscardHandler), 1, problems).Files)
+	if len(all) > 9*1024*1024 || !utf8.ValidString(all) || !strings.HasSuffix(all, "too long for a file.\n") {
+		t.Errorf("the file has %d bytes and ends with %q", len(all), all[len(all)-60:])
 	}
 }
 

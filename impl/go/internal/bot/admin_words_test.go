@@ -41,7 +41,7 @@ func TestBulkAddWithoutWordsSaysSo(t *testing.T) {
 	}
 	base := store.DefaultSettings()
 	base.Words = []store.Word{{Text: "bomb"}}
-	if _, msg, err := runChange(t, base, addBulkWords("bomb,", "word")); err != nil || !strings.Contains(msg, "bomb") && !strings.Contains(msg, "already") {
+	if _, msg, err := runChange(t, base, addBulkWords("bomb,", "word")); err != nil || !strings.Contains(msg, "already") {
 		t.Errorf("a word that's there already: %q, %v; want the usual reply", msg, err)
 	}
 }

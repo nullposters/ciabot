@@ -69,11 +69,14 @@ func (r *fileReader) dossierSetting(key string, v any, s *store.Settings) {
 		}, "interest", "examples")
 		s.DossierExamples = nil
 		for i, t := range tables {
-			if !isList(t["examples"]) {
-				continue
+			examples, ok := []string(nil), false
+			if isList(t["examples"]) {
+				examples, ok = r.textList(fmt.Sprintf("%s[%d].examples", key, i+1), t["examples"])
 			}
-			examples, ok := r.textList(fmt.Sprintf("%s[%d].examples", key, i+1), t["examples"])
-			if interest, isName := t["interest"].(string); isName && (ok || len(examples) > 0) {
+			if !ok && len(examples) == 0 {
+				examples = []string{"x"} // for the checks of the whole list: the problem is recorded
+			}
+			if interest, isName := t["interest"].(string); isName {
 				s.DossierExamples = append(s.DossierExamples, store.InterestExamples{Interest: interest, Examples: examples})
 			}
 		}
@@ -84,13 +87,14 @@ func (r *fileReader) dossierSetting(key string, v any, s *store.Settings) {
 		s.DossierReactions = nil
 		for i, t := range tables {
 			reaction, ok := t["reaction"].(string)
-			if !ok {
-				continue
+			if reaction = strings.TrimSpace(reaction); ok {
+				if _, err := parseReaction(reaction); err != nil {
+					r.problem("`%s[%d].reaction`: %v", key, i+1, err)
+					ok = false
+				}
 			}
-			reaction = strings.TrimSpace(reaction)
-			if _, err := parseReaction(reaction); err != nil {
-				r.problem("`%s[%d].reaction`: %v", key, i+1, err)
-				continue
+			if !ok {
+				reaction = "x" // for the checks of the whole list: the problem is recorded
 			}
 			if interest, isName := t["interest"].(string); isName {
 				s.DossierReactions = append(s.DossierReactions, store.InterestReaction{Interest: interest, Reaction: reaction})
@@ -154,7 +158,7 @@ func dropMissingDossierChannels(s *store.Settings, has func(snowflake.ID) bool) 
 func dossierSettingChanges(a, b settingsData) (gone, lines []string) {
 	entries := func(g, changed []string) { gone, lines = append(gone, g...), append(lines, changed...) }
 	if !slices.Equal(a.DossierInterests, b.DossierInterests) {
-		lines = append(lines, listChange("Dossier interests", a.DossierInterests, b.DossierInterests))
+		entries(splitListChange("Dossier interests", a.DossierInterests, b.DossierInterests))
 	}
 	examplesOf := func(e fileInterestExamples) string {
 		return "Examples of interest **" + escapeMarkdown(e.Interest) + "**"
@@ -192,7 +196,12 @@ func dossierSettingChanges(a, b settingsData) (gone, lines []string) {
 			}
 			return "only " + pluralCount(len(ids), "channel")
 		}
-		lines = append(lines, "Dossiers record in: "+show(a.DossierChannels)+" → "+show(b.DossierChannels))
+		line := []string{"Dossiers record in: " + show(a.DossierChannels) + " → " + show(b.DossierChannels)}
+		if losesAny(a.DossierChannels, b.DossierChannels) {
+			entries(line, nil)
+		} else {
+			entries(nil, line)
+		}
 	}
 	return gone, lines
 }

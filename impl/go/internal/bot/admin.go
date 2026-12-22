@@ -304,7 +304,7 @@ func (e userError) reply() discord.MessageCreate {
 		lines = []string{"The agency can't do that. The attached file says why."}
 	}
 	m := reply(strings.Join(lines, "\n"))
-	m.Files = []*discord.File{discord.NewFile("problems.txt", "", strings.NewReader(plainText(e.msg)+"\n"))}
+	m.Files = []*discord.File{textFile("problems.txt", plainText(e.msg))}
 	return m
 }
 

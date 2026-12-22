@@ -39,17 +39,16 @@ func (r *fileReader) reactions(v any) []store.ReactionRule {
 		}
 		if chance < 1 || chance > 100 {
 			r.problem("reactions[%d]: chance must be 1 through 100", i+1)
-			valid = false
+			chance = 100
 		}
 		reaction, hasReaction := row["reaction"].(string)
 		reaction = strings.TrimSpace(reaction)
 		if hasReaction {
 			if _, err := parseReaction(reaction); err != nil {
 				r.problem("reactions[%d]: %s", i+1, err)
-				valid = false
 			}
 		}
-		if valid && hasReaction {
+		if valid && reaction != "" { // kept with a problem too, so a repeat is found
 			out = append(out, store.ReactionRule{User: snowflake.ID(id), Reaction: reaction, Chance: int(chance)})
 		}
 	}
@@ -79,11 +78,11 @@ func (r *fileReader) exclusions(v any) []store.Exclusion {
 		}
 		features := store.Features()
 		if raw, ok := row["features"]; ok && isList(raw) {
-			var allValid bool
-			features, allValid = r.features(fmt.Sprintf("exclusions[%d].features", i+1), raw)
-			valid = valid && allValid
+			if read, ok := r.features(fmt.Sprintf("exclusions[%d].features", i+1), raw); ok {
+				features = read
+			}
 		}
-		if valid {
+		if valid { // kept when only its features have a problem, so a repeat is found
 			out = append(out, store.Exclusion{User: snowflake.ID(user), Role: snowflake.ID(role), Features: features})
 		}
 	}

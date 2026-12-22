@@ -268,7 +268,7 @@ func (d *dossierCommands) activate(ctx context.Context, e *handler.CommandEvent,
 	if settings.Initialized {
 		notice += " Previously enrolled members keep their enrollment."
 	} else {
-		notice += " Current members are enrolled together. New members must be added by an admin."
+		notice += " Current members are enrolled together, except anyone excluded from dossiers. New members must be added by an admin."
 	}
 	for _, channel := range channels {
 		_, err := e.Client().Rest.CreateMessage(channel, discord.MessageCreate{Content: notice, AllowedMentions: noMentions()}, rest.WithCtx(ctx))

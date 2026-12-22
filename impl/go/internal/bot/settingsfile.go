@@ -598,10 +598,13 @@ func (r *fileReader) embedFixes(where string, v any) []store.EmbedFix {
 		if hasHost {
 			if host, err = embed.ParseHost(host, site); err != nil {
 				r.problem("`%s[%d]`: %v", where, i+1, err)
-				valid = false
+				hasHost = false
 			}
 		}
-		if valid && hasHost {
+		if !hasHost {
+			host = "x.example" // for the checks of the whole list: the problem is recorded
+		}
+		if valid {
 			keep, _ := t["keep_query"].(bool)
 			upload, _ := t["upload"].(bool)
 			fixes = append(fixes, store.EmbedFix{Site: site, Host: host, KeepQuery: keep, Upload: upload})
@@ -791,10 +794,15 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 	entries(exclusionChanges(old.Exclusions, l.settings.Exclusions))
 	scalar("bypass_prefix", a.BypassPrefix, b.BypassPrefix)
 	if !slices.Equal(a.Styles, b.Styles) {
-		lines = append(lines, listChange("Styles", a.Styles, b.Styles))
+		entries(splitListChange("Styles", a.Styles, b.Styles))
 	}
 	if a.ChannelMode != b.ChannelMode || !slices.Equal(a.Channels, b.Channels) {
-		lines = append(lines, fmt.Sprintf("Channel list: %s → %s", channelSummary(old), channelSummary(l.settings)))
+		line := []string{fmt.Sprintf("Channel list: %s → %s", channelSummary(old), channelSummary(l.settings))}
+		if losesAny(a.Channels, b.Channels) {
+			entries(line, nil)
+		} else {
+			entries(nil, line)
+		}
 	}
 	scalar("dossiers_enabled", a.DossiersEnabled, b.DossiersEnabled)
 	entries(dossierSettingChanges(a, b))
@@ -813,7 +821,7 @@ func describeSettingsImport(old store.Settings, oldTallies []store.Tally, l load
 			}
 			return out
 		}
-		lines = append(lines, listChange("Trigger words", key(old.Words), key(l.settings.Words)))
+		entries(splitListChange("Trigger words", key(old.Words), key(l.settings.Words)))
 	}
 	if l.hasTallies {
 		was := map[string]store.Tally{}
@@ -875,6 +883,21 @@ func listChange(what string, before, after []string) string {
 		parts = append(parts, fmt.Sprintf("%d removed", removed))
 	}
 	return fmt.Sprintf("%s: %d → %d (%s)", what, len(before), len(after), strings.Join(parts, ", "))
+}
+
+// splitListChange is listChange as a deletion when the list loses entries, and as another change
+// when it doesn't.
+func splitListChange(what string, before, after []string) (gone, changed []string) {
+	line := []string{listChange(what, before, after)}
+	if losesAny(before, after) {
+		return line, nil
+	}
+	return nil, line
+}
+
+// losesAny reports whether something in before isn't in after.
+func losesAny[E comparable](before, after []E) bool {
+	return slices.ContainsFunc(before, func(x E) bool { return !slices.Contains(after, x) })
 }
 
 func channelSummary(s store.Settings) string {

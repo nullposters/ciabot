@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/handler"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/nullposters/ciabot/impl/go/internal/store"
@@ -50,6 +52,52 @@ func TestDossierRosterLeavesOutExcludedMembers(t *testing.T) {
 	roster, err := dossierRoster(t.Context(), api, 1, now, settings)
 	if err != nil || !slices.Equal(roster, []snowflake.ID{51, 53}) {
 		t.Errorf("roster = %v, %v; want only 51 and 53", roster, err)
+	}
+}
+
+// fakeActivation is the REST calls of an activation.
+type fakeActivation struct {
+	rest.Rest
+	rosterReply
+	notices []string
+}
+
+func (f *fakeActivation) GetMembers(guild snowflake.ID, limit int, after snowflake.ID, opts ...rest.RequestOpt) ([]discord.Member, error) {
+	return f.rosterReply.GetMembers(guild, limit, after, opts...)
+}
+
+func (f *fakeActivation) CreateMessage(_ snowflake.ID, m discord.MessageCreate, _ ...rest.RequestOpt) (*discord.Message, error) {
+	f.notices = append(f.notices, m.Content)
+	return &discord.Message{}, nil
+}
+
+func TestActivationLeavesOutExcludedMembers(t *testing.T) {
+	const guild, channel snowflake.ID = 1, 3
+	st := openTestStore(t)
+	excludeFromDossiers(t, st, guild)
+	joined := time.Now().Add(-time.Hour)
+	api := &fakeActivation{rosterReply: func(snowflake.ID) ([]discord.Member, error) {
+		return []discord.Member{{User: discord.User{ID: 50}, JoinedAt: &joined}, {User: discord.User{ID: 51}, JoinedAt: &joined}}, nil
+	}}
+	data := discord.SlashCommandInteractionData{
+		Options: map[string]discord.SlashCommandOption{
+			"share_channel": {Name: "share_channel", Type: discord.ApplicationCommandOptionTypeChannel, Value: []byte(`"3"`)},
+		},
+		Resolved: discord.ResolvedData{Channels: map[snowflake.ID]discord.ResolvedChannel{channel: {
+			ID: channel, Type: discord.ChannelTypeGuildText,
+			Permissions: discord.PermissionViewChannel | discord.PermissionReadMessageHistory,
+		}}},
+	}
+	d := &dossierCommands{st: st}
+	msg, err := d.activate(t.Context(), &handler.CommandEvent{ApplicationCommandInteractionCreate: &events.ApplicationCommandInteractionCreate{
+		GenericEvent:                  events.NewGenericEvent(&disgobot.Client{Rest: api}, 0, 0),
+		ApplicationCommandInteraction: discord.ApplicationCommandInteraction{Data: data},
+	}}, guild)
+	if err != nil || !strings.HasPrefix(msg, "Dossiers are active for 1 member in 1 channel.") {
+		t.Errorf("activate = %q, %v; want one member", msg, err)
+	}
+	if len(api.notices) != 1 || !strings.Contains(api.notices[0], "except anyone excluded from dossiers") {
+		t.Errorf("notices = %q", api.notices)
 	}
 }
 

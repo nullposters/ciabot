@@ -217,6 +217,7 @@ word = ["nuke"]
 		t.Fatal(err)
 	}
 	want := []string{
+		"Styles: 15 → 1 (1 added, 15 removed)",
 		"No more embed fix for `instagram.com`",
 		"No more embed fix for `twitter.com`",
 		"No more embed fix for `tiktok.com`",
@@ -225,7 +226,6 @@ word = ["nuke"]
 		"`enabled`: on → off",
 		"`base_chance`: 20 → 30",
 		"`bypass_prefix`: `>>` → empty",
-		"Styles: 15 → 1 (1 added, 15 removed)",
 		"Channel list: every channel → only 2 channels",
 		"Embed fix for `x.com`: `fxtwitter.com` → `fixupx.com`",
 		"New embed fix `example.com` → `fixexample.com` (fakes the query)",

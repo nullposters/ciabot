@@ -244,7 +244,7 @@ func importReply(lines, plain []string, last, filename string) discord.MessageUp
 	}
 	shown, all := fitLines(lines, limit)
 	if !all {
-		m.Files = []*discord.File{discord.NewFile(filename, "", strings.NewReader(strings.Join(plain, "\n")+"\n"))}
+		m.Files = []*discord.File{textFile(filename, strings.Join(plain, "\n"))}
 	}
 	if last != "" {
 		shown = append(slices.Clip(shown), last)
@@ -252,6 +252,18 @@ func importReply(lines, plain []string, last, filename string) discord.MessageUp
 	content := strings.Join(shown, "\n")
 	m.Content = &content
 	return m
+}
+
+// maxListFile is the most a list attached as a text file holds, in bytes: Discord refuses files over
+// 10 MB, and the reply with them.
+const maxListFile = 8 * 1024 * 1024
+
+// textFile is text as an attached file. When it's over maxListFile, the end is left out.
+func textFile(name, text string) *discord.File {
+	if len(text) > maxListFile {
+		text = strings.ToValidUTF8(text[:maxListFile], "") + "\n…and more, but the list is too long for a file."
+	}
+	return discord.NewFile(name, "", strings.NewReader(text+"\n"))
 }
 
 // fitLines returns lines if they fit in limit characters. If not, it returns as many as fit with a
