@@ -26,6 +26,7 @@ type RaadsScore struct {
 
 // SetRaads saves someone's score in a server, replacing the one before.
 func (s *Store) SetRaads(ctx context.Context, guildID, userID snowflake.ID, score int) error {
+	defer s.changing(ctx)()
 	if err := putRaads(ctx, s.db, guildID, []RaadsScore{{UserID: userID, Score: score}}); err != nil {
 		return err
 	}
@@ -49,6 +50,7 @@ func (s *Store) Raads(ctx context.Context, guildID, userID snowflake.ID) (int, e
 
 // DeleteRaads deletes someone's score in a server, or returns ErrNotFound if they had none.
 func (s *Store) DeleteRaads(ctx context.Context, guildID, userID snowflake.ID) error {
+	defer s.changing(ctx)()
 	res, err := s.db.ExecContext(ctx, "DELETE FROM raads_scores WHERE guild_id = ? AND user_id = ?", int64(guildID), int64(userID))
 	if err != nil {
 		return fmt.Errorf("delete RAADS-R score: %w", err)

@@ -73,6 +73,26 @@ func (s *Store) SetListener(fn func(guildID snowflake.ID, c Change)) {
 	s.listener.Store(&fn)
 }
 
+// changing marks a change under way, until the returned function is called. Every method that tells
+// the listener holds it from before it saves until the listener heard, so Still never runs in
+// between. A method holding it must not call another that does. Quiet changes don't need it.
+func (s *Store) changing(ctx context.Context) (done func()) {
+	if ctx.Value(quietKey{}) != nil {
+		return func() {}
+	}
+	s.gate.RLock()
+	return s.gate.RUnlock
+}
+
+// Still runs fn while no change the listener hears is under way: the listener has heard every
+// change saved so far, and hears of no other until fn returns. fn must not make such a change
+// itself, which would wait forever. Reading, quiet changes and ApplySyncState are fine.
+func (s *Store) Still(fn func() error) error {
+	s.gate.Lock()
+	defer s.gate.Unlock()
+	return fn()
+}
+
 type quietKey struct{}
 
 // Quiet returns a context whose changes the listener doesn't hear: for applying changes that came
@@ -255,9 +275,16 @@ func (s *Store) SetSyncCursor(ctx context.Context, guildID, messageID snowflake.
 	return nil
 }
 
-// ApplySyncState applies a peer's snapshot and its version together. It doesn't tell the
-// listener, and roster dossiers aren't part of a snapshot.
-func (s *Store) ApplySyncState(ctx context.Context, guildID snowflake.ID, v SyncVersion, settings func(*Settings, *[]Tally) error, data DataImport) error {
+// SeenMessage is a remembered message: its kind, its scope (see the kinds) and its ID.
+type SeenMessage struct {
+	Kind, Scope string
+	Message     snowflake.ID
+}
+
+// ApplySyncState applies a peer's snapshot and its version together, and forgets the messages in
+// forget, so their events count again. It doesn't tell the listener, and roster dossiers aren't
+// part of a snapshot.
+func (s *Store) ApplySyncState(ctx context.Context, guildID snowflake.ID, v SyncVersion, settings func(*Settings, *[]Tally) error, data DataImport, forget []SeenMessage) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		var pauseChanged bool
 		if err := importSettings(ctx, tx, guildID, settings, &pauseChanged); err != nil {
@@ -265,6 +292,13 @@ func (s *Store) ApplySyncState(ctx context.Context, guildID snowflake.ID, v Sync
 		}
 		if _, _, err := importData(ctx, tx, guildID, data); err != nil {
 			return err
+		}
+		for _, m := range forget {
+			_, err := tx.ExecContext(ctx, "DELETE FROM sync_seen WHERE guild_id = ? AND kind = ? AND scope = ? AND message_id = ?",
+				int64(guildID), m.Kind, m.Scope, int64(m.Message))
+			if err != nil {
+				return fmt.Errorf("forget message %s: %w", m.Message, err)
+			}
 		}
 		return setSyncVersion(ctx, tx, guildID, SyncFloor, v)
 	})

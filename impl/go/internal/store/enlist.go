@@ -88,6 +88,7 @@ func (f EnlistFile) Totals(now time.Time) EnlistTotals {
 // Enlist opens a file for a person, enlisted at at. It reports false, changing nothing, if they
 // have one.
 func (s *Store) Enlist(ctx context.Context, guildID, userID snowflake.ID, at time.Time) (bool, error) {
+	defer s.changing(ctx)()
 	opened, err := dossierChanged(s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO enlist_files (guild_id, user_id, enlisted_at) VALUES (?, ?, ?)`,
 		int64(guildID), int64(userID), at.Unix()))
@@ -102,6 +103,7 @@ func (s *Store) Enlist(ctx context.Context, guildID, userID snowflake.ID, at tim
 
 // DeleteEnlistFile deletes a person's file with everything in it. It reports whether they had one.
 func (s *Store) DeleteEnlistFile(ctx context.Context, guildID, userID snowflake.ID) (bool, error) {
+	defer s.changing(ctx)()
 	deleted, err := dossierChanged(s.db.ExecContext(ctx,
 		"DELETE FROM enlist_files WHERE guild_id = ? AND user_id = ?", int64(guildID), int64(userID)))
 	if err != nil {
@@ -116,6 +118,7 @@ func (s *Store) DeleteEnlistFile(ctx context.Context, guildID, userID snowflake.
 // SetEnlistFile enlists a person at the file's time, whether they were enlisted or not. Their days
 // become exactly the file's; with nil Days, the days they have stay.
 func (s *Store) SetEnlistFile(ctx context.Context, guildID snowflake.ID, f EnlistFile) error {
+	defer s.changing(ctx)()
 	err := s.inTx(ctx, func(tx *sql.Tx) error { return setEnlistFile(ctx, tx, guildID, f) })
 	if err != nil {
 		return fmt.Errorf("set dossier: %w", err)
@@ -172,6 +175,7 @@ type EnlistRecord struct {
 // message from someone without a file, or of a day outside the window at now. It reports whether
 // it was recorded.
 func (s *Store) RecordEnlisted(ctx context.Context, guildID snowflake.ID, r EnlistRecord, now time.Time) (bool, error) {
+	defer s.changing(ctx)()
 	// A day of tomorrow is a message from around midnight, seen by a clock that runs behind.
 	if r.Day < firstEnlistDay(now) || r.Day > EnlistDay(now)+1 {
 		return false, nil

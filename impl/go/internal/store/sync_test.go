@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -316,7 +318,7 @@ func TestApplySyncStateRollsBackOnInvalidCounts(t *testing.T) {
 	err = s.ApplySyncState(ctx, guild, version, func(st *Settings, tallies *[]Tally) error {
 		st.BaseChance = 33
 		return nil
-	}, DataImport{Pause: &Pause{Forever: true}, Counts: map[string][]TallyCount{"dotnet": {repeated, repeated}}, Exact: true})
+	}, DataImport{Pause: &Pause{Forever: true}, Counts: map[string][]TallyCount{"dotnet": {repeated, repeated}}, Exact: true}, nil)
 	if err == nil {
 		t.Fatal("invalid counts applied")
 	}
@@ -330,4 +332,44 @@ func TestApplySyncStateRollsBackOnInvalidCounts(t *testing.T) {
 	if len(*changes) != 0 {
 		t.Fatalf("failed push produced changes: %v", *changes)
 	}
+}
+
+// Still never runs between a change being saved and the listener hearing of it.
+func TestStillSeesOnlyChangesHeard(t *testing.T) {
+	s, ctx := openTemp(t), context.Background()
+	const guild = snowflake.ID(1)
+	if err := s.CreateTally(ctx, guild, dotnet()); err != nil {
+		t.Fatal(err)
+	}
+	var heard atomic.Int64
+	s.SetListener(func(snowflake.ID, Change) { heard.Add(1) })
+	const changes = 200
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range changes {
+			if _, _, err := s.Increment(ctx, guild, "dotnet", 1, t0, snowflake.ID(i+1)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	for saved := 0; saved < changes && !t.Failed(); {
+		err := s.Still(func() error {
+			before := int(heard.Load())
+			counts, err := s.TallyCounts(ctx, guild, "dotnet")
+			if err != nil {
+				return err
+			}
+			if len(counts) > 0 {
+				saved = counts[0].Count
+			}
+			if after := int(heard.Load()); saved != before || after != before {
+				t.Errorf("%d changes saved, but %d heard before and %d after", saved, before, after)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	wg.Wait()
 }
