@@ -1,0 +1,54 @@
+package deploy_test
+
+import (
+	"os"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// directives returns the values a unit file gives a key, in order.
+func directives(t *testing.T, file, key string) []string {
+	t.Helper()
+	b, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for line := range strings.Lines(string(b)) {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), key+"="); ok {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func TestBotUnitHasItsLimits(t *testing.T) {
+	for _, key := range []string{"MemoryMax", "MemorySwapMax", "TasksMax", "IPAddressDeny"} {
+		if v := directives(t, "ciabot.service.example", key); len(v) != 1 || v[0] == "" {
+			t.Errorf("%s = %q, want one value", key, v)
+		}
+	}
+	for key, want := range map[string]string{
+		"PrivateTmp":  "yes",
+		"DynamicUser": "yes",
+		// systemd's default stops the bot when one of its tools runs out of memory.
+		"OOMPolicy": "continue",
+	} {
+		if v := directives(t, "ciabot.service.example", key); !slices.Equal(v, []string{want}) {
+			t.Errorf("%s = %q, want %q", key, v, want)
+		}
+	}
+}
+
+// The address lists are written out in three files, since a unit can't include another.
+func TestUnitsBlockTheSameAddresses(t *testing.T) {
+	for _, key := range []string{"IPAddressDeny", "IPAddressAllow"} {
+		want := directives(t, "ciabot.service.example", key)
+		for _, file := range []string{"ciabot-updater.service", "ciabot.service.d/egress.conf"} {
+			if got := directives(t, file, key); !slices.Equal(got, want) {
+				t.Errorf("%s in %s = %q, in ciabot.service.example %q", key, file, got, want)
+			}
+		}
+	}
+}

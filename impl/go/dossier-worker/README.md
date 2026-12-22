@@ -36,7 +36,8 @@ assets before starting the worker and restrict the worker to local Unix sockets 
 ## Wire format
 
 One UTF-8, newline-delimited JSON request and response per connection. The Go client has a two-second
-round-trip deadline. The worker handles a single request at a time with a short socket backlog.
+round-trip deadline. The worker handles a single request at a time with a short socket backlog. A request has two seconds
+to arrive in full, however it is split up, so a slow client can't hold up the others for longer.
 
 ```json
 {"version":1,"text":"we made dinner","topics":[{"name":"cooking","examples":["cooking dinner","baking bread"]}],"threshold":0.35}
@@ -48,6 +49,9 @@ are configured. `unavailable` also covers invalid requests and inference failure
 
 Topics are compared to their highest-scoring example. Tied topics use input order. A profile's
 example vectors are prepared on the first request for that configuration and reused while cached.
+The cache holds 16,384 example vectors (about 50 MB when full), enough for hundreds of servers with a
+few topics each; past that, the profiles used longest ago are dropped. Allow for it in the worker's
+memory limit.
 The initial request after a worker restart or an example change can take longer than warm requests.
 
 ## Measure a synthetic workload

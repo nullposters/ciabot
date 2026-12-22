@@ -36,10 +36,15 @@ const (
 	currentLink = "current"
 	prevLink    = "previous"
 	holdFile    = "hold"
+	highestFile = "highest"
 
 	maxBinarySize = 128 << 20
 	maxSmallFile  = 4 << 10
-	maxListSize   = 8 << 20
+	maxListSize   = 16 << 20
+
+	perPage = 100 // the most GitHub gives
+	// maxPages keeps one run within the 60 API requests an hour GitHub allows without a login.
+	maxPages = 50
 )
 
 var tagRE = regexp.MustCompile(`^r([1-9][0-9]{0,9})$`)
@@ -107,20 +112,49 @@ func (u *Updater) Update(ctx context.Context) (Result, error) {
 	cur, _ := u.linkTag(currentLink)
 	res := Result{Tag: cur}
 
-	rels, err := u.listReleases(ctx)
+	highest, err := u.highestInstalled(cur)
 	if err != nil {
 		return res, err
 	}
-	// Never go back to the current release or older, nor to a release rolled back from.
-	floor := tagNumber(cur)
+	// Never go back to the current release or older, nor to a release rolled back from. The highest
+	// release ever installed may be installed again, to repair a lost current link, but nothing older.
 	held := u.heldTag()
-	if n := tagNumber(held); n > floor {
-		floor = n
-	}
-	// Try signed candidates newest first. One that fails verification is refused and
-	// reported, but doesn't block an older, valid signed release that is still newer than
-	// current (each signature names its own tag, so falling back can't mix releases up).
+	floor := max(tagNumber(cur), tagNumber(held), highest-1)
+
+	// Every implementation's releases share one list, so the newest signed one can be on any page.
 	var refused []error
+	for page := 1; page <= maxPages; page++ {
+		rels, more, err := u.listReleases(ctx, page)
+		if err != nil {
+			return res, errors.Join(append(refused, err)...)
+		}
+		tag, errs := u.installNewest(ctx, rels, floor)
+		refused = append(refused, errs...)
+		if tag != "" {
+			if held != "" {
+				_ = os.Remove(filepath.Join(u.StateDir, holdFile))
+			}
+			u.Log.Info("switched to release", slog.String("tag", tag), slog.String("previous", cur))
+			return Result{Updated: true, Tag: tag, Previous: cur}, errors.Join(refused...)
+		}
+		// The list isn't strictly in order, so one release at the floor doesn't mean the rest are older.
+		// A page that reaches past it and has nothing newer does.
+		past := len(rels) > 0 && rels[0].num <= floor && rels[len(rels)-1].num < floor
+		if !more || past {
+			if len(refused) == 0 {
+				u.Log.Info("no newer signed release", slog.String("current", cur), slog.String("held", held))
+			}
+			return res, errors.Join(refused...)
+		}
+	}
+	return res, errors.Join(append(refused, fmt.Errorf("no newer signed release in the first %d releases, and there are more", maxPages*perPage))...)
+}
+
+// installNewest installs the newest of rels that is newer than floor, signed and valid, and returns
+// its tag, or "" if there is none. One that fails verification is refused and reported, but doesn't
+// block an older, valid signed release that is still newer than floor (each signature names its own
+// tag, so falling back can't mix releases up).
+func (u *Updater) installNewest(ctx context.Context, rels []release, floor int) (tag string, refused []error) {
 	for _, r := range rels {
 		if r.Draft || r.num <= floor {
 			continue
@@ -144,18 +178,30 @@ func (u *Updater) Update(ctx context.Context) (Result, error) {
 			continue
 		}
 		if err := u.install(r.TagName, bin, sig); err != nil {
-			return res, errors.Join(append(refused, fmt.Errorf("install %s: %w", r.TagName, err))...)
+			return "", append(refused, fmt.Errorf("install %s: %w", r.TagName, err))
 		}
-		if held != "" {
-			_ = os.Remove(filepath.Join(u.StateDir, holdFile))
-		}
-		u.Log.Info("switched to release", slog.String("tag", r.TagName), slog.String("previous", cur))
-		return Result{Updated: true, Tag: r.TagName, Previous: cur}, errors.Join(refused...)
+		return r.TagName, refused
 	}
-	if len(refused) == 0 {
-		u.Log.Info("no newer signed release", slog.String("current", cur), slog.String("held", held))
+	return "", refused
+}
+
+// highestInstalled returns the number of the highest release ever installed here, 0 if none was.
+// It is kept in its own file, so losing the current link doesn't let an older release in. When the
+// file is behind cur (written by an updater that didn't keep it yet), it is brought up to date.
+func (u *Updater) highestInstalled(cur string) (int, error) {
+	path := filepath.Join(u.StateDir, highestFile)
+	b, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, err
 	}
-	return res, errors.Join(refused...)
+	n := tagNumber(strings.TrimSpace(string(b)))
+	if c := tagNumber(cur); c > n {
+		return c, writeFileAtomic(path, []byte(cur+"\n"))
+	}
+	if err == nil && n == 0 {
+		return 0, fmt.Errorf("%s doesn't name a release, and there is no current one: write the newest tag this host ran to it, or delete it to accept any signed release", path)
+	}
+	return n, nil
 }
 
 // heldTag returns the tag recorded by Rollback: it and anything older are never reinstalled.
@@ -170,24 +216,24 @@ func (u *Updater) heldTag() string {
 	return ""
 }
 
-// listReleases returns the repo's releases with a r<N> tag, newest first.
-func (u *Updater) listReleases(ctx context.Context) ([]release, error) {
-	body, err := u.get(ctx, u.APIBase+"/repos/"+u.Repo+"/releases?per_page=30", maxListSize)
+// listReleases returns one page of the repo's releases, those with a r<N> tag, newest first. more
+// is false once the list has ended.
+func (u *Updater) listReleases(ctx context.Context, page int) (out []release, more bool, err error) {
+	body, err := u.get(ctx, fmt.Sprintf("%s/repos/%s/releases?per_page=%d&page=%d", u.APIBase, u.Repo, perPage, page), maxListSize)
 	if err != nil {
-		return nil, fmt.Errorf("list releases: %w", err)
+		return nil, false, fmt.Errorf("list releases: %w", err)
 	}
 	var all []release
 	if err := json.Unmarshal(body, &all); err != nil {
-		return nil, fmt.Errorf("list releases: %w", err)
+		return nil, false, fmt.Errorf("list releases: %w", err)
 	}
-	var out []release
 	for _, r := range all {
 		if r.num = tagNumber(r.TagName); r.num > 0 {
 			out = append(out, r)
 		}
 	}
 	slices.SortFunc(out, func(a, b release) int { return b.num - a.num })
-	return out, nil
+	return out, len(all) > 0, nil
 }
 
 // verifiedRelease downloads r's binary, checksum and signature and returns the binary and the
@@ -336,6 +382,10 @@ func (u *Updater) install(tag string, bin, sig []byte) error {
 		if err := u.setLink(prevLink, old); err != nil {
 			return err
 		}
+	}
+	// Before the switch: if this run dies in between, the next one still installs this release.
+	if err := writeFileAtomic(filepath.Join(u.StateDir, highestFile), []byte(tag+"\n")); err != nil {
+		return err
 	}
 	if err := u.setLink(currentLink, tag); err != nil {
 		return err

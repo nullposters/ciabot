@@ -1,9 +1,9 @@
 # Started by ciabot-updater.service (OnSuccess= and OnFailure=) after every run: restarts the bot if the release it
-# runs isn't the one installed. Runs as root only because restarting a system service needs it; it
-# runs nothing but systemctl and has no network.
+# runs isn't the one installed, and starts it if it failed before that release came in. Runs as root
+# only because controlling a system service needs it; it runs nothing but systemctl and has no network.
 
 [Unit]
-Description=Restart CIABot on a new release
+Description=Bring CIABot onto the installed release
 
 [Service]
 Type=oneshot

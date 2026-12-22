@@ -47,7 +47,8 @@ func unsignedRelease(tag, binary string) fakeRelease {
 
 type fakeGitHub struct {
 	srv      *httptest.Server
-	releases []fakeRelease
+	releases []fakeRelease // as listed: the first ones are on page 1
+	pages    int           // list requests answered
 }
 
 func newFakeGitHub(t *testing.T, rels ...fakeRelease) *fakeGitHub {
@@ -69,8 +70,15 @@ func (g *fakeGitHub) serve(w http.ResponseWriter, r *http.Request) {
 			Draft  bool   `json:"draft"`
 			Assets []a    `json:"assets"`
 		}
-		var out []rel
-		for _, fr := range g.releases {
+		g.pages++
+		var per, page int
+		if _, err := fmt.Sscanf(r.URL.RawQuery, "per_page=%d&page=%d", &per, &page); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		from := min((page-1)*per, len(g.releases))
+		out := []rel{}
+		for _, fr := range g.releases[from:min(from+per, len(g.releases))] {
 			x := rel{Tag: fr.tag, Draft: fr.draft}
 			names := make([]string, 0, len(fr.files))
 			for n := range fr.files {

@@ -7,6 +7,8 @@ import os
 import signal
 import socketserver
 import stat
+import time
+from array import array
 from collections import OrderedDict
 from pathlib import Path
 from types import FrameType
@@ -30,8 +32,11 @@ MAX_TOPICS = 64
 MAX_EXAMPLES = 20
 MAX_NAME = 160
 MAX_EXAMPLE = 512
-# Each server can have two profiles: its tally topics and its dossier interests.
-CACHE_SIZE = 8
+# How many example vectors to keep, over all profiles. Each server can have two profiles: its tally
+# topics and its dossier interests. A vector takes about 3 KB, so this is about 50 MB: room for
+# hundreds of servers with a few topics each, and for 12 profiles of the largest size allowed.
+CACHE_EXAMPLES = 16 * 1024
+# For a whole request to arrive, and again for its reply to be taken: one client is served at a time.
 SOCKET_TIMEOUT = 2.0
 
 Embedding = Sequence[float]
@@ -40,12 +45,12 @@ Examples = tuple[str, ...]
 Profile = tuple[Examples, ...]
 
 
-def unit(vector: Embedding) -> tuple[float, ...]:
+def unit(vector: Embedding) -> array:
     values = tuple(float(component) for component in vector)
     norm = math.sqrt(sum(component * component for component in values))
     if not values or not norm or not math.isfinite(norm):
         raise ValueError("invalid embedding")
-    return tuple(component / norm for component in values)
+    return array("d", (component / norm for component in values))
 
 
 def reply(state: str, **fields: object) -> dict:
@@ -60,15 +65,15 @@ class Scorer:
     def __init__(self, embed: Embed):
         self.embed = embed
         # Message vectors never enter this cache. Only configured example phrases are retained.
-        self.example_vectors: OrderedDict[Profile, dict[str, tuple[float, ...]]] = OrderedDict()
+        self.example_vectors: OrderedDict[Profile, dict[str, array]] = OrderedDict()
 
-    def examples(self, profile: Profile) -> dict[str, tuple[float, ...]]:
+    def examples(self, profile: Profile) -> dict[str, array]:
         if profile not in self.example_vectors:
             phrases = list(dict.fromkeys(phrase for group in profile for phrase in group))
             self.example_vectors[profile] = {
                 phrase: unit(vector) for phrase, vector in zip(phrases, self.embed(phrases), strict=True)
             }
-            if len(self.example_vectors) > CACHE_SIZE:
+            while sum(map(len, self.example_vectors.values())) > CACHE_EXAMPLES:
                 self.example_vectors.popitem(last=False)
         self.example_vectors.move_to_end(profile)
         return self.example_vectors[profile]
@@ -163,7 +168,7 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle(self) -> None:
         try:
-            line = self.rfile.readline(MAX_REQUEST + 1)
+            line = self.read_line()
         except OSError:
             return
         result = reply("unavailable")
@@ -178,6 +183,24 @@ class Handler(socketserver.StreamRequestHandler):
         except OSError:
             # Clients may time out while the model is processing a request.
             pass
+
+    def read_line(self) -> bytes:
+        """Read up to a newline, MAX_REQUEST + 1 bytes or the end, all within SOCKET_TIMEOUT."""
+        deadline = time.monotonic() + SOCKET_TIMEOUT
+        data = bytearray()
+        while b"\n" not in data[-65536:] and len(data) <= MAX_REQUEST:
+            # The socket's own timeout starts over with every read.
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            self.connection.settimeout(left)
+            chunk = self.connection.recv(min(65536, MAX_REQUEST + 1 - len(data)))
+            if not chunk:
+                break
+            data += chunk
+        self.connection.settimeout(SOCKET_TIMEOUT)
+        line, newline, _ = data.partition(b"\n")
+        return bytes(line + newline)
 
 
 def serve(path: Path, scorer: Scorer) -> None:

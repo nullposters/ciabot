@@ -14,7 +14,8 @@ into the host. The reasoning is in "Contributing and deploys" in
    signed one newer than what it runs, and installs it only if the signature verifies against the
    pinned public key, the signature's trusted comment names that exact release and checksum, and the
    `.sha256` matches. It then switches a `current` link and keeps the signature next to the binary;
-   after each run a small check restarts the bot if it isn't running the installed release.
+   after each run a small check restarts the bot if it isn't running the installed release, and starts
+   it if it failed on an earlier one.
 
 Nothing connects in to the host, and changing GitHub settings, workflows or releases can't produce
 a signature: only the secret key can.
@@ -27,13 +28,13 @@ a signature: only the secret key can.
 | [`ciabot-updater.service`](ciabot-updater.service) | Runs `ciabot-updater` once: no root, read-only system except `/var/lib/ciabot-updater`, outbound to the public internet only. |
 | [`ciabot-updater.timer`](ciabot-updater.timer) | Every 10 minutes, and shortly after boot. |
 | [`ciabot-updater.sysusers.conf`](ciabot-updater.sysusers.conf) | The `ciabot-updater` system user (no home, no shell). |
-| [`ciabot-restart.service`](ciabot-restart.service) + [`ciabot-restart-if-new.sh`](ciabot-restart-if-new.sh) | Started after each updater run: restarts `ciabot.service` if the binary it runs isn't `current/ciabot`. Leaves a stopped bot stopped. |
+| [`ciabot-restart.service`](ciabot-restart.service) + [`ciabot-restart-if-new.sh`](ciabot-restart-if-new.sh) | Started after each updater run: restarts `ciabot.service` if the binary it runs isn't `current/ciabot`, and starts it if it failed before `current` was switched. Leaves a bot you stopped alone. |
 | [`ciabot.service.d/pull-deploy.conf`](ciabot.service.d/pull-deploy.conf) | Drop-in: run `/var/lib/ciabot-updater/current/ciabot` instead of `/usr/local/bin/ciabot`. |
-| [`ciabot.service.d/egress.conf`](ciabot.service.d/egress.conf) | Drop-in: block loopback, link-local and private ranges for the bot (DNS via the local resolver only). Useful with or without pull deploy. |
+| [`ciabot.service.example`](ciabot.service.example) | The bot's own unit, with or without pull deploy. |
+| [`ciabot.service.d/egress.conf`](ciabot.service.d/egress.conf) | Drop-in for a bot unit of your own: block loopback, link-local and private ranges (DNS via the local resolver only). The example unit has this already. |
 
-The bot's own unit is `ciabot.service.example` with the paths and hardening described in
-"Run under systemd" in [impl/go/README.md](../README.md). Pull deploy doesn't replace it; the two
-drop-ins above adjust it.
+The bot's own unit is set up as in "Run under systemd" in [impl/go/README.md](../README.md). Pull
+deploy doesn't replace it; `pull-deploy.conf` adjusts it.
 
 On the host:
 
@@ -43,9 +44,12 @@ On the host:
 /var/lib/ciabot-updater/releases/<tag>/ciabot
 /var/lib/ciabot-updater/current  -> releases/<tag>    what the bot runs
 /var/lib/ciabot-updater/previous -> releases/<tag>    kept for rollback
+/var/lib/ciabot-updater/highest             the newest release ever installed here
 ```
 
-Only `current` and `previous` are kept; older releases are deleted.
+Only `current` and `previous` are kept; older releases are deleted, with anything else in their
+folders. So install yt-dlp and ffmpeg outside them, for example as `/usr/local/bin/yt-dlp`, where the
+bot finds them on its `PATH`, or set `CIABOT_YTDLP` to yt-dlp's path.
 
 ## One-time: the maintainer's key
 
@@ -107,8 +111,6 @@ sudo install -m 0644 deploy/ciabot-updater.service deploy/ciabot-updater.timer \
 sudo install -D -m 0755 deploy/ciabot-restart-if-new.sh /usr/local/libexec/ciabot-restart-if-new
 sudo install -D -m 0644 deploy/ciabot.service.d/pull-deploy.conf \
     /etc/systemd/system/ciabot.service.d/pull-deploy.conf
-sudo install -D -m 0644 deploy/ciabot.service.d/egress.conf \
-    /etc/systemd/system/ciabot.service.d/egress.conf
 sudo systemctl daemon-reload
 
 # First install (needs at least one signed release), then turn everything on:
@@ -134,7 +136,11 @@ signed-build check.
 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o bin/ciabot-updater ./cmd/ciabot-updater`.
 The updater doesn't update itself: rebuild and reinstall it by hand when it changes.
 
-**DNS.** Both units block loopback except `127.0.0.53`, the systemd-resolved stub. If the host
+**Upgrading the restart check.** A `ciabot-restart-if-new` that doesn't know about failed bots only
+needs the script reinstalled as above. If your bot unit isn't the example one, also give it
+`OOMPolicy=continue` and install the `egress.conf` drop-in.
+
+**DNS.** The bot's and the updater's units block loopback except `127.0.0.53`, the systemd-resolved stub. If the host
 resolves names some other way (e.g. a resolver on the local network), add that address to
 `IPAddressAllow=` with a drop-in for each unit, e.g. `systemctl edit ciabot-updater.service`.
 
@@ -153,7 +159,12 @@ installs an older, valid signed release if there is one newer than what runs, bu
 an error, so the unit shows as failed and keeps failing while that release exists. Find out who
 uploaded that signature and delete it or the release.
 
-The updater never installs a release older than the current one, and needs no root.
+If the bot failed (`systemctl status ciabot` says so), the next release that is installed starts it
+again. To keep it down instead, run `sudo systemctl reset-failed ciabot`: it then counts as stopped.
+
+The updater never installs a release older than the current one or than the one in `highest`, even if
+`current` is lost, and needs no root. It reads GitHub's release list as far as the installed release,
+however many other implementations' releases are in between; past 5,000 it gives up with an error.
 
 ## Is it a signed build?
 
@@ -173,4 +184,4 @@ sudo -u ciabot-updater /usr/local/bin/ciabot-updater -rollback -state-dir /var/l
 This points `current` back at `previous` (and `previous` at the release you left). It doesn't run
 through the unit, so restart the bot yourself: `sudo systemctl start ciabot-restart.service`. It also writes the release you left to `/var/lib/ciabot-updater/hold`: later runs
 won't reinstall it or anything older. The next signed release newer than that is installed as usual
-and clears the hold. To reinstall the held release after all, delete `hold`.
+and clears the hold. If the bot had failed, the check starts it on the release you went back to. To reinstall the held release after all, delete `hold`.
