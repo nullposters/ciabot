@@ -141,17 +141,25 @@ import Testing
         try await store.close()
     }
 
-    @Test func anAgedLostResponseReconcilesAcrossPagesWithoutMovingTheGap() async throws {
+    @Test("Interrupted receipt lookups resume across pages after Discord's nonce expires", arguments: [true, false])
+    func resumesInterruptedReceiptLookup(accepted: Bool) async throws {
         let config = try settings()
         let store = try await GuildStore.open(settings: config)
         let clock = DeliveryClock()
+        let start = clock.now()
         try await store.observe(2)
         try await store.startSync(guild: 2, channel: 1, startingAfter: 100, now: clock.now)
         try await store.setRaadsScore(80, for: 2, user: 50)
-        let channel = TestSyncChannel(firstUploadFailure: .responseLost)
+        let channel = TestSyncChannel(firstUploadFailure: accepted ? .responseLost : .notAccepted)
         let peer = Data(#"{"ciabot_sync":1,"server":"2","events":[]}"#.utf8)
-        for _ in 1...100 { await channel.appendPeerPost(peer) }
-        let client = RecordingDiscordClient(responder: channel.respond)
+        for _ in 1...200 { await channel.appendPeerPost(peer) }
+        let client = RecordingDiscordClient { call in
+            let cursor = call.request.queries.first { $0.0 == "after" }?.1
+            switch (clock.now().timeIntervalSince(start), cursor) {
+            case (600, "200"), (605, "300"): throw URLError(.timedOut)
+            default: return try await channel.respond(call)
+            }
+        }
         let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
                                download: { address, _ in
                                    #expect(address.hasSuffix("/101"))
@@ -160,15 +168,31 @@ import Testing
         #expect(await sync.ready() == 2)
         let attempted = try await eventually { await channel.uploads.count == 1 }
         #expect(attempted)
-        clock.advance(by: 600)
+
+        // Each receipt lookup times out on a later page. Inbound reads remain blocked at 101.
+        for (delay, checkedFrom, interruptedAt) in [(600.0, "100", "200"), (5.0, "200", "300")] {
+            clock.advance(by: delay)
+            let priorCalls = await client.calls.count
+            await #expect(throws: URLError.self) { try await sync.push(guild: 2) }
+            let cursors = await client.calls.dropFirst(priorCalls).compactMap { call in
+                call.request.queries.first { $0.0 == "after" }?.1
+            }
+            #expect(cursors == [checkedFrom, interruptedAt, "100"])
+            #expect(await channel.uploads.count == 1)
+            #expect(try await store.syncCursor(guild: 2, channel: 1) == 100)
+        }
+
+        clock.advance(by: 5)
+        let priorCalls = await client.calls.count
         await sync.notify()
         let acknowledged = try await eventually { try await store.nextSyncBatch(guild: 2, now: clock.now()) == nil }
         #expect(acknowledged)
         #expect(try await store.syncCursor(guild: 2, channel: 1) == 100)
-        #expect(await channel.uploads.count == 1)
-        #expect(await client.calls.contains { call in
-            call.request.queries.contains { $0.0 == "after" && $0.1 == "200" }
-        })
+        let nonces = await channel.uploadNonces
+        #expect(nonces.count == (accepted ? 1 : 2))
+        #expect(Set(nonces).count == 1)
+        let firstResumedCall = await client.calls.dropFirst(priorCalls).first
+        #expect(firstResumedCall?.request.queries.contains { $0.0 == "after" && $0.1 == "300" } == true)
         await sync.shutdown()
         try await store.close()
     }

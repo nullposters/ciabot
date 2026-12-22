@@ -19,6 +19,7 @@ actor DiscordSync {
         let after: UInt64
         let nonce = SyncUpload.makeNonce()
         var uncertainSince: Date?
+        var checkedThrough: UInt64?
     }
 
     private var attempt: Attempt?
@@ -265,7 +266,9 @@ actor DiscordSync {
             if let since = pending.uncertainSince {
                 do {
                     if let found = try await boundedRead({
-                        try await history.findPost(nonce: pending.nonce, after: pending.after)
+                        try await history.findPost(nonce: pending.nonce, after: pending.checkedThrough ?? pending.after) { cursor in
+                            await self.checkpointLookup(through: cursor, nonce: pending.nonce)
+                        }
                     }) {
                         await accept(id: found, nonce: pending.nonce)
                         return
@@ -282,6 +285,11 @@ actor DiscordSync {
             _ = try? await boundedRead { try await self.read(history) }
             throw error
         }
+    }
+
+    private func checkpointLookup(through cursor: UInt64, nonce: String) {
+        guard attempt?.nonce == nonce else { return }
+        attempt?.checkedThrough = cursor
     }
 
     @discardableResult
@@ -343,6 +351,8 @@ actor DiscordSync {
         try checkDelivery(history)
         let firstAttempt = attempt?.uncertainSince == nil
         if firstAttempt { attempt?.uncertainSince = now() }
+        // A new POST can make this nonce visible in history, so restart any lookup.
+        attempt?.checkedThrough = nil
         do {
             let id = try await SyncUpload.post(pending.batch.data, client: client, channel: history.settings.channel,
                                                bot: bot, nonce: pending.nonce)

@@ -217,7 +217,12 @@ extension SyncHistoryTests {
                                       throw URLError(.unsupportedURL)
                                   }, now: Date.init, diagnostic: { Issue.record("\($0)") })
         try await history.start()
-        #expect(try await history.findPost(nonce: nonce, after: 0) == 102)
+        let (pages, checkpoint) = AsyncStream<UInt64>.makeStream()
+        #expect(try await history.findPost(nonce: nonce, after: 0) { checkpoint.yield($0) } == 102)
+        checkpoint.finish()
+        var positions: [UInt64] = []
+        for await position in pages { positions.append(position) }
+        #expect(positions == [100])
         #expect(try await store.syncCursor(guild: 2, channel: 1) == 0)
         try await store.close()
     }

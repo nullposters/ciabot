@@ -71,12 +71,14 @@ struct SyncHistory: Sendable {
     }
 
     /// Reconcile an uncertain upload without downloading attachments or advancing the persisted cursor.
-    func findPost(nonce: String, after: UInt64) async throws -> UInt64? {
+    /// Report each full page without a match so interrupted lookups can resume.
+    func findPost(nonce: String, after: UInt64, onScannedPage: @Sendable (UInt64) async -> Void) async throws -> UInt64? {
         var cursor = after
         while true {
             let (entries, next) = try await page(after: cursor)
             if let match = entries.first(where: { $0.id > cursor && $0.post?.nonce == nonce }) { return match.id }
             guard let next else { return nil }
+            await onScannedPage(next)
             cursor = next
         }
     }
