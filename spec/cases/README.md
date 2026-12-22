@@ -24,7 +24,7 @@ get censored, and what the censored message looks like).
 | [`settings_file.json`](settings_file.json) | Settings files: what importing a file changes, and which files are refused. Go skips the cases that set a setting it hasn't built yet (section 2.2 marks them planned). |
 | [`dossiers.json`](dossiers.json) | Dossiers: the built-in interests, rendered files, a message's interest from its scores, which server interests are refused, and the examples, reactions and channels of settings files. **planned (#146)**: Go runs it once section 10 is built. |
 | [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. Go skips the cases with dossiers until it has them (#146). |
-| [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. **planned (#156)**: Go runs it once section 11 is built. |
+| [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. |
 | [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. **planned (#181)** for section 12. |
 | [`sync.json`](sync.json) | Sync with other bots: which sync messages a bot applies, what each event does to the server (`cases`), and which bot acts on a message (`acting`). **planned (#193)** for section 13. |
 
@@ -623,8 +623,7 @@ Until it has dossiers (section 10), an implementation ignores the `dossiers` key
 }
 ```
 
-Tests SPEC.md section 11 and the parts of sections 2.3, 4.6 and 5 that use it (**planned
-(#156)**). The model itself isn't tested: its scores differ a little between runtimes, so a case
+Tests SPEC.md section 11 and the parts of sections 2.3, 4.6 and 5 that use it. The model itself isn't tested: its scores differ a little between runtimes, so a case
 gives the scores or the ranking the model would produce, and tests everything around them.
 
 - `stopwords` is section 11.3's list. An implementation's stopwords must be exactly these.

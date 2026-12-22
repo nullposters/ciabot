@@ -90,6 +90,7 @@ type pipeline struct {
 	api      discordAPI
 	channels channelSource
 	rng      redact.Rand
+	model    *topicModel
 	now      func() time.Time
 	log      *slog.Logger
 	hooks    []messageHook
@@ -258,9 +259,13 @@ func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
 		return outcome{}
 	}
 
+	var rank func() [][]match.Match
+	if settings.RandomMode == "keywords" && p.model != nil {
+		rank = func() [][]match.Match { return p.model.rank(ctx, m.Content) }
+	}
 	res := redact.WithRandom(m.Content, match.New(terms(settings.Words)), redact.Chances{
 		Base: settings.BaseChance, Escalation: settings.Escalation, Max: settings.MaxChance,
-	}, settings.RandomChance, settings.RandomWordChance, settings.Styles, p.rng)
+	}, settings.RandomChance, settings.RandomWordChance, settings.Styles, p.rng, rank)
 	if !res.Changed {
 		return outcome{}
 	}
@@ -352,10 +357,11 @@ func safeErr(err error) error {
 // video uploads in flight stop and fall back to links, so the wait stays short.
 //
 // acts, when not nil, picks the messages this bot acts on (pipeline.acts).
-func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store, videos videoFetcher, log *slog.Logger, cfg config.Config, acts func(incoming) bool) (stop func()) {
+func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store, videos videoFetcher, log *slog.Logger, cfg config.Config, acts func(incoming) bool, model *topicModel) (stop func()) {
 	p := newPipeline(st, client.Rest, newCacheChannels(client.Caches, client.Rest), redactSecrets(log))
 	p.acts = acts
-	tallies := &tallyCounter{tallies: st, api: client.Rest, now: time.Now, log: p.log}
+	p.model = model
+	tallies := &tallyCounter{tallies: st, api: client.Rest, now: time.Now, log: p.log, model: model}
 	fixer := &embedFixer{
 		settings: st, channels: p.channels, api: client.Rest, log: p.log,
 		videos: videos, slot: make(chan struct{}, 1), stopping: ctx,

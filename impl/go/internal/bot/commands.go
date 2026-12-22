@@ -26,19 +26,17 @@ type slashCommand struct {
 // commandSet is every command the bot serves. A new feature adds its commands
 // here. st and log may be nil when only the definitions are needed.
 // synced is the server sync is running in, if any; nil when sync isn't set up.
-func commandSet(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced *syncedGuild) []slashCommand {
+func commandSet(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced *syncedGuild, model *topicModel) []slashCommand {
 	dossiers := &dossierCommands{st: st, log: log, allowed: allowed}
 	return []slashCommand{
-		ciaCommand(st, log, dossiers),
-		adminCommand(st, log, dossiers, synced),
-		tallyCommand(st, log),
-		leaderboardCommand(st, log),
+		ciaCommand(st, log, dossiers, model),
+		adminCommand(st, log, dossiers, synced, model),
 	}
 }
 
 // Commands is every application command the bot registers.
 func Commands() []discord.ApplicationCommandCreate {
-	set := commandSet(nil, nil, nil, nil)
+	set := commandSet(nil, nil, nil, nil, nil)
 	cmds := make([]discord.ApplicationCommandCreate, len(set))
 	for i, c := range set {
 		cmds[i] = c.create
@@ -52,13 +50,13 @@ func router(st *store.Store, log *slog.Logger, dossierGuilds ...[]snowflake.ID) 
 	if len(dossierGuilds) != 0 {
 		allowed = dossierGuilds[0]
 	}
-	return routerFor(st, log, allowed, nil)
+	return routerFor(st, log, allowed, nil, nil)
 }
 
 // routerFor is router with the server sync is running in, for /cia-admin sync.
-func routerFor(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced *syncedGuild) *handler.Mux {
+func routerFor(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced *syncedGuild, model *topicModel) *handler.Mux {
 	r := handler.New()
-	for _, c := range commandSet(st, log, allowed, synced) {
+	for _, c := range commandSet(st, log, allowed, synced, model) {
 		r.Route("/"+c.create.Name, c.routes)
 	}
 	return r
@@ -68,7 +66,7 @@ func routerFor(st *store.Store, log *slog.Logger, allowed []snowflake.ID, synced
 // nothing to do in DMs.
 var guildOnly = []discord.InteractionContextType{discord.InteractionContextTypeGuild}
 
-func ciaCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands) slashCommand {
+func ciaCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, model *topicModel) slashCommand {
 	return slashCommand{
 		create: discord.SlashCommandCreate{
 			Name:        "cia",
@@ -79,11 +77,18 @@ func ciaCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands) sl
 					Name:        "status",
 					Description: "Show what the agency is up to in this server",
 				},
+				discord.ApplicationCommandOptionSubCommand{
+					Name:        "leaderboard",
+					Description: "Show a tally's leaderboard",
+					Options:     []discord.ApplicationCommandOption{tallyOption("The tally to show")},
+				},
 				dossierViewOptions(),
 			},
 		},
 		routes: func(r handler.Router) {
-			r.Command("/status", statusHandler(st, log))
+			r.Command("/status", statusHandler(st, log, model))
+			r.Command("/leaderboard", leaderboardHandler(st, log))
+			r.Autocomplete("/leaderboard", tallyAutocomplete(st, log))
 			r.Command("/dossier/view", dossiers.view)
 		},
 	}
@@ -129,7 +134,7 @@ func failureReply(log *slog.Logger, what, guildID string, err error) discord.Mes
 	return errorMessage()
 }
 
-func statusHandler(st *store.Store, log *slog.Logger) handler.CommandHandler {
+func statusHandler(st *store.Store, log *slog.Logger, model *topicModel) handler.CommandHandler {
 	return func(e *handler.CommandEvent) error {
 		guildID := e.GuildID()
 		if guildID == nil {
@@ -145,7 +150,11 @@ func statusHandler(st *store.Store, log *slog.Logger) handler.CommandHandler {
 			log.Error("/cia status: load tallies", slog.String("guild_id", guildID.String()), slog.Any("err", err))
 			return e.CreateMessage(errorMessage())
 		}
-		return e.CreateMessage(statusMessage(settings, len(tallies), time.Now()))
+		msg := statusMessage(settings, len(tallies), time.Now())
+		if model != nil || settings.RandomMode == "keywords" {
+			msg.Content += "\n**Topic model:** " + model.state(e.Ctx)
+		}
+		return e.CreateMessage(msg)
 	}
 }
 

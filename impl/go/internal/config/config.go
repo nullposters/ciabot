@@ -26,6 +26,7 @@ const (
 	// EnvStateDirectory is set by systemd when the unit has StateDirectory=.
 	EnvStateDirectory   = "STATE_DIRECTORY"
 	EnvDossierGuilds    = "CIABOT_DOSSIER_GUILDS"
+	EnvTopicSocket      = "CIABOT_TOPIC_SOCKET"
 	EnvDossierSocket    = "CIABOT_DOSSIER_SOCKET"
 	EnvDossierThreshold = "CIABOT_DOSSIER_THRESHOLD"
 	// EnvSyncChannel is a private channel to sync a shared server through, and EnvSyncPeers the
@@ -65,6 +66,7 @@ type Config struct {
 	DossierGuilds []snowflake.ID
 	// DossierSocket is the optional local topic worker's Unix socket.
 	DossierSocket string
+	TopicSocket   string
 	// DossierThreshold overrides the minimum cosine score when populated.
 	DossierThreshold *float64
 	// SyncChannelID, when non-zero, is the channel the bot syncs a shared server through, with
@@ -121,6 +123,13 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 	}
 	cfg.DossierSocket = strings.TrimSpace(getenv(EnvDossierSocket))
+	cfg.TopicSocket = strings.TrimSpace(getenv(EnvTopicSocket))
+	if cfg.TopicSocket != "" && !filepath.IsAbs(cfg.TopicSocket) {
+		errs = append(errs, fmt.Errorf("%s must be an absolute socket path", EnvTopicSocket))
+	}
+	if cfg.TopicSocket != "" && cfg.DossierSocket != "" && filepath.Clean(cfg.TopicSocket) == filepath.Clean(cfg.DossierSocket) {
+		errs = append(errs, fmt.Errorf("%s and %s need separate worker sockets", EnvTopicSocket, EnvDossierSocket))
+	}
 	if cfg.DossierSocket != "" && !filepath.IsAbs(cfg.DossierSocket) {
 		errs = append(errs, fmt.Errorf("%s must be an absolute socket path", EnvDossierSocket))
 	}

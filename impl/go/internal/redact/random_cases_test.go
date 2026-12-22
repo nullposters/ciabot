@@ -38,7 +38,7 @@ func TestSharedRandomRedaction(t *testing.T) {
 				chances = *c.Chances
 			}
 			rng := &draws{t: t, vals: c.Draws}
-			res := WithRandom(c.Text, match.New(c.Triggers), DefaultChances, chances.Random, chances.Word, c.Styles, rng)
+			res := WithRandom(c.Text, match.New(c.Triggers), DefaultChances, chances.Random, chances.Word, c.Styles, rng, nil)
 			if rng.used != len(c.Draws) {
 				t.Errorf("used %d of %d draws", rng.used, len(c.Draws))
 			}

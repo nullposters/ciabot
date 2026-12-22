@@ -47,7 +47,7 @@ def unit(vector: Embedding) -> tuple[float, ...]:
     return tuple(component / norm for component in values)
 
 
-def reply(state: str, **fields: str | float) -> dict:
+def reply(state: str, **fields: object) -> dict:
     return {"version": VERSION, "state": state, **fields}
 
 
@@ -75,6 +75,10 @@ class Scorer:
     def score(self, request: object) -> dict:
         if not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] != VERSION:
             return reply("unavailable")
+        if request.get("operation") == "status":
+            return reply("ready")
+        if request.get("operation") == "analyze":
+            return self.analyze(request)
         text = request.get("text")
         topics = request.get("topics")
         threshold = request.get("threshold")
@@ -114,6 +118,43 @@ class Scorer:
         if score < threshold:
             return reply("no_match")
         return reply("match", topic=names[best], similarity=score)
+
+
+    def analyze(self, request: dict) -> dict:
+        text = request.get("text")
+        topics = request.get("topics")
+        keys = request.get("keys")
+        if not bounded_string(text, MAX_TEXT):
+            return reply("unavailable")
+        if not isinstance(topics, list) or len(topics) > MAX_TOPICS:
+            return reply("unavailable")
+        if not isinstance(keys, list) or len(keys) > 1000:
+            return reply("unavailable")
+        if not all(bounded_string(key, MAX_TEXT) for key in keys):
+            return reply("unavailable")
+        groups = []
+        for topic in topics:
+            if not isinstance(topic, dict):
+                return reply("unavailable")
+            phrases = topic.get("examples")
+            if not isinstance(phrases, list) or not 1 <= len(phrases) <= MAX_EXAMPLES:
+                return reply("unavailable")
+            if not all(bounded_string(phrase, MAX_EXAMPLE) for phrase in phrases):
+                return reply("unavailable")
+            groups.append(tuple(phrases))
+        if len(text.split()) < 2:
+            groups = []
+
+        (message,) = self.embed([text])
+        message = unit(message)
+
+        def cosine(vector: Embedding) -> float:
+            return max(-1.0, min(1.0, sum(a * b for a, b in zip(message, vector, strict=True))))
+
+        rank = sorted(enumerate(self.embed(keys)), key=lambda item: -cosine(unit(item[1]))) if keys else []
+        vectors = self.examples(tuple(groups)) if groups else {}
+        scores = [max(cosine(vectors[phrase]) for phrase in group) for group in groups]
+        return reply("ready", scores=scores, rank=[index for index, _ in rank])
 
 
 class Handler(socketserver.StreamRequestHandler):

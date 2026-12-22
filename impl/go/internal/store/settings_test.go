@@ -18,7 +18,7 @@ const guild = snowflake.ID(111111111111111111)
 func TestDefaultSettings(t *testing.T) {
 	want := Settings{
 		Enabled:      true,
-		RandomChance: 50, RandomWordChance: 800, ChannelsCover: "redaction", TalliesEnabled: true, ReactionsEnabled: true,
+		RandomChance: 50, RandomWordChance: 800, RandomMode: "words", ChannelsCover: "redaction", TalliesEnabled: true, ReactionsEnabled: true,
 		BaseChance:   20,
 		Escalation:   15,
 		MaxChance:    90,

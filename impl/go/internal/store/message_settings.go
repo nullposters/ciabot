@@ -58,6 +58,9 @@ func (s Settings) validateMessageSettings() []error {
 			errs = append(errs, fmt.Errorf("%s must be between 0 and 10000", setting.name))
 		}
 	}
+	if s.RandomMode != "" && s.RandomMode != "words" && s.RandomMode != "keywords" {
+		errs = append(errs, fmt.Errorf("random_mode must be words or keywords"))
+	}
 	if s.ChannelsCover != "" && s.ChannelsCover != "redaction" && s.ChannelsCover != "everything" {
 		errs = append(errs, fmt.Errorf("channels_cover must be redaction or everything"))
 	}

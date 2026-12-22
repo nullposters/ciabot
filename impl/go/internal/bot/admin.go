@@ -2,6 +2,7 @@ package bot
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -37,7 +38,7 @@ var channelTypes = []discord.ChannelType{
 	discord.ChannelTypeGuildMedia,
 }
 
-func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, synced *syncedGuild) slashCommand {
+func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, synced *syncedGuild, model *topicModel) slashCommand {
 	a := admin{st: st, log: log, now: time.Now, pending: &pendingImports{}, fetch: fetchAttachment}
 	return slashCommand{
 		create: adminCommandCreate(),
@@ -63,6 +64,7 @@ func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, 
 				}
 			}))
 			a.messageRuleRoutes(r)
+			r.Route("/tally", tallyAdmin{st: st, log: log, model: model}.routes)
 			r.Command("/words/remove", a.mutate("words remove", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
 				return removeWord(d.String("text"))
 			}))
@@ -75,7 +77,11 @@ func adminCommand(st *store.Store, log *slog.Logger, dossiers *dossierCommands, 
 			}))
 			r.Command("/styles/list", a.view("styles list", stylesList))
 			r.Command("/set", a.mutate("set", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
-				return setChange(setOptionsFrom(d))
+				o := setOptionsFrom(d)
+				if o.RandomMode != nil && *o.RandomMode == "keywords" {
+					o.ModelState = model.state(context.Background())
+				}
+				return setChange(o)
 			}))
 			r.Command("/channels/allow", a.mutate("channels allow", func(d discord.SlashCommandInteractionData, _ time.Time) settingsChange {
 				return listChannel(store.ChannelsAllow, d.Snowflake("channel"))
@@ -132,6 +138,7 @@ func adminCommandCreate() discord.SlashCommandCreate {
 		DefaultMemberPermissions: omit.NewPtr(discord.PermissionManageMessages),
 		Options: []discord.ApplicationCommandOption{
 			dossierAdminOptions(),
+			tallyAdminOptions(),
 			reactionOptions(),
 			exclusionOptions(),
 			sub("export", "Send this server's settings and tallies as a file to edit or import",
@@ -183,6 +190,7 @@ func adminCommandCreate() discord.SlashCommandCreate {
 			sub("set", "Change chances, the bypass prefix, or switch redaction or embed fixes on or off",
 				discord.ApplicationCommandOptionFloat{Name: "random_chance", Description: "Chance (%) to randomly redact a message without a trigger", MinValue: ptr(0.0), MaxValue: ptr(100.0)},
 				discord.ApplicationCommandOptionFloat{Name: "random_word_chance", Description: "Chance (%) to redact each word in a randomly picked message", MinValue: ptr(0.0), MaxValue: ptr(100.0)},
+				choice("random_mode", "Random words, or the message's key words when the topic model is ready", "words", "keywords"),
 				discord.ApplicationCommandOptionBool{Name: "tallies", Description: "Switch tally counting and reactions on or off"},
 				discord.ApplicationCommandOptionBool{Name: "reactions", Description: "Switch reactions to people on or off"},
 				percent("base_chance", "Chance (%) the first trigger word in a message is redacted"),
@@ -429,6 +437,9 @@ type setOptions struct {
 	Enabled, Embeds                   *bool
 	Tallies, Reactions                *bool
 	RandomChance, RandomWordChance    *float64
+	RandomMode                        *string
+	// ModelState is the topic model's state, read when RandomMode is keywords.
+	ModelState string
 }
 
 func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
@@ -462,6 +473,9 @@ func setOptionsFrom(d discord.SlashCommandInteractionData) setOptions {
 	}
 	if v, ok := d.OptFloat("random_word_chance"); ok {
 		o.RandomWordChance = &v
+	}
+	if v, ok := d.OptString("random_mode"); ok {
+		o.RandomMode = &v
 	}
 	return o
 }
@@ -525,6 +539,14 @@ func setChange(o setOptions) settingsChange {
 				lines = append(lines, fmt.Sprintf("%s: %s → %s", opt.name, onOffText(*opt.field), onOffText(*opt.value)))
 				*opt.field = *opt.value
 			}
+		}
+		if o.RandomMode != nil {
+			line := fmt.Sprintf("Random mode: %s → %s", cmp.Or(s.RandomMode, "words"), *o.RandomMode)
+			if *o.RandomMode == "keywords" && o.ModelState != "ready" {
+				line += " (the topic model is " + o.ModelState + ", so random words are picked until it's ready)"
+			}
+			lines = append(lines, line)
+			s.RandomMode = *o.RandomMode
 		}
 		if len(lines) == 0 {
 			return "", userErrorf("Nothing to change: pick at least one option.")

@@ -75,7 +75,7 @@ is re-seeded, so a deleted default tally stays deleted.
 | `max_chance` | int % | `90` | 0–100, and not below `base_chance`. |
 | `random_chance` | int, hundredths of a percent | `50` (0.5%) | 0–10000. The chance that a message without trigger words gets words redacted anyway (section 4.6). 0 turns that off. |
 | `random_word_chance` | int, hundredths of a percent | `800` (8%) | 0–10000. The chance that each word of such a message is redacted (section 4.6). |
-| `random_mode` | `words` / `keywords` | `words` | **planned (#156)**. What random redaction picks: random words, or the message's key words when the topic model is ready (sections 4.6 and 11). |
+| `random_mode` | `words` / `keywords` | `words` | What random redaction picks: random words, or the message's key words when the topic model is ready (sections 4.6 and 11). |
 | `bypass_prefix` | string | `>>` | At most 10 runes, no leading or trailing whitespace. A message starting with it is left alone entirely (section 4.1, item 3). Empty turns the bypass off. |
 | `words` | list of terms | empty | Trigger words. At most 1000, each at most 100 runes, not blank, no leading or trailing whitespace, mode `word` or `substring`, no duplicates compared case-insensitively. |
 | `styles` | list of strings | the 15 default styles (section 4.4) | 1–50 entries, each at most 100 runes, not blank, no backtick, no exact duplicates. |
@@ -135,7 +135,7 @@ of tables with `interest` and `reaction` (strings, the reaction read as in secti
 `dossier_channels` (planned, #146) an array of integer IDs. A tally's table has `name`
 (string, read as in section 6.2), `reaction` (string), `header` (string, default empty), `cooldown`
 (integer seconds, default `0`), `skip_urls` (boolean, default `false`), `words` (a table as
-above, default empty), and (planned, #156) `topic` (an array of strings, default empty) and
+above, default empty), and `topic` (an array of strings, default empty) and
 `topic_threshold` (integer percent, default `35`). A tally's `topic` examples are read as section
 6.2 reads them, except that a blank example refuses the file.
 
@@ -145,7 +145,7 @@ order of the server's interests (section 10.3), an exclusion's `features` in the
 `reactions`, `dossiers`), every table key included. It MAY start with comment lines. While dossiers
 are planned (#146), an export MAY leave out `dossiers_enabled`, `dossier_interests`, `dossier_examples`,
 `dossier_reactions` and `dossier_channels` when they have their defaults, and the `features` of an exclusion that has every feature, so the file loads in
-implementations without dossiers. Likewise, while topics are planned (#156), an export MAY leave out
+implementations without dossiers. An export MAY also leave out
 `random_mode` when it is `words`, and a tally's `topic` and `topic_threshold` when it has no
 topic. Tally counts, the pause and anything not in the table above are never written.
 
@@ -497,7 +497,7 @@ it is set.
 With the defaults for new servers, 1 message in 200 without trigger words is picked, and then about 1 word in 12
 is redacted, at least one. Shared cases: [`cases/random_redact.json`](cases/random_redact.json).
 
-**Key words** (planned, #156). With `random_mode` `keywords`, a topic model that is ready (section
+**Key words.** With `random_mode` `keywords`, a topic model that is ready (section
 11.1) and at least one candidate word in the message (section 11.3), steps 3 to 6 are replaced by:
 
 1. Rank the candidate words (section 11.3). The first is picked.
@@ -521,13 +521,13 @@ A tally is a named counter in one server:
 | Field | Rules |
 |---|---|
 | name | 1–32 chars of `a-z`, `0-9`, `-`, `_`. Unique per server; can't be renamed. |
-| words | 0–50 terms, same rules and match modes as trigger words. A tally needs at least one word or a topic (planned, #156; until then, 1–50 words). |
+| words | 0–50 terms, same rules and match modes as trigger words. A tally needs at least one word or a topic. |
 | reaction | Not blank, at most 100 runes. One unicode emoji, one custom server emoji, or a short word spelled in regional-indicator letters (e.g. 🇧🇦🇩, added as one reaction per letter, in order). See 5.5. |
 | header | At most 200 runes, surrounding whitespace trimmed; shown above the leaderboard as written (Markdown and custom emoji work, nobody is pinged). Empty by default. |
 | cooldown | Whole seconds, 0 (off, the default) to 7 days. |
 | skip URLs | Messages containing a URL (section 3.6) don't count. |
-| topic | **planned (#156)**. 0–20 examples, each 1–100 runes, not blank, no leading or trailing whitespace, no exact duplicates. Messages close to one of them count (section 5.3). None by default. |
-| topic threshold | **planned (#156)**. Whole percent, 1–100, default 35. How close a message must be to the topic to count. |
+| topic | 0–20 examples, each 1–100 runes, not blank, no leading or trailing whitespace, no exact duplicates. Messages close to one of them count (section 5.3). None by default. |
+| topic threshold | Whole percent, 1–100, default 35. How close a message must be to the topic to count. |
 
 A server has at most 25 tallies. Deleting a tally deletes its counts. Resetting clears the counts
 and keeps the configuration.
@@ -551,7 +551,7 @@ Messages with a URL are skipped so links to `.js` files don't count.
 ### 5.3 Counting
 
 For each message and each tally the message **counts for**: the tally's words match the message
-(section 3), or (planned, #156) the tally has a topic and the message's score for it (section 11.2)
+(section 3), or the tally has a topic and the message's score for it (section 11.2)
 is at least the tally's topic threshold, as a percentage (`score × 100 ≥ threshold`). Topics are
 scored only for tallies whose words don't match and that don't skip the message for its URL, all
 at once; while the topic model isn't ready (section 11.1), or for a message too short to score,
@@ -615,8 +615,8 @@ Discord's Manage Messages permission: mod commands set `default_member_permissio
 Messages, so server admins can re-assign them per role in Server Settings → Integrations. Discord
 applies permissions per top-level command, so commands for anyone and mod commands are separate
 top-level commands: `/cia` for anyone and `/cia-admin` for mods, each with subcommands. Mods manage
-tallies with `/cia-admin tally …` and anyone can see a tally's leaderboard with `/cia leaderboard`
-(planned, #121). These used to be the top-level commands `/tally` and `/leaderboard`.
+tallies with `/cia-admin tally …` and anyone can see a tally's leaderboard with `/cia leaderboard`.
+These used to be the top-level commands `/tally` and `/leaderboard`.
 `/cia` and `/cia-admin` are the defaults. With `CIABOT_COMMAND_NAME` (section 2.1, planned #94)
 the bot uses `/<name>` and `/<name>-admin` everywhere
 this document says `/cia` and `/cia-admin`, including where a reply or help text names a command.
@@ -626,7 +626,7 @@ short friendly message (details go to the log, never to the user).
 
 | Command | Who | Status | Does |
 |---|---|---|---|
-| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances (with the random chances), number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on (and whether tallies and reactions are on), and whether dossiers are on with how many people enlisted (planned, #146), and (planned, #156) the topic model's state (section 11.1) when the implementation has a model or `random_mode` is `keywords`. |
+| `/cia status` | anyone | built | Shows redaction state (`off`, `paused until resumed`, `paused until <time>`, or `watching`; `off` wins over paused), chances (with the random chances), number of trigger words, styles and tallies, and the bypass prefix (or `off`), and the number of embed-fix rules with whether embed fixes are on (and whether tallies and reactions are on), and whether dossiers are on with how many people enlisted (planned, #146), and the topic model's state (section 11.1) when the implementation has a model or `random_mode` is `keywords`. |
 | `/cia-admin pause duration:` | mods | built | Pause redaction for a duration, or `forever`. |
 | `/cia-admin resume` | mods | built | End a pause. |
 | `/cia-admin export [data:]` | mods | built | Send the server's settings and tallies as a settings file (section 2.3), and with `data` its data file (section 2.5). |
@@ -634,7 +634,7 @@ short friendly message (details go to the log, never to the user).
 | `/cia-admin words add\|remove\|list` | mods | built | Edit trigger words (optional match mode on add). |
 | `/cia-admin words add-bulk words: [match:]` | mods | built | Add many trigger words at once, comma-separated. |
 | `/cia-admin styles add\|remove\|list` | mods | built | Edit redaction styles. |
-| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110), the random chances, tallies and reactions, dossiers (planned, #146) and the random mode (planned, #156). |
+| `/cia-admin set` | mods | built | Set chances, bypass prefix, enabled, embeds, embeds mode (planned, #110), the random chances, tallies and reactions, dossiers (planned, #146) and the random mode. |
 | `/cia-admin channels allow\|deny\|clear\|list` | mods | built | Edit the channel allow or deny list. |
 | `/cia-admin channels scope covers:` | mods | built | Choose whether the channel list covers redaction only or everything. |
 | `/cia-admin embeds add\|remove\|list` | mods | built | Edit the embed-fix rules (section 8). |
@@ -643,18 +643,18 @@ short friendly message (details go to the log, never to the user).
 | `/cia-admin exclude add\|remove\|list` | mods | built | Leave users and roles out of features (section 2.4). |
 | `/cia-admin dossiers add-interest\|remove-interest\|examples\|reaction\|interests` | mods | planned (#146) | Edit the server's own dossier interests and their examples (section 10.3), and interests' reactions (section 10.5); `interests` lists them all. |
 | `/cia-admin dossiers add-channel\|remove-channel\|channels` | mods | planned (#146) | Choose the channels dossiers record in (section 10.2). |
-| `/cia-admin tally create name: words: reaction: [match:]` | mods | built, moving (#121) | Create a tally; `words` comma-separated; `match:substring` opt-in. With topics (planned, #156), `words` is optional and `[topic:] [threshold:]` are added. |
-| `/cia-admin tally topic tally: [examples:] [threshold:]` | mods | planned (#156) | Give a tally a topic, change it or its threshold, or remove it. |
-| `/cia-admin tally test text:` | mods | planned (#156) | Show a message's key words and how it scores on each tally's topic. |
-| `/cia-admin tally words-add\|words-remove` | mods | built, moving (#121) | Edit a tally's words. |
-| `/cia-admin tally reaction` | mods | built, moving (#121) | Change the reaction. |
-| `/cia-admin tally header [text:]` | mods | built, moving (#121) | Change the leaderboard header; no text clears it. |
-| `/cia-admin tally cooldown duration:` | mods | built, moving (#121) | Set the per-user cooldown, or `off`. |
-| `/cia-admin tally skip-urls enabled:` | mods | built, moving (#121) | Choose whether messages with a URL count. |
-| `/cia-admin tally delete` | mods | built, moving (#121) | Delete the tally and its counts. |
-| `/cia-admin tally reset` | mods | built, moving (#121) | Clear counts, keep configuration. |
-| `/cia-admin tally list` | mods | built, moving (#121) | List the server's tallies. |
-| `/cia leaderboard tally:` | anyone | built, moving (#121) | Show the leaderboard (section 5.4), visible to the channel. |
+| `/cia-admin tally create name: reaction: [words:] [match:] [topic:] [threshold:]` | mods | built | Create a tally; `words` comma-separated; `match:substring` opt-in. With `topic:` (and `[threshold:]`), `words` is optional. |
+| `/cia-admin tally topic tally: [examples:] [threshold:]` | mods | built | Give a tally a topic, change it or its threshold, or remove it. |
+| `/cia-admin tally test text:` | mods | built | Show a message's key words and how it scores on each tally's topic. |
+| `/cia-admin tally words-add\|words-remove` | mods | built | Edit a tally's words. |
+| `/cia-admin tally reaction` | mods | built | Change the reaction. |
+| `/cia-admin tally header [text:]` | mods | built | Change the leaderboard header; no text clears it. |
+| `/cia-admin tally cooldown duration:` | mods | built | Set the per-user cooldown, or `off`. |
+| `/cia-admin tally skip-urls enabled:` | mods | built | Choose whether messages with a URL count. |
+| `/cia-admin tally delete` | mods | built | Delete the tally and its counts. |
+| `/cia-admin tally reset` | mods | built | Clear counts, keep configuration. |
+| `/cia-admin tally list` | mods | built | List the server's tallies. |
+| `/cia leaderboard tally:` | anyone | built | Show the leaderboard (section 5.4), visible to the channel. |
 | `/cia raads set score:` | anyone | planned (#181) | Save or replace your RAADS-R total in this server (section 12). |
 | `/cia raads view` | anyone | planned (#181) | Show your current score privately (section 12). |
 | `/cia raads forget` | anyone | planned (#181) | Delete your score in this server (section 12). |
@@ -697,7 +697,7 @@ section 2.2 as a whole; if any rule fails, nothing is saved and the reply lists 
   #110), and `random_chance` and `random_word_chance` (percentages from 0 to 100
   with up to two decimals, like `0.5`, stored in hundredths of a percent), `tallies` (sets
   `tallies_enabled`) and `reactions` (sets `reactions_enabled`), and `random_mode` (`words` or
-  `keywords`; planned, #156); at least one is required. Setting `random_mode` to `keywords` while the
+  `keywords`); at least one is required. Setting `random_mode` to `keywords` while the
   topic model isn't ready is allowed, and the reply says that random words are picked until it is.
   `bypass_prefix:off` (any case) turns the bypass off. The reply lists each old and new value.
 - **`channels allow channel:` / `channels deny channel:`** add the channel to the list and set
@@ -780,26 +780,26 @@ section 5.1 as a whole; if any rule fails, nothing is saved and the reply lists 
 
 - Tally names typed in options are read with surrounding whitespace trimmed and lower-cased. A name
   that doesn't exist is refused (it doesn't create one).
-- **`create name: words: reaction: [match:]`** `words` is comma-separated; each word is trimmed with
+- **`create name: reaction: [words:] [match:] [topic:] [threshold:]`** `words` is comma-separated; each word is trimmed with
   inner whitespace collapsed, and empty entries are dropped. All words get the `match` mode: `word`
   (default) or `substring`. The reaction follows section 5.5. Creating a tally whose name exists, or
   a 26th tally, is refused. New tallies have no header, no cooldown and count messages with URLs.
-  With topics (planned, #156) it also takes `topic:`, the topic's examples, and `threshold:` (1–100,
+  It also takes `topic:`, the topic's examples, and `threshold:` (1–100,
   default 35), and `words` becomes optional; a tally needs `words`, `topic` or both.
-- **Topic examples** (planned, #156) are typed comma-separated, like `cat, dog, vet`: each is trimmed
+- **Topic examples** are typed comma-separated, like `cat, dog, vet`: each is trimmed
   with inner whitespace collapsed, and empty entries and exact repeats are dropped. A list with no
   example left is refused.
 - **`words-add tally: words: [match:]`** adds the words (comma-separated, same rules) with the
   `match` mode. A word already in the tally (case-insensitive) is skipped and named in the reply
-  (planned, #140: it used to refuse the command); when every word is, the command is refused.
+  (it used to refuse the command); when every word is, the command is refused.
   **`words-remove tally: words:`** removes them; a word not in the tally is refused, and so is
-  removing the last word (delete the tally instead) unless the tally has a topic (planned, #156).
-- **`topic tally: [examples:] [threshold:]`** (planned, #156) with `examples` replaces the tally's
+  removing the last word (delete the tally instead) unless the tally has a topic.
+- **`topic tally: [examples:] [threshold:]`** with `examples` replaces the tally's
   topic, and with `threshold` (1–100) its threshold. A threshold alone needs a tally that has a
   topic. With neither option, the topic is removed (the threshold is kept); a tally without words
   can't lose its topic. When the topic model isn't ready, the reply says the tally counts by its
   words only until it is.
-- **`test text:`** (planned, #156) shows the message's first five key words in rank order (section
+- **`test text:`** shows the message's first five key words in rank order (section
   11.3), each as its first span is written, or that it has none, and, for each tally with a topic,
   its score as a whole percent (rounded), whether that counts, and its threshold, highest score
   first. A message too short to score (section 11.2) says so. With no topic model ready, it is
@@ -811,7 +811,7 @@ section 5.1 as a whole; if any rule fails, nothing is saved and the reply lists 
 - **`skip-urls tally: enabled:`** sets the skip-URLs flag.
 - **`delete tally:`** deletes the tally and its counts; **`reset tally:`** clears its counts and
   keeps its configuration. **`list`** shows each tally with its reaction, words (substring ones
-  marked), its topic's examples and threshold (planned, #156) and, when set, cooldown and URL
+  marked), its topic's examples and threshold and, when set, cooldown and URL
   skipping.
 
 ## 7. Discord permissions and intents
@@ -1258,8 +1258,6 @@ dossier. A failure is logged and never shown in the channel. The reaction shows 
 channel what the message counted toward, as the person's file would.
 
 ## 11. Topics
-
-**planned (#156)**
 
 A topic model tells what a message is about. Keyword redaction (section 4.6), topic tallies
 (section 5.3) and dossier interests (section 10.3) use it. Shared cases:
