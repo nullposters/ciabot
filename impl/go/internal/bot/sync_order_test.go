@@ -328,6 +328,21 @@ func TestSyncAppliesItsOwnMessageUnread(t *testing.T) {
 	}
 }
 
+// This bot's own message that is gone from the channel doesn't stay on top of newer ones.
+func TestSyncOwnMessageThatNeverComes(t *testing.T) {
+	s, st, _, _ := newTestSyncer(t)
+	addSyncWord(t, st, "mine")
+	flushed(t, s) // message 9000
+	peer, peerStore, theirs, _ := newTestSyncer(t)
+	addSyncWord(t, peerStore, "theirs")
+	flushed(t, peer)
+	events, _ := s.read((*theirs)[0].body)
+	must(t)(nil, s.apply(t.Context(), syncTestPeer, 9001, events, syncTestNow))
+	if got := wordsOf(t, st); !slices.Equal(got, []string{"theirs"}) || len(s.sent) != 0 {
+		t.Errorf("words %v with %d messages to be read back, want the newer ones and none", got, len(s.sent))
+	}
+}
+
 // What is counted before sync runs is sent once it does, and a check that fails for a moment is made
 // again.
 func TestSyncSendsWhatCameBeforeIt(t *testing.T) {

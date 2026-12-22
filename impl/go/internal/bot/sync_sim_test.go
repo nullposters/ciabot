@@ -312,7 +312,8 @@ func (sim *syncSim) read(b *simBot, n int) {
 			}
 			for thing, messages := range b.held {
 				value, set := e.sets[thing]
-				if e.tallies != nil && thing.tally != "" && !slices.Contains(e.tallies, thing.tally) || set && value == nil {
+				if e.tallies != nil && thing.tally != "" && !slices.Contains(e.tallies, thing.tally) ||
+					thing.person != 0 && value == nil && (set || e.all) {
 					gone[thing] = true
 				}
 				for message := range messages {
@@ -325,8 +326,9 @@ func (sim *syncSim) read(b *simBot, n int) {
 		sim.step(b, func(k simKey) bool {
 			// A message it hasn't read back goes only with the tally or dossier it is in. When its event
 			// is in the channel already, that is so even if the bot's own later settings make the tally
-			// again: the event finds no tally.
-			return taken[k] && (!b.unread[k] || gone[k.thing] && sim.sent(b, k) || !sim.has(b, k.thing))
+			// again: the event finds no tally. A deleted dossier never gets its messages back.
+			lost := gone[k.thing] && (k.thing.person != 0 || sim.sent(b, k))
+			return taken[k] && (!b.unread[k] || lost || !sim.has(b, k.thing))
 		})
 	}
 }
@@ -644,6 +646,9 @@ func (sim *syncSim) verify() {
 	for _, b := range sim.bots {
 		if b.s.pending() {
 			t.Errorf("bot %d still has changes to send", b.index)
+		}
+		if n, m := simUnread(b.s); n > 0 || m > 0 {
+			t.Errorf("bot %d still waits for %d messages it sent and %d it counted", b.index, n, m)
 		}
 		if got := simHeld(t, b); !maps.EqualFunc(got, model, maps.Equal[map[snowflake.ID]int, map[snowflake.ID]int]) {
 			t.Errorf("bot %d holds\n%v\nbut the channel says\n%v", b.index, got, model)

@@ -83,6 +83,10 @@ type syncGuildInfo interface {
 	online(guildID, userID snowflake.ID) bool
 	// guildOf is the server a channel is in, when known.
 	guildOf(channelID snowflake.ID) (snowflake.ID, bool)
+	// hasRole and hasChannel report whether a server has a role or channel, true if that can't be
+	// told now.
+	hasRole(guildID, roleID snowflake.ID) bool
+	hasChannel(guildID, channelID snowflake.ID) bool
 }
 
 // syncRunner runs sync for the configured channel.
@@ -110,7 +114,7 @@ type syncRunner struct {
 
 	// sync is nil until the sync channel checks out.
 	sync atomic.Pointer[syncer]
-	// decided is set once the sync channel was checked, whether or not sync runs.
+	// decided is set once sync has stopped, or turned out not to run.
 	decided atomic.Bool
 	// wake asks the loop to read the channel now.
 	wake chan struct{}
@@ -259,20 +263,8 @@ func (r *syncRunner) run(ctx context.Context) {
 	}
 	s := &syncer{
 		st: r.st, guild: guildID, self: r.self(), peers: r.peers, dossiers: r.dossiers, log: r.log,
-		hasRole: func(id snowflake.ID) bool {
-			if info, ok := r.info.(clientSyncInfo); ok {
-				_, found := info.caches.Role(guildID, id)
-				return found
-			}
-			return true
-		},
-		hasChannel: func(id snowflake.ID) bool {
-			if info, ok := r.info.(clientSyncInfo); ok {
-				g, found := info.guildOf(id)
-				return found && g == guildID
-			}
-			return true
-		},
+		hasRole:    func(id snowflake.ID) bool { return r.info.hasRole(guildID, id) },
+		hasChannel: func(id snowflake.ID) bool { return r.info.hasChannel(guildID, id) },
 		hasSticker: func(ctx context.Context, id snowflake.ID) bool {
 			has, err := stickerCheck(ctx, r.api, guildID)
 			if err != nil {
@@ -306,7 +298,7 @@ func (r *syncRunner) run(ctx context.Context) {
 		slog.String("guild_id", guildID.String()), slog.Int("peers", len(r.peers)), slog.Bool("acts", r.act))
 
 	// Until there is a place in the channel to read from, nothing goes out: this bot would never read
-	// it back.
+	// it back. Only the last try at shutdown doesn't wait: the other bots can still read that.
 	placed := false
 	read := func() {
 		if placed = r.read(ctx, s) || placed; placed {
@@ -707,6 +699,22 @@ func (c clientSyncInfo) guildOf(channelID snowflake.ID) (snowflake.ID, bool) {
 		return 0, false
 	}
 	return ch.GuildID(), true
+}
+
+// loaded reports whether Discord has sent a server and it is up. Otherwise its roles and channels
+// aren't in the cache, which doesn't mean they are gone.
+func (c clientSyncInfo) loaded(guildID snowflake.ID) bool {
+	return !c.caches.IsGuildUnavailable(guildID) && !c.caches.IsGuildUnready(guildID)
+}
+
+func (c clientSyncInfo) hasRole(guildID, roleID snowflake.ID) bool {
+	_, ok := c.caches.Role(guildID, roleID)
+	return ok || !c.loaded(guildID)
+}
+
+func (c clientSyncInfo) hasChannel(guildID, channelID snowflake.ID) bool {
+	g, ok := c.guildOf(channelID)
+	return ok && g == guildID || !c.loaded(guildID)
 }
 
 func (c clientSyncInfo) online(guildID, userID snowflake.ID) bool {

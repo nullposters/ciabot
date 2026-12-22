@@ -209,7 +209,12 @@ Setup, for each bot:
 Only the server that owns the sync channel is synced. In every other server the bot works as it
 does without sync. If the channel fails a check at startup (it isn't a text channel, `@everyone`
 can see it, or the bot is missing a permission), the bot logs an error and doesn't sync until it
-is restarted.
+is restarted. If the check fails for a reason that can pass, such as an outage at Discord, the bot
+tries again by itself, and then sends what it counted meanwhile.
+
+A sync message that can't be downloaded is tried again for half an hour, while later ones wait, and
+then left out with an error in the log. If that happens, run `sync push` from a bot that has
+everything.
 
 Everything in the spec syncs: settings and tallies, the pause, tally counts, dossiers and RAADS-R
 scores. Things to know:

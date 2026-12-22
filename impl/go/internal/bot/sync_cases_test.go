@@ -303,7 +303,12 @@ type fakeSyncInfo struct {
 	problem  string
 	// failures, when set, is how often the check still fails with something that passes.
 	failures *atomic.Int32
+	// lacks are roles and channels the server doesn't have.
+	lacks []snowflake.ID
 }
+
+func (f fakeSyncInfo) hasRole(_, id snowflake.ID) bool    { return !slices.Contains(f.lacks, id) }
+func (f fakeSyncInfo) hasChannel(_, id snowflake.ID) bool { return !slices.Contains(f.lacks, id) }
 
 func (f fakeSyncInfo) syncChannel(context.Context, snowflake.ID) (snowflake.ID, string, bool) {
 	if f.failures != nil && f.failures.Add(-1) >= 0 {

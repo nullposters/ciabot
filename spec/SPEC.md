@@ -1369,7 +1369,8 @@ ready, it checks the channel:
   overwrites, because sync messages carry dossiers and scores.
 - The bot MUST be able to view it, send messages, attach files and read its history.
 
-If a check fails, the bot logs an error naming the problem and does no syncing until it restarts.
+If a check fails, the bot logs an error naming the problem and does no syncing until it restarts. A
+bot MAY instead make a check again that failed for a reason that can pass, such as an outage.
 Its other work goes on as normal.
 
 ### 13.2 Sync messages

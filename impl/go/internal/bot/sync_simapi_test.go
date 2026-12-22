@@ -42,3 +42,6 @@ func decodeSim(body []byte) (obj map[string]any, err error) {
 	err = json.Unmarshal(body, &obj)
 	return obj, err
 }
+
+// simUnread is how many sent messages and counted ones a bot hasn't read back.
+func simUnread(s *syncer) (sent, counted int) { return len(s.sent), len(s.unread) }

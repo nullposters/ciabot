@@ -132,6 +132,20 @@ func recordEventOf(event map[string]any) (*syncAdd, error) {
 func (s *syncer) apply(ctx context.Context, author, messageID snowflake.ID, events []any, now time.Time) error {
 	s.turn.Lock()
 	defer s.turn.Unlock()
+	return s.applyNext(ctx, author, messageID, events, now)
+}
+
+func (s *syncer) applyNext(ctx context.Context, author, messageID snowflake.ID, events []any, now time.Time) error {
+	// Messages are read in the order of their IDs, so an older one of this bot's own isn't coming any
+	// more. The other bots may have read it: it applies from what was sent.
+	for len(s.sent) > 0 && s.sent[0].id < messageID {
+		m := s.sent[0]
+		s.log.Warn("sync: one of this bot's own messages is missing from the sync channel",
+			slog.String("message_id", m.id.String()))
+		if err := s.applyLocked(ctx, s.self, m.id, m.events, now); err != nil {
+			return err
+		}
+	}
 	return s.applyLocked(ctx, author, messageID, events, now)
 }
 
@@ -144,7 +158,7 @@ func (s *syncer) applyUnread(ctx context.Context, messageID snowflake.ID, now ti
 	if i < 0 {
 		return nil
 	}
-	return s.applyLocked(ctx, s.self, messageID, s.sent[i].events, now)
+	return s.applyNext(ctx, s.self, messageID, s.sent[i].events, now)
 }
 
 func (s *syncer) applyLocked(ctx context.Context, author, messageID snowflake.ID, events []any, now time.Time) error {
@@ -153,14 +167,7 @@ func (s *syncer) applyLocked(ctx context.Context, author, messageID snowflake.ID
 	a.noSticker = s.missingStickers(ctx, a.steps)
 	sent := s.sent
 	if a.own {
-		// Messages are read in the order of their IDs, so an older one still here isn't coming.
-		for len(sent) > 0 && sent[0].id <= messageID {
-			if sent[0].id < messageID {
-				s.log.Warn("sync: one of this bot's own messages is missing from the sync channel",
-					slog.String("message_id", sent[0].id.String()))
-			}
-			sent = sent[1:]
-		}
+		sent = slices.DeleteFunc(slices.Clone(sent), func(m sentSyncMessage) bool { return m.id <= messageID })
 	}
 	return s.st.Still(func() error {
 		if s.known == nil {
@@ -198,6 +205,7 @@ func (s *syncer) applyLocked(ctx context.Context, author, messageID snowflake.ID
 			return fmt.Errorf("sync message %s: %w", messageID, err)
 		}
 		if a.seen {
+			s.sent = sent
 			return nil
 		}
 		s.sent, s.known = slices.Clone(sent), &a.channel
@@ -403,7 +411,7 @@ func (a *syncApplier) add(add *syncAdd) error {
 		return err
 	}
 	if a.own && unread && !a.again[add.key] {
-		// It never counts for the channel, so it doesn't here.
+		// It never counts for the channel, so without what held it, it isn't remembered here either.
 		delete(a.unread, add.key)
 		if !held {
 			if err := a.tx.Forget(add.key); err != nil {
