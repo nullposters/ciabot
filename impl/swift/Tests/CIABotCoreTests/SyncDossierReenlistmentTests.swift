@@ -8,6 +8,82 @@ struct SyncDossierReenlistmentTests {
 
     enum PeerChange: CaseIterable { case forget, record, reenlistAndRecord, baselineRecord }
 
+    @Test("A lagging peer credits a new record after the sender flushes the re-enlistment",
+          arguments: [false, true])
+    func recordAfterEmptyFlushes(restartSender: Bool) async throws {
+        let now = Self.now
+        let senderDB = try TemporaryGuildDatabase()
+        let peerDB = try TemporaryGuildDatabase()
+        defer {
+            try? FileManager.default.removeItem(at: senderDB.directory)
+            try? FileManager.default.removeItem(at: peerDB.directory)
+        }
+        let enlistment = SyncEvent.dossier(user: 8, enlisted: now, days: nil)
+        func start(_ store: GuildStore) async throws {
+            try await store.observe(1)
+            try await store.updateSettings(for: 1) { $0.dossiersEnabled = true }
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+            try await store.applySync(.init(events: [enlistment]), guild: 1, channel: 2, message: 1, now: now)
+        }
+
+        try await peerDB.withStore { peer in
+            try await start(peer)
+
+            func recordAndCatchUp(_ sender: GuildStore, declaration: SyncEnvelope) async throws {
+                for (store, channel) in [(sender, UInt64(8)), (peer, UInt64(7))] {
+                    let consent = try #require(try await store.enlistment(for: 1, user: 8))
+                    try #require(try await store.recordDossier(consent, at: now, channel: channel, replyAuthor: nil,
+                                                               redacted: false, scored: false, interest: nil,
+                                                               messageID: source) { _ in true })
+                }
+                try await peer.applySync(declaration, guild: 1, channel: 2, message: 2, now: now)
+                let freshPeerDossier = try #require(try await peer.dossier(for: 1, user: 8, now: now))
+                #expect(freshPeerDossier.days.isEmpty)
+                #expect(try await peer.nextSyncBatch(guild: 1, now: now) == nil)
+
+                let batch = try #require(try await sender.nextSyncBatch(guild: 1, now: now))
+                let bytes = try #require(try await sender.syncUploadData(for: batch, uncertain: false))
+                let record = try #require(SyncEnvelope.decode(bytes, guild: 1))
+                try #require(record.events.count == 1)
+                guard case .record(8, let message, let day, _) = record.events[0] else {
+                    Issue.record("Expected only the record from the new dossier")
+                    return
+                }
+                #expect(message == source)
+                await sender.acknowledgeSync(batch, message: 3)
+                for store in [sender, peer] {
+                    try await store.applySync(record, guild: 1, channel: 2, message: 3, now: now, isSelf: store === sender)
+                    try await store.applySync(record, guild: 1, channel: 2, message: 4, now: now, isSelf: store === sender)
+                    let dossier = try #require(try await store.dossier(for: 1, user: 8, now: now))
+                    #expect(dossier.days[day]?.messages == 1)
+                    #expect(dossier.days[day]?.channels == ["8": 1])
+                }
+            }
+
+            var published: SyncEnvelope?
+            try await senderDB.withStore { sender in
+                try await start(sender)
+                try #require(try await sender.forget(for: 1, user: 8))
+                try #require(try await sender.enlist(for: 1, user: 8, at: now) { _ in true })
+                let batch = try #require(try await sender.nextSyncBatch(guild: 1, now: now))
+                let declaration = try #require(SyncEnvelope.decode(batch.data, guild: 1))
+                try #require(declaration.events.count == 2)
+                await sender.acknowledgeSync(batch, message: 2)
+                try await sender.applySync(declaration, guild: 1, channel: 2, message: 2, now: now, isSelf: true)
+                await sender.finishSyncRead(through: 2)
+                for _ in 0..<2 { #expect(try await sender.nextSyncBatch(guild: 1, now: now) == nil) }
+                if restartSender { published = declaration }
+                else { try await recordAndCatchUp(sender, declaration: declaration) }
+            }
+            if let published {
+                try await senderDB.withStore { sender in
+                    try await sender.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+                    try await recordAndCatchUp(sender, declaration: published)
+                }
+            }
+        }
+    }
+
     @Test("A record after a paired enlistment leaves later peer changes intact",
           arguments: PeerChange.allCases, [false, true])
     func interleavedChange(_ change: PeerChange, recordDuringUpload: Bool) async throws {
