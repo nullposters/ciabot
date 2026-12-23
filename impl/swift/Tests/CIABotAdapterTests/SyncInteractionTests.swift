@@ -85,7 +85,8 @@ import Testing
         try await store.close()
     }
 
-    @Test func importConfirmationWaitsForCapture() async throws {
+    @Test(arguments: [false, true])
+    func importConfirmationWaitsForCapture(interrupted: Bool) async throws {
         let (membership, release) = AsyncStream<Void>.makeStream()
         defer { release.finish() }
         let channel = TestSyncChannel()
@@ -118,18 +119,33 @@ import Testing
         let rows = try #require(try reply.json(as: [String: Any].self)["components"] as? [[String: Any]])
         let buttons = try #require(rows.first?["components"] as? [[String: Any]])
         let token = try #require(buttons.first?["custom_id"] as? String)
-        let confirm = try Self.interaction(id: 202, guild: 2, type: 3, data: ["component_type": 2, "custom_id": token])
+        let button: [String: Any] = ["component_type": 2, "custom_id": token]
+        let confirm = try Self.interaction(id: 202, guild: 2, type: 3, data: button)
 
         try await gateway.handle(.ready(Self.ready()))
         try #require(await Self.waitUntil {
             await client.calls.contains { if case .api(.getGuildMember) = $0.request.endpoint { true } else { false } }
         })
-        let confirmation = Task { try await gateway.handle(.interactionCreate(confirm)) }
-        defer { confirmation.cancel() }
+        let firstConfirmation = Task { try await gateway.handle(.interactionCreate(confirm)) }
+        defer { firstConfirmation.cancel() }
         try #require(await Self.waitUntil { await Self.acknowledgements(client).count == 2 })
         #expect(try await !store.settings(for: 2).pausedForever)
+
+        let confirmation: Task<Void, any Error>
+        if interrupted {
+            await gateway.socketClosed()
+            try #require(await Self.waitUntil { await Self.replies(client).count == 2 })
+            try await firstConfirmation.value
+            #expect(try await !store.settings(for: 2).pausedForever)
+            try await gateway.handle(.resumed)
+            let retry = try Self.interaction(id: 203, guild: 2, type: 3, data: button)
+            confirmation = Task { try await gateway.handle(.interactionCreate(retry)) }
+        } else {
+            confirmation = firstConfirmation
+        }
+        defer { confirmation.cancel() }
         release.finish()
-        try #require(await Self.waitUntil { await Self.replies(client).count == 2 })
+        try #require(await Self.waitUntil { await Self.replies(client).count == (interrupted ? 3 : 2) })
         try await confirmation.value
         #expect(try await store.settings(for: 2).pausedForever)
         // The worker may read history before the newly released confirmation commits.

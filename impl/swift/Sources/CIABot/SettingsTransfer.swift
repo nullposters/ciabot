@@ -225,16 +225,16 @@ actor SettingsTransfer {
         }
         guard case .messageComponent(let component) = interaction.data else { throw TransferError("Invalid button.") }
         let parts = component.custom_id.split(separator: ":")
-        guard parts.count == 3, parts[1] == "confirm" || parts[1] == "cancel",
-              let preview = pending[String(parts[2])], preview.expires > .now,
+        let invalid = TransferError("This preview expired, was already used, or belongs to another moderator or server.")
+        guard parts.count == 3, parts[1] == "confirm" || parts[1] == "cancel" else { throw invalid }
+        let key = String(parts[2])
+        guard let preview = pending[key], preview.expires > .now,
               preview.user == user, preview.guild == guild, preview.access.application == interaction.application_id,
-              preview.access.channel == (interaction.channel?.id ?? interaction.channel_id) else {
-            throw TransferError("This preview expired, was already used, or belongs to another moderator or server.")
-        }
-        // No suspension between checking ownership and consuming the single-use token.
-        pending.removeValue(forKey: String(parts[2]))
+              preview.access.channel == (interaction.channel?.id ?? interaction.channel_id) else { throw invalid }
+        if parts[1] == "confirm" { try await sync?.waitForCapture(guild: guild) }
+        // The preview can expire or be consumed by another click while capture is pending.
+        guard preview.expires > .now, pending.removeValue(forKey: key) != nil else { throw invalid }
         if parts[1] == "cancel" { return Reply(text: "Import cancelled. Nothing was saved.") }
-        try await sync?.waitForCapture(guild: guild)
         return try await process(preview.bytes, guild: guild) { [client] in
             try await preview.access.check(interaction, client: client)
             guard preview.expires > .now else { throw TransferError("This preview expired. Nothing was saved.") }
