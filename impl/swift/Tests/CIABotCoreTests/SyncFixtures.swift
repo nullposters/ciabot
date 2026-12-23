@@ -4,14 +4,14 @@ import TOMLDecoder
 @testable import CIABotCore
 
 @Suite struct SyncFixtures {
-    struct Row: Decodable, CustomTestStringConvertible {
-        struct Message: Decodable {
+    struct Row: Decodable, Sendable, CustomTestStringConvertible {
+        struct Message: Decodable, Sendable {
             let id, author: String
             let file: ActivityFixtureValue?
             let text: String?
         }
 
-        struct Server: Decodable {
+        struct Server: Decodable, Sendable {
             let pause: ActivityFixtureValue?
             let tallies: [String: ActivityFixtureValue]
             let dossiers: [ActivityFixtureValue]?

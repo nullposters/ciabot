@@ -3,7 +3,7 @@ import Testing
 @testable import CIABotCore
 
 /// Keep each file as raw JSON with its scalar types, including null.
-enum ActivityFixtureValue: Codable {
+enum ActivityFixtureValue: Codable, Sendable {
     case null, boolean(Bool), integer(Int64), number(Double), text(String), array([Self]), object([String: Self])
     init(from decoder: Decoder) throws {
         let value = try decoder.singleValueContainer()
