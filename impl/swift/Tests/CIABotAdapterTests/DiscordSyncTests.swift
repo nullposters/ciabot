@@ -127,12 +127,18 @@ actor TestSyncChannel {
         try await store.close()
     }
 
-    @Test func retryKeepsBatchAndLaterChangesBeforePassivePush() async throws {
+    @Test("A retry keeps uncertain bytes and refreshes a confirmed missing score before a passive push",
+          arguments: [false, true])
+    func retryBeforePassivePush(receiptLookupUnavailable: Bool) async throws {
         let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
             "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_SYNC_ACT": "false"])
         let store = try await GuildStore.open(settings: settings)
         let channel = TestSyncChannel(firstUploadFailure: .notAccepted)
-        let client = RecordingDiscordClient(responder: channel.respond)
+        let client = RecordingDiscordClient { call in
+            if receiptLookupUnavailable, case .api(.listMessages) = call.request.endpoint,
+               await channel.uploads.count == 1 { return .init(503) }
+            return try await channel.respond(call)
+        }
         let (ticks, clock) = AsyncStream<Void>.makeStream()
         let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3, download: channel.download,
                                sleep: {
@@ -140,10 +146,13 @@ actor TestSyncChannel {
                                    throw CancellationError()
                                }, diagnostic: { _ in })
         #expect(try await sync.push(guild: 2) == false)
+        // Seed the first batch before readiness so the startup wake is the
+        // only send attempt until the test advances the clock.
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100)
+        try await store.setRaadsScore(0, for: 2, user: 50)
         #expect(await sync.ready() == 2)
         #expect(try await sync.push(guild: 22) == false)
-        try await store.setRaadsScore(0, for: 2, user: 50)
-        await sync.notify()
         let deadline = ContinuousClock.now + .seconds(8)
         while await channel.uploads.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         try await store.setRaadsScore(200, for: 2, user: 50)
@@ -154,7 +163,9 @@ actor TestSyncChannel {
         clock.finish()
         let uploads = await channel.uploads
         try #require(uploads.count == 4)
-        #expect(uploads[0] == uploads[1])
+        // A completed scan rules out the earlier POST. With an unavailable scan
+        // the same nonce must carry the original score until its fate is known.
+        #expect(uploads[1] == (receiptLookupUnavailable ? uploads[0] : uploads[2]))
         let nonces = await channel.uploadNonces
         #expect(nonces[0] == nonces[1] && Set(nonces).count == 3)
         let expected = Data(#"{"ciabot_sync":1,"events":[{"score":0,"type":"raads","user":"50"}],"server":"2"}"#.utf8)
