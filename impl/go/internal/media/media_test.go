@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -38,7 +39,7 @@ type server struct {
 
 func newServer(t *testing.T, files map[string][]byte) *server {
 	s := &server{files: files}
-	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.headers = append(s.headers, r.Header.Clone())
 		s.paths = append(s.paths, r.URL.Path)
@@ -59,6 +60,26 @@ func newServer(t *testing.T, files map[string][]byte) *server {
 	return s
 }
 
+// testClient reaches the test servers, which are on loopback with a certificate nobody signed.
+func testClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, MaxResponseHeaderBytes: maxRedirectHeader}}
+}
+
+// localFetcher is a fetcher without tools whose requests reach the test servers.
+func localFetcher() *Fetcher {
+	f := New(Tools{})
+	f.http = testClient()
+	f.redirects = f.http.Transport
+	return f
+}
+
+// serving answers every request with data.
+func serving(data []byte) *http.Client {
+	return &http.Client{Transport: roundTripper(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, ContentLength: int64(len(data)), Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(data)), Request: r}, nil
+	})}
+}
+
 // fakeTools records commands and answers yt-dlp with info (or ytErr), ffprobe with secs, and ffmpeg
 // by writing remuxed to its output file.
 type fakeTools struct {
@@ -75,13 +96,22 @@ type fakeTools struct {
 	// ffmpegFn, when set, is ffmpeg: it can wait for ctx to end, fail, or write its output (the last
 	// of args) itself.
 	ffmpegFn func(ctx context.Context, args []string) error
+	// ytFn, when set, is yt-dlp.
+	ytFn     func(args []string) (string, error)
 	commands [][]string
+	tools    []tool // what each command ran as
 }
 
-func (f *fakeTools) run(ctx context.Context, name string, args ...string) ([]byte, error) {
+func (f *fakeTools) run(ctx context.Context, tl tool, args ...string) ([]byte, error) {
+	name := tl.path
 	f.commands = append(f.commands, append([]string{name}, args...))
+	f.tools = append(f.tools, tl)
 	switch name {
 	case "yt-dlp":
+		if f.ytFn != nil {
+			out, err := f.ytFn(args)
+			return []byte(out), err
+		}
 		if f.ytErr != nil {
 			return nil, f.ytErr
 		}
@@ -117,14 +147,30 @@ func (f *fakeTools) ran(name string) [][]string {
 	return out
 }
 
+// checkLimits checks what every command that ran was allowed.
+func (f *fakeTools) checkLimits(t *testing.T) {
+	t.Helper()
+	for _, tl := range f.tools {
+		memory, network := int64(256<<20), false
+		if tl.path == "yt-dlp" {
+			memory, network = 160<<20, true
+		}
+		if tl.memory != memory || tl.network != network {
+			t.Errorf("%s ran with %d MiB, network %v; want %d MiB, %v", tl.path, tl.memory>>20, tl.network, memory>>20, network)
+		}
+	}
+}
+
 func newTestFetcher(t *testing.T, tools *fakeTools, ffmpeg bool) *Fetcher {
 	t.Helper()
+	t.Cleanup(func() { tools.checkLimits(t) })
 	tt := Tools{YtDlp: "yt-dlp"}
 	if ffmpeg {
 		tt.FFmpeg, tt.FFprobe = "ffmpeg", "ffprobe"
 	}
 	f := New(tt)
 	f.run = tools.run
+	f.http = testClient()
 	f.TempDir = t.TempDir()
 	// No test asks a real site where a link leads: one that expects the request puts a
 	// fakeRedirects here.
@@ -195,7 +241,7 @@ func infoJSON(base string, withAudio bool) string {
 }
 
 func TestFetchProgressive(t *testing.T) {
-	srv := newServer(t, map[string][]byte{"/prog.mp4": []byte("the whole video")})
+	srv := newServer(t, map[string][]byte{"/prog.mp4": file("avc1", "the whole video")})
 	tools := &fakeTools{info: infoJSON(srv.URL, true)}
 	f := newTestFetcher(t, tools, true)
 
@@ -203,7 +249,7 @@ func TestFetchProgressive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(v.Data) != "the whole video" || v.Name != "AbC_1-x.mp4" || v.How != "progressive" {
+	if !bytes.Equal(v.Data, file("avc1", "the whole video")) || v.Name != "AbC_1-x.mp4" || v.How != "progressive" {
 		t.Errorf("video = %+v", v)
 	}
 	if h := srv.headers[0]; h.Get("User-Agent") != "ua" || h.Get("Referer") != "https://www.instagram.com/" {
@@ -213,7 +259,7 @@ func TestFetchProgressive(t *testing.T) {
 	if len(yt) != 1 || yt[0][len(yt[0])-2] != "--" || yt[0][len(yt[0])-1] != "https://www.instagram.com/reel/AbC_1-x/" {
 		t.Errorf("yt-dlp ran as %q, want the link last, after --", yt)
 	}
-	for _, flag := range []string{"--ignore-config", "--no-cache-dir", "default,-generic"} {
+	for _, flag := range []string{"--ignore-config", "--no-cache-dir", "--no-plugin-dirs", "Instagram"} {
 		if !slices.Contains(yt[0], flag) {
 			t.Errorf("yt-dlp ran without %s: %q", flag, yt[0])
 		}
@@ -226,15 +272,15 @@ func TestFetchProgressive(t *testing.T) {
 func TestFetchSmallerVersionWhenTooBig(t *testing.T) {
 	// 10 s fits (1000+128) kbps → 1.48 MB with the 5% margin under 2 MB, not (3000+128) kbps → 4.1 MB.
 	limit := int64(2_000_000)
-	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1)})
-	tools := &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: []byte("remuxed")}
+	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1), "/hi.mp4": mp4("avc1"), "/mid.mp4": mp4("avc1"), "/a.mp4": mp4("mp4a")})
+	tools := &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: file("avc1", "remuxed")}
 	f := newTestFetcher(t, tools, true)
 
 	got, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", limit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got.Data) != "remuxed" || !strings.HasPrefix(got.How, "dash 720x1280 1000 kbps + audio") {
+	if !bytes.Equal(got.Data, file("avc1", "remuxed")) || !strings.HasPrefix(got.How, "dash 720x1280 1000 kbps + audio") {
 		t.Errorf("video = %q, %q; want the 1000 kbps rung with audio", got.Data, got.How)
 	}
 	ff := tools.ran("ffmpeg")
@@ -242,21 +288,12 @@ func TestFetchSmallerVersionWhenTooBig(t *testing.T) {
 		t.Fatalf("ffmpeg ran %d times", len(ff))
 	}
 	args := strings.Join(ff[0], " ")
-	for _, want := range []string{"-i " + srv.URL + "/mid.mp4", "-i " + srv.URL + "/a.mp4", "-map 0:v:0 -map 1:a:0", "-c copy", "+faststart",
-		"Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n",
+	for _, want := range []string{"-protocol_whitelist pipe -f mov -i pipe:0 -protocol_whitelist file -f mov -i ", "-map 0:v:0 -map 1:a:0", "-c copy", "+faststart",
 		"-fs 3048576 ", // the limit plus 1 MiB: ffmpeg stops there if the estimate was wrong
 	} {
 		if !strings.Contains(args, want) {
 			t.Errorf("ffmpeg args lack %q:\n%s", want, args)
 		}
-	}
-	for i, a := range ff[0] {
-		if a == "-protocol_whitelist" && ff[0][i+1] != "https,tls,tcp" {
-			t.Errorf("protocol whitelist = %q, want https,tls,tcp only", ff[0][i+1])
-		}
-	}
-	if n := strings.Count(args, "-protocol_whitelist https,tls,tcp "); n != 2 {
-		t.Errorf("%d inputs limited to https, want both", n)
 	}
 	out := ff[0][len(ff[0])-1]
 	if filepath.Dir(out) != f.TempDir {
@@ -286,7 +323,7 @@ func TestFetchGivesUp(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, 200_000)})
+			srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, 200_000), "/hi.mp4": mp4("avc1"), "/mid.mp4": mp4("avc1"), "/lo.mp4": mp4("avc1"), "/a.mp4": mp4("mp4a")})
 			tools := &fakeTools{info: infoJSON(srv.URL, tt.audio), secs: tt.secs, ffErr: tt.ffErr, remuxed: make([]byte, 100_001)}
 			f := newTestFetcher(t, tools, tt.ffmpeg)
 			_, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", tt.limit)
@@ -315,7 +352,7 @@ func TestFetchDownloadFailureIsReported(t *testing.T) {
 
 func TestDownloadLimitWithoutContentLength(t *testing.T) {
 	srv := newServer(t, map[string][]byte{"/v.mp4": make([]byte, 101)})
-	f := New(Tools{})
+	f := localFetcher()
 	if _, err := f.download(context.Background(), format{URL: srv.URL + "/v.mp4?chunked=1"}, 100); !errors.Is(err, ErrTooBig) {
 		t.Errorf("101 streamed bytes with limit 100: %v, want ErrTooBig", err)
 	}
@@ -533,9 +570,9 @@ func TestPickRung(t *testing.T) {
 }
 
 func TestFetchUsesYtDlpDuration(t *testing.T) {
-	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, 2_000_001)})
+	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, 2_000_001), "/hi.mp4": mp4("avc1"), "/mid.mp4": mp4("avc1"), "/a.mp4": mp4("mp4a")})
 	info := strings.Replace(infoJSON(srv.URL, true), `"id":"AbC_1-x"`, `"duration":10,"id":"AbC_1-x"`, 1)
-	tools := &fakeTools{info: info, secs: "garbage", remuxed: []byte("remuxed")}
+	tools := &fakeTools{info: info, secs: "garbage", remuxed: file("avc1", "remuxed")}
 	f := newTestFetcher(t, tools, true)
 	if _, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", 2_000_000); err != nil {
 		t.Fatal(err)
@@ -546,7 +583,7 @@ func TestFetchUsesYtDlpDuration(t *testing.T) {
 }
 
 func TestFetchFFprobeFails(t *testing.T) {
-	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, 2_000_001)})
+	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, 2_000_001), "/hi.mp4": mp4("avc1"), "/mid.mp4": mp4("avc1"), "/a.mp4": mp4("mp4a")})
 	tools := &fakeTools{info: infoJSON(srv.URL, true), secs: "N/A\n"}
 	f := newTestFetcher(t, tools, true)
 	_, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", 2_000_000)
@@ -554,8 +591,8 @@ func TestFetchFFprobeFails(t *testing.T) {
 		t.Errorf("Fetch() = %v, want the duration error", err)
 	}
 	probe := tools.ran("ffprobe")
-	if len(probe) != 1 || !slices.Contains(probe[0], srv.URL+"/lo.mp4") && !slices.Contains(probe[0], srv.URL+"/hi.mp4") {
-		t.Errorf("ffprobe ran as %q", probe)
+	if len(probe) != 1 || !slices.Equal(srv.paths[len(srv.paths)-1:], []string{"/hi.mp4"}) {
+		t.Errorf("ffprobe ran as %q, after requests for %v; want it to read the best rendition", probe, srv.paths)
 	}
 	if len(tools.ran("ffmpeg")) != 0 {
 		t.Error("ffmpeg ran without a duration")
@@ -564,18 +601,18 @@ func TestFetchFFprobeFails(t *testing.T) {
 
 func TestFetchTriesNextProgressiveCopy(t *testing.T) {
 	// Two progressive files: the first too big, the second fits.
-	srv := newServer(t, map[string][]byte{"/big.mp4": make([]byte, 2000), "/small.mp4": []byte("small")})
+	srv := newServer(t, map[string][]byte{"/big.mp4": make([]byte, 2000), "/small.mp4": file("avc1", "small")})
 	info := `{"id":"x","formats":[` +
 		`{"format_id":"0","url":"` + srv.URL + `/big.mp4","protocol":"https","acodec":"none"},` +
 		`{"format_id":"1","url":"` + srv.URL + `/small.mp4","protocol":"https","acodec":"none"}]}`
 	f := newTestFetcher(t, &fakeTools{info: info}, false)
 	v, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", 1000)
-	if err != nil || string(v.Data) != "small" {
+	if err != nil || !bytes.Equal(v.Data, file("avc1", "small")) {
 		t.Fatalf("Fetch() = %v, %v; want the second copy", v, err)
 	}
 
 	// A copy that fails for another reason isn't retried with the next one.
-	srv.files = map[string][]byte{"/small.mp4": []byte("small")} // big.mp4 now 404s
+	srv.files = map[string][]byte{"/small.mp4": file("avc1", "small")} // big.mp4 now 404s
 	srv.headers = nil
 	if _, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", 1000); err == nil || !strings.Contains(err.Error(), "404") {
 		t.Errorf("Fetch() = %v, want the 404", err)
@@ -594,7 +631,7 @@ func TestNewDefaults(t *testing.T) {
 
 func TestDownloadDropsHeaders(t *testing.T) {
 	srv := newServer(t, map[string][]byte{"/v.mp4": []byte("v")})
-	f := New(Tools{})
+	f := localFetcher()
 	fm := format{URL: srv.URL + "/v.mp4", Headers: map[string]string{"Accept-Encoding": "gzip, deflate", "Host": "evil.example", "Referer": "r"}}
 	if _, err := f.download(context.Background(), fm, 100); err != nil {
 		t.Fatal(err)
@@ -605,24 +642,11 @@ func TestDownloadDropsHeaders(t *testing.T) {
 	}
 }
 
-func TestHTTPSRedirectsOnly(t *testing.T) {
-	req := func(u string) *http.Request {
-		r, _ := http.NewRequest(http.MethodGet, u, nil)
-		return r
-	}
-	if err := httpsRedirectsOnly(req("http://cdn/x"), []*http.Request{req("https://cdn/a")}); err == nil {
-		t.Error("https → http redirect allowed")
-	}
-	if err := httpsRedirectsOnly(req("https://cdn2/x"), []*http.Request{req("https://cdn/a")}); err != nil {
-		t.Errorf("https → https redirect refused: %v", err)
-	}
-}
-
 func TestErrorsHoldNoCDNAddress(t *testing.T) {
-	srv := httptest.NewServer(http.NotFoundHandler())
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
 	addr := srv.URL + "/v.mp4?sig=secret"
 	srv.Close() // connection refused
-	_, err := New(Tools{}).download(context.Background(), format{URL: addr}, 100)
+	_, err := localFetcher().download(context.Background(), format{URL: addr}, 100)
 	if err == nil || strings.Contains(err.Error(), "secret") {
 		t.Errorf("download error = %v, want one without the address", err)
 	}
@@ -716,7 +740,7 @@ func serveFixture(t *testing.T, name string) (*server, string) {
 	t.Helper()
 	files := map[string][]byte{}
 	for _, f := range fixtureFormats(t, name) {
-		files["/"+f.ID+".mp4"] = []byte(f.ID)
+		files["/"+f.ID+".mp4"] = file("avc1", f.ID)
 	}
 	srv := newServer(t, files)
 	return srv, fixture(t, name, srv.URL)
@@ -851,13 +875,12 @@ func TestFetchH264UnderAnotherName(t *testing.T) {
 		srv := newServer(t, map[string][]byte{"/main.mp4": file})
 		tools := &fakeTools{info: answer(srv.URL, vcodec)}
 		f := newTestFetcher(t, tools, true)
-		v, err := f.Fetch(context.Background(), "https://video.example/v/1", 20<<20)
+		v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", 20<<20)
 		return srv, tools, v, err
 	}
 	for _, vcodec := range []string{"H.264", "h.264", "x264", "libx264", " avc1.64001F", "AVC"} {
-		// Named, so taken at its word: the file's header isn't what decides.
-		srv, tools, v, err := fetch(t, vcodec, mp4("hvc1"))
-		if err != nil || !bytes.Equal(v.Data, mp4("hvc1")) || v.How != "progressive" || v.Format != "http-main" {
+		srv, tools, v, err := fetch(t, vcodec, mp4("avc1"))
+		if err != nil || !bytes.Equal(v.Data, mp4("avc1")) || v.How != "progressive" || v.Format != "http-main" {
 			t.Errorf("vcodec %q: Fetch() = %+v, %v; want the file", vcodec, v, err)
 		}
 		if want := []string{"/main.mp4"}; !slices.Equal(srv.paths, want) {
@@ -865,8 +888,8 @@ func TestFetchH264UnderAnotherName(t *testing.T) {
 		}
 		noTools(t, tools)
 	}
-	// An empty name or "unknown" names nothing: the file's own header says, as for Instagram's.
-	for _, vcodec := range []string{"", "unknown", "Unknown "} {
+	// Whatever the name, the file's own header has the last word.
+	for _, vcodec := range []string{"H.264", "avc1.64001F", "", "unknown", "Unknown "} {
 		_, _, v, err := fetch(t, vcodec, mp4("avc1"))
 		if err != nil || !bytes.Equal(v.Data, mp4("avc1")) || v.How != "progressive" {
 			t.Errorf("vcodec %q, an H.264 file: Fetch() = %+v, %v; want the file", vcodec, v, err)
@@ -1012,7 +1035,7 @@ func TestFetchTikTok(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if string(v.Data) != tt.want || v.How != "progressive" || !strings.HasPrefix(v.Name, "700000000000000000") {
+			if !bytes.Equal(v.Data, file("avc1", tt.want)) || v.How != "progressive" || !strings.HasPrefix(v.Name, "700000000000000000") {
 				t.Errorf("video = %q, %q, %q; want the file of %s", v.Data, v.How, v.Name, tt.want)
 			}
 			// One request: the files yt-dlp says are too big cost none, nor do the HEVC files, the
@@ -1044,7 +1067,7 @@ func TestFetchRetriesOnTheTwin(t *testing.T) {
 
 	t.Run("the twin has it", func(t *testing.T) {
 		srv, v, err := fetch(t, 20<<20, func(files map[string][]byte) { delete(files, first) })
-		if err != nil || string(v.Data) != "h264_540p_800567-1" {
+		if err != nil || !bytes.Equal(v.Data, file("avc1", "h264_540p_800567-1")) {
 			t.Fatalf("Fetch() = %v, %v; want the twin's file", v, err)
 		}
 		if want := []string{first, twin}; !slices.Equal(srv.paths, want) {
@@ -1063,7 +1086,7 @@ func TestFetchRetriesOnTheTwin(t *testing.T) {
 	t.Run("no retry for a file that's too big", func(t *testing.T) {
 		// yt-dlp's size (2,748,647) fits 3 MiB, the server's doesn't: the twin is the same file.
 		srv, v, err := fetch(t, 3<<20, func(files map[string][]byte) { files[first] = make([]byte, 3<<20+1) })
-		if err != nil || string(v.Data) != "h264_540p_422061-0" {
+		if err != nil || !bytes.Equal(v.Data, file("avc1", "h264_540p_422061-0")) {
 			t.Fatalf("Fetch() = %v, %v; want the next file down", v, err)
 		}
 		if want := []string{first, next}; !slices.Equal(srv.paths, want) {
@@ -1098,7 +1121,7 @@ func TestTikTokNeverJoinsAudio(t *testing.T) {
 	// A long recent video: one H.264 file, too big, then HEVC renditions without sound and "audio",
 	// which is the post's music track and not the video's sound.
 	srv, answer := serveFixture(t, "tiktok_long")
-	tools := &fakeTools{info: answer, secs: "367.0\n", remuxed: []byte("remuxed")}
+	tools := &fakeTools{info: answer, secs: "367.0\n", remuxed: file("avc1", "remuxed")}
 	f := newTestFetcher(t, tools, true)
 	if _, err := f.Fetch(context.Background(), tiktokVideo, 20<<20); !errors.Is(err, ErrTooBig) {
 		t.Errorf("Fetch() = %v, want ErrTooBig", err)
@@ -1112,7 +1135,7 @@ func TestTikTokNeverJoinsAudio(t *testing.T) {
 	// answer (TestFetchSmallerVersionWhenTooBig); a TikTok link gets none.
 	limit := int64(2_000_000)
 	other := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1)})
-	tools = &fakeTools{info: infoJSON(other.URL, true), secs: "10.0\n", remuxed: []byte("remuxed")}
+	tools = &fakeTools{info: infoJSON(other.URL, true), secs: "10.0\n", remuxed: file("avc1", "remuxed")}
 	f = newTestFetcher(t, tools, true)
 	if _, err := f.Fetch(context.Background(), tiktokVideo, limit); !errors.Is(err, ErrTooBig) {
 		t.Errorf("Fetch() = %v, want ErrTooBig", err)
@@ -1162,10 +1185,10 @@ func TestFetchLiveIsNotAVideo(t *testing.T) {
 			}
 			tools := &fakeTools{info: answer, secs: "10.0\n"}
 			f := newTestFetcher(t, tools, true)
-			v, err := f.Fetch(context.Background(), "https://video.example/live/1", 20<<20)
+			v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", 20<<20)
 			noTools(t, tools)
 			if !tt.live {
-				if err != nil || string(v.Data) != "flv-hd" {
+				if err != nil || !bytes.Equal(v.Data, file("avc1", "flv-hd")) {
 					t.Errorf("Fetch() = %v, %v; want the file", v, err)
 				}
 				return
@@ -1227,9 +1250,9 @@ func TestFetchNoH264(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tools := &fakeTools{info: `{"id":"x","duration":10,"formats":[` + tt.formats + `]}`, remuxed: []byte("remuxed")}
+			tools := &fakeTools{info: `{"id":"x","duration":10,"formats":[` + tt.formats + `]}`, remuxed: file("avc1", "remuxed")}
 			f := newTestFetcher(t, tools, true)
-			_, err := f.Fetch(context.Background(), "https://video.example/v/1", 20<<20)
+			_, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", 20<<20)
 			if !errors.Is(err, ErrNoH264) || errors.Is(err, ErrTooBig) || errors.Is(err, ErrNoVideo) {
 				t.Errorf("Fetch() = %v, want ErrNoH264", err)
 			}
@@ -1244,7 +1267,7 @@ func TestFetchNoH264(t *testing.T) {
 	srv.files["/v.mp4"] = make([]byte, 2000)
 	tools := &fakeTools{info: `{"id":"x","formats":[` + entry("hevc", "h265", "aac") + "," + entry("avc", "h264", "aac") + `]}`}
 	f := newTestFetcher(t, tools, true)
-	if _, err := f.Fetch(context.Background(), "https://video.example/v/1", 1000); !errors.Is(err, ErrTooBig) {
+	if _, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", 1000); !errors.Is(err, ErrTooBig) {
 		t.Errorf("Fetch() = %v, want ErrTooBig", err)
 	}
 }
@@ -1252,9 +1275,9 @@ func TestFetchNoH264(t *testing.T) {
 func TestInstagramChoicesUnchanged(t *testing.T) {
 	// Instagram's answer has no codec on its whole files, no sizes, no notes and no cookies: what's
 	// tried, in which order and with which arguments must stay what it was before other sites came.
-	// One thing was added for every site: the tools are told to check the server's certificate.
+	// The bot asks for the renditions itself, and hands the tools the bytes.
 	limit := int64(2_000_000)
-	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1)})
+	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1), "/hi.mp4": mp4("avc1"), "/mid.mp4": mp4("avc1"), "/a.mp4": mp4("mp4a")})
 	answer := infoJSON(srv.URL, true)
 	in, err := parseInfo([]byte(answer))
 	if err != nil {
@@ -1270,13 +1293,13 @@ func TestInstagramChoicesUnchanged(t *testing.T) {
 	}
 
 	const link = "https://www.instagram.com/reel/AbC_1-x/"
-	tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: []byte("remuxed")}
+	tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: file("avc1", "remuxed")}
 	f := newTestFetcher(t, tools, true)
 	v, err := f.Fetch(context.Background(), link, limit)
 	if err != nil || v.How != "dash 720x1280 1000 kbps + audio" || v.Name != "AbC_1-x.mp4" {
 		t.Fatalf("Fetch() = %+v, %v", v, err)
 	}
-	if want := []string{"/prog.mp4", "/prog.mp4"}; !slices.Equal(srv.paths, want) {
+	if want := []string{"/prog.mp4", "/prog.mp4", "/hi.mp4", "/a.mp4", "/mid.mp4"}; !slices.Equal(srv.paths, want) {
 		t.Errorf("requests for %v, want %v", srv.paths, want)
 	}
 	for _, h := range srv.headers {
@@ -1284,22 +1307,24 @@ func TestInstagramChoicesUnchanged(t *testing.T) {
 			t.Errorf("headers sent = %v, want yt-dlp's and no cookie", h)
 		}
 	}
-	input := func(file string) []string {
-		return []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-headers", "Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n", "-i", srv.URL + file}
-	}
+	piped := []string{"-protocol_whitelist", "pipe", "-f", "mov", "-i", "pipe:0"}
 	want := [][]string{
-		{"yt-dlp", "-J", "--no-warnings", "--no-progress", "--ignore-config", "--no-cache-dir", "--socket-timeout", "20",
-			"--playlist-end", "20", "--use-extractors", "default,-generic", "--", link},
-		slices.Concat([]string{"ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"}, input("/hi.mp4")),
-		slices.Concat([]string{"ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"}, input("/mid.mp4"), input("/a.mp4"),
-			[]string{"-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart", "-fs", "3048576", "-f", "mp4"}),
+		{"yt-dlp", "-J", "--no-warnings", "--no-progress", "--ignore-config", "--no-plugin-dirs", "--no-cache-dir", "--proxy", "",
+			"--socket-timeout", "20", "--playlist-end", "20", "--use-extractors", "Instagram", "--", link},
+		slices.Concat([]string{"ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"}, piped),
+		slices.Concat([]string{"ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"}, piped,
+			[]string{"-protocol_whitelist", "file", "-f", "mov", "-i", "<temp file>"},
+			[]string{"-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart", "-fs", "3048576", "-f", "mp4", "<temp file>"}),
 	}
 	if len(tools.commands) != len(want) {
 		t.Fatalf("%d commands ran, want %d: %q", len(tools.commands), len(want), tools.commands)
 	}
 	for i, got := range tools.commands {
-		if i == 2 {
-			got = got[:len(got)-1] // then the temp file
+		got = slices.Clone(got)
+		for j, arg := range got {
+			if filepath.Dir(arg) == f.TempDir {
+				got[j] = "<temp file>"
+			}
 		}
 		if !slices.Equal(got, want[i]) {
 			t.Errorf("command %d ran as\n%q, want\n%q", i, got, want[i])
@@ -1321,7 +1346,7 @@ func TestInstagramVP9LadderIsReencoded(t *testing.T) {
 		return answer
 	}
 	fetch := func(t *testing.T, secs string) (*fakeTools, *server, Reencoder) {
-		srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1)})
+		srv := newServer(t, map[string][]byte{"/prog.mp4": append(mp4("avc1"), make([]byte, limit)...), "/hi.mp4": mp4("vp09"), "/mid.mp4": mp4("vp09"), "/a.mp4": mp4("mp4a")})
 		tools := &fakeTools{info: vp9(srv), secs: secs}
 		tools.ffmpegFn = func(_ context.Context, args []string) error {
 			return os.WriteFile(args[len(args)-1], []byte("re-encoded"), 0o600)
@@ -1350,14 +1375,12 @@ func TestInstagramVP9LadderIsReencoded(t *testing.T) {
 			t.Fatalf("ffmpeg ran %d times, want the re-encode alone", len(ff))
 		}
 		args := strings.Join(ff[0], " ")
-		if !strings.Contains(args, " -i "+srv.URL+"/prog.mp4 ") || !strings.Contains(args, " -c:v libx264 ") {
-			t.Errorf("ffmpeg ran as %q, want the whole file encoded to H.264", args)
+		if !strings.Contains(args, " -i pipe:0 ") || !strings.Contains(args, " -c:v libx264 ") {
+			t.Errorf("ffmpeg ran as %q, want its input encoded to H.264", args)
 		}
-		for _, rung := range []string{"/hi.mp4", "/mid.mp4", "/lo.mp4"} {
-			for _, c := range tools.commands {
-				if strings.Contains(strings.Join(c, " "), srv.URL+rung) {
-					t.Errorf("a tool was given the VP9 rendition %s: %q", rung, c)
-				}
+		for _, path := range srv.paths {
+			if path != "/prog.mp4" {
+				t.Errorf("a request for %s, want the whole file alone read", path)
 			}
 		}
 	})
@@ -1376,7 +1399,7 @@ func TestInstagramVP9LadderIsReencoded(t *testing.T) {
 
 func TestDownloadSendsCookies(t *testing.T) {
 	srv := newServer(t, map[string][]byte{"/v.mp4": []byte("v")})
-	f := New(Tools{})
+	f := localFetcher()
 	fm := format{URL: srv.URL + "/v.mp4", Cookies: fixtureCookies,
 		Headers: map[string]string{"Referer": "r", "Cookie": "stale=1", "cookie": "stale=2"}}
 	if _, err := f.download(context.Background(), fm, 100); err != nil {
@@ -1399,21 +1422,21 @@ func TestDownloadSendsCookies(t *testing.T) {
 	// test server, which tells them apart by the Host it's asked for.
 	var mu sync.Mutex
 	seen := map[string]http.Header{}
-	both := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	both := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		seen[r.Host] = r.Header.Clone()
 		mu.Unlock()
 		if r.Host == "cdn.test" {
-			http.Redirect(w, r, "http://other.test/v.mp4", http.StatusFound)
+			http.Redirect(w, r, "https://other.test/v.mp4", http.StatusFound)
 			return
 		}
 		w.Write([]byte("v"))
 	}))
 	defer both.Close()
-	f.http.Transport = &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+	f.http.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, both.Listener.Addr().String())
 	}}
-	fm = format{URL: "http://cdn.test/v.mp4", Cookies: fixtureCookies, Headers: map[string]string{"Referer": "r"}}
+	fm = format{URL: "https://cdn.test/v.mp4", Cookies: fixtureCookies, Headers: map[string]string{"Referer": "r"}}
 	if _, err := f.download(context.Background(), fm, 100); err != nil {
 		t.Fatal(err)
 	}
@@ -1427,29 +1450,12 @@ func TestDownloadSendsCookies(t *testing.T) {
 	}
 }
 
-func TestInputArgsCookies(t *testing.T) {
-	const headers = "Referer: https://www.site.test/\r\nUser-Agent: ua\r\n"
-	fm := format{URL: "https://v.cdn.test/x.mp4?sig=s", Cookies: fixtureCookies,
-		Headers: map[string]string{"User-Agent": "ua", "Referer": "https://www.site.test/", "Cookie": "stale=1"}}
-	want := []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-headers", headers, "-cookies", fixtureFFmpegCookies, "-i", fm.URL}
-	if got := inputArgs(fm); !slices.Equal(got, want) {
-		t.Errorf("inputArgs =\n%q, want\n%q", got, want)
-	}
-	fm.Cookies = ""
-	want = []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-headers", headers, "-i", fm.URL}
-	if got := inputArgs(fm); !slices.Equal(got, want) {
-		t.Errorf("inputArgs without cookies =\n%q, want\n%q", got, want)
-	}
-	// A cookie yt-dlp gave no domain is kept to the format's own host.
-	fm = format{URL: "https://V.CDN.test:8443/x.mp4", Cookies: "a=1"}
-	want = []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-cookies", "a=1; path=/; domain=v.cdn.test;", "-i", fm.URL}
-	if got := inputArgs(fm); !slices.Equal(got, want) {
-		t.Errorf("inputArgs =\n%q, want\n%q", got, want)
-	}
-
-	// Through Fetch: ffprobe and the remux get the cookies with each of their inputs.
+func TestToolsGetBytesNotAddresses(t *testing.T) {
+	// The bot asks for what ffmpeg and ffprobe read, with the format's cookies and headers. The tools
+	// see neither those nor an address.
 	limit := int64(2_000_000)
-	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1)})
+	source := mp4("avc1")
+	srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1), "/mid.mp4": source, "/hi.mp4": source, "/a.mp4": source})
 	var answer map[string]any
 	if err := json.Unmarshal([]byte(infoJSON(srv.URL, true)), &answer); err != nil {
 		t.Fatal(err)
@@ -1458,90 +1464,33 @@ func TestInputArgsCookies(t *testing.T) {
 		f.(map[string]any)["cookies"] = fixtureCookies
 	}
 	withCookies, _ := json.Marshal(answer)
-	tools := &fakeTools{info: string(withCookies), secs: "10.0\n", remuxed: []byte("remuxed")}
+	tools := &fakeTools{info: string(withCookies), secs: "10.0\n", remuxed: file("avc1", "remuxed")}
 	f := newTestFetcher(t, tools, true)
 	if _, err := f.Fetch(context.Background(), "https://instagram.com/reel/x", limit); err != nil {
 		t.Fatal(err)
 	}
-	for name, inputs := range map[string]int{"ffprobe": 1, "ffmpeg": 2} {
+	for _, name := range []string{"ffprobe", "ffmpeg"} {
 		ran := tools.ran(name)
 		if len(ran) != 1 {
 			t.Fatalf("%s ran %d times", name, len(ran))
 		}
-		n := 0
-		for i, a := range ran[0] {
-			if strings.Contains(strings.ToLower(a), "cookie:") || a != fixtureFFmpegCookies && strings.Contains(a, "aB/cD+eF") {
-				t.Errorf("%s got the cookies outside -cookies, in %q", name, a)
+		args := strings.Join(ran[0], " ")
+		for _, not := range []string{"://", "ookie", "aB/cD+eF", "eferer"} {
+			if strings.Contains(args, not) {
+				t.Errorf("%s ran with %q in %q", name, not, args)
 			}
-			if a == "-cookies" {
-				n++
-				if ran[0][i+1] != fixtureFFmpegCookies || ran[0][i+2] != "-i" {
-					t.Errorf("%s got -cookies %q then %q, want the cookies right before -i", name, ran[0][i+1], ran[0][i+2])
-				}
-			}
-		}
-		if n != inputs {
-			t.Errorf("%s got -cookies %d times, want once for each of its %d inputs", name, n, inputs)
 		}
 	}
-
-	t.Run("a re-encode", func(t *testing.T) {
-		// A re-encode reads its source the same way: the cookies in -cookies, right before -i.
-		tools := &fakeTools{info: fixture(t, "tiktok_single_h264", fixtureCDN), secs: "111.0\n", remuxed: []byte("re-encoded")}
-		f := newTestFetcher(t, tools, true)
-		_, err := f.Fetch(context.Background(), tiktokVideo, 8<<20)
-		var offer Reencoder
-		if !errors.As(err, &offer) {
-			t.Fatalf("Fetch() = %v, want an offer to re-encode", err)
-		}
-		if _, err := offer.Run(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-		ff, probe := tools.ran("ffmpeg"), tools.ran("ffprobe")
-		if len(ff) != 1 || len(probe) != 1 {
-			t.Fatalf("ffmpeg ran %d times and ffprobe %d, want once each", len(ff), len(probe))
-		}
-		n := 0
-		for i, a := range ff[0] {
-			if strings.Contains(strings.ToLower(a), "cookie:") || a != fixtureFFmpegCookies && strings.Contains(a, "aB/cD+eF") {
-				t.Errorf("ffmpeg got the cookies outside -cookies, in %q", a)
-			}
-			if a == "-cookies" {
-				n++
-				if ff[0][i+1] != fixtureFFmpegCookies || ff[0][i+2] != "-i" {
-					t.Errorf("ffmpeg got -cookies %q then %q, want the cookies right before -i", ff[0][i+1], ff[0][i+2])
-				}
-			}
-		}
-		if n != 1 {
-			t.Errorf("ffmpeg got -cookies %d times, want once for its one input", n)
-		}
-		// What came out is a file on disk: ffprobe reads it without cookies or headers.
-		if slices.Contains(probe[0], "-cookies") || slices.Contains(probe[0], "-headers") || slices.Contains(probe[0], "-protocol_whitelist") {
-			t.Errorf("ffprobe ran as %q on the file that came out, want no network options", probe[0])
-		}
-	})
-}
-
-func TestInputArgsDropsHeaderInjection(t *testing.T) {
-	fm := format{URL: "https://v.cdn.test/x.mp4", Headers: map[string]string{
-		"Referer":      "r",
-		"X-Value":      "ok\r\nEvil: 1",
-		"X-Key\nEvil":  "1",
-		"X-Bare-CR":    "a\rb",
-		"X-Bare-LF\n":  "",
-		"COOKIE":       "a=1",
-		"X-Fine-Value": "kept, with: a colon",
-	}}
-	want := []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-headers", "Referer: r\r\nX-Fine-Value: kept, with: a colon\r\n", "-i", fm.URL}
-	if got := inputArgs(fm); !slices.Equal(got, want) {
-		t.Errorf("inputArgs =\n%q, want\n%q", got, want)
+	if want := []string{"/prog.mp4", "/prog.mp4", "/hi.mp4", "/a.mp4", "/mid.mp4"}; !slices.Equal(srv.paths, want) {
+		t.Errorf("the bot asked for %q, want %q", srv.paths, want)
 	}
-	delete(fm.Headers, "Referer")
-	delete(fm.Headers, "X-Fine-Value")
-	want = []string{"-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-i", fm.URL}
-	if got := inputArgs(fm); !slices.Equal(got, want) {
-		t.Errorf("inputArgs with nothing left to send =\n%q, want no -headers at all:\n%q", got, want)
+	for i, h := range srv.headers {
+		if h.Get("Cookie") != cookieHeader(parseCookies(fixtureCookies)) || h.Get("Referer") != "https://www.instagram.com/" {
+			t.Errorf("%s was asked for with %v, want the format's cookies and headers", srv.paths[i], h)
+		}
+	}
+	if left := tempFiles(t, f); len(left) != 0 {
+		t.Errorf("temp files left behind: %v", left)
 	}
 }
 
@@ -1569,11 +1518,11 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 	}
 
 	t.Run("403", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "no", http.StatusForbidden)
 		}))
 		defer srv.Close()
-		_, err := New(Tools{}).download(context.Background(), signed(srv.URL), 100)
+		_, err := localFetcher().download(context.Background(), signed(srv.URL), 100)
 		cleanErr(t, err)
 		if !strings.Contains(err.Error(), "403") {
 			t.Errorf("download error = %v, want the 403", err)
@@ -1585,7 +1534,7 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 			"403 no: https://cdn.test/v.mp4?sig=made-up-signature " + strings.Repeat("x", 5000): "download: 403 Forbidden",
 			"599 sid=1%7Cabc%7Cdef": "download: 599",
 		} {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, buf, err := w.(http.Hijacker).Hijack()
 				if err != nil {
 					t.Error(err)
@@ -1595,7 +1544,7 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 				buf.WriteString("HTTP/1.1 " + status + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 				buf.Flush()
 			}))
-			_, err := New(Tools{}).download(context.Background(), signed(srv.URL), 100)
+			_, err := localFetcher().download(context.Background(), signed(srv.URL), 100)
 			srv.Close()
 			cleanErr(t, err)
 			if err.Error() != want {
@@ -1604,9 +1553,9 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 		}
 	})
 	t.Run("network error", func(t *testing.T) {
-		srv := httptest.NewServer(http.NotFoundHandler())
+		srv := httptest.NewTLSServer(http.NotFoundHandler())
 		srv.Close() // connection refused
-		_, err := New(Tools{}).download(context.Background(), signed(srv.URL), 100)
+		_, err := localFetcher().download(context.Background(), signed(srv.URL), 100)
 		cleanErr(t, err)
 	})
 	t.Run("an address with white space in it", func(t *testing.T) {
@@ -1634,7 +1583,7 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 					return errors.New("ffmpeg: exit status 1: " + lastLine(strings.Join(args, " ")))
 				}
 				f := newTestFetcher(t, tools, true)
-				_, err = f.Fetch(context.Background(), "https://video.example/v/1", 20<<20)
+				_, err = f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", 20<<20)
 				cleanErr(t, err)
 				if !errors.Is(err, ErrNoVideo) {
 					t.Errorf("%s at %q: Fetch() = %v, want ErrNoVideo", name, path, err)
@@ -1646,7 +1595,7 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 			}
 		}
 		for addr, want := range map[string]bool{
-			"https://cdn.test/v.mp4?sig=s": true, "http://cdn.test/v.mp4": true, "https://cdn.test/v%201.mp4": true,
+			"https://cdn.test/v.mp4?sig=s": true, "http://cdn.test/v.mp4": false, "https://cdn.test/v%201.mp4": true,
 			"https://cdn.test/v 1.mp4": false, "https://cdn.test/v.mp4\n": false, " https://cdn.test/v.mp4": false, "ftp://cdn.test/v.mp4": false,
 		} {
 			if got := (format{URL: addr, Protocol: "https"}).direct(); got != want {
@@ -1655,18 +1604,18 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 		}
 	})
 	t.Run("cancelled", func(t *testing.T) {
-		srv := httptest.NewServer(http.NotFoundHandler())
+		srv := httptest.NewTLSServer(http.NotFoundHandler())
 		defer srv.Close()
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		_, err := New(Tools{}).download(ctx, signed(srv.URL), 100)
+		_, err := localFetcher().download(ctx, signed(srv.URL), 100)
 		cleanErr(t, err)
 		if !errors.Is(err, context.Canceled) {
 			t.Errorf("download error = %v, want it to still be the cancellation", err)
 		}
 	})
 	t.Run("the twin fails too", func(t *testing.T) {
-		srv := httptest.NewServer(http.NotFoundHandler())
+		srv := httptest.NewTLSServer(http.NotFoundHandler())
 		srv.Close()
 		answer := strings.ReplaceAll(fixture(t, "tiktok_ladder", srv.URL), `.mp4"`, `.mp4?sig=made-up-signature"`)
 		f := newTestFetcher(t, &fakeTools{info: answer}, true)
@@ -1675,12 +1624,12 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 	})
 	t.Run("a redirect to an address that doesn't parse", func(t *testing.T) {
 		// Go's client quotes the Location it can't parse, twice.
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Location", "https://cdn two.test/w.mp4?sig=made-up-signature")
 			w.WriteHeader(http.StatusFound)
 		}))
 		defer srv.Close()
-		_, err := New(Tools{}).download(context.Background(), signed(srv.URL), 100)
+		_, err := localFetcher().download(context.Background(), signed(srv.URL), 100)
 		cleanErr(t, err)
 		if !strings.Contains(err.Error(), "Location") || strings.Contains(err.Error(), "cdn two") {
 			t.Errorf("download error = %v, want the bad Location reported without it", err)
@@ -1712,23 +1661,23 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 	t.Run("a share link's redirect that doesn't parse, from a server", func(t *testing.T) {
 		// A client would refuse this Location and quote it. The one request reads it as text.
 		const location = "https://cdn two.test/w.mp4?sig=made-up-signature"
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Location", location)
 			w.WriteHeader(http.StatusFound)
 		}))
 		defer srv.Close()
-		loc, err := New(Tools{}).location(context.Background(), srv.URL+"/share/r/MadeUpCode1/")
+		loc, err := localFetcher().location(context.Background(), srv.URL+"/share/r/MadeUpCode1/")
 		if err != nil || loc != location {
 			t.Fatalf("location = %q, %v; want the Location as it came", loc, err)
 		}
-		if target, ok := redirectTarget(shareAsked, loc); ok {
+		if target, ok := redirectTarget(shareAsked, loc, facebookSite); ok {
 			t.Errorf("redirectTarget = %q, want it refused", target)
 		}
 	})
 	t.Run("a share link's server that's gone", func(t *testing.T) {
-		srv := httptest.NewServer(http.NotFoundHandler())
+		srv := httptest.NewTLSServer(http.NotFoundHandler())
 		srv.Close() // connection refused
-		_, err := New(Tools{}).location(context.Background(), srv.URL+"/share/r/MadeUpCode1/?sig=made-up-signature")
+		_, err := localFetcher().location(context.Background(), srv.URL+"/share/r/MadeUpCode1/?sig=made-up-signature")
 		cleanErr(t, err)
 	})
 	t.Run("a tool quoting its cookies option", func(t *testing.T) {
@@ -1764,11 +1713,16 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 		}
 	})
 	t.Run("an offer to re-encode", func(t *testing.T) {
-		// The offer takes the source's signed address and its cookies to ffmpeg, and prints neither
-		// whatever the verb: its fields are the reason, a number and a func.
+		// The offer holds the source's signed address and its cookies, and prints neither whatever the
+		// verb: its fields are the reason, a number and a func.
 		answer := strings.ReplaceAll(fixture(t, "tiktok_single_h264", fixtureCDN), `.mp4"`, `.mp4?sig=made-up-signature"`)
 		tools := &fakeTools{info: answer, secs: "50.0\n", remuxed: []byte("re-encoded")}
 		f := newTestFetcher(t, tools, true)
+		var asked []*http.Request
+		f.http.Transport = roundTripper(func(r *http.Request) (*http.Response, error) {
+			asked = append(asked, r)
+			return serving(mp4("avc1")).Transport.RoundTrip(r)
+		})
 		_, err := f.Fetch(context.Background(), tiktokVideo, 8<<20)
 		var offer Reencoder
 		if !errors.As(err, &offer) {
@@ -1784,9 +1738,14 @@ func TestErrorsHoldNoCookieOrAddress(t *testing.T) {
 		tools.ffErr = errors.New("ffmpeg: signal: killed: ")
 		_, err = offer.Run(ctx)
 		cleanErr(t, err)
-		// ffmpeg did get both: they're what the offer keeps to itself.
-		if args := strings.Join(tools.ran("ffmpeg")[0], " "); !strings.Contains(args, "?sig=made-up-signature") || !strings.Contains(args, "aB/cD+eF==") {
-			t.Errorf("ffmpeg ran without the signed address or the cookies:\n%s", args)
+		// The request for the source did have both, and ffmpeg neither.
+		if len(asked) == 0 || asked[0].URL.Query().Get("sig") != "made-up-signature" || asked[0].Header.Get("Cookie") != fixtureCookieHeader {
+			t.Errorf("requests = %v, want the signed address asked for with its cookies", asked)
+		}
+		for _, c := range tools.commands {
+			if c[0] != "yt-dlp" {
+				clean(t, strings.ReplaceAll(strings.Join(c, " "), ".mp4", "")) // its temp files end in .mp4
+			}
 		}
 	})
 }
@@ -1883,7 +1842,7 @@ func TestExecRunnerKeepsTheEndOfStderr(t *testing.T) {
 		t.Setenv("CIABOT_TEST_STDERR_LAST", last)
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
-		_, err := execRunner(context.Background(), os.Args[0], "-test.run=^TestExecRunnerKeepsTheEndOfStderr$")
+		_, err := execRunner(context.Background(), tool{path: os.Args[0], memory: 1 << 30}, "-test.run=^TestExecRunnerKeepsTheEndOfStderr$")
 		runtime.ReadMemStats(&after)
 		return err, after.TotalAlloc - before.TotalAlloc
 	}
@@ -1952,7 +1911,7 @@ func TestToolEnvDropsTheToken(t *testing.T) {
 	// What a tool really gets: this test binary stands in for one.
 	t.Setenv(config.EnvToken, "made-up-token")
 	t.Setenv("CIABOT_TEST_PRINT_ENV", "1")
-	out, err := execRunner(context.Background(), os.Args[0], "-test.run=^TestToolEnvDropsTheToken$")
+	out, err := execRunner(context.Background(), tool{path: os.Args[0], memory: 1 << 30}, "-test.run=^TestToolEnvDropsTheToken$")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1966,7 +1925,7 @@ func TestToolEnvDropsTheToken(t *testing.T) {
 
 func TestFetchOtherCodecFallsToRenditions(t *testing.T) {
 	// The whole file is HEVC, and H.264 only comes as a rendition with its sound apart.
-	srv := newServer(t, nil)
+	srv := newServer(t, map[string][]byte{"/rung.mp4": mp4("avc1"), "/sound.mp4": mp4("mp4a")})
 	answer := func(audio bool) string {
 		entry := func(id, vcodec, acodec string) string {
 			return `{"format_id":"` + id + `","url":"` + srv.URL + `/` + id + `.mp4","protocol":"https","vcodec":"` + vcodec + `","acodec":"` + acodec + `","width":720,"height":1280,"tbr":800}`
@@ -1978,26 +1937,26 @@ func TestFetchOtherCodecFallsToRenditions(t *testing.T) {
 		return `{"id":"x","duration":10,"formats":[` + formats + `]}`
 	}
 
-	tools := &fakeTools{info: answer(true), remuxed: []byte("remuxed")}
+	tools := &fakeTools{info: answer(true), remuxed: file("avc1", "remuxed")}
 	f := newTestFetcher(t, tools, true)
-	v, err := f.Fetch(context.Background(), "https://video.example/v/1", 20<<20)
-	if err != nil || string(v.Data) != "remuxed" || v.How != "dash 720x1280 800 kbps + audio" {
+	v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", 20<<20)
+	if err != nil || !bytes.Equal(v.Data, file("avc1", "remuxed")) || v.How != "dash 720x1280 800 kbps + audio" {
 		t.Errorf("Fetch() = %+v, %v; want the H.264 rendition joined with its sound", v, err)
 	}
-	if len(srv.paths) != 0 {
-		t.Errorf("requests for %v, want none: the whole file is HEVC", srv.paths)
+	if want := []string{"/sound.mp4", "/rung.mp4"}; !slices.Equal(srv.paths, want) {
+		t.Errorf("requests for %v, want %v: the whole file is HEVC", srv.paths, want)
 	}
 
 	tools = &fakeTools{info: answer(true)}
 	f = newTestFetcher(t, tools, false)
-	if _, err := f.Fetch(context.Background(), "https://video.example/v/1", 20<<20); err == nil || !strings.Contains(err.Error(), "no ffmpeg to join them") || errors.Is(err, ErrTooBig) {
+	if _, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", 20<<20); err == nil || !strings.Contains(err.Error(), "no ffmpeg to join them") || errors.Is(err, ErrTooBig) {
 		t.Errorf("Fetch() without ffmpeg = %v, want the error about joining, and no talk of size", err)
 	}
 
 	// The whole file has sound, so a rendition without any isn't the video: no silent copies.
-	tools = &fakeTools{info: answer(false), remuxed: []byte("remuxed")}
+	tools = &fakeTools{info: answer(false), remuxed: file("avc1", "remuxed")}
 	f = newTestFetcher(t, tools, true)
-	if _, err := f.Fetch(context.Background(), "https://video.example/v/1", 20<<20); !errors.Is(err, ErrNoH264) || !strings.Contains(err.Error(), "no separate audio track") {
+	if _, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", 20<<20); !errors.Is(err, ErrNoH264) || !strings.Contains(err.Error(), "no separate audio track") {
 		t.Errorf("Fetch() without an audio track = %v, want ErrNoH264 and the missing audio track", err)
 	}
 	noTools(t, tools)
@@ -2005,7 +1964,7 @@ func TestFetchOtherCodecFallsToRenditions(t *testing.T) {
 
 func TestSizeError(t *testing.T) {
 	srv := newServer(t, map[string][]byte{"/v.mp4": make([]byte, 2000)})
-	f := New(Tools{})
+	f := localFetcher()
 	// The server gave the size: the error has it, in the words it always had.
 	_, err := f.download(context.Background(), format{URL: srv.URL + "/v.mp4"}, 1000)
 	var size *sizeError
@@ -2128,7 +2087,7 @@ func TestFacebookFallsToSD(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			srv, answer := serveFixture(t, tt.fixture)
 			srv.files["/hd.mp4"], srv.files["/sd.mp4"] = tt.hd, file("avc1", "sd")
-			tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: []byte("remuxed")}
+			tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: file("avc1", "remuxed")}
 			f := newTestFetcher(t, tools, true)
 			v, err := f.Fetch(context.Background(), facebookReel, limit)
 			if err != nil || !bytes.Equal(v.Data, file("avc1", "sd")) || v.How != "progressive" {
@@ -2145,7 +2104,7 @@ func TestFacebookFallsToSD(t *testing.T) {
 	for name, hd := range map[string][]byte{"too big": make([]byte, limit+1), "VP9": file("vp09", "hd")} {
 		srv, answer := serveFixture(t, "facebook_reel")
 		srv.files["/hd.mp4"], srv.files["/sd.mp4"] = hd, make([]byte, limit+2)
-		tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: []byte("remuxed")}
+		tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: file("avc1", "remuxed")}
 		f := newTestFetcher(t, tools, true)
 		_, err := f.Fetch(context.Background(), facebookReel, limit)
 		if !errors.Is(err, ErrTooBig) || !strings.Contains(err.Error(), fmt.Sprint(limit+2)) {
@@ -2159,14 +2118,14 @@ func TestFetchDropsNonH264ByHeader(t *testing.T) {
 	// Instagram and Facebook name no codec for a whole file, and it isn't always H.264: the file's
 	// own header says.
 	t.Run("the renditions are H.264", func(t *testing.T) {
-		srv := newServer(t, map[string][]byte{"/prog.mp4": mp4("hvc1")})
-		tools := &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: []byte("remuxed")}
+		srv := newServer(t, map[string][]byte{"/prog.mp4": mp4("hvc1"), "/hi.mp4": mp4("avc1"), "/a.mp4": mp4("mp4a")})
+		tools := &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: file("avc1", "remuxed")}
 		f := newTestFetcher(t, tools, true)
 		v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/AbC_1-x/", 20<<20)
-		if err != nil || string(v.Data) != "remuxed" || v.How != "dash 720x1280 3000 kbps + audio" {
+		if err != nil || !bytes.Equal(v.Data, file("avc1", "remuxed")) || v.How != "dash 720x1280 3000 kbps + audio" {
 			t.Fatalf("Fetch() = %+v, %v; want the best H.264 rendition joined with the audio", v, err)
 		}
-		if want := []string{"/prog.mp4", "/prog.mp4"}; !slices.Equal(srv.paths, want) {
+		if want := []string{"/prog.mp4", "/prog.mp4", "/hi.mp4", "/a.mp4", "/hi.mp4"}; !slices.Equal(srv.paths, want) {
 			t.Errorf("requests for %v, want %v", srv.paths, want)
 		}
 	})
@@ -2182,7 +2141,7 @@ func TestFetchDropsNonH264ByHeader(t *testing.T) {
 		for _, name := range []string{"facebook_no_dash", "facebook_reel"} { // the reel's renditions are AV1
 			srv, answer := serveFixture(t, name)
 			srv.files["/hd.mp4"], srv.files["/sd.mp4"] = file("vp09", "hd"), file("av01", "sd")
-			tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: []byte("remuxed")}
+			tools := &fakeTools{info: answer, secs: "10.0\n", remuxed: file("avc1", "remuxed")}
 			f := newTestFetcher(t, tools, true)
 			_, err := f.Fetch(context.Background(), facebookReel, 20<<20)
 			if !errors.Is(err, ErrNoH264) || errors.Is(err, ErrTooBig) || errors.Is(err, ErrNoVideo) {
@@ -2194,47 +2153,54 @@ func TestFetchDropsNonH264ByHeader(t *testing.T) {
 			noTools(t, tools)
 		}
 	})
-	t.Run("only where yt-dlp names no codec", func(t *testing.T) {
-		// A codec yt-dlp names is taken at its word, as before.
+	t.Run("a rendition yt-dlp calls H.264", func(t *testing.T) {
+		limit := int64(2_000_000)
+		for remuxed, want := range map[string]error{string(mp4("vp09")): ErrNoH264, "not a video": errNotVideo} {
+			srv := newServer(t, map[string][]byte{"/prog.mp4": make([]byte, limit+1), "/hi.mp4": mp4("vp09"), "/mid.mp4": mp4("vp09"), "/a.mp4": mp4("mp4a")})
+			f := newTestFetcher(t, &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: []byte(remuxed)}, true)
+			if v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", limit); v != nil || !errors.Is(err, want) {
+				t.Errorf("Fetch() = %v, %v; want %v", v, err, want)
+			}
+		}
+	})
+	t.Run("also where yt-dlp says H.264", func(t *testing.T) {
 		srv := newServer(t, map[string][]byte{"/v.mp4": mp4("hvc1")})
 		info := `{"id":"x","formats":[{"format_id":"v","url":"` + srv.URL + `/v.mp4","protocol":"https","vcodec":"h264","acodec":"aac"}]}`
 		f := newTestFetcher(t, &fakeTools{info: info}, true)
-		v, err := f.Fetch(context.Background(), "https://video.example/v/1", 20<<20)
-		if err != nil || !bytes.Equal(v.Data, mp4("hvc1")) {
-			t.Errorf("Fetch() = %v, %v; want the file yt-dlp calls H.264", v, err)
+		if v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/x/", 20<<20); v != nil || !errors.Is(err, ErrNoH264) {
+			t.Errorf("Fetch() = %v, %v; want ErrNoH264", v, err)
 		}
 	})
 }
 
-func TestFetchKeepsUnreadableHeader(t *testing.T) {
-	// A file whose header doesn't say is posted, as every file was before the header was read.
-	whole := mp4("hvc1")
-	tests := []struct {
+func TestFetchOnlyReturnsVideos(t *testing.T) {
+	// Only a file whose own header says it's a video is returned, whatever yt-dlp calls it.
+	whole := mp4("avc1")
+	for _, tt := range []struct {
 		name string
 		data []byte
+		ok   bool
 	}{
-		{"not an MP4", []byte("the whole video")},
-		{"an MP4 cut in its header", whole[:len(whole)-40]},
-		{"an MP4 with sound alone", bytes.Join([][]byte{ftyp, box("moov", track("soun", "mp4a"))}, nil)},
-		{"H.264", mp4("avc1")},
-		{"H.264 with its parameters in the stream", mp4("avc3")},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if codec, ok := videoCodec(tt.data); ok && !isH264(codec) {
-				t.Fatalf("videoCodec = %q: this file's header does say", codec)
-			}
-			srv := newServer(t, map[string][]byte{"/prog.mp4": tt.data})
-			tools := &fakeTools{info: infoJSON(srv.URL, true), secs: "10.0\n", remuxed: []byte("remuxed")}
-			f := newTestFetcher(t, tools, true)
-			v, err := f.Fetch(context.Background(), "https://www.instagram.com/reel/AbC_1-x/", 20<<20)
-			if err != nil || !bytes.Equal(v.Data, tt.data) || v.How != "progressive" {
-				t.Fatalf("Fetch() = %+v, %v; want the file as it is", v, err)
-			}
-			if len(srv.paths) != 1 {
-				t.Errorf("requests for %v, want one", srv.paths)
+		{"H.264", whole, true},
+		{"H.264 with its parameters in the stream", mp4("avc3"), true},
+		{"nothing", nil, false},
+		{"a page", []byte("<!doctype html><title>Log in</title>"), false},
+		{"JSON", []byte(`{"ok":true}`), false},
+		{"an MP4 cut in its header", whole[:len(whole)-40], false},
+		{"an MP4 with sound alone", bytes.Join([][]byte{ftyp, box("moov", track("soun", "mp4a"))}, nil), false},
+	} {
+		for codec, named := range map[string]string{"unnamed": "", "named": `"vcodec":"h264","acodec":"aac",`} {
+			srv := newServer(t, map[string][]byte{"/v.mp4": tt.data})
+			info := `{"id":"x","duration":10,"formats":[{"format_id":"v",` + named + `"url":"` + srv.URL + `/v.mp4","protocol":"https"}]}`
+			tools := &fakeTools{info: info, remuxed: file("avc1", "remuxed")}
+			v, err := newTestFetcher(t, tools, true).Fetch(context.Background(), "https://www.instagram.com/reel/x/", 20<<20)
+			switch {
+			case tt.ok && (err != nil || !bytes.Equal(v.Data, tt.data)):
+				t.Errorf("%s, its codec %s: Fetch() = %v, %v; want the file", tt.name, codec, v, err)
+			case !tt.ok && (v != nil || !errors.Is(err, errNotVideo)):
+				t.Errorf("%s, its codec %s: Fetch() = %v, %v; want it refused", tt.name, codec, v, err)
 			}
 			noTools(t, tools)
-		})
+		}
 	}
 }

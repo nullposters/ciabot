@@ -35,6 +35,9 @@ var version = "dev"
 var buildInfo embed.FS
 
 func main() {
+	if err := hideProcess(); err != nil {
+		fmt.Fprintln(os.Stderr, "ciabot: hide the process:", err)
+	}
 	if len(os.Args) > 1 && os.Args[1] == "video" {
 		os.Exit(videoCmd(os.Args[2:]))
 	}
