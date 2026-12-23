@@ -1373,13 +1373,16 @@ extension SyncGatewayTests {
         let recheck = SyncPermissionRecheck()
         let (blocked, release) = AsyncStream<Void>.makeStream()
         let client = RecordingDiscordClient { call in
+            if case .api(.listGuildApplicationCommands) = call.request.endpoint { return .init(json: "[]") }
+            if case .api(.addMessageReaction) = call.request.endpoint { return .init(204) }
             if case .api(.getGuild(let guild)) = call.request.endpoint, guild == "2" {
                 await recheck.waitIfArmed(blocked)
             }
             return try await channel.respond(call)
         }
+        let now = Date(timeIntervalSince1970: 1_767_323_045)
         let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
-                               download: channel.download, diagnostic: { _ in })
+                               download: channel.download, now: { now }, diagnostic: { _ in })
         let commands = DiscordCommands(client: client, settings: config, store: store)
         let received = ReceivedMessages()
         let limit = 272
@@ -1395,7 +1398,9 @@ extension SyncGatewayTests {
             await received.receive(message, settings, policy)
         }
         for id: UInt64 in [2, 4] {
-            let details = try decode(Gateway.GuildCreate.self, guild(String(id), channels: [["id": "50", "type": 0]]))
+            var server = guild(String(id), channels: [["id": "50", "type": 0]])
+            server["owner_id"] = "3"
+            let details = try decode(Gateway.GuildCreate.self, server)
             try await gateway.handle(.guildCreate(details))
             try await store.updateSettings(for: id) { $0.enabled = false }
         }
@@ -1414,13 +1419,21 @@ extension SyncGatewayTests {
         send(.channelUpdate(update))
         try #require(await waitForGatewayCondition { await recheck.entered })
         try send(Self.peerStatus("online"))
-        for id in (1...2000).lazy.filter(Self.peerWins).prefix(limit + 1) { try sendMessage(id, in: "2") }
-        let accepted = Array((1...2000).lazy.filter { !Self.peerWins($0) }.prefix(winners))
+        let start = Int(SyncRoleProtocol.firstID(at: now))
+        let ids = start..<(start + 2000)
+        for id in ids.lazy.filter(Self.peerWins).prefix(limit + 1) { try sendMessage(id, in: "2") }
+        let accepted = Array(ids.lazy.filter { !Self.peerWins($0) }.prefix(winners))
         for id in accepted { try sendMessage(id, in: "2") }
-        let unrelated = 3001
+        let unrelated = start + 3001
         try sendMessage(unrelated, in: "4")
         #expect(await waitForGatewayCondition { await received.currentIDs == [UInt64(unrelated)] })
         #expect(await received.entries.map { $0.0.guildID } == [4])
+        #expect(await client.calls.contains {
+            if case .api(.addMessageReaction(_, let target, _)) = $0.request.endpoint {
+                return target.rawValue == String(unrelated)
+            }
+            return false
+        })
         #expect(try await store.leaderboard("js", for: 4).entries.map(\.count) == [1])
 
         release.finish()
