@@ -388,9 +388,8 @@ actor DiscordSync {
         }
     }
 
-    /// Leave time for both a receipt lookup and inbound progress between POST
-    /// retries. Cancelling a slow read preserves the last committed cursor.
-    private func boundedRead<Value: Sendable>(_ work: @escaping @Sendable () async throws -> Value) async throws -> Value {
+    /// Bound receipt lookups so an unavailable channel leaves time for a nonce retry.
+    private func boundedLookup<Value: Sendable>(_ work: @escaping @Sendable () async throws -> Value) async throws -> Value {
         try await withThrowingTaskGroup(of: Value.self) { group in
             group.addTask(operation: work)
             group.addTask {
@@ -403,12 +402,12 @@ actor DiscordSync {
         }
     }
 
-    private func retry(_ pending: Attempt, history: SyncHistory) async throws {
+    private func retry(_ pending: Attempt, history: SyncHistory, whileReading: Bool = false) async throws {
         var checkingWithdrawals = false
         do {
             if let since = pending.uncertainSince {
                 do {
-                    if let found = try await boundedRead({
+                    if let found = try await boundedLookup({
                         try await history.findPost(nonce: pending.nonce, after: pending.checkedThrough ?? pending.after) { cursor in
                             await self.checkpointLookup(through: cursor, nonce: pending.nonce)
                         }
@@ -423,19 +422,21 @@ actor DiscordSync {
                     try await upload(pending, history: history)
                     return
                 }
+                guard attempt?.nonce == pending.nonce else { return }
                 if pending.batch.hasRecords { try await store.rejectSyncUpload(pending.batch) }
-                attempt?.uncertainSince = nil
+                if attempt?.nonce == pending.nonce { attempt?.uncertainSince = nil }
             }
             // Earlier retries may already have removed the records from this batch.
             if pending.batch.hasRecords, try await store.nextSyncBatch(guild: history.guild, now: now())?.hasRecords == true {
+                // A definite rejection needs an ordered read before resending records.
+                guard !whileReading else { return }
                 checkingWithdrawals = true
-                _ = try await boundedRead { try await self.read(history) }
+                try await read(history, serviceUploads: false)
                 checkingWithdrawals = false
-                guard attempt?.nonce == pending.nonce else { return }
             }
             try await upload(pending, history: history)
         } catch {
-            if !checkingWithdrawals { _ = try? await boundedRead { try await self.read(history) } }
+            if !whileReading && !checkingWithdrawals { _ = try? await read(history) }
             throw error
         }
     }
@@ -446,21 +447,34 @@ actor DiscordSync {
     }
 
     @discardableResult
-    private func read(_ history: SyncHistory, allowGap: Bool = false) async throws -> Bool {
+    private func read(_ history: SyncHistory, allowGap: Bool = false, serviceUploads: Bool = true) async throws -> Bool {
         try checkDelivery(history)
         let checking = generation
         let expected = receipt
-        // Keep one ordered reader alive through slow downloads. The worker remains
-        // the only sender, and never starts a new POST during retry reconciliation.
+        // Keep the ordered reader alive through upload failures and retries.
+        // The worker remains the only sender.
         let (ticks, tick) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        if attempt == nil { flushTicks = tick }
+        if serviceUploads { flushTicks = tick }
         defer { flushTicks = nil }
         async let progress: UInt64 = {
             defer { tick.finish() }
             return try await history.read { id, nonce in await self.accept(id: id, nonce: nonce) }
         }()
-        // An upload failure must reach the retry path, even when history gaps are allowed.
-        for await _ in ticks { try await flush(history) }
+        var uploadFailure: (any Error)?
+        for await _ in ticks {
+            do {
+                if let pending = attempt {
+                    try await retry(pending, history: history, whileReading: true)
+                } else {
+                    try await flush(history)
+                }
+                if attempt == nil { uploadFailure = nil }
+            } catch {
+                try checkDelivery(history)
+                uploadFailure = error
+            }
+        }
+        let caughtUp: Bool
         do {
             let cursor = try await progress
             await store.finishSyncRead(through: cursor)
@@ -477,13 +491,15 @@ actor DiscordSync {
             // A successful ordered read has applied the saved cursor's backlog.
             try checkDelivery(history)
             try completeReplay(generation: checking)
-            return true
+            caughtUp = true
         } catch {
             try checkDelivery(history)
             guard allowGap else { throw error }
             diagnostic("Sync history is incomplete. Retrying from the saved position.")
-            return false
+            caughtUp = false
         }
+        if let uploadFailure { throw uploadFailure }
+        return caughtUp
     }
 
     private func accept(id: UInt64, nonce: String) async {
@@ -511,13 +527,17 @@ actor DiscordSync {
 
     private func upload(_ pending: Attempt, history: SyncHistory) async throws {
         try checkDelivery(history)
+        // A concurrent history read can observe and acknowledge this nonce.
+        guard attempt?.nonce == pending.nonce else { return }
         let firstAttempt = attempt?.uncertainSince == nil
         guard let data = try await store.syncUploadData(for: pending.batch, uncertain: !firstAttempt) else {
+            guard attempt?.nonce == pending.nonce else { return }
             attempt = nil
             await store.acknowledgeSync(pending.batch)
             return
         }
         try checkDelivery(history)
+        guard attempt?.nonce == pending.nonce else { return }
         if firstAttempt { attempt?.uncertainSince = now() }
         // A new POST can make this nonce visible in history, so restart any lookup.
         attempt?.checkedThrough = nil
@@ -526,7 +546,7 @@ actor DiscordSync {
                                                bot: bot, nonce: pending.nonce, session: sessionIsCurrent)
             await accept(id: id, nonce: pending.nonce)
         } catch let refusal as SyncUpload.Rejected {
-            if firstAttempt {
+            if firstAttempt, attempt?.nonce == pending.nonce {
                 attempt?.uncertainSince = nil
                 try await store.rejectSyncUpload(pending.batch)
             }
