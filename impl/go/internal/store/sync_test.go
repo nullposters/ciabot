@@ -427,3 +427,24 @@ func TestStillSeesOnlyChangesHeard(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A read that fails halfway returns nothing: what it has so far would look complete.
+func TestSyncHoldersFailsWhole(t *testing.T) {
+	st, ctx := openTemp(t), t.Context()
+	if _, err := st.EnsureGuild(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"DROP TABLE enlist_days",
+		"DROP TABLE enlist_files",
+		// An overflow, once the rows of the other tables are read.
+		"CREATE VIEW enlist_files AS SELECT guild_id, abs(-9223372036854775807 - guild_id) AS user_id FROM guild_settings",
+	} {
+		if _, err := st.db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if held, err := st.SyncHolders(ctx); err == nil || held != nil {
+		t.Errorf("got %v and error %v, want only an error", held, err)
+	}
+}

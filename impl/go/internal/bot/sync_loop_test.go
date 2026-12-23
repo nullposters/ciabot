@@ -310,6 +310,8 @@ func TestSyncInfoThroughAnOutage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			client, err := disgo.New("MTIz.x.y", disgobot.WithDefaultGateway(), disgobot.WithCacheConfigOpts(cache.WithCaches(cache.FlagsAll)))
 			must(t)(nil, err)
+			r, _, _ := newTestRunner(t, &fakeSyncAPI{}, nil)
+			defer r.listen(t.Context(), client)()
 			seq := 0
 			send := func(kind gateway.EventType, e gateway.EventData) {
 				seq++
@@ -344,6 +346,9 @@ func TestSyncInfoThroughAnOutage(t *testing.T) {
 				send(gateway.EventTypeReady, ready)
 				check("in the outage, connected again", false)
 			}
+			// disgo adds the server first, then what is in it.
+			client.Caches.AddGuild(create.CacheGuild)
+			check("coming back", false)
 			send(gateway.EventTypeGuildCreate, create)
 			check("after the outage", true)
 

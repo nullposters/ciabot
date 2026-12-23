@@ -366,8 +366,6 @@ func (a *syncApplier) step(step syncStep) error {
 	switch {
 	case step.bad != nil:
 		return step.bad
-	case step.add != nil && a.reading():
-		return a.tx.Try(func() error { return a.add(step.add) })
 	case step.add != nil:
 		return a.add(step.add)
 	}

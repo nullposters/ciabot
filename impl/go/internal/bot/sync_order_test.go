@@ -367,6 +367,19 @@ func TestSyncKeepsAMessageSentTwice(t *testing.T) {
 	}
 }
 
+// A count that never counts for the channel is forgotten, though its event is skipped.
+func TestSyncForgetsACountWithoutATally(t *testing.T) {
+	s, st, _, _ := newTestSyncer(t)
+	must(t)(nil, s.start(t.Context()))
+	delete(s.known.tallies, "pets")
+	countPet(t, st, 0)
+	s.batch = syncBatch{}
+	must(t)(nil, s.apply(t.Context(), syncTestSelf, 9000, readEvents(t, s, countEvent(syncMessageID)), syncTestNow))
+	if simSeen(t, st, store.SeenMessage{Kind: store.SeenCount, Scope: "pets", Message: syncMessageID}) {
+		t.Error("still remembered")
+	}
+}
+
 func settingsText(t *testing.T, st *store.Store) string {
 	t.Helper()
 	settings, err := st.Settings(t.Context(), syncTestGuild)

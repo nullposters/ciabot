@@ -682,6 +682,10 @@ func (r *syncRunner) listen(ctx context.Context, client *disgobot.Client) (stop 
 				}
 			})
 		}),
+		disgobot.NewListenerFunc(func(e *events.GuildReady) {
+			// disgo doesn't do this for a server that comes back from an outage in a new session.
+			client.Caches.SetGuildUnavailable(e.GuildID, false)
+		}),
 		disgobot.NewListenerFunc(func(*events.GuildsReady) { start() }),
 		disgobot.NewListenerFunc(func(e *events.GuildMessageCreate) {
 			if e.ChannelID == r.channel {
@@ -740,11 +744,11 @@ func (c clientSyncInfo) guildOf(channelID snowflake.ID) (snowflake.ID, bool) {
 }
 
 // loaded reports whether Discord has sent a server and it is up. Otherwise its roles and channels
-// aren't in the cache, which doesn't mean they are gone. IsGuildUnavailable can't tell: it stays set
-// for a server that comes back in a new session.
+// aren't in the cache, or not all of them, which doesn't mean they are gone. A server that comes back
+// is unready or unavailable until everything is.
 func (c clientSyncInfo) loaded(guildID snowflake.ID) bool {
 	_, ok := c.caches.Guild(guildID)
-	return ok && !c.caches.IsGuildUnready(guildID)
+	return ok && !c.caches.IsGuildUnready(guildID) && !c.caches.IsGuildUnavailable(guildID)
 }
 
 func (c clientSyncInfo) hasRole(guildID, roleID snowflake.ID) bool {

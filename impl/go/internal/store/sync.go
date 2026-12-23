@@ -242,7 +242,10 @@ func (s *Store) SyncHolders(ctx context.Context) (map[snowflake.ID]SyncHolders, 
 		}
 		out[snowflake.ID(guild)] = h
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list tallies and files: %w", err)
+	}
+	return out, nil
 }
 
 // BadValue reports whether a change failed because of a value that can't be stored, which no other
