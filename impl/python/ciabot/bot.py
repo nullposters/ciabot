@@ -521,9 +521,10 @@ class CiaBot(discord.Client):
             logger.error("Not syncing: the sync channel %s can't be used: %s", channel_id, problem)
             return
 
-        async def send(text: str, body: bytes) -> None:
+        async def send(text: str, body: bytes) -> int:
             file = discord.File(io.BytesIO(body), filename=SYNC_FILENAME)
-            await channel.send(text, file=file, allowed_mentions=discord.AllowedMentions.none())
+            sent = await channel.send(text, file=file, allowed_mentions=discord.AllowedMentions.none())
+            return sent.id
 
         guild_id = channel.guild.id
         self.store.ensure_guild(guild_id)

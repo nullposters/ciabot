@@ -731,6 +731,8 @@ class Store:
         self._tallies.pop(guild_id, None)
         if deleted:
             self._changed(guild_id, "settings")
+            # Its counts went with it: one made again under its name before sync sends starts at none.
+            self._changed(guild_id, "counts", tally=name)
         return bool(deleted)
 
     def reset_tally(self, guild_id: int, name: str) -> None:

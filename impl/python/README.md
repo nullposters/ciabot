@@ -479,6 +479,8 @@ From then on:
 - **Without Presence Intent** the bot can't see whether the others are online. It says so in its log when it starts, keeps syncing, and acts on every message, so messages are acted on twice until it's turned on.
 - **Messages are counted once.** A message already counted by another bot isn't counted again, even when two bots acted on it while one was coming online. A bot that was down catches up when it starts, from the sync channel's history, and gets the counts of the messages it missed from the others.
 - **The newest change wins.** A setting, a pause, a person's RAADS-R score or dossier changed on two bots at once ends up the same on both: whichever change reached the channel last.
+- **The bots end up the same, whatever order things happen in.** A bot's records are what the sync channel says, as far as it has read, with its own changes that haven't come back through the channel yet on top. So a tally reset, a data import or a push read late doesn't wipe out a message counted since, and a message counted just after a reset counts once (#255). A bot's own message that hasn't come back after 30 minutes stops holding back the others' changes, with a warning in its log.
+- **One known gap:** two admins making and deleting the same tally through different bots within a few seconds of each other, while it's counting, can leave its counts different on the bots. `/cia-admin sync push` puts that right.
 - **Changes go out within a few seconds**, gathered into one message. If the channel can't be written to, they're kept and tried again.
 - **Nothing else is moved:** each bot keeps its own webhooks, and what it only keeps in memory.
 
