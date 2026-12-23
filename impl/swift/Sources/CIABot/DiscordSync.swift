@@ -26,6 +26,9 @@ actor DiscordSync {
     private var validation: Task<UInt64?, Never>?
     private var generation: UInt64 = 0
     private(set) var validatedGuild: UInt64?
+    private var discoveredGuild: UInt64?
+    private var capturing = false
+    private var captureWaiters: [UUID: (guild: UInt64, ready: AsyncStream<Void>.Continuation)] = [:]
     private var disconnected = true
     private var sessionIsCurrent: GatewayConnection.IsCurrent?
     private var stopped = false
@@ -55,8 +58,7 @@ actor DiscordSync {
         self.diagnostic = diagnostic
     }
 
-    /// Intake invalidates the old session synchronously. Only the delivery worker
-    /// waits for the REST checks, so a slow channel lookup cannot stall commands.
+    /// Intake invalidates the old delivery session without waiting for the REST checks.
     func gatewayUpdate(_ event: Gateway.Event.Payload, session: GatewayConnection.IsCurrent? = nil) -> Task<UInt64?, Never>? {
         guard !stopped, let channel = configuredChannel else { return nil }
         let scope = validatedGuild ?? settings.syncRoles?.guild ?? settings.syncState?.expectedGuild
@@ -94,6 +96,7 @@ actor DiscordSync {
         if socketClosed, sessionIsCurrent?() == true { return guild }
         disconnected = true
         generation &+= 1
+        releaseCaptureWaiters(allowWrites: false)
         suspendDelivery()
         // Replayed MESSAGE_CREATE events arrive between HELLO and RESUMED.
         return guild
@@ -101,6 +104,45 @@ actor DiscordSync {
 
     private var configuredChannel: UInt64? { settings.syncState?.channel ?? settings.syncRoles?.channel }
     private var connected: Bool { !disconnected && sessionIsCurrent?() != false }
+
+    var potentialStateGuild: UInt64? { validatedGuild ?? settings.syncState?.expectedGuild ?? discoveredGuild }
+
+    /// Local changes can be captured as soon as privacy is verified, even before history is available.
+    func waitForCapture(guild: UInt64) async throws {
+        guard settings.syncState != nil, !stopped, !capturing,
+              potentialStateGuild.map({ $0 == guild }) ?? true else { return }
+        if connected {
+            let id = UUID()
+            let (updates, ready) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingOldest(1))
+            captureWaiters[id] = (guild, ready)
+            defer { captureWaiters.removeValue(forKey: id) }
+            for await _ in updates {
+                try Task.checkCancellation()
+                return
+            }
+        }
+        try Task.checkCancellation()
+        throw CommandInputError("Sync setup was interrupted. Please try again after the bot reconnects.")
+    }
+
+    private func releaseCaptureWaiters(allowWrites: Bool, except guild: UInt64? = nil) {
+        for waiter in captureWaiters.values where waiter.guild != guild {
+            if allowWrites { waiter.ready.yield(()) }
+            waiter.ready.finish()
+        }
+    }
+
+    private func discoverGuild(_ guild: UInt64, generation checking: UInt64) {
+        guard !stopped, connected, checking == generation else { return }
+        discoveredGuild = guild
+        releaseCaptureWaiters(allowWrites: true, except: guild)
+    }
+
+    private func captureInitialized(generation checking: UInt64) throws {
+        guard !stopped, connected, checking == generation else { throw CancellationError() }
+        capturing = true
+        releaseCaptureWaiters(allowWrites: true)
+    }
 
     @discardableResult
     func ready() async -> UInt64? {
@@ -130,7 +172,10 @@ actor DiscordSync {
     }
 
     private func reopen(channel: UInt64) async -> UInt64? {
-        defer { validation = nil }
+        defer {
+            validation = nil
+            if !connected { releaseCaptureWaiters(allowWrites: false) }
+        }
         await roles?.value
         await timer?.value
         await worker?.value
@@ -139,12 +184,14 @@ actor DiscordSync {
             let guild: UInt64
             do {
                 guild = try await SyncChannel.validate(client: client, channel: channel, bot: bot,
-                    expectedGuild: validatedGuild ?? settings.syncRoles?.guild ?? settings.syncState?.expectedGuild)
+                    expectedGuild: validatedGuild ?? settings.syncRoles?.guild ?? settings.syncState?.expectedGuild,
+                    onGuild: { await self.discoverGuild($0, generation: checking) })
             } catch {
                 guard !stopped, connected else { return nil }
                 guard checking == generation else { continue }
                 stopped = true
                 diagnostic("Sync is disabled. \(error.description)")
+                releaseCaptureWaiters(allowWrites: true)
                 await store.stopSync()
                 return nil
             }
@@ -159,7 +206,7 @@ actor DiscordSync {
             let history = SyncHistory(client: client, store: store, settings: state, guild: guild, bot: bot,
                                       download: download, now: now, diagnostic: diagnostic)
             do {
-                try await history.start()
+                try await history.start { try await self.captureInitialized(generation: checking) }
                 guard !stopped, connected, checking == generation else { continue }
                 activeGuild = guild
             } catch {
@@ -395,6 +442,7 @@ actor DiscordSync {
 
     func shutdown() async {
         stopped = true
+        releaseCaptureWaiters(allowWrites: false)
         suspendDelivery()
         validation?.cancel()
         _ = await validation?.value

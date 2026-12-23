@@ -65,9 +65,9 @@ actor DiscordCommands {
         }
     }
 
-    func handle(_ interaction: Interaction) async {
+    func handle(_ interaction: Interaction, sync: DiscordSync? = nil) async {
         if interaction.type == .messageComponent {
-            await transfer.handle(interaction)
+            await transfer.handle(interaction, sync: sync)
             return
         }
         let autocomplete = interaction.type == .applicationCommandAutocomplete
@@ -94,7 +94,7 @@ actor DiscordCommands {
                 }
             }
             if deferred, request.root == .admin, request.path == ["export"] || request.path == ["import"] {
-                await transfer.handle(interaction, request: request)
+                await transfer.handle(interaction, request: request, sync: sync)
                 return
             }
             var stickers: [CommandSticker] = []
@@ -107,6 +107,7 @@ actor DiscordCommands {
             }
             let member = dossier ? Self.dossierMember(for: request, interaction: interaction) : nil
             let caller = (interaction.member?.user ?? interaction.user).flatMap { UInt64($0.id.rawValue) }
+            if Self.changesSyncState(request) { try await sync?.waitForCapture(guild: request.guildID) }
             response = try await dispatch.handle(request, stickers: stickers, dossierMember: member, caller: caller, deferBoard: { [client] in
                 try await boardAcknowledgement.send(client: client, interaction: interaction)
             }, memberRoles: { user in await self.roles(of: user, guild: request.guildID) })
@@ -131,6 +132,22 @@ actor DiscordCommands {
         } catch {
             // A transport failure may have occurred after Discord accepted the callback.
             report("Send interaction response", guildID: guildID, error: error)
+        }
+    }
+
+    private static func changesSyncState(_ request: CommandRequest) -> Bool {
+        guard request.focused == nil else { return false }
+        switch request.root {
+        case .general:
+            switch request.path {
+            case ["dossier", "enlist"], ["dossier", "forget"], ["raads", "set"], ["raads", "forget"]: return true
+            default: return false
+            }
+        case .admin:
+            switch request.path {
+            case ["import"], ["export"], ["dossiers", "interests"], ["sync", "push"], ["tally", "test"]: return false
+            default: return request.path.last != "list"
+            }
         }
     }
 

@@ -154,7 +154,7 @@ actor SettingsTransfer {
 
     /// The slash command is already deferred by DiscordCommands. A component click is a
     /// separate interaction and must also be acknowledged before a write is permitted.
-    func handle(_ interaction: Interaction, request: CommandRequest? = nil) async {
+    func handle(_ interaction: Interaction, request: CommandRequest? = nil, sync: DiscordSync? = nil) async {
         if request == nil {
             guard case .messageComponent(let component) = interaction.data,
                   component.component_type == .button, component.custom_id.hasPrefix("import:") else { return }
@@ -165,8 +165,10 @@ actor SettingsTransfer {
         }
         let reply: Reply
         do {
-            reply = try await respond(interaction, request: request)
+            reply = try await respond(interaction, request: request, sync: sync)
         } catch let error as TransferError {
+            reply = Reply(text: error.description)
+        } catch let error as CommandInputError {
             reply = Reply(text: error.description)
         } catch let error as ActivityDataFile.Invalid {
             reply = Reply(text: error.description)
@@ -189,7 +191,7 @@ actor SettingsTransfer {
         }
     }
 
-    private func respond(_ interaction: Interaction, request: CommandRequest?) async throws -> Reply {
+    private func respond(_ interaction: Interaction, request: CommandRequest?, sync: DiscordSync?) async throws -> Reply {
         guard let guild = interaction.guild_id.flatMap({ UInt64($0.rawValue) }),
               let user = (interaction.member?.user ?? interaction.user).flatMap({ UInt64($0.id.rawValue) }) else {
             throw TransferError("Use this command in a server.")
@@ -232,6 +234,7 @@ actor SettingsTransfer {
         // No suspension between checking ownership and consuming the single-use token.
         pending.removeValue(forKey: String(parts[2]))
         if parts[1] == "cancel" { return Reply(text: "Import cancelled. Nothing was saved.") }
+        try await sync?.waitForCapture(guild: guild)
         return try await process(preview.bytes, guild: guild) { [client] in
             try await preview.access.check(interaction, client: client)
             guard preview.expires > .now else { throw TransferError("This preview expired. Nothing was saved.") }

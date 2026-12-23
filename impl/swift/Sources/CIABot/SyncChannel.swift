@@ -17,12 +17,14 @@ enum SyncChannel {
         }
     }
 
-    static func validate(client: any DiscordClient, channel: UInt64, bot: UInt64, expectedGuild: UInt64?) async throws(Failure) -> UInt64 {
+    static func validate(client: any DiscordClient, channel: UInt64, bot: UInt64, expectedGuild: UInt64?,
+                         onGuild: (@Sendable (UInt64) async -> Void)? = nil) async throws(Failure) -> UInt64 {
         let channelID = ChannelSnowflake(String(channel))
         guard let target = try? await client.getChannel(id: channelID).decode() else { throw Failure.unavailable }
         guard target.id == channelID, target.type == .guildText, let guild = target.guild_id,
               let guildID = UInt64(guild.rawValue), guildID > 0 else { throw Failure.notGuildText }
         guard expectedGuild == nil || expectedGuild == guildID else { throw Failure.wrongGuild }
+        await onGuild?(guildID)
         guard let details = try? await client.getGuild(id: guild).decode(), details.id == guild else { throw Failure.missingGuild }
         var roles: [RoleSnowflake: StringBitField<Permission>] = [:]
         for role in details.roles {

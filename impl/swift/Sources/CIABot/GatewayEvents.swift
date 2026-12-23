@@ -468,7 +468,7 @@ actor GatewayEvents {
             } ?? [:]
             for thread in sync.threads { guilds[sync.guild_id]?.channels[thread.id] = thread }
         case .interactionCreate(let interaction):
-            await commands.handle(interaction)
+            await commands.handle(interaction, sync: sync)
         default:
             break
         }
