@@ -597,7 +597,7 @@ func (a *syncApplier) counts(event map[string]any) error {
 	if !ok {
 		return skipf("`tally` must be text")
 	}
-	r := &fileReader{}
+	r := &fileReader{lateTimes: true}
 	d := dataFile{counts: map[string][]store.TallyCount{}}
 	r.tallyCounts([]any{map[string]any{"name": name, "counts": event["counts"]}}, &d)
 	if len(r.problems) > 0 {
@@ -651,13 +651,13 @@ func (a *syncApplier) dossier(event map[string]any) error {
 			return a.replacedThing(thing)
 		})
 	}
-	at, ok := unixTime(enlisted)
+	r := &fileReader{lateTimes: true}
+	at, ok := r.savedTime(enlisted)
 	if !ok {
 		return skipf("`enlisted` must be null or a time, in Unix seconds")
 	}
 	file := store.EnlistFile{User: user, Enlisted: at}
 	if days, has := event["days"]; has {
-		r := &fileReader{}
 		files := r.enlistFiles([]any{map[string]any{"user": event["user"], "enlisted": enlisted, "days": days}})
 		if len(r.problems) > 0 {
 			return skipf("%s", strings.Join(r.problems, "; "))
@@ -696,7 +696,7 @@ func (a *syncApplier) state(event map[string]any) error {
 	if a.s.dossiers {
 		extra = []dataKey{dataDossiers}
 	}
-	data, err := loadDataFile(encoded, extra...)
+	data, err := (&fileReader{lateTimes: true}).dataFile(encoded, extra...)
 	if err != nil {
 		return skipf("`data`: %v", err)
 	}

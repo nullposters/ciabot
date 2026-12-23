@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
@@ -88,16 +90,16 @@ func TestLeaderboardLeavesOutExcluded(t *testing.T) {
 
 	exclude(store.Exclusion{User: 1, Features: []store.Feature{store.FeatureTallies}},
 		store.Exclusion{User: 2, Features: []store.Feature{store.FeatureEmbeds}})
-	m, err := leaderboard(ctx, st, testGuild, "cats", nil)
+	m, err := leaderboard(ctx, st, slog.New(slog.DiscardHandler), testGuild, "cats", nil)
 	if err != nil || strings.Contains(m.Content, "<@1>") || !strings.Contains(m.Content, "1. <@2>") || !strings.Contains(m.Content, "10. <@11>") {
 		t.Errorf("user exclusion: %v\n%s", err, m.Content)
 	}
 
 	exclude(store.Exclusion{Role: 99, Features: []store.Feature{store.FeatureTallies}})
-	if _, err := leaderboard(ctx, st, testGuild, "cats", excludedRole); err != nil || lookups != leaderboardSize+extraLookups {
+	if _, err := leaderboard(ctx, st, slog.New(slog.DiscardHandler), testGuild, "cats", excludedRole); err != nil || lookups != leaderboardSize+extraLookups {
 		t.Errorf("%d lookups, %v; want at most %d", lookups, err, leaderboardSize+extraLookups)
 	}
-	m, err = leaderboard(ctx, st, testGuild, "cats", func(_ context.Context, id snowflake.ID) ([]snowflake.ID, error) {
+	m, err = leaderboard(ctx, st, slog.New(slog.DiscardHandler), testGuild, "cats", func(_ context.Context, id snowflake.ID) ([]snowflake.ID, error) {
 		if id == 3 {
 			return []snowflake.ID{99}, nil
 		}
@@ -106,6 +108,56 @@ func TestLeaderboardLeavesOutExcluded(t *testing.T) {
 	if err != nil || strings.Contains(m.Content, "<@3>") || !strings.Contains(m.Content, "10. <@11>") {
 		t.Errorf("role exclusion: %v\n%s", err, m.Content)
 	}
+}
+
+// Someone whose roles can't be looked up stays on the leaderboard, which is logged once, and all the
+// lookups together get one budget.
+func TestLeaderboardKeepsPeopleItCantLookUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, ctx := openTestStore(t), t.Context()
+		if _, err := st.EnsureGuild(ctx, testGuild); err != nil {
+			t.Fatal(err)
+		}
+		var counts []store.TallyCount
+		for id := 1; id <= 6; id++ {
+			counts = append(counts, store.TallyCount{UserID: snowflake.ID(id), Count: 100 - id, Last: time.Unix(1, 0)})
+		}
+		if _, err := st.ImportData(ctx, testGuild, store.DataImport{Counts: map[string][]store.TallyCount{"js": counts}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := applyChange(ctx, st, testGuild, func(s *store.Settings) (string, error) {
+			s.Exclusions = []store.Exclusion{{Role: 99, Features: []store.Feature{store.FeatureTallies}}}
+			return "", nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var logs bytes.Buffer
+		start := time.Now()
+		m, err := leaderboard(ctx, st, slog.New(slog.NewTextHandler(&logs, nil)), testGuild, "js", func(ctx context.Context, id snowflake.ID) ([]snowflake.ID, error) {
+			switch id {
+			case 1:
+				return []snowflake.ID{99}, nil
+			case 2:
+				return nil, errors.New("rate limited")
+			case 3:
+				return nil, nil
+			}
+			<-ctx.Done() // the rest hang
+			return nil, ctx.Err()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "Biggest JS enjoyers\n1. <@2> · 98\n2. <@3> · 97\n3. <@4> · 96\n4. <@5> · 95\n5. <@6> · 94"; m.Content != want {
+			t.Errorf("leaderboard =\n%s\nwant\n%s", m.Content, want)
+		}
+		if got := time.Since(start); got != lookupTime {
+			t.Errorf("the lookups took %v, want %v in all", got, lookupTime)
+		}
+		if got := logs.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "people=4") || !strings.Contains(got, "rate limited") {
+			t.Errorf("logs = %s", got)
+		}
+	})
 }
 
 // Every matching tally reacts, spelled or not; a person's spelled reaction then stays off.

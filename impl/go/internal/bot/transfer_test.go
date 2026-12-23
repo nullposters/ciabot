@@ -145,7 +145,7 @@ words = { word = ["cat"] }
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"Changed tally **js** (its counts stay)", "New tally **cats**", "Deleted tally **food**, with its counts"}
+	want := []string{"Deleted tally **food**, with its counts", "Changed tally **js** (its counts stay)", "New tally **cats**"}
 	if !slices.Equal(changes, want) {
 		t.Errorf("changes = %q, want %q", changes, want)
 	}
@@ -217,23 +217,22 @@ word = ["nuke"]
 		t.Fatal(err)
 	}
 	want := []string{
+		"Styles: 15 → 1 (1 added, 15 removed)",
+		"No more embed fix for `instagram.com`",
+		"No more embed fix for `twitter.com`",
+		"No more embed fix for `tiktok.com`",
+		"No more embed fix for `reddit.com`",
+		"No more embed fix for `bsky.app`",
 		"`enabled`: on → off",
 		"`base_chance`: 20 → 30",
 		"`bypass_prefix`: `>>` → empty",
-		"Styles: 15 → 1 (1 added, 15 removed)",
 		"Channel list: every channel → only 2 channels",
 		"Embed fix for `x.com`: `fxtwitter.com` → `fixupx.com`",
 		"New embed fix `example.com` → `fixexample.com` (fakes the query)",
-		"No more embed fix for `instagram.com`",
+		"Trigger words: 0 → 1 (1 added)",
 	}
-	if len(changes) < len(want) || !slices.Equal(changes[:len(want)], want) {
-		t.Errorf("changes = %q, want them to start with %q", changes, want)
-	}
-	if !slices.ContainsFunc(changes, func(c string) bool { return strings.HasPrefix(c, "No more embed fix for `") }) {
-		t.Errorf("changes = %q, want removed embed fixes listed", changes)
-	}
-	if last := changes[len(changes)-1]; last != "Trigger words: 0 → 1 (1 added)" {
-		t.Errorf("last change = %q", last)
+	if !slices.Equal(changes, want) {
+		t.Errorf("changes = %q, want %q", changes, want)
 	}
 	wantNotes := []string{
 		"Ignored, as this bot doesn't know them: `colour`.",
@@ -281,7 +280,7 @@ func TestSettingsImportRefusesBadFiles(t *testing.T) {
 				t.Fatal("the file was accepted")
 			}
 			msg := importFailure(slog.New(slog.DiscardHandler), 1, err)
-			if !strings.HasPrefix(msg, "Not imported, nothing changed:\n- ") {
+			if msg := *msg.Content; !strings.HasPrefix(msg, "Not imported, nothing changed:\n- ") {
 				t.Errorf("reply = %q", msg)
 			}
 			after, afterT := serverState(t, st, 1)
@@ -291,9 +290,8 @@ func TestSettingsImportRefusesBadFiles(t *testing.T) {
 		})
 	}
 	_, _, err := importer{st: st, guildID: 1, content: []byte("format = 1\nenabled = 1\nmax_chance = 101\n")}.preview(context.Background(), transferNow)
-	if problems, ok := err.(fileProblems); !ok || len(problems) != 1 {
-		// Type problems come first; the settings rules are checked once the types are right.
-		t.Errorf("err = %v, want one problem", err)
+	if problems, ok := err.(fileProblems); !ok || len(problems) != 2 {
+		t.Errorf("err = %v, want both problems", err)
 	}
 }
 
@@ -409,31 +407,45 @@ func TestExportWithDataSays(t *testing.T) {
 func TestPendingImports(t *testing.T) {
 	var p pendingImports
 	id := p.add(pendingImport{userID: 1, expires: transferNow.Add(time.Minute)}, transferNow)
-	if _, ok := p.take(id, 2, transferNow); ok {
+	if _, state := p.take(id, 2, transferNow); state != importGone {
 		t.Error("someone else took the import")
 	}
-	if _, ok := p.take(id, 1, transferNow); !ok {
+	if _, state := p.take(id, 1, transferNow); state != importReady {
 		t.Error("its user couldn't take the import")
 	}
-	if _, ok := p.take(id, 1, transferNow); ok {
+	if _, state := p.take(id, 1, transferNow); state != importTaken {
 		t.Error("the import was taken twice")
 	}
+	// It stays taken however long it runs, also when another import is added.
+	late := transferNow.Add(2 * time.Minute)
+	p.add(pendingImport{userID: 1, expires: late}, late)
+	if _, state := p.take(id, 1, late); state != importTaken {
+		t.Error("an import still running was dropped")
+	}
+	p.leave(id, importUnanswered)
+	if _, state := p.take(id, 1, late); state != importUnanswered {
+		t.Error("an import that ran without a reply was forgotten")
+	}
+	p.add(pendingImport{userID: 1, expires: late}, late)
+	if _, ok := p.m[id]; ok {
+		t.Error("an import that ran wasn't dropped once it expired")
+	}
 	id = p.add(pendingImport{userID: 1, expires: transferNow.Add(time.Minute)}, transferNow)
-	if _, ok := p.take(id, 1, transferNow.Add(2*time.Minute)); ok {
+	if _, state := p.take(id, 1, transferNow.Add(2*time.Minute)); state != importGone {
 		t.Error("an expired import was taken")
 	}
 }
 
 func TestFitLines(t *testing.T) {
 	lines := []string{strings.Repeat("a", 50), strings.Repeat("b", 50), strings.Repeat("c", 50)}
-	if got := fitLines(lines, 1000); !slices.Equal(got, lines) {
+	if got, all := fitLines(lines, 1000); !all || !slices.Equal(got, lines) {
 		t.Errorf("fitLines = %q, want all", got)
 	}
-	got := fitLines(lines, 100)
-	if len(got) != 2 || got[1] != "…and 2 more" {
+	got, all := fitLines(lines, 100)
+	if all || len(got) != 2 || got[1] != "…and 2 more, in the attached file" {
 		t.Errorf("fitLines = %q", got)
 	}
-	preview := importPreview("f", slices.Repeat([]string{strings.Repeat("x", 100)}, 50), nil)
+	preview := *importPreview("f", slices.Repeat([]string{strings.Repeat("x", 100)}, 50), nil, "id").Content
 	if n := len([]rune(preview)); n > maxReplyLen || !strings.HasSuffix(preview, "**Cancel**.") {
 		t.Errorf("preview is %d characters, or lost its last line", n)
 	}

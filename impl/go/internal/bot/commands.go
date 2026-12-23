@@ -55,7 +55,7 @@ func commandSet(st *store.Store, log *slog.Logger, dossiers string, synced *sync
 	admin := adminCommand(st, log, dossiers, synced, model)
 	switch dossiers {
 	case config.DossiersRoster:
-		d := &dossierCommands{st: st, log: log}
+		d := &dossierCommands{st: st, log: log, admins: newGuildSlots(1)}
 		cia = cia.with(dossierViewOptions(), func(r handler.Router) { r.Command("/dossier/view", d.view) })
 		admin = admin.with(dossierAdminOptions(), func(r handler.Router) { r.Route("/dossier", d.adminRoutes) })
 	case config.DossiersEnlist:
@@ -150,7 +150,7 @@ func userErrorf(format string, args ...any) error {
 func failureReply(log *slog.Logger, what, guildID string, err error) discord.MessageCreate {
 	var ue userError
 	if errors.As(err, &ue) {
-		return reply(ue.msg)
+		return ue.reply()
 	}
 	if log != nil {
 		log.Error(what, slog.String("guild_id", guildID), slog.Any("err", err))

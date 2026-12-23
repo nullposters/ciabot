@@ -74,10 +74,7 @@ func (d *dossierCommands) readView(ctx context.Context, e *handler.CommandEvent,
 	}
 
 	now := time.Now()
-	summary, err := d.st.ReadDossier(ctx, guild, target.User.ID, visible, now)
-	if errors.Is(err, store.ErrNotFound) {
-		return "", userErrorf("No dossier is available for that user.")
-	}
+	summary, err := d.readFile(ctx, guild, target.Member, visible, now)
 	if err != nil {
 		return "", err
 	}
@@ -94,6 +91,24 @@ func (d *dossierCommands) readView(ctx context.Context, e *handler.CommandEvent,
 	}
 	return fmt.Sprintf("Dossier shared in %s. https://discord.com/channels/%s/%s/%s",
 		discord.ChannelMention(settings.ShareChannel), guild, settings.ShareChannel, sent.ID), nil
+}
+
+// readFile reads a member's dossier. Someone excluded from dossiers gets the same reply as someone
+// without one, so it doesn't tell who is excluded.
+func (d *dossierCommands) readFile(ctx context.Context, guild snowflake.ID, member discord.Member, channels []snowflake.ID, now time.Time) (store.DossierSummary, error) {
+	server, err := d.st.Settings(ctx, guild)
+	if err != nil {
+		return store.DossierSummary{}, err
+	}
+	noFile := userErrorf("No dossier is available for that user.")
+	if server.Excludes(member.User.ID, member.RoleIDs, store.FeatureDossiers) {
+		return store.DossierSummary{}, noFile
+	}
+	summary, err := d.st.ReadDossier(ctx, guild, member.User.ID, channels, now)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.DossierSummary{}, noFile
+	}
+	return summary, err
 }
 
 // Use fresh permissions because the underlying data may reveal activity from

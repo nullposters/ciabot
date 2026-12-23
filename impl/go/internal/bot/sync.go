@@ -415,7 +415,7 @@ func (s *syncer) event(ctx context.Context, c store.Change, now time.Time) (map[
 		}
 		out := make([]dataCount, len(counts))
 		for i, n := range counts {
-			out[i] = dataCount{User: n.UserID.String(), Count: n.Count, Last: n.Last.Unix()}
+			out[i] = dataCount{User: n.UserID.String(), Count: n.Count, Last: fileTime(n.Last)}
 		}
 		return map[string]any{"type": "counts", "tally": c.Tally, "counts": out}, nil
 	case store.ChangeRecord:
@@ -437,7 +437,7 @@ func (s *syncer) event(ctx context.Context, c store.Change, now time.Time) (map[
 		if err != nil {
 			return nil, err
 		}
-		e["enlisted"] = f.Enlisted.Unix()
+		e["enlisted"] = fileTime(f.Enlisted)
 		if c.Days {
 			e["days"] = dataFileOf(f, now).Days
 		}

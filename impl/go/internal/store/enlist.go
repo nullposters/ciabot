@@ -272,7 +272,7 @@ func (s *Store) EnlistedCount(ctx context.Context, guildID snowflake.ID) (int, e
 
 // EnlistFile returns a person's file, or ErrNotFound.
 func (s *Store) EnlistFile(ctx context.Context, guildID, userID snowflake.ID) (EnlistFile, error) {
-	files, err := s.enlistFiles(ctx, "f.guild_id = ? AND f.user_id = ?", int64(guildID), int64(userID))
+	files, err := enlistFiles(ctx, s.db, "f.guild_id = ? AND f.user_id = ?", int64(guildID), int64(userID))
 	if err != nil {
 		return EnlistFile{}, err
 	}
@@ -284,7 +284,11 @@ func (s *Store) EnlistFile(ctx context.Context, guildID, userID snowflake.ID) (E
 
 // EnlistFiles returns every file in the server, by user ID.
 func (s *Store) EnlistFiles(ctx context.Context, guildID snowflake.ID) ([]EnlistFile, error) {
-	files, err := s.enlistFiles(ctx, "f.guild_id = ?", int64(guildID))
+	return enlistFilesOf(ctx, s.db, guildID)
+}
+
+func enlistFilesOf(ctx context.Context, db querier, guildID snowflake.ID) ([]EnlistFile, error) {
+	files, err := enlistFiles(ctx, db, "f.guild_id = ?", int64(guildID))
 	slices.SortFunc(files, func(a, b EnlistFile) int {
 		if a.User < b.User {
 			return -1
@@ -294,8 +298,8 @@ func (s *Store) EnlistFiles(ctx context.Context, guildID snowflake.ID) ([]Enlist
 	return files, err
 }
 
-func (s *Store) enlistFiles(ctx context.Context, where string, args ...any) ([]EnlistFile, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func enlistFiles(ctx context.Context, db querier, where string, args ...any) ([]EnlistFile, error) {
+	rows, err := db.QueryContext(ctx, `
 		SELECT f.user_id, f.enlisted_at, d.day, d.totals
 		FROM enlist_files f LEFT JOIN enlist_days d ON d.guild_id = f.guild_id AND d.user_id = f.user_id
 		WHERE `+where+` ORDER BY f.user_id, d.day`, args...)

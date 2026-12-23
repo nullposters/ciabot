@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -34,9 +33,9 @@ type dossierCommands struct {
 	st  *store.Store
 	log *slog.Logger
 
-	// Serialize admin operations across servers. Activation has Discord side
+	// One admin operation at a time per server. Activation has Discord side
 	// effects before writing the roster, and topic changes read before editing.
-	adminMu sync.Mutex
+	admins *guildSlots
 }
 
 type guildRosterAPI interface {
@@ -130,14 +129,22 @@ func (d *dossierCommands) admin(name string, run func(context.Context, *handler.
 		}
 		ctx, cancel := context.WithTimeout(e.Ctx, dossierCommandTimeout)
 		defer cancel()
-		d.adminMu.Lock()
-		message, err := run(ctx, e, *guild)
-		d.adminMu.Unlock()
+		message, err := d.alone(ctx, *guild, func() (string, error) { return run(ctx, e, *guild) })
 		if err != nil {
 			message = failureReply(d.log, adminCmd+" dossier "+name, guild.String(), err).Content
 		}
 		return updateDossierResponse(e, message)
 	}
+}
+
+// alone runs an admin operation once the server's others are done.
+func (d *dossierCommands) alone(ctx context.Context, guild snowflake.ID, run func() (string, error)) (string, error) {
+	free, ok := d.admins.take(ctx, guild)
+	if !ok {
+		return "", userErrorf("Another dossier command is still running in this server. Try again in a moment.")
+	}
+	defer free()
+	return run()
 }
 
 func updateDossierResponse(e *handler.CommandEvent, content string) error {
@@ -148,7 +155,8 @@ func updateDossierResponse(e *handler.CommandEvent, content string) error {
 // Snapshot the complete REST roster before changing any settings. Discord's
 // List Guild Members endpoint requires the Server Members Intent to be enabled
 // in the Developer Portal even though we use HTTP and do not subscribe to member events.
-func dossierRoster(ctx context.Context, api guildRosterAPI, guild snowflake.ID, asOf time.Time) ([]snowflake.ID, error) {
+// Members excluded from dossiers in settings are left out.
+func dossierRoster(ctx context.Context, api guildRosterAPI, guild snowflake.ID, asOf time.Time, settings store.Settings) ([]snowflake.ID, error) {
 	var out []snowflake.ID
 	var after snowflake.ID
 	for {
@@ -169,7 +177,8 @@ func dossierRoster(ctx context.Context, api guildRosterAPI, guild snowflake.ID, 
 				return nil, errors.New("server roster contained incomplete or out-of-order members")
 			}
 			after = member.User.ID
-			if !member.User.Bot && !member.User.System && !member.Pending && !member.JoinedAt.After(asOf) {
+			if !member.User.Bot && !member.User.System && !member.Pending && !member.JoinedAt.After(asOf) &&
+				!settings.Excludes(member.User.ID, member.RoleIDs, store.FeatureDossiers) {
 				out = append(out, member.User.ID)
 			}
 		}
@@ -216,7 +225,11 @@ func (d *dossierCommands) activate(ctx context.Context, e *handler.CommandEvent,
 
 	var roster []snowflake.ID
 	if !settings.Initialized {
-		roster, err = dossierRoster(ctx, e.Client().Rest, guild, time.Now())
+		server, err := d.st.Settings(ctx, guild)
+		if err != nil {
+			return "", err
+		}
+		roster, err = dossierRoster(ctx, e.Client().Rest, guild, time.Now(), server)
 		if err != nil {
 			return "", err
 		}
@@ -228,7 +241,7 @@ func (d *dossierCommands) activate(ctx context.Context, e *handler.CommandEvent,
 	if settings.Initialized {
 		notice += " Previously enrolled members keep their enrollment."
 	} else {
-		notice += " Current members are enrolled together. New members must be added by an admin."
+		notice += " Current members are enrolled together, except anyone excluded from dossiers. New members must be added by an admin."
 	}
 	for _, channel := range channels {
 		_, err := e.Client().Rest.CreateMessage(channel, discord.MessageCreate{Content: notice, AllowedMentions: noMentions()}, rest.WithCtx(ctx))
@@ -267,6 +280,13 @@ func (d *dossierCommands) addUser(ctx context.Context, e *handler.CommandEvent, 
 	member, ok := e.SlashCommandInteractionData().OptMember("user")
 	if !ok || member.User.ID == 0 || member.User.Bot || member.User.System || member.Pending {
 		return "", userErrorf("Choose a current human member of this server.")
+	}
+	server, err := d.st.Settings(ctx, guild)
+	if err != nil {
+		return "", err
+	}
+	if server.Excludes(member.User.ID, member.RoleIDs, store.FeatureDossiers) {
+		return "", userErrorf("That member is excluded from dossiers. `%s exclude list` shows who is.", adminCmd)
 	}
 	added, err := d.st.AddDossierMember(ctx, guild, member.User.ID, time.Now())
 	if err != nil {

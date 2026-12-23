@@ -21,11 +21,19 @@ import (
 type tallyTopicInput struct {
 	examples  []string
 	threshold int
+	// given is whether there was a topic option, even one without any example in it.
+	given bool
+}
+
+// errNoExamples refuses a topic without any example in it.
+func errNoExamples() error {
+	return userErrorf("Give at least one topic example (several are comma-separated).")
 }
 
 func tallyTopicFrom(d discord.SlashCommandInteractionData) tallyTopicInput {
 	threshold, _ := d.OptInt("threshold")
-	return tallyTopicInput{examples: topicExamples(d.String("topic")), threshold: threshold}
+	topic, given := d.OptString("topic")
+	return tallyTopicInput{examples: topicExamples(topic), threshold: threshold, given: given}
 }
 
 func topicExamples(text string) []string {
@@ -62,7 +70,7 @@ func changeTopic(examples string, provided bool, threshold int, set bool, state 
 		if provided {
 			t.Topic = topicExamples(examples)
 			if len(t.Topic) == 0 {
-				return "", userErrorf("Give at least one topic example (several are comma-separated).")
+				return "", errNoExamples()
 			}
 		}
 		if set {

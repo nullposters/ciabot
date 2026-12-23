@@ -51,7 +51,7 @@ func TestDossierRoster(t *testing.T) {
 			}
 		}
 	}
-	roster, err := dossierRoster(t.Context(), list(false), 12, now)
+	roster, err := dossierRoster(t.Context(), list(false), 12, now, store.Settings{})
 	if err != nil || len(roster) != len(page)-2 {
 		t.Fatalf("roster len = %d, err = %v", len(roster), err)
 	}
@@ -59,7 +59,7 @@ func TestDossierRoster(t *testing.T) {
 		slices.Contains(roster, page[42].User.ID) || !slices.Contains(roster, dossierRosterPage+2) {
 		t.Fatal("snapshot included ineligible members or omitted final page")
 	}
-	roster, err = dossierRoster(t.Context(), list(true), 12, now)
+	roster, err = dossierRoster(t.Context(), list(true), 12, now, store.Settings{})
 	if roster != nil || !errors.Is(err, restFailure) {
 		t.Fatalf("failed snapshot returned %d members, err = %v", len(roster), err)
 	}

@@ -199,7 +199,7 @@ func TestSharedDataFileCases(t *testing.T) {
 					skipped = append(skipped, name)
 				}
 			}
-			if err := applyData(ctx, st, guild, d); err != nil {
+			if _, _, err := applyData(ctx, st, guild, d, now); err != nil {
 				t.Fatal(err)
 			}
 			out, err := dumpData(ctx, st, guild, now, im.dataKeys...)
@@ -292,7 +292,7 @@ func seedDataCase(t *testing.T, st *store.Store, guild snowflake.ID, before map[
 	if err != nil {
 		t.Fatalf("the case's before isn't a valid data file: %v", err)
 	}
-	if err := applyData(ctx, st, guild, d); err != nil {
+	if _, _, err := applyData(ctx, st, guild, d, transferNow); err != nil {
 		t.Fatal(err)
 	}
 }
