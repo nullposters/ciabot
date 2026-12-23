@@ -221,6 +221,195 @@ def test_a_file_deleted_elsewhere_isnt_brought_back(net):
     assert net.stores[0].enlisted_at(GUILD_ID, A) is None
 
 
+def days(net, i=0, user=A):
+    return {day: totals.messages for day, totals in net.stores[i].dossier_days(GUILD_ID, user).items()}
+
+
+# Another bot's counts and records, read while this bot's own value for them is out
+
+
+def test_a_count_read_after_own_reset_went_out_stays_out(net):
+    net.count(1)
+    net.flush(1)
+    net.stores[0].reset_tally(GUILD_ID, "js")
+    net.flush(0)  # without bot 1's count: the others count it, then reset
+    net.deliver(0, len(net.wire.sent) - 1)  # bot 1's count, before its own reset comes back
+    assert js(net) == []
+    net.settle()
+    net.assert_same()
+    assert js(net) == []
+
+
+def test_a_count_read_before_own_reset_goes_out_goes_out_in_it(net):
+    net.count(1)
+    net.flush(1)
+    net.stores[0].reset_tally(GUILD_ID, "js")
+    net.deliver(0)  # before the reset is sent: it goes out with this count
+    assert js(net) == [(A, 1)]
+    net.settle()
+    net.assert_same()
+    assert js(net) == [(A, 1)]
+
+
+def test_a_record_read_after_own_dossier_import_went_out_stays_out(net):
+    net.stores[0].enlist(GUILD_ID, A)
+    net.settle()
+    net.record(1)
+    net.flush(1)
+    data_file.apply(net.stores[0], GUILD_ID, dossier_import(A, 10))
+    net.flush(0)
+    net.deliver(0, len(net.wire.sent) - 1)
+    assert messages(net) == 10
+    net.settle()
+    net.assert_same()
+    assert messages(net) == 10
+
+
+def test_a_record_read_before_own_dossier_import_goes_out_goes_out_in_it(net):
+    net.stores[0].enlist(GUILD_ID, A)
+    net.settle()
+    net.record(1)
+    net.flush(1)
+    data_file.apply(net.stores[0], GUILD_ID, dossier_import(A, 10))
+    net.deliver(0)
+    assert messages(net) == 11
+    net.settle()
+    net.assert_same()
+    assert messages(net) == 11
+
+
+def test_a_record_read_while_own_enlisting_is_out_counts_where_the_channel_has_a_file(net):
+    net.stores[1].enlist(GUILD_ID, A)
+    net.flush(1)
+    net.record(1)
+    net.flush(1)
+    net.stores[0].enlist(GUILD_ID, A)  # before it reads bot 1's: its enlisting keeps the days
+    net.deliver(0)
+    assert days(net) == {TODAY: 1}
+    net.settle()
+    net.assert_same()
+    assert days(net) == {TODAY: 1}
+
+
+def test_a_record_read_while_own_enlisting_is_out_stays_out_where_the_channel_has_no_file(tmp_path):
+    net = Net(tmp_path, 3)
+    try:
+        net.stores[0].enlist(GUILD_ID, A)
+        net.settle()
+        net.stores[1].forget(GUILD_ID, A)
+        net.flush(1)
+        net.record(2)  # before bot 2 reads the deletion: the others have no file for it
+        net.flush(2)
+        net.deliver(0, len(net.wire.sent) - 1)
+        net.stores[0].enlist(GUILD_ID, A)
+        net.deliver(0)
+        assert days(net) == {}
+        net.settle()
+        net.assert_same()
+        assert days(net) == {}
+    finally:
+        net.close()
+
+
+def test_a_record_read_while_own_deletion_is_out_stays_out(net):
+    net.stores[0].enlist(GUILD_ID, A)
+    net.settle()
+    # Bot 1 deletes the file, makes it again and records, all before bot 0's deletion.
+    net.stores[1].forget(GUILD_ID, A)
+    net.flush(1)
+    net.stores[1].enlist(GUILD_ID, A)
+    net.flush(1)
+    net.record(1)
+    net.flush(1)
+    net.stores[0].forget(GUILD_ID, A)
+    net.flush(0)  # wipes bot 1's record on the others
+    net.stores[0].enlist(GUILD_ID, A)
+    net.deliver(0, len(net.wire.sent) - 1)  # bot 1's messages, before its own deletion
+    assert days(net) == {}
+    net.settle()
+    net.assert_same()
+    assert days(net) == {}
+
+
+def test_days_read_while_own_deletion_is_out_stay_out(net):
+    net.stores[0].enlist(GUILD_ID, A)
+    net.settle()
+    net.stores[1].forget(GUILD_ID, A)
+    net.flush(1)
+    data_file.apply(net.stores[1], GUILD_ID, dossier_import(A, 10))
+    net.flush(1)
+    net.stores[0].forget(GUILD_ID, A)
+    net.flush(0)
+    net.stores[0].enlist(GUILD_ID, A)
+    net.deliver(0, len(net.wire.sent) - 1)
+    assert days(net) == {}
+    net.settle()
+    net.assert_same()
+    assert days(net) == {}
+
+
+def test_own_counts_reset_since_arent_added_back_when_a_tally_comes_back(net):
+    make_monoids(net, 0)
+    net.settle()
+    net.stores[1].delete_tally(GUILD_ID, "monoids")
+    net.flush(1)
+    set_prefix(net, 0, "##")  # its settings, with monoids, go out first
+    net.count(0, "monoids")
+    net.stores[0].reset_tally(GUILD_ID, "monoids")  # and its counts, without the message, after
+    net.flush(0)
+    net.deliver(0, len(net.wire.sent) - 2)  # bot 1's deletion, before its own messages come back
+    assert monoids(net) == []
+    net.settle()
+    net.assert_same()
+    assert monoids(net) == []
+
+
+def test_a_push_read_late_puts_back_a_file_deleted_and_made_again_in_two_messages(net):
+    net.stores[0].enlist(GUILD_ID, A)
+    net.record(0)
+    net.settle()
+    net.stores[0].forget(GUILD_ID, A)
+    net.count(0)  # its deletion and its enlisting go in separate messages
+    net.stores[0].enlist(GUILD_ID, A)
+    run(net.bots[1].push(net.now))  # with the record
+    net.deliver(0)
+    assert days(net) == {}
+    net.settle()
+    net.assert_same()
+    assert days(net) == {}
+
+
+# Someone's days as the channel has them, under this bot's own enlisting
+
+
+def test_days_read_while_own_enlisting_is_out_are_kept(net):
+    data_file.apply(net.stores[1], GUILD_ID, dossier_import(A, 10))
+    net.flush(1)
+    net.stores[0].enlist(GUILD_ID, A)
+    enlisted = net.stores[0].enlisted_at(GUILD_ID, A)
+    net.deliver(0)
+    assert days(net) == {TODAY: 10} and net.stores[0].enlisted_at(GUILD_ID, A) == enlisted
+    net.settle()
+    net.assert_same()
+    assert days(net) == {TODAY: 10} and net.stores[1].enlisted_at(GUILD_ID, A) == enlisted
+
+
+def test_a_deletion_read_while_own_enlisting_is_out_clears_the_days(net):
+    data_file.apply(net.stores[1], GUILD_ID, dossier_import(A, 10))
+    net.flush(1)
+    net.stores[1].forget(GUILD_ID, A)
+    net.flush(1)
+    net.stores[0].enlist(GUILD_ID, A)
+    enlisted = net.stores[0].enlisted_at(GUILD_ID, A)
+    net.deliver(0, len(net.wire.sent) - 1)
+    assert days(net) == {TODAY: 10}
+    net.deliver(0)
+    assert days(net) == {} and net.stores[0].enlisted_at(GUILD_ID, A) == enlisted
+    net.settle()
+    net.assert_same()
+    assert days(net) == {} and net.stores[1].enlisted_at(GUILD_ID, A) == enlisted
+
+
 # Things set
 
 
@@ -262,7 +451,7 @@ def test_a_push_read_late_keeps_this_bots_newer_changes(net):
     assert js(net) == [(A, 2)] and records["raads"] == {A: 9, B: 50, C: None}
 
 
-def test_a_message_that_never_comes_back_stops_holding_back_others(net):
+def test_a_message_that_never_comes_back_stops_holding_back_others(net, caplog):
     net.stores[0].set_raads(GUILD_ID, A, 10)
     net.flush(0)
     # Sent, but it never shows up in the channel: no bot reads it as a sync message.
@@ -272,8 +461,15 @@ def test_a_message_that_never_comes_back_stops_holding_back_others(net):
     net.flush(1)
     net.deliver(0)
     assert net.stores[0].raads(GUILD_ID, A) == 10  # still waiting for its own
-    net.now += UNREAD_S + 1
+    net.now += UNREAD_S
+    net.flush(0)
+    assert not caplog.records  # not yet
+    net.now += 1
     net.flush(0)  # gives up waiting
+    assert caplog.messages == [
+        f"Sync message {sent} of this bot's hasn't come back through the channel; "
+        "if the bots differ, /cia-admin sync push makes them the same"
+    ]
     net.stores[1].set_raads(GUILD_ID, A, 30)
     net.flush(1)
     net.deliver(0)

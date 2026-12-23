@@ -104,6 +104,17 @@ def _holder(change: Change) -> str:
 
 
 @dataclass
+class _Unread:
+    """A message this bot counted or recorded, until it comes back through the channel."""
+
+    number: int  # of the change
+    change: Change
+    # Not in this bot's records now: its tally or file went, and it's added again when that's back,
+    # as the other bots will add it then.
+    out: bool = False
+
+
+@dataclass
 class _Carried:
     """What one of this bot's sync messages carries of its own changes: each thing set, with the
     number of the change it has the value of, and each message counted or recorded."""
@@ -171,25 +182,29 @@ class Sync:
         self._outbox: deque[tuple[str, bytes, _Carried]] = deque()
         # This bot's changes that haven't come back through the channel: each thing set, with the
         # number of its latest change, and each message counted or recorded.
-        self._changes = 0
-        self._messages = 0
+        self._changes = 0  # pragma: no mutate (only their order matters)
+        self._messages = 0  # pragma: no mutate (only their order matters)
         self._unread_sets: dict[str, tuple[int, Change]] = {}
-        self._unread_adds: dict[tuple[str, str, int], tuple[int, Change]] = {}
-        # Those of the messages that aren't in this bot's records now: their tally or file went, and
-        # they're added again when it's back, as the other bots will add them then.
-        self._out: set[tuple[str, str, int]] = set()
+        self._unread_adds: dict[tuple[str, str, int], _Unread] = {}
         # The number of the latest change of each of those things whose value is fixed: in a message
-        # built already, so what this bot reads before it can't be in it.
+        # built already, so what this bot reads before it can't be in it. Numbers only grow, so an
+        # entry left from a change that came back never matches a newer one.
         self._built: dict[str, int] = {}
-        # Whether the channel has a file on someone whose file this bot enlisted or deleted since,
-        # as far as it has read: another bot's record for them counts only if so.
+        # Whether the channel has a file on someone this bot enlisted, as far as it has read: until
+        # its enlisting goes out, another bot's record for them counts only if so.
         self._channel_file: dict[int, bool] = {}
+        # The people whose files this bot deleted, with the number of the change, until it comes
+        # back: the others lose what's recorded for them until then.
+        self._forgets: dict[int, int] = {}
+        # The people whose days this bot set, by key, with the number of the latest such change,
+        # until it comes back: what goes out of their file includes all of them.
+        self._days_set: dict[str, int] = {}
         # This bot's sent messages, by ID, until they come back.
         self._sent: dict[int, _Carried] = {}
         # While applying a message: the tallies' counts and people's days it replaced, and those this
         # bot put back as they were after a push.
-        self._replaced: set[str] = set()
-        self._put_back: set[str] = set()
+        self._replaced: set[str]
+        self._put_back: set[str]
         # The tallies the channel has, as far as this bot has read, by name in lower case; None
         # until it has read settings.
         self._channel_tallies: set[str] | None = None
@@ -202,7 +217,7 @@ class Sync:
             return
         self._changes += 1
         if change["kind"] in ("count", "record"):
-            self._unread_adds[_add_key(change)] = (self._changes, change)
+            self._unread_adds[_add_key(change)] = _Unread(self._changes, change)
             # The value that holds this message goes out after it, as it's read when it's sent and
             # includes it. Without days, a file goes before: peers record only for someone with one.
             holder = self._sets.get(_holder(change))
@@ -218,12 +233,17 @@ class Sync:
             self._adds.append(change)
             return
         key = thing(change)
-        if change["kind"] == "dossier" and key not in self._unread_sets:
-            # Before this, the channel's file on them was this bot's: none before it enlisted them,
-            # one before it deleted it. After an import, as now.
-            enlisted = self.store.enlisted_at(guild_id, change["user"]) is not None
-            if not (enlisted and change["days"]):
-                self._channel_file[change["user"]] = not enlisted
+        if change["kind"] == "dossier":
+            user = change["user"]
+            forgot = self.store.enlisted_at(guild_id, user) is None
+            if forgot:
+                self._forgets[user] = self._changes
+            if change["days"]:
+                self._days_set[key] = self._changes
+            if forgot or not change["days"]:
+                # Deleting the file, or enlisting them, as there's none: the channel has none, once
+                # this bot's message is read.
+                self._channel_file[user] = False
         if change["kind"] == "dossier" and key in self._sets:
             change = {**change, "days": change["days"] or self._sets[key]["days"]}
         # Keeps the place it first changed in: settings that make a tally stay before its counts.
@@ -317,12 +337,11 @@ class Sync:
     def _nothing_sent(self, key: str) -> None:
         """A change of this bot's that goes out as nothing: a deleted tally's counts, as the settings
         delete them. The messages counted into them before are gone with them."""
-        number = self._unread_sets.pop(key)[0]
-        self._built.pop(key, None)
-        for add, (counted, change) in list(self._unread_adds.items()):
-            if _holder(change) == key and counted < number:
+        # Any counted into a tally made again since went out in its counts, or this would be one.
+        del self._unread_sets[key]
+        for add, unread in list(self._unread_adds.items()):
+            if _holder(unread.change) == key:
                 del self._unread_adds[add]
-                self._out.discard(add)
 
     async def flush(self, now: float) -> bool:
         """Sends everything waiting, oldest first. False if a send failed: it's tried again next time."""
@@ -348,15 +367,17 @@ class Sync:
         for key, number in carried.sets.items():
             if key in self._unread_sets and self._unread_sets[key][0] == number:
                 del self._unread_sets[key]
-                self._built.pop(key, None)
-                if key.startswith("dossier:"):
-                    self._channel_file.pop(int(key.split(":")[1]), None)
+            if key.startswith("dossier:"):
+                user = int(key.split(":")[1])
+                if self._forgets.get(user, number + 1) <= number:
+                    del self._forgets[user]
+                if self._days_set.get(key, number + 1) <= number:
+                    del self._days_set[key]
 
         if carried.tallies is not None:
             self._channel_tallies = carried.tallies
         for add in carried.adds:
             self._unread_adds.pop(add, None)
-            self._out.discard(add)
 
     def _expire(self, now: float) -> None:
         """Stops waiting for sent messages that haven't come back in UNREAD_S: one that got lost
@@ -435,15 +456,17 @@ class Sync:
         days the message replaced, or to a tally or file that's back: they still go out after it, and
         the other bots will add them then."""
         g = self.guild_id
-        for key, (number, change) in self._unread_adds.items():
+        for key, unread in self._unread_adds.items():
+            number, change = unread.number, unread.change
             holder = _holder(change)
             if holder in self._put_back:
-                self._out.discard(key)  # read with them in it
+                unread.out = False  # read with them in it
                 continue
             # A change of this bot's to the tally's counts or the person's file after this message
             # goes out after it: a value replaces it, so it is as this bot's value has it.
             later = self._unread_sets.get(holder)
-            if later is not None and later[0] > number and (holder.startswith("counts:") or later[1]["days"]):
+            if later is not None and later[0] > number:
+                # A value of this bot's after it replaces it, or deleted the file it was in.
                 continue
             if change["kind"] == "count":
                 there = self.store.tally(g, change["tally"]) is not None and (
@@ -453,13 +476,10 @@ class Sync:
                 )
             else:
                 there = self.store.enlisted_at(g, change["user"]) is not None and today - WINDOW_DAYS < change["day"]
-                if later is not None and later[0] > number:
-                    # This bot enlisted them after it: it goes in the channel's file, if there's one.
-                    there = there and self._channel_file.get(change["user"], True)
             if not there:
-                self._out.add(key)
-            elif key in self._out or holder in self._replaced or FLOOR in self._replaced:
-                self._out.discard(key)
+                unread.out = True
+            elif unread.out or holder in self._replaced or FLOOR in self._replaced:
+                unread.out = False
                 if change["kind"] == "count":
                     self.store.add_count(g, change["tally"], change["user"], change["at"], change["message"])
                 else:
@@ -467,19 +487,15 @@ class Sync:
 
     def _settings_before(self, add: tuple[str, str, int]) -> bool:
         """Whether a message of this bot's with its settings goes out before the one with this
-        counted message, among those that haven't come back yet."""
-        unread = [*self._sent.values(), *(carried for _, _, carried in self._outbox)]
-        mine = next((carried for carried in unread if add in carried.adds), None)
-        if mine is not None:
-            return any("settings" in carried.sets and carried.number < mine.number for carried in unread)
-        if any("settings" in carried.sets for carried in unread):
-            return True
-        for adds, sets in [*self._earlier, (self._adds, self._sets)]:
-            if any(_add_key(change) == add for change in adds):
-                return False
-            if "settings" in sets:
-                return True
-        return False
+        counted message, among those that haven't come back yet. In one message, the counted
+        messages go before the settings (spec 13.3)."""
+        # Each message by its place: those built, then one for each batch of changes still waiting.
+        places = [(c.number, "settings" in c.sets, add in c.adds) for c in self._sent.values()]
+        places += [(c.number, "settings" in c.sets, add in c.adds) for _, _, c in self._outbox]
+        for number, (adds, sets) in enumerate([*self._earlier, (self._adds, self._sets)], self._messages + 1):
+            places.append((number, "settings" in sets, any(_add_key(change) == add for change in adds)))
+        at = min(number for number, _, here in places if here)
+        return any(settings and number < at for number, settings, _ in places)
 
     def _newer(self, version: tuple[int, int], *keys: str) -> bool:
         """Whether version is newer than the last push and the things named."""
@@ -536,7 +552,7 @@ class Sync:
             return False
         if key.startswith("counts:") or unread[1]["days"]:
             return self._built.get(key) == unread[0]
-        return not self._channel_file.get(user, True)
+        return user in self._forgets or not self._channel_file[user]
 
     def _set(
         self, kind: str, event: dict[str, Any], version: tuple[int, int] | None, today: int, mine: _Carried | None
@@ -581,7 +597,7 @@ class Sync:
             if unread is not None and (mine is None or mine.sets.get(key) != unread[0]):
                 # This bot changed it since: its own value goes out after this one. An enlisting
                 # carries no days, so until it goes out the person's days are the channel's.
-                if kind == "dossier" and not unread[1]["days"]:
+                if kind == "dossier" and not unread[1]["days"] and user not in self._forgets:
                     self._channel_days(user, enlisted, files)
                 elif kind == "settings":
                     self._lose_tallies(loaded.tallies or [])
@@ -654,7 +670,10 @@ class Sync:
         loaded = self._settings(event.get("settings"))
         data = data_file.from_object(event.get("data"), today=today)
         # This bot's own values, read before they're replaced, as they go out.
-        own = [(key, self._event(change, now)) for key, (_, change) in self._unread_sets.items()]
+        own = [
+            (key, self._event({**change, "days": True} if key in self._days_set else change, now))
+            for key, (_, change) in self._unread_sets.items()
+        ]
         self.store.import_settings(loaded.settings, loaded.tallies or [])
         self._channel_tallies = {tally.name.lower() for tally in loaded.tallies or []}
         data_file.apply(self.store, g, data)
