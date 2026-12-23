@@ -266,7 +266,8 @@ import Testing
         try JSONDecoder().decode(Gateway.MessageCreate.self, from: JSONSerialization.data(withJSONObject: [
             "id": String(id), "guild_id": String(guild), "channel_id": guild == 2 ? "25" : "27",
             "author": ["id": String(user), "username": "test", "discriminator": "0"],
-            "timestamp": Date().ISO8601Format(), "content": "js", "type": 0, "tts": false, "pinned": false,
+            "timestamp": Date().ISO8601Format().replacingOccurrences(of: "Z", with: "+00:00"),
+            "content": "js", "type": 0, "tts": false, "pinned": false,
             "mention_everyone": false, "mention_roles": [], "mentions": [], "attachments": [], "embeds": [],
             "member": ["roles": []],
         ]))
