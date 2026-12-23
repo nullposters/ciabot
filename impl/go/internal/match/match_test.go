@@ -187,3 +187,44 @@ func TestParseMode(t *testing.T) {
 		}
 	}
 }
+
+// Spec section 3.1 lists more whitespace than RE2's \s knows, and section 3.5 ends a URL at any of it.
+func TestURLEndsAtUnicodeSpace(t *testing.T) {
+	for _, r := range "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2003\u200a\u2028\u2029\u202f\u205f\u3000" {
+		text := "https://x.test/a" + string(r) + "bomb"
+		if got := URLs(text); len(got) != 1 || text[got[0][0]:got[0][1]] != "https://x.test/a" {
+			t.Errorf("%U: URLs = %v", r, got)
+		}
+		if !New([]Term{{Text: "bomb"}}).Any(text) {
+			t.Errorf("%U: the word after it isn't matched", r)
+		}
+	}
+	for _, r := range "\u200b\u00e9\u3042" { // not whitespace
+		text := "https://x.test/a" + string(r) + "bomb"
+		if got := URLs(text); len(got) != 1 || got[0][1] != len(text) {
+			t.Errorf("%U: URLs = %v, want all of it", r, got)
+		}
+	}
+}
+
+func TestMassMentionNeedsABoundary(t *testing.T) {
+	for text, want := range map[string]bool{
+		"@everyone":        true,
+		"@here!":           true,
+		"@here\u3000x":     true,
+		"@everyone@here":   true,
+		"@hereby":          false,
+		"@everyone\u00e9":  false,
+		"@everyone\u0301":  false, // a combining mark
+		"@here_":           false,
+		"@everyone\u0663x": false, // an Arabic digit
+	} {
+		term := "everyone"
+		if strings.HasPrefix(text, "@here") {
+			term = "here"
+		}
+		if masked := !New([]Term{{Text: term, Mode: ModeSubstring}}).Any(text); masked != want {
+			t.Errorf("%q: masked = %v, want %v", text, masked, want)
+		}
+	}
+}

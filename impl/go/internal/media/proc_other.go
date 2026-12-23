@@ -1,12 +1,13 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package media
 
 import "os/exec"
 
-// stopGently leaves cmd's cancellation as it is (kill the process) where there are no process
-// groups to signal.
+// stopGently leaves cmd's cancellation as it is: kill the process.
 func stopGently(*exec.Cmd) {}
 
-// killGroup has nothing to do without process groups.
-func killGroup(*exec.Cmd) {}
+// startLimited starts cmd. Nothing here can limit it, or stop what it leaves behind.
+func startLimited(cmd *exec.Cmd, _ tool) (release func(), err error) {
+	return func() {}, cmd.Start()
+}

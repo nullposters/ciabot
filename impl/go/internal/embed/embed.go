@@ -250,7 +250,7 @@ func fixLink(link string, rules []Rule) (fixedLink, bool) {
 	}
 
 	host := strings.ToLower(authority)
-	if strings.ContainsAny(host, "@:") || path == "" || path == "/" {
+	if !isDomain(host) || path == "" || path == "/" {
 		return fixedLink{}, false
 	}
 	var best *Rule
@@ -277,7 +277,11 @@ func fixLink(link string, rules []Rule) (fixedLink, bool) {
 	}, true
 }
 
-var domainRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+// domainRe is a domain name in lower case. Its last part starts with a letter, as every top-level
+// domain does: one that starts with a digit is an IP address, in one of its spellings.
+var domainRe = regexp.MustCompile(`^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+func isDomain(s string) bool { return len(s) <= MaxDomainLen && domainRe.MatchString(s) }
 
 // domain reads a domain from what a mod typed: a bare domain or a URL (spec section 8.4).
 func domain(value string) (string, error) {
@@ -290,7 +294,7 @@ func domain(value string) (string, error) {
 	if d == "" {
 		return "", errors.New("the site or host can't be empty")
 	}
-	if len(d) > MaxDomainLen || !domainRe.MatchString(d) {
+	if !isDomain(d) {
 		return "", fmt.Errorf("%q isn't a domain like instagram.com", trimmed)
 	}
 	return d, nil
@@ -303,7 +307,7 @@ func ParseSite(value string) (string, error) {
 		return "", err
 	}
 	site := strings.TrimPrefix(d, "www.")
-	if !domainRe.MatchString(site) {
+	if !isDomain(site) {
 		return "", fmt.Errorf("%q isn't a domain like instagram.com", strings.TrimSpace(value))
 	}
 	return site, nil

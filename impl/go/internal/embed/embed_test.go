@@ -75,6 +75,30 @@ func TestFixLink(t *testing.T) {
 	}
 }
 
+func TestLinksNeedADomain(t *testing.T) {
+	// A host that isn't a name is no site's, also when a stored rule would fit its last parts.
+	rules := []Rule{{Site: "0.1", Host: "a.example"}, {Site: "1", Host: "b.example"}, {Site: "instagram.com", Host: "kkinstagram.com"}}
+	for _, host := range []string{"127.0.0.1", "10.1", "0x7f.0.0.0x1", "0177.0.0.01", "1", "2130706433", "localhost", "[::1]", "[::ffff:127.0.0.1]",
+		"instagram.com.", "www..instagram.com", "-.instagram.com", "a_b.instagram.com", "%31.instagram.com", strings.Repeat("a.", 130) + "instagram.com"} {
+		if got, ok := FixLink("https://"+host+"/p/A", rules); ok {
+			t.Errorf("FixLink of a link to %s = %q, want none", host, got)
+		}
+	}
+	for _, value := range []string{"127.0.0.1", "0.1", "10.1", "0x7f.0.0.0x1", "0177.0.0.01", "https://169.254.169.254/x", "www.0.1", "[::1]", "localhost", "a.123", "a.0x1"} {
+		if got, err := ParseSite(value); err == nil {
+			t.Errorf("ParseSite(%q) = %q, want it refused", value, got)
+		}
+		if got, err := ParseHost(value, "instagram.com"); err == nil {
+			t.Errorf("ParseHost(%q) = %q, want it refused", value, got)
+		}
+	}
+	for _, value := range []string{"instagram.com", "1.example", "4chan.org", "example.co1", "xn--e1afmkfd.xn--p1ai"} {
+		if got, err := ParseSite(value); err != nil || got != value {
+			t.Errorf("ParseSite(%q) = %q, %v", value, got, err)
+		}
+	}
+}
+
 func TestFindRepeatPastLimitStillHides(t *testing.T) {
 	// A repeat of a link already in the reply is fixed, even once the reply is full.
 	text := strings.Repeat("https://instagram.com/p/A ", 1) +
@@ -160,5 +184,20 @@ func TestFindFakesAfterDroppingRepeats(t *testing.T) {
 	fixed, _ := FixText(text, DefaultRules(), fake)
 	if want := "https://fxtwitter.com/a/status/1?s=20#1 https://fxtwitter.com/a/status/1?s=21#2 https://fxtwitter.com/a/status/2"; fixed != want {
 		t.Errorf("FixText = %q, want %q", fixed, want)
+	}
+}
+
+// A link ends at any whitespace (spec section 3.1), so what the user wrote after it stays as it is.
+func TestFixTextKeepsTheWordsAfterUnicodeSpaces(t *testing.T) {
+	rules := []Rule{{Site: "x.com", Host: "fxtwitter.com"}}
+	fake := func(string) string { return "?FAKE" }
+	for text, want := range map[string]string{
+		"https://x.com/a/status/1#f\u3000secret words":            "https://fxtwitter.com/a/status/1\u3000secret words",
+		"https://x.com/a/status/1?s=20\u3000hello=world bye":      "https://fxtwitter.com/a/status/1?FAKE\u3000hello=world bye",
+		"https://x.com/a/status/1?s=20\u00a0hello=world\u2028bye": "https://fxtwitter.com/a/status/1?FAKE\u00a0hello=world\u2028bye",
+	} {
+		if got, ok := FixText(text, rules, fake); !ok || got != want {
+			t.Errorf("FixText(%q) = %q, want %q", text, got, want)
+		}
 	}
 }

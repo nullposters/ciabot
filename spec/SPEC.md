@@ -433,8 +433,9 @@ Example: `bomb` and `bomb` both redacted with style `[CLASSIFIED]` in `a bomb bo
 When at least one occurrence was redacted, the bot replaces the message:
 
 1. Post the replay in the same channel through the channel's webhook, under the author's server
-   nickname (falling back to their display name, then their username, cut to 80 characters) and
-   their server avatar (falling back to their user avatar, then Discord's default avatar). For a
+   nickname (falling back to their display name, then their username, made into a webhook name as
+   below) and their server avatar (falling back to their user avatar, then Discord's default
+   avatar). For a
    message in a thread, the replay goes into the same thread through the parent channel's
    webhook.
 2. Then delete the original message.
@@ -442,6 +443,21 @@ When at least one occurrence was redacted, the bot replaces the message:
 The replay goes out first so that a message is never deleted without its replacement. If the
 replay fails, the original is left alone. If deleting the original fails, the bot deletes the
 replay again, so the channel ends up as it was.
+
+When Discord's answer never comes (a timeout, a lost connection, a server error), the request may
+have worked all the same, or may still be carried out a little later. A replay without an answer
+SHOULD NOT be posted again, with this text or another. After a delete without an answer, the bot SHOULD
+keep the replay, or delete it only once it has waited some seconds and then found the original still
+there. When it can't tell, both messages should stay: a message shown twice is better than one that's lost.
+Waiting makes a loss unlikely, not impossible, since a delete can land after that look; only keeping the
+replay rules it out. A request that was never sent, for example because of a rate limit, counts as
+refused.
+
+**Webhook name.** Discord refuses a webhook message whose username contains `discord` or `clyde` in
+any case, so both words are removed from the author's name, whatever their case, again and again until
+neither is left (removing one can form another: `disdiscordcord`). Case folding counts here, so `ſ`
+(U+017F) reads as `s`, and `İ` and `ı` read as `i`. Surrounding whitespace is then trimmed and the
+name cut to 80 characters. If nothing visible is left, the name is `Citizen`.
 
 **Replay text.** The censored text (section 4.4). If the original was a reply, the replay starts
 with a quote line linking the replied-to message, because webhook messages can't be replies:
@@ -464,8 +480,11 @@ author mention in the quote line), whatever the text contains.
 **Webhooks.** One webhook per channel (a thread uses its parent's), named `CIABot`, created on
 first use and reused. The bot caches each channel's webhook (ID and token). When nothing is
 cached, it reuses a webhook of its own named `CIABot` in that channel if there is one, else it
-creates one. If Discord reports the cached webhook gone, the bot forgets it, sets up another and
-retries the replay once. The webhook token is a secret and MUST NOT be logged.
+creates one. A webhook that someone else made is never its own, whatever its name. If Discord reports
+the cached webhook gone, the bot forgets it, sets up another and retries the replay once. It does the
+same when Discord refuses the replay because the webhook was moved to a forum or media channel, and
+when the replay came out in another channel, because the webhook was moved there, once it has
+deleted that replay; if it can't, it posts nothing more and leaves the original alone. The webhook token is a secret and MUST NOT be logged.
 
 **Permissions.** If the bot lacks Manage Messages or Manage Webhooks in the channel (a thread's
 parent for threads), it leaves the message alone and logs which permission is missing. Errors
@@ -552,7 +571,8 @@ For each message and each tally the message **counts for**: the tally's words ma
 is at least the tally's topic threshold, as a percentage (`score × 100 ≥ threshold`). Topics are
 scored only for tallies whose words don't match and that don't skip the message for its URL, all
 at once; while the topic model isn't ready (section 11.1), or for a message too short to score,
-tallies count by their words only.
+tallies count by their words only. An implementation MAY give up on a message the model hasn't scored
+after 3 seconds or more, and count it by words only; it then logs that.
 
 1. If the tally skips URLs and the message contains one, do nothing for that tally.
 2. Add 1 to the author's count for that tally: **once per message**, however many times its words
@@ -598,7 +618,8 @@ A reaction value is read with surrounding whitespace trimmed, as one of:
   order. A pair of these letters also reads as a flag (🇧🇦), which is why they are
   added one by one.
 - **Unicode emoji**: anything else that has at least one non-ASCII rune, and no whitespace, no
-  ASCII letters and no ASCII punctuation other than `#` and `*` (digits, `#` and `*` appear in
+  regional-indicator letters (a word is spelled in nothing but those), no ASCII letters and no
+  ASCII punctuation other than `#` and `*` (digits, `#` and `*` appear in
   keycap emoji). One reaction. This check is loose on purpose; Discord has the final say when the
   bot reacts.
 
@@ -922,11 +943,13 @@ back to the steps below when it can't. With `reply`:
    anyone (the author included). If the cover-up replaced the message (section 4.5), reply to the
    replay instead, since the original is gone. When some links' rules upload, section 8.8 posts
    their videos first, and this reply holds only the links that weren't uploaded; with none left,
-   it is skipped.
+   it is skipped. The reply is at most 2000 characters (Unicode code points): going through the links
+   in order, one that no longer fits is left out.
 4. If every link that can show a preview was fixed, hide the previews of the message replied to
    (suppress its embeds; needs Manage Messages). An uploaded link counts as fixed. Links that can
    show a preview are all links except those in code spans or preceded by `<`; spoilered links count. A link left out by the
-   limit of 5 counts as not fixed. Suppressing removes all of a message's previews, so a message
+   limit of 5 or of 2000 characters counts as not fixed.
+   Suppressing removes all of a message's previews, so a message
    that also links elsewhere keeps them. If hiding fails, log it and keep the reply.
 
 ### 8.4 Reading sites and hosts
@@ -960,7 +983,9 @@ When the message can't be replaced, the bot falls back to steps 2 to 4 of sectio
 the cover-up's replay if there is one. That happens when the message has attachments, stickers or a
 poll, or opens a forum or media post (section 4.1, items 4 and 7); when the bot lacks Manage
 Messages or Manage Webhooks; when the fixed replay text is over 2000 characters; or when posting the
-replay fails. If the cover-up redacted the message, it is then replayed with the censored text
+replay fails. When it isn't known whether the replay was posted (section 4.5), the bot SHOULD NOT fall
+back, since the fixed links may be in the channel already. If the cover-up redacted the message, it
+is then replayed with the censored text
 alone (section 4.5).
 
 Fixing links uses no randomness, and faking queries (section 8.7) doesn't draw from the source of

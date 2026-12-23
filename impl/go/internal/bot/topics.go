@@ -3,6 +3,8 @@ package bot
 import (
 	"cmp"
 	"context"
+	"errors"
+	"log/slog"
 	"strings"
 	"time"
 	"unicode"
@@ -13,8 +15,13 @@ import (
 	"github.com/nullposters/ciabot/impl/go/internal/store"
 )
 
-// topicTimeout bounds how long a message waits for the topic model before it goes by words only.
-const topicTimeout = 750 * time.Millisecond
+const (
+	// topicTimeout bounds how long a message waits for the topic model, other messages' turns
+	// included, before it goes by words only.
+	topicTimeout = 3 * time.Second
+	// stateTimeout bounds asking for the model's state, which commands do before they answer.
+	stateTimeout = 750 * time.Millisecond
+)
 
 // analyzer is what the bot needs of the local topic worker.
 type analyzer interface {
@@ -27,13 +34,14 @@ type analyzer interface {
 type topicModel struct {
 	client analyzer
 	slot   chan struct{}
+	log    *slog.Logger
 }
 
-func newTopicModel(path string) *topicModel {
+func newTopicModel(path string, log *slog.Logger) *topicModel {
 	if path == "" {
 		return nil
 	}
-	return &topicModel{client: dossiertopics.NewClient(path), slot: make(chan struct{}, 1)}
+	return &topicModel{client: dossiertopics.NewClient(path), slot: make(chan struct{}, 1), log: log}
 }
 
 type keyword struct {
@@ -88,9 +96,13 @@ func (m *topicModel) analyze(ctx context.Context, plain string, topics []dossier
 	case m.slot <- struct{}{}:
 		defer func() { <-m.slot }()
 	case <-ctx.Done():
+		m.log.Warn("topics: no time to score a message, others were waiting", slog.Any("err", ctx.Err()))
 		return dossiertopics.Analysis{}, false
 	}
 	result, err := m.client.Analyze(ctx, plain, topics, keys)
+	if errors.Is(err, context.DeadlineExceeded) {
+		m.log.Warn("topics: the model took too long to score a message", slog.Any("err", err))
+	}
 	return result, err == nil
 }
 
@@ -120,7 +132,7 @@ func (m *topicModel) state(ctx context.Context) string {
 	if m == nil {
 		return "off"
 	}
-	ctx, cancel := context.WithTimeout(ctx, topicTimeout)
+	ctx, cancel := context.WithTimeout(ctx, stateTimeout)
 	defer cancel()
 	select {
 	case m.slot <- struct{}{}:

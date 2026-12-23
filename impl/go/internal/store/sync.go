@@ -361,7 +361,7 @@ func (t *SyncTx) AddCount(tally string, userID snowflake.ID, at time.Time, messa
 	_, err := t.tx.ExecContext(t.ctx, `
 		INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?)
 		ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, last_at = MAX(last_at, excluded.last_at)`,
-		int64(t.guild), tally, int64(userID), at.Unix())
+		int64(t.guild), tally, int64(userID), at.UnixMilli())
 	if err != nil {
 		return false, fmt.Errorf("add count to tally %q: %w", tally, err)
 	}

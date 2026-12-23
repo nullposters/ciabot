@@ -2,6 +2,7 @@ package bot
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -93,12 +94,17 @@ type fakeAPI struct {
 	createErr   error
 	executeErrs []error // popped one per execute call
 	deleteErr   error
+	onDelete    func(ctx context.Context, try int) error // instead of deleteErr; try counts from 1
+	takeBackErr error
+	getMsgErr   error                         // the answer when looking up the original
+	postsIn     map[snowflake.ID]snowflake.ID // webhooks that post in another channel
 	nextHook    snowflake.ID
 
 	created  []snowflake.ID // channels webhooks were created in
 	executes []executed
 	deleted  []snowflake.ID // original messages deleted
 	takeBack []snowflake.ID // replay messages deleted
+	deletes  int            // tries at deleting the original, with onDelete
 }
 
 func (f *fakeAPI) record(call string) {
@@ -140,21 +146,47 @@ func (f *fakeAPI) CreateWebhookMessage(id snowflake.ID, token string, m discord.
 			return nil, err
 		}
 	}
-	return &discord.Message{ID: 9000 + snowflake.ID(len(f.executes)), ChannelID: testChannel, Content: m.Content}, nil
+	ch := testChannel
+	if p.ThreadID != 0 {
+		ch = p.ThreadID
+	}
+	if other, ok := f.postsIn[id]; ok {
+		ch = other
+	}
+	return &discord.Message{ID: 9000 + snowflake.ID(len(f.executes)), ChannelID: ch, Content: m.Content}, nil
 }
 
-func (f *fakeAPI) DeleteWebhookMessage(id snowflake.ID, token string, msgID, threadID snowflake.ID, _ ...rest.RequestOpt) error {
+func (f *fakeAPI) DeleteWebhookMessage(id snowflake.ID, token string, msgID, threadID snowflake.ID, opts ...rest.RequestOpt) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("DeleteReplay")
+	if err := cmp.Or(requestCtx(opts).Err(), f.takeBackErr); err != nil {
+		return err
+	}
 	f.takeBack = append(f.takeBack, msgID)
 	return nil
 }
 
-func (f *fakeAPI) DeleteMessage(ch, msg snowflake.ID, _ ...rest.RequestOpt) error {
+func (f *fakeAPI) GetMessage(ch, msg snowflake.ID, opts ...rest.RequestOpt) (*discord.Message, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("GetMessage")
+	if err := cmp.Or(requestCtx(opts).Err(), f.getMsgErr); err != nil {
+		return nil, err
+	}
+	return &discord.Message{ID: msg, ChannelID: ch}, nil
+}
+
+func (f *fakeAPI) DeleteMessage(ch, msg snowflake.ID, opts ...rest.RequestOpt) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.record("DeleteMessage")
+	if f.onDelete != nil {
+		f.deletes++
+		if err := f.onDelete(requestCtx(opts), f.deletes); err != nil {
+			return err
+		}
+	}
 	if f.deleteErr != nil {
 		return f.deleteErr
 	}
@@ -169,7 +201,7 @@ func (r constRand) IntN(int) int { return int(r) }
 
 func incomingWebhook(id snowflake.ID, name, token string) discord.IncomingWebhook {
 	var w discord.IncomingWebhook
-	raw := fmt.Sprintf(`{"type":1,"id":"%s","name":%q,"token":%q}`, id, name, token)
+	raw := fmt.Sprintf(`{"type":1,"id":"%s","name":%q,"token":%q,"application_id":"%s"}`, id, name, token, testApp)
 	if err := json.Unmarshal([]byte(raw), &w); err != nil {
 		panic(err)
 	}
@@ -220,6 +252,7 @@ func newHarness(t *testing.T, ch channelInfo) *harness {
 		settings: h.settings,
 		webhooks: h.webhooks,
 		api:      h.api,
+		appID:    testApp,
 		channels: fakeChannels{info: ch},
 		rng:      constRand(0),
 		now:      func() time.Time { return time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC) },

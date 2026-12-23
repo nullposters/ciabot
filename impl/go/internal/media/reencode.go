@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -31,9 +32,6 @@ const (
 	maxEncodeSide = 1920
 	// maxEncodeKbps caps the video's bitrate: a short video has room for more than 480p shows.
 	maxEncodeKbps = 2500
-	// encodeIOTimeout is ffmpeg's and ffprobe's -rw_timeout for a source: one that stalls ends the
-	// encode instead of holding it for the whole budget.
-	encodeIOTimeout = 20 * time.Second
 )
 
 // Reencoder is an error from Fetch that offers to re-encode the video to fit: no version of it can
@@ -107,7 +105,7 @@ func encodeTarget(cause error, secs float64, measured bool, limit int64) (target
 // Not the watermarked copy, not a file known to be over maxEncodeSource, not a picture known to be
 // over maxEncodeSide. A file's size is yt-dlp's, else what sizes has for its id (Fetch learnt it
 // asking for the file), else its bitrate times secs, the video's length if it's known (0 if not). A
-// size nobody knows is let through: the length cap, the time budget and the I/O timeout bound what
+// size nobody knows is let through: the length cap, the time budget and the limits in source.go bound what
 // is read. H.264 and unnamed codecs go first, being the cheapest to decode, then progressive's order.
 //
 // Only when the answer has no whole file at all is the source a video rendition with the audio
@@ -180,7 +178,7 @@ func (f *Fetcher) offer(cause error, in *info, s site, sizes map[string]int64, s
 		// still find that it's too long, or that what fits isn't worth watching.
 		r := &reencode{cause: cause}
 		r.run = func(ctx context.Context) (*Video, error) {
-			secs, err := f.probeDuration(ctx, sourceArgs(video)...)
+			secs, err := f.duration(ctx, video)
 			if err != nil {
 				return nil, stopped(ctx, fmt.Errorf("re-encode: read the duration: %w", err))
 			}
@@ -211,25 +209,18 @@ func stopped(ctx context.Context, err error) error {
 	return err
 }
 
-// sourceArgs are inputArgs for a source that Run reads, for ffmpeg and for ffprobe: with the I/O
-// timeout, since Run has minutes where a fetch has one, and a source that stalls would take them all.
-func sourceArgs(fm format) []string {
-	return append([]string{"-rw_timeout", strconv.FormatInt(encodeIOTimeout.Microseconds(), 10)}, inputArgs(fm)...)
-}
-
 // encodeArgs are ffmpeg's arguments to re-encode video, with the sound of audio when that's a
-// separate track, into an H.264/AAC faststart MP4 at out. ffmpeg reads the source from its address,
-// so nothing of it is kept in memory or on disk, with one thread to decode and one to encode: the
-// defaults, a thread for every core, cost several times the memory. The picture is scaled into the
+// separate track, into an H.264/AAC faststart MP4 at out. in is where ffmpeg reads them from. It has
+// one thread to decode and one to encode: the defaults, a thread for every core, cost several times
+// the memory. The picture is scaled into the
 // target's box whichever way up it is, never enlarged, with even sides and square pixels. -fs stops
 // ffmpeg at limit; what it leaves then is a cut video a little over limit, which encode refuses.
-func encodeArgs(video format, audio *format, to target, limit int64, out string) []string {
-	input := func(fm format) []string { return append([]string{"-threads", "1"}, sourceArgs(fm)...) }
+func encodeArgs(in *inputs, video format, to target, limit int64, out string) []string {
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y"}
-	args = append(args, input(video)...)
+	args = append(append(args, "-threads", "1"), in.video...)
 	switch {
-	case audio != nil:
-		args = append(args, input(*audio)...)
+	case in.audio != nil:
+		args = append(append(args, "-threads", "1"), in.audio...)
 		args = append(args, "-map", "0:v:0", "-map", "1:a:0")
 	case video.videoOnly():
 		args = append(args, "-map", "0:v:0") // a rendition without sound, and no track to give it one
@@ -255,8 +246,14 @@ func encodeArgs(video format, audio *format, to target, limit int64, out string)
 // shows it. Made from two, it's as long as the longer of them, so its picture and its sound are
 // each measured. Once ctx is done, the error is the context's.
 func (f *Fetcher) encode(ctx context.Context, video format, audio *format, secs float64, to target, name string, limit int64) (*Video, error) {
+	in, err := f.openInputs(ctx, video, audio)
+	if err != nil {
+		return nil, stopped(ctx, err)
+	}
+	defer in.close()
 	data, err := f.tempFile(func(out string) ([]byte, error) {
-		if _, err := f.run(ctx, f.ffmpeg, encodeArgs(video, audio, to, limit, out)...); err != nil {
+		_, err := f.run(ctx, ffmpegTool(f.ffmpeg, in.stdin()), encodeArgs(in, video, to, limit, out)...)
+		if err := errors.Join(in.failed(), err); err != nil {
 			return nil, stopped(ctx, err)
 		}
 		st, err := os.Stat(out)
@@ -273,7 +270,7 @@ func (f *Fetcher) encode(ctx context.Context, video format, audio *format, secs 
 		for _, p := range parts {
 			var got float64
 			if p.stream == "" {
-				got, err = f.probeDuration(ctx, "-i", out)
+				got, err = f.fileDuration(ctx, out)
 			} else {
 				got, err = f.streamDuration(ctx, p.stream, out)
 			}

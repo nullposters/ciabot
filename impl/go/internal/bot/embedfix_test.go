@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,6 +64,7 @@ type suppressed struct {
 }
 
 type fakeEmbedAPI struct {
+	mu        sync.Mutex // guards replies and updates
 	replies   []sentReply
 	updates   []suppressed
 	createErr error
@@ -82,6 +84,8 @@ func (f *fakeEmbedAPI) CreateMessage(ch snowflake.ID, m discord.MessageCreate, o
 	if f.fileErr != nil && len(m.Files) > 0 {
 		return nil, f.fileErr
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.replies = append(f.replies, sentReply{ch, m, requestCtx(opts), time.Now()})
 	return &discord.Message{ID: 9999, ChannelID: ch}, nil
 }
@@ -123,6 +127,8 @@ func (f *fakeEmbedAPI) UpdateMessage(ch, msg snowflake.ID, u discord.MessageUpda
 	if u.Flags != nil {
 		flags = *u.Flags
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.updates = append(f.updates, suppressed{ch, msg, flags})
 	return &discord.Message{ID: msg, ChannelID: ch}, nil
 }
@@ -555,6 +561,23 @@ func TestEmbedFixWaitsForTheSlot(t *testing.T) {
 		t.Errorf("fetched %+v without the slot", v.calls)
 	}
 	if got := replyTexts(t, h); !slices.Equal(got, []string{"https://kkinstagram.com/reel/A"}) {
+		t.Errorf("replies = %q, want the link", got)
+	}
+}
+
+func TestEmbedFixLinksWithoutAVideoDontWait(t *testing.T) {
+	// A rule that uploads, for a site videos aren't fetched from, or for a page that isn't a video's:
+	// the links go out at once, whatever another message's video is doing.
+	h, v := newUploadHarness(uploadPerms())
+	h.f.slot = make(chan struct{}, 1)
+	h.f.slot <- struct{}{} // another message's video, never done
+	h.f.uploadFor = time.Minute
+	start := time.Now()
+	h.run("https://instagram.com/someone", outcome{})
+	if took := time.Since(start); len(v.calls) != 0 || took > 10*time.Second || h.api.typing.Load() != 0 {
+		t.Errorf("fetched %+v, typed %d times, took %v; want none of it", v.calls, h.api.typing.Load(), took)
+	}
+	if got := replyTexts(t, h); !slices.Equal(got, []string{"https://kkinstagram.com/someone"}) {
 		t.Errorf("replies = %q, want the link", got)
 	}
 }

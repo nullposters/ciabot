@@ -18,7 +18,7 @@ import (
 
 const (
 	protocolVersion = 1
-	scoreTimeout    = 2 * time.Second
+	scoreTimeout    = 2 * time.Second // for Score; the other requests get their caller's
 	maxRequestBytes = 512 * 1024
 	maxReplyBytes   = 16 * 1024
 )
@@ -78,6 +78,8 @@ func (c *Client) Score(ctx context.Context, text string, topics []Topic, thresho
 		return Result{State: Unavailable}, errors.New("dossier topic threshold must be between zero and one")
 	}
 	req := request{Version: protocolVersion, Text: strings.Join(words, " "), Topics: topics, Threshold: threshold}
+	ctx, cancel := context.WithTimeout(ctx, scoreTimeout)
+	defer cancel()
 	var res response
 	if err := c.exchange(ctx, req, &res); err != nil {
 		return Result{State: Unavailable}, err
@@ -104,14 +106,13 @@ func (c *Client) Score(ctx context.Context, text string, topics []Topic, thresho
 	return Result{State: Unavailable}, errors.New("unexpected dossier scorer result")
 }
 
+// exchange sends one request and reads its reply. ctx should have a deadline.
 func (c *Client) exchange(ctx context.Context, req any, result any) error {
 	data, err := json.Marshal(req)
 	if err != nil || len(data) >= maxRequestBytes {
 		return errors.New("dossier score request is too large")
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, scoreTimeout)
-	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", c.socketPath)
 	if err != nil {
 		return fmt.Errorf("connect to dossier scorer: %w", err)
