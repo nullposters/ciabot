@@ -8,6 +8,28 @@ struct SyncHistory: Sendable {
     typealias Download = @Sendable (_ address: String, _ maxBytes: Int) async throws -> Data
     typealias SelfPost = @Sendable (_ id: UInt64, _ nonce: String) async -> Void
 
+    // History only needs cursor and sync metadata. Discord message snapshots and
+    // components can have shapes the full message model cannot decode.
+    private struct HistoryMessage: Decodable {
+        struct Author: Decodable {
+            let id: UserSnowflake
+            let bot: Bool?
+        }
+
+        struct Attachment: Decodable {
+            let filename: String
+            let size: Int
+            let url: String
+        }
+
+        let id: MessageSnowflake
+        let channel_id: ChannelSnowflake
+        let author: Author?
+        let webhook_id: WebhookSnowflake?
+        let content: String
+        let attachments: [Attachment]
+    }
+
     private struct Post {
         let address: String
         let isSelf: Bool
@@ -31,13 +53,14 @@ struct SyncHistory: Sendable {
         try await store.observe(guild)
         var head = try await store.syncCursor(guild: guild, channel: settings.channel)
         if head == nil {
-            let page = try await client.listMessages(channelId: channel, limit: 1).decode()
+            let response = try await client.listMessages(channelId: channel, limit: 1)
+            let page = try response.httpResponse.decode(as: [HistoryMessage].self)
             head = try page.first.map { try identifier($0) } ?? 0
         }
         _ = try await store.startSync(guild: guild, channel: settings.channel, startingAfter: head ?? 0, now: now)
     }
 
-    private func identifier(_ message: DiscordChannel.Message) throws -> UInt64 {
+    private func identifier(_ message: HistoryMessage) throws -> UInt64 {
         guard message.channel_id == channel, let id = UInt64(message.id.rawValue), id > 0 else {
             throw TransferError("Invalid message in sync channel history.")
         }
@@ -87,14 +110,15 @@ struct SyncHistory: Sendable {
     private func page(after cursor: UInt64) async throws -> (entries: [Entry], next: UInt64?) {
         let limit = 100
         try Task.checkCancellation()
-        let messages = try await client.listMessages(channelId: channel, after: MessageSnowflake(cursor), limit: limit).decode()
+        let response = try await client.listMessages(channelId: channel, after: MessageSnowflake(cursor), limit: limit)
+        let messages = try response.httpResponse.decode(as: [HistoryMessage].self)
         let entries: [Entry] = try messages.map { (try identifier($0), trustedPost($0)) }.sorted { $0.0 < $1.0 }
         guard messages.count >= limit else { return (entries, nil) }
         guard let next = entries.last?.id, next > cursor else { throw TransferError("Sync history returned a stale page.") }
         return (entries, next)
     }
 
-    private func trustedPost(_ message: DiscordChannel.Message) -> Post? {
+    private func trustedPost(_ message: HistoryMessage) -> Post? {
         guard let identity = message.author, let author = UInt64(identity.id.rawValue),
               SyncEnvelope.accepts(author: author, bot: bot, peers: settings.peers, isBot: identity.bot == true,
                                    webhook: message.webhook_id != nil),
