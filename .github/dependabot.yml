@@ -1,5 +1,6 @@
 # Keeps the commit-SHA pins in .github/workflows current (Dependabot updates the SHA and
-# the version comment together), and the Go implementation's modules.
+# the version comment together), the Go implementation's modules, and the Python implementation's
+# packages and base image.
 # A new implementation adds its own ecosystem entry pointing at impl/<name>.
 version: 2
 updates:
@@ -11,10 +12,16 @@ updates:
     directory: /impl/go
     schedule:
       interval: weekly
+  # Daily, so a yt-dlp fix for a site that broke arrives the same day; yt-dlp-automerge.yml
+  # merges those updates once CI python passes. The dev tools come together in one pull request,
+  # so their pins (next to each other in requirements-dev.txt) don't conflict.
   - package-ecosystem: pip
     directory: /impl/python
     schedule:
-      interval: weekly
+      interval: daily
+    groups:
+      python-dev-tools:
+        patterns: ["ruff", "ty", "shellcheck-py", "mutmut", "pytest"]
   - package-ecosystem: docker
     directory: /impl/python
     schedule:

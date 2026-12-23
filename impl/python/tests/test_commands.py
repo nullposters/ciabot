@@ -56,6 +56,8 @@ def call_full(tree, path, *args, **kwargs):
     except UserError as e:
         return f"ERROR: {e}", {}
     sent = interaction.response.send_message.call_args
+    if sent is None:  # answered after deferring
+        sent = interaction.followup.send.call_args
     return sent.args[0], sent.kwargs
 
 
@@ -586,7 +588,9 @@ def guild_interaction(channels=(), stickers=(), roles=()):
         roles=[SimpleNamespace(id=r) for r in roles],
     )
     interaction.response.edit_message = AsyncMock()
+    interaction.response.defer = AsyncMock()
     interaction.edit_original_response = AsyncMock()
+    interaction.followup = SimpleNamespace(send=AsyncMock())
     return interaction
 
 
@@ -601,6 +605,8 @@ def run_command(tree, path, interaction, *args):
     except UserError as e:
         return f"ERROR: {e}", {}
     sent = interaction.response.send_message.call_args
+    if sent is None:  # answered after deferring
+        sent = interaction.followup.send.call_args
     return sent.args[0], sent.kwargs
 
 
@@ -613,7 +619,11 @@ def press(view, label):
 
 def test_export(tree, store):
     call(tree, "cia-admin words add", "nuke")
-    text, kwargs = run_command(tree, "cia-admin export", guild_interaction())
+    interaction = guild_interaction()
+    text, kwargs = run_command(tree, "cia-admin export", interaction)
+    # Answered at once, and the files sent after: Discord waits only 3 seconds for an answer.
+    interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    interaction.response.send_message.assert_not_called()
     assert "load it with `/cia-admin import`" in text and kwargs["ephemeral"]
     [file] = kwargs["files"]
     assert file.filename == "cia-settings.toml"
@@ -1024,6 +1034,8 @@ def sent_with(text, **options):
     interaction = make_interaction()
     run(reply(interaction, text, **options))
     sent = interaction.response.send_message.call_args
+    if sent is None:  # answered after deferring
+        sent = interaction.followup.send.call_args
     return sent.args[0], sent.kwargs
 
 
@@ -1331,3 +1343,17 @@ def test_tracking_sticker_without_the_server_at_hand(tree, store):
     assert got == "Links with tracking junk get the `22` sticker every time."
     found = run(sticker.autocomplete(sticker_interaction(*((i, "s" * 120) for i in range(30))), "S"))
     assert len(found) == 25 and found[0].name == "s" * 100
+
+
+def test_an_expired_interaction_is_logged_not_raised(tree, caplog):
+    # Discord forgets an interaction not answered within 3 seconds; telling the user then fails.
+    interaction = guild_interaction()
+    expired = discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), {"code": 10062, "message": "x"})
+    interaction.response.send_message = AsyncMock(side_effect=expired)
+    interaction.command = command(tree, "cia-admin export")
+    run(tree.on_error(interaction, app_commands.CommandInvokeError(interaction.command, RuntimeError("slow"))))
+    assert "Couldn't answer /cia-admin export: the interaction had expired" in caplog.text
+    interaction.response.is_done = lambda: True
+    interaction.followup.send = AsyncMock(side_effect=expired)
+    run(tree.on_error(interaction, app_commands.CommandInvokeError(interaction.command, RuntimeError("slow"))))
+    assert caplog.text.count("the interaction had expired") == 2

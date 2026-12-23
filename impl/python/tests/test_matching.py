@@ -1,6 +1,6 @@
 import pytest
 
-from ciabot.matching import Term, code_spans, find, has_link, matches_any, word_spans
+from ciabot.matching import Term, code_spans, find, has_link, lower, matches_any, word_spans
 
 
 def texts(text, terms):
@@ -104,3 +104,37 @@ def test_terms_from_json():
     assert Term.from_json({"text": "js", "mode": "substring"}) == Term("js", "substring")
     with pytest.raises(ValueError, match="^empty term$"):
         Term.from_json({"text": "  "})
+
+
+# Whitespace is Unicode whitespace (spec 3.1): a link ends at any of it (3.5), not only at ASCII.
+@pytest.mark.parametrize("space", ["\u3000", "\u00a0", "\u2003", "\u2028", "\u0085", "\v", "\u1680", "\u202f"])
+def test_a_link_ends_at_any_whitespace(space):
+    text = f"https://x.test/a{space}bomb"
+    assert [text[s:e] for s, e, _ in find(text, [Term("bomb")])] == ["bomb"]
+    assert has_link(text)
+
+
+def test_a_zero_width_space_doesnt_end_a_link():
+    assert find("https://x.test/a\u200bbomb", [Term("bomb")]) == []
+
+
+@pytest.mark.parametrize(("after", "masked"), [("é", False), ("_", False), ("\u0301", False), ("!", True), ("", True)])
+def test_a_mass_mention_needs_a_non_word_character_after_it(after, masked):
+    # é is a letter and U+0301 a nonspacing mark: both word characters (spec 3.2), however ASCII sees them.
+    text = f"@everyone{after} bomb"
+    found = find(text, [Term("very", "substring")])
+    assert [text[s:e] for s, e, _ in found] == ([] if masked else ["very"])
+
+
+# Simple lowercase mapping (spec 3.3): İ (U+0130) is i, so Turkish in capitals matches.
+@pytest.mark.parametrize(("text", "term"), [("İSTANBUL", "istanbul"), ("DİKKAT", "dikkat"), ("istanbul", "İSTANBUL")])
+def test_dotted_capital_i_lowercases_to_i(text, term):
+    assert [text[s:e] for s, e, _ in find(text, [Term(term)])] == [text]
+
+
+def test_lowercasing_keeps_every_offset():
+    assert lower("İSTANBUL ß Ü") == "istanbul ß ü"
+
+
+def test_dotted_capital_i_and_i_are_the_same_word_twice():
+    assert Term("İstanbul").key == Term("istanbul").key

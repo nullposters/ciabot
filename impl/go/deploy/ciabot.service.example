@@ -1,0 +1,103 @@
+# Example systemd unit for CIABot. Generic: adjust the paths and limits to your machine.
+# Setup: "Run under systemd" in impl/go/README.md. To run the signed releases ciabot-updater
+# installs, add the drop-in ciabot.service.d/pull-deploy.conf (PULL-DEPLOY.md).
+#
+# The bot only makes outbound connections (Discord, and the sites it fetches videos from).
+# It listens on no port, so no firewall rule is needed.
+
+[Unit]
+Description=CIABot Discord bot
+Documentation=https://github.com/nullposters/ciabot/tree/main/impl/go
+Wants=network-online.target
+After=network-online.target
+# Never give up restarting (see Restart= below).
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ciabot
+
+# DISCORD_TOKEN (and any optional settings) come from this file. systemd reads it as root
+# before dropping privileges, so keep it root-owned with mode 0600.
+EnvironmentFile=/etc/ciabot/ciabot.env
+
+# Runs as a throwaway user allocated at start. systemd creates /var/lib/ciabot for it
+# and sets STATE_DIRECTORY, so the database lands at /var/lib/ciabot/ciabot.db.
+# Leave CIABOT_DB unset: with ProtectSystem=strict the state directory and the private
+# /tmp are the only writable places.
+DynamicUser=yes
+StateDirectory=ciabot
+StateDirectoryMode=0700
+UMask=0077
+# For a topic worker (dossier-worker/README.md): the group that may use its socket.
+#SupplementaryGroups=
+
+# Once connected, the bot reconnects to Discord on its own, but it exits when Discord can't be
+# reached at startup. With a start limit, an outage or a slow router after a power cut would
+# leave it down for good. The wait keeps a bot that can't start (a wrong token, an intent
+# switched off) under the 1000 logins a day Discord allows; past those it resets the token.
+# With sync set up, one start can log in twice, so that is up to 576 a day.
+# Don't exempt exit code 2 (bad configuration) with RestartPreventExitStatus=: a Go program
+# that crashes exits with 2 as well.
+Restart=on-failure
+RestartSec=5min
+# Shutdown first finishes the messages in flight, then closes the gateway. That normally takes
+# a few seconds, but up to 4 minutes when Discord doesn't answer. Killed in between, the bot
+# could leave a message in the channel twice, or lose it.
+TimeoutStopSec=240s
+
+# Memory and tasks, for the bot and the video tools it runs (yt-dlp, ffmpeg) together. What
+# they write to the private /tmp counts too where /tmp is a tmpfs. The README's "Video uploads"
+# says what they need; without video uploads half of this is plenty.
+MemoryMax=1G
+# Without this, a tool that runs away fills the swap before it hits the limit.
+MemorySwapMax=0
+TasksMax=256
+# At the limit the kernel kills the biggest process, normally the tool that ran away. Go on
+# without it (its video goes out as a link); systemd's default would stop the bot as well.
+OOMPolicy=continue
+
+# Filesystem
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+
+# Privileges. No MemoryDenyWriteExecute=: the bot itself would be fine with it, but it also
+# applies to yt-dlp, whose helpers (a JavaScript runtime, curl_cffi) may need it off.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+
+# Kernel
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# Network: loopback, link-local, private, shared (CGNAT) and multicast ranges are blocked,
+# except 127.0.0.53, the systemd-resolved stub for DNS. If your resolver lives elsewhere
+# (e.g. on the LAN), add its address to IPAddressAllow= in a drop-in.
+# What this doesn't block: services on this machine that listen on all addresses, through
+# 127.0.0.53, and public addresses of this machine and its network. Add those (for IPv6, the
+# network's whole prefix) to IPAddressDeny= in a drop-in.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=localhost link-local multicast 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 fc00::/7
+IPAddressAllow=127.0.0.53
+
+# System calls
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
