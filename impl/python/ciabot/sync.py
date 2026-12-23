@@ -156,7 +156,11 @@ class Sync:
     - when another bot's value replaces a tally's counts or someone's days, the messages this bot
       counted or recorded that haven't come back yet are added on top again (they still go out);
     - a value goes out after the messages counted or recorded since it changed, as it includes them,
-      so a bot applying the message counts each of them once.
+      so a bot applying the message counts each of them once;
+    - another bot's message counted or recorded into something this bot's own value replaces, or
+      deletes, is left out, as the other bots lose it when that value comes;
+    - a tally or a file the channel doesn't have, though this bot does, takes only the messages that
+      reach the other bots after this bot's settings or enlisting do.
 
     send returns the sent message's ID, so the bot knows its own messages when they come back.
     """
@@ -191,8 +195,8 @@ class Sync:
         # built already, so what this bot reads before it can't be in it. Numbers only grow, so an
         # entry left from a change that came back never matches a newer one.
         self._built: dict[str, int] = {}
-        # The people the channel has a file on, as far as this bot has read, among those it enlisted
-        # or deleted: until its enlisting goes out, another bot's record for them counts only if so.
+        # The people the channel has a file on, as far as this bot has read: until this bot's
+        # enlisting of someone goes out, another bot's record for them counts only if so.
         self._channel_files: set[int] = set()
         # The people whose files this bot deleted, with the number of the change, until it comes
         # back: the others lose what's recorded for them until then.
@@ -235,16 +239,10 @@ class Sync:
             return
         key = thing(change)
         if change["kind"] == "dossier":
-            user = change["user"]
-            forgot = self.store.enlisted_at(guild_id, user) is None
-            if forgot:
-                self._forgets[user] = self._changes
+            if self.store.enlisted_at(guild_id, change["user"]) is None:
+                self._forgets[change["user"]] = self._changes
             if change["days"]:
                 self._days_set[key] = self._changes
-            if forgot or not change["days"]:
-                # Deleting the file, or enlisting them, as there's none: the channel has none, once
-                # this bot's message is read.
-                self._channel_files.discard(user)
         if change["kind"] == "dossier" and key in self._sets:
             change = {**change, "days": change["days"] or self._sets[key]["days"]}
         # Keeps the place it first changed in: settings that make a tally stay before its counts.
@@ -472,13 +470,12 @@ class Sync:
                 )
             else:
                 there = self.store.enlisted_at(g, change["user"]) is not None
-            # Remembered as counted already, when this bot counted it.
-            message = change["message"]  # pragma: no mutate
             if there and (unread.out or holder in self._replaced or FLOOR in self._replaced):
+                # The ID changes nothing: it's remembered as counted since this bot counted it.
                 if change["kind"] == "count":
-                    self.store.add_count(g, change["tally"], change["user"], change["at"], message)
+                    self.store.add_count(g, change["tally"], change["user"], change["at"], key[2])  # pragma: no mutate
                 else:
-                    self.store.add_day(g, change["user"], change["day"], change["totals"], message)
+                    self.store.add_day(g, change["user"], change["day"], change["totals"], key[2])  # pragma: no mutate
             unread.out = not there
 
     def _settings_before(self, add: AddKey) -> bool:
