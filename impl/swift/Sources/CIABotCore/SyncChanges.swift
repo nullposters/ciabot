@@ -28,6 +28,8 @@ package struct SyncBatch: Sendable {
     fileprivate(set) var records: [(user: UInt64, message: UInt64)]
     fileprivate(set) var submitted = false
     fileprivate var withdrawn = Set<UInt64>()
+
+    package var hasRecords: Bool { !records.isEmpty }
 }
 
 /// One finite pass over the queue. The snapshot, if requested, shares its cutoff.

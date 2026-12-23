@@ -221,8 +221,8 @@ actor DiscordSync {
                 guard connected else { throw CancellationError() }
                 activeGuild = history.guild
             }
-            // Reconcile the last POST before any slow attachment downloads. A failed
-            // download, even several pages earlier, cannot hold up the retry.
+            // Recover the last POST before normal catch-up. Unsent records need
+            // an ordered read to account for withdrawals before resending.
             let retrying = attempt != nil
             if let previous = attempt { try await retry(previous, history: history) }
             // A gap keeps the inbound cursor in place. Ordinary uploads still have
@@ -272,6 +272,7 @@ actor DiscordSync {
     }
 
     private func retry(_ pending: Attempt, history: SyncHistory) async throws {
+        var checkingWithdrawals = false
         do {
             if let since = pending.uncertainSince {
                 do {
@@ -283,16 +284,26 @@ actor DiscordSync {
                         await accept(id: found, nonce: pending.nonce)
                         return
                     }
-                    attempt?.uncertainSince = nil
                 } catch {
                     // Discord's short-lived nonce protects quick retries. After a
                     // long outage, require a metadata check before replaying a reset.
                     guard now().timeIntervalSince(since) < 60 else { throw error }
+                    try await upload(pending, history: history)
+                    return
                 }
+                if pending.batch.hasRecords { try await store.rejectSyncUpload(pending.batch) }
+                attempt?.uncertainSince = nil
+            }
+            // Earlier retries may already have removed the records from this batch.
+            if pending.batch.hasRecords, try await store.nextSyncBatch(guild: history.guild, now: now())?.hasRecords == true {
+                checkingWithdrawals = true
+                _ = try await boundedRead { try await self.read(history) }
+                checkingWithdrawals = false
+                guard attempt?.nonce == pending.nonce else { return }
             }
             try await upload(pending, history: history)
         } catch {
-            _ = try? await boundedRead { try await self.read(history) }
+            if !checkingWithdrawals { _ = try? await boundedRead { try await self.read(history) } }
             throw error
         }
     }
