@@ -136,22 +136,44 @@ struct SyncStoreTests {
         }
     }
 
-    @Test("Only a self snapshot preserves queued consent when replacing days for the same enlistment",
-          arguments: [true, false])
-    func snapshotDossierConsent(isSelf: Bool) async throws {
+    enum DossierReceipt: CaseIterable {
+        case selfMatchingEnlistment, selfChangedEnlistment, peer
+    }
+
+    @Test("A self dossier replacement preserves queued consent only for a matching enlistment",
+          arguments: [true, false], DossierReceipt.allCases)
+    func dossierReplacementConsent(push: Bool, receipt: DossierReceipt) async throws {
         let db = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: db.directory) }
         let day = try GuildStore.day(at: now)
         let source = SyncRoleProtocol.firstID(at: now)
+        let enlisted = now.addingTimeInterval(-60)
+        let initialMessages = push ? 0 : 3
+        let frozenDossier = DossierSnapshot(enlistedAt: enlisted, days: push ? [:] : [day: .init(messages: initialMessages)])
+        let preservesConsent = receipt == .selfMatchingEnlistment
         try await db.withStore { store in
             try await store.observe(1)
             try await store.updateSettings(for: 1) { $0.dossiersEnabled = true }
-            try await store.enlist(for: 1, user: 8, at: now) { _ in true }
+            try await store.enlist(for: 1, user: 8, at: enlisted) { _ in true }
             try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
 
-            let delivery = try await store.prepareSyncDelivery(guild: 1, now: now, push: true)
-            let bytes = try #require(delivery.snapshot)
-            let snapshot = try #require(SyncEnvelope.decode(bytes, guild: 1))
+            if !push {
+                let file = ActivityDataFile(dossiers: [8: frozenDossier])
+                _ = try await store.importActivity(file, for: 1, now: now, apply: true)
+            }
+            let delivery = try await store.prepareSyncDelivery(guild: 1, now: now, push: push)
+            let importBatch = delivery.batches.first
+            let bytes = try #require(push ? delivery.snapshot : importBatch?.data)
+            let replacement = try #require(SyncEnvelope.decode(bytes, guild: 1))
+
+            if receipt == .selfChangedEnlistment {
+                // History can contain a self post from before sync was restarted with different consent.
+                await store.stopSync()
+                try #require(try await store.forget(for: 1, user: 8))
+                try #require(try await store.enlist(for: 1, user: 8, at: now) { _ in true })
+                try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+            }
+
             let first = await store.queueDossierIntake(guild: 1, user: 8, roles: [], timestamp: now, content: "hello")
             let second = await store.queueDossierIntake(guild: 1, user: 8, roles: [], timestamp: now, content: "hello again")
             let completed = try #require(try await first.value)
@@ -159,17 +181,18 @@ struct SyncStoreTests {
             try #require(try await store.recordDossier(completed.enlistment, at: now, channel: 7, replyAuthor: nil,
                                                       redacted: false, scored: false, interest: nil, messageID: source) { _ in true })
 
-            try await store.applySync(snapshot, guild: 1, channel: 2, message: 1, now: now, isSelf: isSelf)
-            #expect(try await store.dossier(for: 1, user: 8, now: now)?.days.isEmpty == true)
+            if let importBatch { await store.acknowledgeSync(importBatch, message: 1) }
+            try await store.applySync(replacement, guild: 1, channel: 2, message: 1, now: now, isSelf: receipt != .peer)
+            #expect(try await store.dossier(for: 1, user: 8, now: now) == frozenDossier)
             let recorded = try await store.recordDossier(inFlight.enlistment, at: now, channel: 7, replyAuthor: nil,
                                                         redacted: false, scored: false, interest: nil, messageID: source + 1) { _ in true }
-            #expect(recorded == isSelf)
+            #expect(recorded == preservesConsent)
 
             let batch = try #require(try await store.nextSyncBatch(guild: 1, now: now))
             let records = try #require(SyncEnvelope.decode(batch.data, guild: 1))
             await store.acknowledgeSync(batch, message: 2)
             try await store.applySync(records, guild: 1, channel: 2, message: 2, now: now, isSelf: true)
-            #expect(try await store.dossier(for: 1, user: 8, now: now)?.days[day]?.messages == (isSelf ? 2 : 1))
+            #expect(try await store.dossier(for: 1, user: 8, now: now)?.days[day]?.messages == initialMessages + (preservesConsent ? 2 : 1))
         }
     }
 

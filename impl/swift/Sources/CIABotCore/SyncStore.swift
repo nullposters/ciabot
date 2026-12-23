@@ -301,7 +301,8 @@ extension GuildStore {
                                         keepingCounts: pendingResets)
         } else if case let .dossier(user, enlisted, days) = event {
             try await applyDossier(user, enlisted: enlisted, days: days, guild: guild, now: now,
-                                   keepEnlistment: pending.contains(key), keepDays: pendingResets.contains(key))
+                                   keepEnlistment: pending.contains(key), keepDays: pendingResets.contains(key),
+                                   isSelf: isSelf)
         } else if !pending.contains(key) {
             switch event {
             case let .pause(pause):
@@ -326,7 +327,7 @@ extension GuildStore {
     }
 
     private func applyDossier(_ user: UInt64, enlisted: Date?, days: [Int: DossierTotals]?, guild: UInt64,
-                              now: Date, keepEnlistment: Bool, keepDays: Bool) async throws {
+                              now: Date, keepEnlistment: Bool, keepDays: Bool, isSelf: Bool) async throws {
         if !keepDays {
             if keepEnlistment {
                 if (days != nil || enlisted == nil), try await storedPerson(guild: guild, user: user) != nil {
@@ -341,7 +342,8 @@ extension GuildStore {
                 }
                 if let enlisted, let days {
                     let file = ActivityDataFile(dossiers: [user: .init(enlistedAt: enlisted, days: days)])
-                    try await applyActivity(file, for: guild, now: now, apply: true, local: false)
+                    try await applyActivity(file, for: guild, now: now, apply: true, local: false,
+                                            preserveDossierEnlistments: isSelf)
                 } else if let enlisted {
                     try await session.syncEnlistment(.fresh(guild: guild, user: user, at: enlisted))
                 } else {
