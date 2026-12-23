@@ -18,11 +18,11 @@ struct SyncChangesTests {
         }
     }
 
-    private func take(_ store: GuildStore) async throws -> [SyncEvent] {
+    private func take(_ store: GuildStore, message: UInt64? = nil) async throws -> [SyncEvent] {
         let pending = try await store.nextSyncBatch(guild: 1, now: now)
         let batch = try #require(pending)
         let envelope = try #require(SyncEnvelope.decode(batch.data, guild: 1))
-        await store.acknowledgeSync(batch)
+        await store.acknowledgeSync(batch, message: message)
         return envelope.events
     }
 
@@ -126,6 +126,32 @@ struct SyncChangesTests {
             await store.stopSync()
             try await store.setRaadsScore(42, for: 1, user: 8)
             #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+        }
+    }
+
+    @Test("A reset cannot erase the cooldown of a credit made during its upload", arguments: [false, true])
+    func cooldownAcrossReset(creditPosted: Bool) async throws {
+        try await withSync { store in
+            try await store.createTally(.init(name: "slow", words: [.init(text: "js")], reaction: "👀",
+                                              cooldownSeconds: 60), for: 1)
+            let settings = try await take(store)
+            try await store.applySync(.init(events: settings), guild: 1, channel: 2, message: 1, now: now, isSelf: true)
+            try await store.resetTally("slow", for: 1)
+            let reset = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+            let envelope = try #require(SyncEnvelope.decode(reset.data, guild: 1))
+            let first = try await store.recordMatch("slow", for: 1, originalAuthorID: 8, at: now, messageID: source)
+            try #require(first.count != nil)
+            await store.acknowledgeSync(reset, message: 2)
+            var credits = [SyncEvent]()
+            if creditPosted { credits = try await take(store, message: 3) }
+            try await store.applySync(envelope, guild: 1, channel: 2, message: 2, now: now, isSelf: true)
+            let second = try await store.recordMatch("slow", for: 1, originalAuthorID: 8, at: now + 2, messageID: source + 1)
+            #expect(second.count == nil)
+            if !creditPosted { credits = try await take(store, message: 3) }
+            try await store.applySync(.init(events: credits), guild: 1, channel: 2, message: 3, now: now, isSelf: true)
+            #expect(try await store.leaderboard("slow", for: 1).entries.map(\.count) == [1])
+            let later = try await store.recordMatch("slow", for: 1, originalAuthorID: 8, at: now + 60, messageID: source + 2)
+            #expect(later.count?.total == 2)
         }
     }
 
