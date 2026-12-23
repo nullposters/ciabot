@@ -419,7 +419,12 @@ actor DiscordSync {
             let cursor = try await progress
             await store.finishSyncRead(through: cursor)
             if let expected, cursor < expected {
-                throw TransferError("The sync message has not appeared in channel history yet.")
+                // A deleted receipt may be newer than every remaining history message.
+                guard try await history.confirmsDeletion(of: expected) else {
+                    throw TransferError("The sync message has not appeared in channel history yet.")
+                }
+                try checkDelivery(history)
+                if receipt == expected { receipt = nil }
             }
             // A tick may have sent another batch after the final page was fetched.
             if let receipt, cursor >= receipt { self.receipt = nil }

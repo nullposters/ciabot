@@ -111,6 +111,13 @@ struct SyncHistory: Sendable {
         }
     }
 
+    func confirmsDeletion(of id: UInt64) async throws -> Bool {
+        try Task.checkCancellation()
+        let response = try await client.getMessage(channelId: channel, messageId: MessageSnowflake(id))
+        guard response.httpResponse.status.code == 404, case let .jsonError(detail)? = response.asError() else { return false }
+        return detail.code == .unknownMessage
+    }
+
     /// Discord's 'after' query selects the next page, returned newest-first.
     private func page(after cursor: UInt64) async throws -> (entries: [Entry], next: UInt64?) {
         let limit = 100
