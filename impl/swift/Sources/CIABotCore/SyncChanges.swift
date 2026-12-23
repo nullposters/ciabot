@@ -274,7 +274,11 @@ extension GuildStore {
             default: generation = nil
             }
             var deletion: SyncEvent?
-            var size = try SyncEnvelope.encodeEvent(event, generation: generation).count
+            // A score may be refreshed before upload. Its largest JSON value is null.
+            let sizedEvent: SyncEvent
+            if case let .raads(user, _) = event { sizedEvent = .raads(user: user, score: nil) }
+            else { sizedEvent = event }
+            var size = try SyncEnvelope.encodeEvent(sizedEvent, generation: generation).count
             if case .reenlist(let user, _) = change {
                 let forget = SyncEvent.dossier(user: user, enlisted: nil, days: nil)
                 size += try SyncEnvelope.encodeEvent(forget).count + 1
@@ -313,22 +317,31 @@ extension GuildStore {
         return try await prepareSyncDelivery(guild: guild, now: now).batches.first
     }
 
-    /// Recheck the oldest batch before each POST. The sender may have been holding its
-    /// copy while a peer withdrew consent, including during recovery from a rejection.
+    /// Recheck the oldest batch before each POST. A dossier withdrawal or a newer
+    /// score edit may have committed while the sender held its copy.
     package func syncUploadData(for batch: SyncBatch, uncertain: Bool) async throws -> Data? {
-        guard !batch.records.isEmpty else { return batch.data }
         await acquireConnection()
-        let first = syncSession?.prepared.first
-        if first?.id == batch.id, first?.withdrawn.isEmpty == true, let index = syncSession?.prepared.startIndex {
-            syncSession?.prepared[index].submitted = true
+        guard let first = syncSession?.prepared.first, first.id == batch.id else {
+            releaseConnection()
+            throw CancellationError()
+        }
+        let refreshScores = !uncertain && first.replacements.contains { key in
+            if case .raads? = syncSession?.replacements[key] { return true }
+            return false
+        }
+        if first.withdrawn.isEmpty, !refreshScores {
+            if !first.records.isEmpty, let index = syncSession?.prepared.startIndex {
+                syncSession?.prepared[index].submitted = true
+            }
+            releaseConnection()
+            // The prepared copy may have been revised before the uncertain POST.
+            return first.data
         }
         releaseConnection()
-        guard let first, first.id == batch.id else { throw CancellationError() }
-        guard !first.withdrawn.isEmpty else { return first.data }
         guard !uncertain else { throw TransferError("Waiting for the previous sync upload receipt.") }
 
         var revised: SyncBatch?
-        return try await transaction(afterCommit: {
+        return try await transaction(writing: !first.records.isEmpty, afterCommit: {
             if let revised, let index = syncSession?.prepared.startIndex {
                 syncSession?.prepared[index] = revised
             }
@@ -340,9 +353,17 @@ extension GuildStore {
             for (index, event) in envelope.events.enumerated() {
                 if case let .record(_, message, _, _) = event, next.withdrawn.contains(message) { continue }
                 generations[events.count] = envelope.dossierGenerations[index]
-                events.append(event)
+                if case let .raads(user, _) = event, case .raads? = current.replacements[SyncChange.raads(user).key] {
+                    // Keep the edit queued beyond this pass's cutoff, including past any captured snapshot.
+                    let score = try await storedRaadsScore(for: current.guild, user: user)
+                    events.append(.raads(user: user, score: score))
+                } else {
+                    events.append(event)
+                }
             }
-            try await session.retireDossierCredits(guild: current.guild, messages: Array(next.withdrawn))
+            if !next.withdrawn.isEmpty {
+                try await session.retireDossierCredits(guild: current.guild, messages: Array(next.withdrawn))
+            }
             guard !events.isEmpty else { return nil }
             next.data = try SyncEnvelope.encode(guild: current.guild, events: events, dossierGenerations: generations)
             let withdrawn = next.withdrawn

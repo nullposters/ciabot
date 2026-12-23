@@ -49,6 +49,40 @@ struct SyncChangesTests {
         }
     }
 
+    @Test("A later batch refreshes a superseded score before its first POST")
+    func refreshUnsentScore() async throws {
+        try await withSync { store in
+            let user: UInt64 = 2_000
+            var file = ActivityDataFile()
+            file.raads = Dictionary(uniqueKeysWithValues: (1_000...user).map { ($0, 8) })
+            _ = try await store.importActivity(file, for: 1, now: now, apply: true)
+            let delivery = try await store.prepareSyncDelivery(guild: 1, now: now)
+            try #require(delivery.batches.count == 2)
+            let first = delivery.batches[0]
+            let later = delivery.batches[1]
+            #expect(try await store.syncUploadData(for: first, uncertain: false) == first.data)
+            try #require(try await store.forgetRaadsScore(for: 1, user: user))
+            await store.acknowledgeSync(first)
+
+            let bytes = try #require(try await store.syncUploadData(for: later, uncertain: false))
+            let envelope = try #require(SyncEnvelope.decode(bytes, guild: 1))
+            try #require(envelope.events.count == 1)
+            guard case .raads(user, nil) = envelope.events[0] else {
+                Issue.record("The first POST of the later batch must carry the deletion")
+                return
+            }
+            try await store.setRaadsScore(240, for: 1, user: user)
+            #expect(try await store.syncUploadData(for: later, uncertain: true) == bytes)
+            await store.acknowledgeSync(later)
+            let following = try await take(store)
+            try #require(following.count == 1)
+            guard case .raads(user, 240) = following[0] else {
+                Issue.record("The next pass must retain the newer score")
+                return
+            }
+        }
+    }
+
     @Test("Only confirmed imports and committed edits in the active guild produce replacements")
     func confirmedWrites() async throws {
         try await withSync { store in

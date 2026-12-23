@@ -240,6 +240,53 @@ import Testing
         try await store.close()
     }
 
+    @Test("A rejected score upload carries the deletion on its first successful POST")
+    func forgetScoreBeforeRetry() async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        let clock = DeliveryClock()
+        let start = clock.now()
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100, now: clock.now)
+        try await store.setRaadsScore(80, for: 2, user: 50)
+        let channel = TestSyncChannel()
+        let client = RecordingDiscordClient { call in
+            if !call.files.isEmpty && clock.now() == start { return .init(403) }
+            return try await channel.respond(call)
+        }
+        let (failures, signal) = AsyncStream<Void>.makeStream()
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3, download: channel.download,
+                               now: clock.now, sleep: { try await Task.sleep(for: .seconds(600)) },
+                               diagnostic: { if $0.contains("Could not complete sync delivery") { signal.finish() } })
+        #expect(await sync.ready() == 2)
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            Issue.record("The refused POST was not observed")
+            signal.finish()
+        }
+        for await _ in failures {}
+        timeout.cancel()
+        let refused = try #require(await client.calls.last { !$0.files.isEmpty })
+        let file = try #require(refused.files.first)
+        #expect(try firstEvent(in: Data(file.data.readableBytesView))["score"] as? Int == 80)
+        let body = try refused.json(as: [String: Any].self)
+
+        try #require(try await store.forgetRaadsScore(for: 2, user: 50))
+        clock.advance(by: 5)
+        await sync.notify()
+        let drained = try await eventually {
+            guard await !channel.uploads.isEmpty else { return false }
+            return try await store.nextSyncBatch(guild: 2, now: clock.now()) == nil
+        }
+        #expect(drained)
+        let accepted = await channel.uploads
+        try #require(!accepted.isEmpty)
+        #expect(try accepted.allSatisfy { try firstEvent(in: $0)["score"] is NSNull })
+        #expect(await channel.uploadNonces.first == body["nonce"] as? String)
+        await sync.shutdown()
+        try await store.close()
+    }
+
     @Test("A rejected upload drops forgotten records before retrying other events",
           arguments: [false, true], [false, true])
     func forgetBeforeRetry(mixed: Bool, firstRetrySucceeds: Bool) async throws {
