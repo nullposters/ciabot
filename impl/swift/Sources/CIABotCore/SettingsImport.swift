@@ -111,9 +111,7 @@ package struct SettingsImport: Sendable {
         let report = Diagnostics()
         Fields(table: document, prefix: "", report: report).read(&settings, &tallies)
         var skipped: [String] = []
-        settings.resolveDossierEntries(problems: &report.problems, skipped: &skipped)
-        do { try settings.validate(guildID: guild) }
-        catch { report.problems += error.problems }
+        settings.normalizeAndValidateImport(guildID: guild, problems: &report.problems, skipped: &skipped)
         guard report.problems.isEmpty else { throw TransferError(report.problems) }
         return (report.ignored, skipped)
     }

@@ -68,6 +68,36 @@ private struct DossierSettingsCase: Decodable, Sendable, CustomTestStringConvert
         }
     }
 
+    @Test("Dossier reaction problems refer to their original file rows")
+    func dossierReactionDiagnostics() throws {
+        let file = try SettingsImport(Data("""
+            format = 1
+            random_chance = -1
+
+            [[dossier_reactions]]
+            interest = "pets"
+            reaction = "🐾 🐶"
+
+            [[dossier_reactions]]
+            interest = "gaming"
+            reaction = "🎮"
+
+            [[dossier_reactions]]
+            interest = "Gaming"
+            reaction = "👾"
+            """.utf8))
+        var settings = GuildSettings.defaults
+        var tallies = TallyDefinitions.defaults
+        let error = #expect(throws: TransferError.self) {
+            try file.project(guild: 99, inventory: nil, settings: &settings, tallies: &tallies)
+        }
+        #expect(error?.problems == [
+            "dossier_reactions[1].reaction must be an emoji or spelled word.",
+            "dossier_reactions[3] repeats an interest.",
+            "Random chance must be between 0 and 10000 hundredths of a percent.",
+        ])
+    }
+
     @Test func legacyGuildSettings() async throws {
         let db = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: db.directory) }

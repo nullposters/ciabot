@@ -63,8 +63,7 @@ package struct GuildSettings: Codable, Sendable {
         pausedForever || pausedUntil.map { now < $0 } == true
     }
 
-    /// Check the final values together after applying an edit to a copy of the saved settings.
-    package func validate(guildID: UInt64? = nil) throws(ValidationError) {
+    private func validationProblems(guildID: UInt64?) -> [String] {
         var problems: [String] = []
         for (name, percent) in [("Base chance", baseChance), ("Escalation", escalation), ("Max chance", maxChance)] {
             if !(0...100).contains(percent) {
@@ -129,6 +128,12 @@ package struct GuildSettings: Codable, Sendable {
         if dossierChannels.count > 50 || dossierChannels.contains(0) || Set(dossierChannels).count != dossierChannels.count {
             problems.append("dossier_channels allows up to 50 distinct nonzero channel IDs.")
         }
+        return problems
+    }
+
+    /// Check the final values together after applying an edit to a copy of the saved settings.
+    package func validate(guildID: UInt64? = nil) throws(ValidationError) {
+        var problems = validationProblems(guildID: guildID)
         var normalized = self
         var skipped: [String] = []
         normalized.resolveDossierEntries(problems: &problems, skipped: &skipped)
@@ -143,7 +148,13 @@ package struct GuildSettings: Codable, Sendable {
         dossierReactions.first { $0.interest.utf8.elementsEqual(interest.utf8) }
     }
 
-    mutating func resolveDossierEntries(problems: inout [String], skipped: inout [String]) {
+    /// Collect dossier diagnostics in input order as the entries are resolved for import.
+    mutating func normalizeAndValidateImport(guildID: UInt64, problems: inout [String], skipped: inout [String]) {
+        resolveDossierEntries(problems: &problems, skipped: &skipped)
+        problems += validationProblems(guildID: guildID)
+    }
+
+    private mutating func resolveDossierEntries(problems: inout [String], skipped: inout [String]) {
         guard !dossierExamples.isEmpty || !dossierReactions.isEmpty else { return }
         dossierExamples = DossierInterests.resolve(dossierExamples, key: "dossier_examples", names: dossierInterests,
                                                   rejectsBuiltIns: true, problems: &problems, skipped: &skipped)
