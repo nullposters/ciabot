@@ -473,7 +473,53 @@ import Testing
         try await store.close()
     }
 
-    @Test("A moderator push expires if the preceding ordinary delivery outlives the interaction")
+    @Test("An expired push queued during catch-up leaves a newer push intact")
+    func expiredDuringCatchUp() async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        let clock = DeliveryClock()
+        let start = clock.now()
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100, now: clock.now)
+        let channel = TestSyncChannel()
+        let peer = await channel.appendPeerPost(
+            Data(#"{"ciabot_sync":1,"server":"2","events":[{"type":"raads","user":"11","score":90}]}"#.utf8)
+        )
+        let (paused, resume) = AsyncStream<Void>.makeStream()
+        let (enqueued, signal) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient(responder: channel.respond)
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
+                               download: { address, limit in
+                                   let data = try await channel.download(address, limit: limit)
+                                   if address.hasSuffix("/\(peer)") { for await _ in paused {} }
+                                   return data
+                               }, now: clock.now,
+                               sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { Issue.record($0) })
+        try #require(await sync.ready() == 2)
+        try #require(try await eventually { await channel.reads == 1 })
+
+        var requests = enqueued.makeAsyncIterator()
+        let expired = Task { try await queuePush(on: sync, at: start, signal: signal) }
+        _ = await requests.next()
+        clock.advance(by: 901)
+        let fresh = Task { try await queuePush(on: sync, at: clock.now(), signal: signal) }
+        _ = await requests.next()
+        // Wait for the final enqueue on the sync actor before releasing the download.
+        #expect(await sync.activeGuild == 2)
+        #expect(await channel.uploads.isEmpty)
+        resume.finish()
+
+        await #expect(throws: TransferError.self) { try await expired.value }
+        #expect(try await fresh.value)
+        let uploads = await channel.uploads
+        #expect(try uploads.map { try firstEvent(in: $0)["type"] as? String } == ["state"])
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == peer + 1)
+        #expect(try await store.raadsScore(for: 2, user: 11) == 90)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test("A moderator push expires if its ordinary batches outlive the interaction")
     func expiredAfterOrdinaryDelivery() async throws {
         let config = try settings()
         let store = try await GuildStore.open(settings: config)
@@ -484,10 +530,18 @@ import Testing
         await channel.appendPeerPost(Data(#"{"ciabot_sync":1,"server":"2","events":[]}"#.utf8))
         let client = RecordingDiscordClient { call in
             switch call.request.endpoint {
-            case .api(.listMessages) where call.request.queries.contains(where: { $0.0 == "after" && $0.1 == "101" }):
-                try await store.setRaadsScore(80, for: 2, user: 50)
+            case .api(.listMessages):
+                if call.request.queries.contains(where: { $0.0 == "after" && $0.1 == "101" }),
+                   await channel.uploads.isEmpty {
+                    try await store.setRaadsScore(80, for: 2, user: 50)
+                }
             case .api(.createMessage):
-                clock.advance(by: 901)
+                if await channel.uploads.isEmpty {
+                    // The edit made during the pre-push flush belongs to the push's batch.
+                    try await store.setRaadsScore(81, for: 2, user: 50)
+                } else if await channel.uploads.count == 1 {
+                    clock.advance(by: 901)
+                }
             default: break
             }
             return try await channel.respond(call)
@@ -499,7 +553,9 @@ import Testing
         try #require(try await eventually { try await store.syncCursor(guild: 2, channel: 1) == 101 })
         await #expect(throws: TransferError.self) { try await sync.push(guild: 2) }
         let uploads = await channel.uploads
-        #expect(try uploads.map { try firstEvent(in: $0)["type"] as? String } == ["raads"])
+        #expect(try uploads.map { try firstEvent(in: $0)["score"] as? Int } == [80, 81])
+        #expect(try await sync.push(guild: 2))
+        #expect(try await channel.uploads.map { try firstEvent(in: $0)["type"] as? String } == ["raads", "raads", "state"])
         await sync.shutdown()
         try await store.close()
     }
@@ -551,6 +607,12 @@ import Testing
     private func settings() throws -> StartupSettings {
         try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
             "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_SYNC_ACT": "false"])
+    }
+
+    private func queuePush(on sync: isolated DiscordSync, at createdAt: Date,
+                           signal: AsyncStream<Void>.Continuation) async throws -> Bool {
+        signal.yield(())
+        return try await sync.push(guild: 2, interactionCreatedAt: createdAt)
     }
 
     private func eventually(_ predicate: () async throws -> Bool) async throws -> Bool {

@@ -78,7 +78,7 @@ struct CIABot {
             observer.map { roles in Task { await roles.run(validatedGuild: guild) } }
         }, diagnostic: diagnostic)
         let commands = DiscordCommands(client: bot.client, settings: settings, store: store, topicModel: topics,
-                                       syncPush: { try await sync.push(guild: $0) }, diagnostic: diagnostic)
+                                       syncPush: { try await sync.push(guild: $0, interactionCreatedAt: $1) }, diagnostic: diagnostic)
         do {
             try await commands.register()
         } catch {

@@ -98,7 +98,8 @@ private struct Replica {
         let bot = UInt64(id)
         let sync = DiscordSync(client: client, store: store, settings: settings, bot: bot, download: channel.download,
                                now: { now }, sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { _ in })
-        let commands = DiscordCommands(client: client, settings: settings, store: store, syncPush: { try await sync.push(guild: $0) })
+        let commands = DiscordCommands(client: client, settings: settings, store: store,
+                                       syncPush: { try await sync.push(guild: $0, interactionCreatedAt: $1) })
         let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store, botUserID: bot,
                                                    diagnostic: { Issue.record("\($0)") })
         let gateway = GatewayEvents(client: client, botID: bot, store: store, commands: commands, sync: sync,

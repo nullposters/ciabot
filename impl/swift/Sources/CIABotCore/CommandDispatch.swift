@@ -6,20 +6,17 @@ package struct CommandDispatch: Sendable {
     private let topicModel: TopicScoring
     private let raadsURL: String
 
-    private let syncPush: @Sendable (UInt64) async throws -> Bool
-
-    package init(commandName: String, store: GuildStore, topicModel: TopicScoring = .off, raadsURL: String = "",
-                 syncPush: @escaping @Sendable (UInt64) async throws -> Bool = { _ in false }) {
+    package init(commandName: String, store: GuildStore, topicModel: TopicScoring = .off, raadsURL: String = "") {
         definitions = CommandDefinitions(commandName: commandName)
         self.store = store
         self.topicModel = topicModel
         self.raadsURL = raadsURL
-        self.syncPush = syncPush
     }
 
     package func handle(
         _ request: CommandRequest, now: Date = Date(), stickers: [CommandSticker] = [],
         dossierMember: DossierCommandMember? = nil, caller: UInt64? = nil,
+        syncPush: @Sendable (UInt64) async throws -> Bool = { _ in false },
         deferBoard: @Sendable () async throws -> Void = {},
         memberRoles: @Sendable (UInt64) async -> Set<UInt64>? = { _ in nil }
     ) async throws -> CommandResponse {

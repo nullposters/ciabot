@@ -12,20 +12,21 @@ actor DiscordCommands {
     private let dispatch: CommandDispatch
     private let transfer: SettingsTransfer
     private let devGuildID: UInt64?
+    private let syncPush: @Sendable (UInt64, Date) async throws -> Bool
     private let diagnostic: @Sendable (String) -> Void
     private var checkedGuilds: Set<UInt64> = []
 
     init(
         client: any DiscordClient, settings: StartupSettings, store: GuildStore, topicModel: TopicScoring = .off,
         download: @escaping SettingsTransfer.Download = AttachmentDownload.read,
-        syncPush: @escaping @Sendable (UInt64) async throws -> Bool = { _ in false },
+        syncPush: @escaping @Sendable (UInt64, Date) async throws -> Bool = { _, _ in false },
         diagnostic: @escaping @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
     ) {
         self.client = client
         transfer = SettingsTransfer(client: client, store: store, download: download, diagnostic: diagnostic)
-        dispatch = CommandDispatch(commandName: settings.commandName, store: store, topicModel: topicModel, raadsURL: settings.raadsURL,
-                                   syncPush: syncPush)
+        dispatch = CommandDispatch(commandName: settings.commandName, store: store, topicModel: topicModel, raadsURL: settings.raadsURL)
         devGuildID = settings.devGuildID
+        self.syncPush = syncPush
         self.diagnostic = diagnostic
     }
 
@@ -116,7 +117,11 @@ actor DiscordCommands {
             let member = dossier ? Self.dossierMember(for: request, interaction: interaction) : nil
             let caller = (interaction.member?.user ?? interaction.user).flatMap { UInt64($0.id.rawValue) }
             if Self.changesSyncState(request) { try await sync?.waitForCapture(guild: request.guildID) }
-            response = try await dispatch.handle(request, stickers: stickers, dossierMember: member, caller: caller, deferBoard: { [client] in
+            response = try await dispatch.handle(request, stickers: stickers, dossierMember: member, caller: caller,
+                                                syncPush: { [syncPush, id = interaction.id] guild in
+                guard let createdAt = id.parse()?.date else { throw CommandInputError("Invalid interaction ID.") }
+                return try await syncPush(guild, createdAt)
+            }, deferBoard: { [client] in
                 try await boardAcknowledgement.send(client: client, interaction: interaction)
             }, memberRoles: { user in await self.roles(of: user, guild: request.guildID) })
         } catch AdapterError.acknowledgement {

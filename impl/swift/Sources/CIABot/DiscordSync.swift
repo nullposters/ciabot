@@ -22,6 +22,15 @@ actor DiscordSync {
         var checkedThrough: UInt64?
     }
 
+    private struct PushRequest {
+        let expiresAt: Date
+        let reply: CheckedContinuation<Bool, any Error>
+    }
+
+    // Discord interaction tokens are valid for 15 minutes.
+    private static let interactionLifetime: TimeInterval = 15 * 60
+    private static let expiredPush = TransferError("The sync push expired before the snapshot could be sent. Run the command again.")
+
     private var attempt: Attempt?
     private var firstHistoryBoundary: UInt64?
     private var validation: Task<UInt64?, Never>?
@@ -41,7 +50,7 @@ actor DiscordSync {
     private var timer: Task<Void, Never>?
     private var wake: AsyncStream<Void>.Continuation?
     private var flushTicks: AsyncStream<Void>.Continuation?
-    private var pushes: [CheckedContinuation<Bool, any Error>] = []
+    private var pushes: [PushRequest] = []
     private var receipt: UInt64?
     private(set) var activeGuild: UInt64?
 
@@ -225,7 +234,7 @@ actor DiscordSync {
         roles?.cancel()
         timer?.cancel()
         worker?.cancel()
-        for request in pushes { request.resume(returning: false) }
+        for request in pushes { request.reply.resume(returning: false) }
         pushes.removeAll()
     }
 
@@ -322,10 +331,11 @@ actor DiscordSync {
 
     func notify() { wake?.yield(()) }
 
-    func push(guild: UInt64) async throws -> Bool {
+    func push(guild: UInt64, interactionCreatedAt: Date? = nil) async throws -> Bool {
         guard !stopped, connected, activeGuild == guild else { return false }
+        let expiresAt = (interactionCreatedAt ?? now()).addingTimeInterval(Self.interactionLifetime)
         return try await withCheckedThrowingContinuation { continuation in
-            pushes.append(continuation)
+            pushes.append(PushRequest(expiresAt: expiresAt, reply: continuation))
             notify()
         }
     }
@@ -361,31 +371,43 @@ actor DiscordSync {
             if caughtUp, receipt != nil { try await read(history) }
             for request in requested {
                 try checkDelivery(history)
-                guard caughtUp, receipt == nil else {
-                    throw TransferError("Sync history is incomplete. Retry the push after catch-up.")
+                if try await completePush(history, caughtUp: caughtUp, expiresAt: request.expiresAt) {
+                    request.reply.resume(returning: true)
+                } else {
+                    request.reply.resume(throwing: Self.expiredPush)
                 }
-                let boundary = try await store.prepareSyncDelivery(guild: history.guild, now: now(), push: true,
-                                                                    diagnostic: diagnostic)
-                try await send(boundary.batches, history: history)
-                let data = try await store.syncSnapshotData(for: boundary)
-                try checkDelivery(history)
-                let snapshot = try await SyncUpload.post(data, client: client, channel: history.settings.channel,
-                                                         bot: bot, nonce: SyncUpload.makeNonce(), session: sessionIsCurrent)
-                receipt = snapshot
-                try checkDelivery(history)
-                let cursor = try await history.read(requiring: snapshot)
-                await store.finishSyncRead(through: cursor)
-                receipt = nil
                 finished += 1
-                request.resume(returning: true)
                 notify()
-                // A queued push needs the history that followed the committed snapshot.
+                // A later push needs any snapshot or ordinary batches sent above.
                 if finished < requested.count { caughtUp = try await read(history, allowGap: true) }
             }
         } catch {
             if !Task.isCancelled, connected { diagnostic("Could not complete sync delivery. Pending history and changes will be retried.") }
-            for request in requested.dropFirst(finished) { request.resume(throwing: error) }
+            for request in requested.dropFirst(finished) { request.reply.resume(throwing: error) }
         }
+    }
+
+    private func completePush(_ history: SyncHistory, caughtUp: Bool, expiresAt: Date) async throws -> Bool {
+        let preparedAt = now()
+        guard preparedAt < expiresAt else { return false }
+        guard caughtUp, receipt == nil else {
+            throw TransferError("Sync history is incomplete. Retry the push after catch-up.")
+        }
+        let boundary = try await store.prepareSyncDelivery(guild: history.guild, now: preparedAt, push: true,
+                                                           diagnostic: diagnostic)
+        try await send(boundary.batches, history: history)
+        guard now() < expiresAt else { return false }
+        let data = try await store.syncSnapshotData(for: boundary)
+        try checkDelivery(history)
+        guard now() < expiresAt else { return false }
+        let snapshot = try await SyncUpload.post(data, client: client, channel: history.settings.channel,
+                                                 bot: bot, nonce: SyncUpload.makeNonce(), session: sessionIsCurrent)
+        receipt = snapshot
+        try checkDelivery(history)
+        let cursor = try await history.read(requiring: snapshot)
+        await store.finishSyncRead(through: cursor)
+        receipt = nil
+        return true
     }
 
     /// Bound receipt lookups so an unavailable channel leaves time for a nonce retry.

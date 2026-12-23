@@ -861,7 +861,8 @@ private func roleFilteredDossierCommands() async throws {
         let responses: [RecordingDiscordClient.Reply] = [.init(400)] + Array(repeating: .init(204), count: 8)
         try await withAdapter(replies: responses) { _, client, store, log in
             let settings = try StartupSettings(environment: ["DISCORD_TOKEN": botToken, "CIABOT_COMMAND_NAME": "agency"])
-            let commands = DiscordCommands(client: client, settings: settings, store: store, syncPush: { guild in
+            let commands = DiscordCommands(client: client, settings: settings, store: store, syncPush: { guild, createdAt in
+                #expect(createdAt == Date(timeIntervalSince1970: 1_420_070_400))
                 let calls = await client.calls
                 switch guild {
                 case 41:
