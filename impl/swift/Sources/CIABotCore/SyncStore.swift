@@ -381,6 +381,9 @@ extension GuildStore {
         case .state: key = "state"
         }
         guard try await session.newer(version, than: key, guild: guild) else { return }
+        if case let .counts(name, _) = event {
+            try await checkChannelTally(name, guild: guild)
+        }
         if case let .settings(text) = event {
             _ = try await applySettings(text, guild: guild, inventory: inventory, write: !pending.contains(key),
                                         keepingCounts: pendingResets)
@@ -395,7 +398,6 @@ extension GuildStore {
                 file.pause = pause
                 try await applyActivity(file, for: guild, now: now, apply: true, local: false)
             case let .counts(name, counts):
-                try await checkChannelTally(name, guild: guild)
                 if try await session.tally(name, for: guild) != nil {
                     try await session.replaceCounts(counts, for: name, guild: guild)
                     try await session.displaceLocalCredits(guild: guild, item: key)

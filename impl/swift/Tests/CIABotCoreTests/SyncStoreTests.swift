@@ -264,6 +264,39 @@ struct SyncStoreTests {
         }
     }
 
+    @Test("A pending tally reset still reports counts for a tally missing from channel history", arguments: [false, true])
+    func missingTallyWithPendingReset(prepared: Bool) async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let counts: [UInt64: TallyCount] = [8: .init(total: 5, lastCountedAt: now)]
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+            try await store.createTally(.init(name: "pets", words: [.init(text: "dog")], reaction: "🐶"), for: 1)
+            try await store.resetTally("js", for: 1)
+            try await store.resetTally("pets", for: 1)
+            if prepared {
+                _ = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+            }
+
+            let envelope = SyncEnvelope(events: [
+                .counts(tally: "js", counts: counts), .counts(tally: "pets", counts: counts),
+                .raads(user: 8, score: 10)
+            ])
+            #expect(try await store.applySync(envelope, guild: 1, channel: 2, message: 10, now: now) == [1])
+            #expect(try await store.leaderboard("js", for: 1).entries.isEmpty)
+            #expect(try await store.leaderboard("pets", for: 1).entries.isEmpty)
+            #expect(try await store.raadsScore(for: 1, user: 8) == 10)
+            #expect(try await store.syncCursor(guild: 1, channel: 2) == 10)
+        }
+        try await db.withSQL { sql in
+            #expect(try await sql.query("SELECT 1 FROM sync_versions WHERE item = 'counts:pets'").isEmpty)
+            #expect(try await sql.query("""
+                SELECT 1 FROM sync_versions WHERE item = 'counts:js' AND message = '10' AND position = 0
+                """).count == 1)
+        }
+    }
+
     @Test("The source ID sets the inclusive 14-day cutoff independently of the 90-day dossier window")
     func cutoff() async throws {
         let db = try TemporaryGuildDatabase()
