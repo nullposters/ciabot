@@ -61,8 +61,8 @@ Without yt-dlp the bot logs a warning at startup and only posts links.
   (a profile, a photo post, a live stream). On Twitter/X that goes for GIFs too. Of a post
   with several attachments, the first video is posted, counting from the one the link names (`/photo/2`).
 - The video is held in memory, not kept anywhere, and dropped once it's posted (the smaller-version
-  case below also writes temp files, deleted right after). One video at a time is fetched and posted;
-  at most 50 MiB, or less when the server's upload limit is lower (20 MiB, 50 MiB at boost level 2,
+  case below also writes temp files, deleted right after). At most two videos are fetched and posted
+  at once, from different servers; at most 50 MiB each, or less when the server's upload limit is lower (20 MiB, 50 MiB at boost level 2,
   100 MiB at level 3). If a video takes too long, its link goes out instead.
 - What gets posted is H.264, so it plays in every Discord client, phones included: the best single
   file with the video's own sound that fits. The file's own header has to say so, whatever yt-dlp
@@ -72,16 +72,19 @@ Without yt-dlp the bot logs a warning at startup and only posts links.
   to the limit (480p, or 360p when that leaves too little bitrate). Without them, such a video gets the
   link. A VP9, AV1 or HEVC rendition is never stream-copied: recent Instagram reels list only VP9 below
   the full file, so a reel too big to post whole is re-encoded.
-- A re-encode runs one at a time, with one decoder and one encoder thread, on the video as the bot
-  downloads it, and gets 3 minutes. It isn't tried for a video over 4 and a half minutes, a source known
-  to be over 150 MiB (50 MiB when its header comes last) or more than 1920 pixels on a side, or one that
-  would need under 300 kbit/s of video to fit: those get the link. Other videos wait for it as for any upload, and get their link after 90 seconds.
+- One re-encode runs at a time in the whole bot, and no other video's yt-dlp or ffmpeg starts while it
+  does. It has one decoder and one encoder thread, works on the video as the bot downloads it, and gets
+  3 minutes. It isn't tried for a video over 4 and a half minutes, a source known to be over 150 MiB
+  (50 MiB when its header comes last) or more than 1920 pixels on a side, or one that would need under
+  300 kbit/s of video to fit: those get the link. Other videos wait for it as for any upload, and get
+  their link after 90 seconds.
 - `ciabot video [-limit MiB] <link>` fetches one video the way an upload would and reports what it got,
   without Discord. Use it to check a host: `ciabot video -limit 1 <link>` makes it pick a smaller version,
   or re-encode when the site has none in H.264. It also says which format it used and whether it
   re-encoded, and how long that took tells you whether the host is fast enough.
-- Memory, with systemd's `MemoryMax` in mind: posting a video holds it about twice (disgo builds the
-  request in memory), and the standalone `yt-dlp_linux` unpacks about 85 MB into `/tmp` while it runs,
+- Memory, with systemd's `MemoryMax` in mind: two videos can be fetched or posted at once, but a re-encode
+  shares with at most one other video's post. Posting a video holds it about twice (disgo builds the
+  request in memory), and the standalone `yt-dlp_linux` unpacks about 85 MB per fetch into `/tmp` while it runs,
   which a private tmpfs `/tmp` counts against the service. A stopped yt-dlp gets SIGTERM, so it cleans
   that up. A re-encode adds its ffmpeg, about 120 MB for a source up to 1080p (measured on Linux with
   ffmpeg 8), and its output, at most the upload limit, sits in `/tmp` until the bot has read it. An audio

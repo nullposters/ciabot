@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/disgoorg/disgo"
 	disgobot "github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/cache"
 	"github.com/disgoorg/disgo/discord"
@@ -76,13 +75,10 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 		gatewayOpts = append(gatewayOpts, gateway.WithPresenceOpts(gateway.WithOnlineStatus(discord.OnlineStatusIdle)))
 	}
 	synced := &syncedGuild{}
-	model := newTopicModel(cfg.TopicSocket)
+	model := newTopicModel(cfg.TopicSocket, log)
 	commands := newInteractions(router(st, log, cfg.Dossiers, synced, model, cfg.RaadsURL), redactSecrets(log))
 	var client *disgobot.Client
-	client, err := disgo.New(cfg.Token,
-		// disgo logs REST endpoint URLs, which hold webhook tokens: redact them.
-		disgobot.WithLogger(redactSecrets(log)),
-		disgobot.WithRestClientConfigOpts(rest.WithHTTPClient(restHTTPClient())),
+	client, err := newClient(cfg.Token, redactSecrets(log),
 		disgobot.WithGatewayConfigOpts(append(gatewayOpts,
 			gateway.WithIntents(intents...),
 			// disgo calls this when it won't reconnect: a non-resumable close code,

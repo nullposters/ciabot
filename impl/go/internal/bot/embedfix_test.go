@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -63,6 +64,7 @@ type suppressed struct {
 }
 
 type fakeEmbedAPI struct {
+	mu        sync.Mutex // guards replies and updates
 	replies   []sentReply
 	updates   []suppressed
 	createErr error
@@ -82,6 +84,8 @@ func (f *fakeEmbedAPI) CreateMessage(ch snowflake.ID, m discord.MessageCreate, o
 	if f.fileErr != nil && len(m.Files) > 0 {
 		return nil, f.fileErr
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.replies = append(f.replies, sentReply{ch, m, requestCtx(opts), time.Now()})
 	return &discord.Message{ID: 9999, ChannelID: ch}, nil
 }
@@ -123,6 +127,8 @@ func (f *fakeEmbedAPI) UpdateMessage(ch, msg snowflake.ID, u discord.MessageUpda
 	if u.Flags != nil {
 		flags = *u.Flags
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.updates = append(f.updates, suppressed{ch, msg, flags})
 	return &discord.Message{ID: msg, ChannelID: ch}, nil
 }

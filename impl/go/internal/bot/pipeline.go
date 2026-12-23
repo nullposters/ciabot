@@ -30,8 +30,18 @@ import (
 // waits instead), so a replay that went out is never left without its delete.
 const coverUpTimeout = 30 * time.Second
 
-// cleanupTimeout bounds deleting the original (or taking the replay back) once the replay is out.
+// cleanupTimeout bounds each step once the replay is out: a try at deleting the original, checking
+// whether it's still there, and taking the replay back.
 const cleanupTimeout = 10 * time.Second
+
+const (
+	// retryWait is the time Discord gets to finish a delete it didn't answer, before the bot tries
+	// again or looks whether the message is gone.
+	retryWait = 2 * time.Second
+	// settleTime is how long an unanswered delete gets to land late, before the bot looks again and
+	// takes the replay back. Both messages show meanwhile.
+	settleTime = 10 * time.Second
+)
 
 // discordAPI is the part of Discord's REST API the pipeline uses. *rest.Rest implements it;
 // tests use a fake.
@@ -41,6 +51,7 @@ type discordAPI interface {
 	CreateWebhookMessage(webhookID snowflake.ID, token string, create discord.WebhookMessageCreate, params rest.CreateWebhookMessageParams, opts ...rest.RequestOpt) (*discord.Message, error)
 	DeleteWebhookMessage(webhookID snowflake.ID, token string, messageID snowflake.ID, threadID snowflake.ID, opts ...rest.RequestOpt) error
 	DeleteMessage(channelID snowflake.ID, messageID snowflake.ID, opts ...rest.RequestOpt) error
+	GetMessage(channelID snowflake.ID, messageID snowflake.ID, opts ...rest.RequestOpt) (*discord.Message, error)
 }
 
 // webhookCache is the store's per-channel webhook cache.
@@ -73,6 +84,9 @@ type outcome struct {
 	// Redacted and Fixed say what the replay changed: words redacted, links fixed (spec section
 	// 8.5).
 	Redacted, Fixed bool
+	// MaybeFixed: a replay with fixed links may be in the channel next to the original, but that's
+	// not certain. The links aren't posted again.
+	MaybeFixed bool
 	// ThreadID is the thread the replay is in, or zero when it isn't in a thread.
 	ThreadID snowflake.ID
 }
@@ -93,6 +107,7 @@ type pipeline struct {
 	settings settingsSource
 	webhooks webhookCache
 	api      discordAPI
+	appID    snowflake.ID // the bot's own application, which made its webhooks
 	channels channelSource
 	rng      redact.Rand
 	model    *topicModel
@@ -126,9 +141,14 @@ func newPipeline(st *store.Store, api discordAPI, channels channelSource, log *s
 	}
 }
 
-// handle runs one message through the pipeline. It never returns an error: problems are logged
-// and never reach the channel.
+// handle runs one message through the pipeline. It never returns an error: problems, panics
+// included, are logged and never reach the channel.
 func (p *pipeline) handle(ctx context.Context, in incoming) {
+	defer func() {
+		if r := recover(); r != nil {
+			p.log.Error("message pipeline panicked", slog.String("message_id", in.Message.ID.String()), slog.Any("panic", r))
+		}
+	}()
 	if !considered(in.Message) {
 		return
 	}
@@ -144,9 +164,17 @@ func (p *pipeline) handle(ctx context.Context, in incoming) {
 	if bypassed(settings, in.Message) {
 		return
 	}
-	if settings.ChannelsCover == "everything" {
+	if settings.ChannelsCover == "everything" && settings.ChannelMode != store.ChannelsAll {
 		ch, err := p.channels.channel(ctx, in.GuildID, in.Message.ChannelID)
-		if err != nil || !channelAllowed(settings, ch) {
+		if err != nil {
+			p.log.Error("message: look up channel, message skipped",
+				slog.String("guild_id", in.GuildID.String()),
+				slog.String("channel_id", in.Message.ChannelID.String()),
+				slog.String("message_id", in.Message.ID.String()),
+				slog.Any("err", err))
+			return
+		}
+		if !channelAllowed(settings, ch) {
 			return
 		}
 	}
@@ -286,15 +314,15 @@ func (p *pipeline) coverUp(ctx context.Context, in incoming) outcome {
 			fixed, fixes = embed.FixText(res.Text, rules, embed.FakeQuery)
 		}
 		if fixes {
-			replay, retry := p.replace(ctx, log, in, ch, fixed)
+			replay, left := p.replace(ctx, log, in, ch, fixed)
 			if replay != nil {
 				log.Info("cover-up: message replaced with its links fixed",
 					slog.Int("found", res.Found), slog.Int("redacted", res.Redacted),
 					slog.String("replay_id", replay.ID.String()))
 				return outcome{Replay: replay, ThreadID: ch.ThreadID, Redacted: res.Changed, Fixed: true}
 			}
-			if !retry {
-				return outcome{}
+			if left != notPosted {
+				return outcome{MaybeFixed: left == maybePosted}
 			}
 		}
 	}
@@ -322,27 +350,39 @@ func (p *pipeline) censor(ctx context.Context, content string, settings store.Se
 	}, settings.RandomChance, settings.RandomWordChance, settings.Styles, p.rng, rank)
 }
 
+// leftAlone says how replace left a message it didn't replace.
+type leftAlone int
+
+const (
+	// asItWas: nothing was posted, or it was taken back, and another text wouldn't fare better.
+	asItWas leftAlone = iota
+	// notPosted: this text was too long or couldn't be posted. Another one could still work.
+	notPosted
+	// maybePosted: the replay may be in the channel, and so may the original. Nothing more is
+	// posted, or the text could be there twice.
+	maybePosted
+)
+
 // replace replays text in place of the message and deletes the original (spec section 4.5). The
 // replay goes out first: the original is only deleted once its replacement exists, and if the delete
-// fails the replay is taken back. It returns nil when the message was left alone; retry says whether
-// another text could still work, because this one was too long or couldn't be posted.
-func (p *pipeline) replace(ctx context.Context, log *slog.Logger, in incoming, ch channelInfo, text string) (replay *discord.Message, retry bool) {
+// fails the replay is taken back. It returns nil, and how, when the message was left alone.
+func (p *pipeline) replace(ctx context.Context, log *slog.Logger, in incoming, ch channelInfo, text string) (*discord.Message, leftAlone) {
 	m := in.Message
 	content, ok := buildReplay(text, replyTo(in.GuildID, m))
 	if !ok {
 		log.Info("cover-up: message too long to replay, left alone")
-		return nil, true
+		return nil, notPosted
 	}
 
 	if missing := ch.missing(discord.PermissionManageMessages, discord.PermissionManageWebhooks); len(missing) > 0 {
 		log.Warn("cover-up: missing permissions, message left alone",
 			slog.String("missing", strings.Join(missing, ", ")),
 			slog.String("webhook_channel_id", ch.WebhookChannelID.String()))
-		return nil, false
+		return nil, asItWas
 	}
 
 	name, avatar := replayIdentity(in.GuildID, m)
-	replay, hook, err := p.replay(ctx, ch, discord.WebhookMessageCreate{
+	replay, hook, err := p.replay(ctx, log, ch, discord.WebhookMessageCreate{
 		Content:         content,
 		Username:        name,
 		AvatarURL:       avatar,
@@ -352,24 +392,87 @@ func (p *pipeline) replace(ctx context.Context, log *slog.Logger, in incoming, c
 		log.Error("cover-up: replay failed, message left alone",
 			slog.String("webhook_channel_id", ch.WebhookChannelID.String()),
 			slog.String("missing", permissionHint(err, "Manage Webhooks")),
+			slog.Bool("may_be_out", errors.Is(err, errReplayLost)),
 			slog.Any("err", safeErr(err)))
-		return nil, true
+		if errors.Is(err, errReplayLost) {
+			return nil, maybePosted
+		}
+		return nil, notPosted
 	}
 
 	// The replay is out: finish the job (delete, or take the replay back) even if ctx ran out
-	// meanwhile, so the channel is never left with both messages.
+	// meanwhile, so the channel isn't left with both messages.
+	original, err := p.deleteOriginal(ctx, m)
+	switch original {
+	case gone:
+		return replay, asItWas
+	case unknown:
+		// Taking the replay back could lose the message for good.
+		log.Error("cover-up: can't tell whether the original was deleted, replay kept",
+			slog.String("replay_id", replay.ID.String()), slog.Any("err", safeErr(err)))
+		return nil, maybePosted
+	}
+	log.Error("cover-up: delete original failed, taking the replay back",
+		slog.String("missing", permissionHint(err, "Manage Messages")),
+		slog.Any("err", safeErr(err)))
+	if !p.takeBack(ctx, log, hook, replay.ID, ch.ThreadID) {
+		return nil, maybePosted
+	}
+	return nil, asItWas
+}
+
+// presence is what's known about a message being in its channel.
+type presence int
+
+const (
+	unknown presence = iota
+	there
+	gone
+)
+
+// deleteOriginal deletes a replaced message and returns whether it's there, and why the last delete
+// failed. A delete without an answer may have worked, or still work later, so it is tried once more and
+// then looked up: right away, which is often enough, and if it's there, again after settleTime. The
+// replay stays up all that time, so the text is in the channel whatever happens, a killed bot included.
+func (p *pipeline) deleteOriginal(ctx context.Context, m discord.Message) (presence, error) {
+	var err error
+	for try := range 2 {
+		err = timed(ctx, func(opt rest.RequestOpt) error { return p.api.DeleteMessage(m.ChannelID, m.ID, opt) })
+		switch {
+		case err == nil, try > 0 && rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMessage): // the first try worked after all
+			return gone, nil
+		case try == 0 && refused(err):
+			return there, err // once an answer is lost, a refusal doesn't say what the first try did
+		}
+		time.Sleep(retryWait)
+	}
+	if state := p.lookUp(ctx, m); state != there {
+		return state, err
+	}
+	time.Sleep(settleTime)
+	return p.lookUp(ctx, m), err
+}
+
+// lookUp asks Discord whether a message is there.
+func (p *pipeline) lookUp(ctx context.Context, m discord.Message) presence {
+	err := timed(ctx, func(opt rest.RequestOpt) error {
+		_, err := p.api.GetMessage(m.ChannelID, m.ID, opt)
+		return err
+	})
+	switch {
+	case err == nil:
+		return there
+	case rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMessage):
+		return gone
+	}
+	return unknown
+}
+
+// timed makes a request that gets cleanupTimeout, whatever is left of ctx.
+func timed(ctx context.Context, call func(rest.RequestOpt) error) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
-	if err := p.api.DeleteMessage(m.ChannelID, m.ID, rest.WithCtx(ctx)); err != nil {
-		log.Error("cover-up: delete original failed, taking the replay back",
-			slog.String("missing", permissionHint(err, "Manage Messages")),
-			slog.Any("err", safeErr(err)))
-		if err := p.api.DeleteWebhookMessage(hook.ID, hook.Token, replay.ID, ch.ThreadID, rest.WithCtx(ctx)); err != nil {
-			log.Error("cover-up: take back replay", slog.String("replay_id", replay.ID.String()), slog.Any("err", safeErr(err)))
-		}
-		return nil, false
-	}
-	return replay, false
+	return call(rest.WithCtx(ctx))
 }
 
 // terms converts stored trigger words to matcher terms.
@@ -414,12 +517,13 @@ func safeErr(err error) error {
 // acts, when not nil, picks the messages this bot acts on (pipeline.acts).
 func startPipeline(ctx context.Context, client *disgobot.Client, st *store.Store, videos videoFetcher, log *slog.Logger, cfg config.Config, acts func(incoming) bool, model *topicModel) (stop func()) {
 	p := newPipeline(st, client.Rest, newCacheChannels(client.Caches, client.Rest), redactSecrets(log))
+	p.appID = client.ApplicationID
 	p.acts = acts
 	p.model = model
 	tallies := &tallyCounter{tallies: st, api: client.Rest, now: time.Now, log: p.log, model: model}
 	fixer := &embedFixer{
 		settings: st, channels: p.channels, api: client.Rest, rng: p.rng, log: p.log,
-		videos: videos, slot: make(chan struct{}, 1), stopping: ctx,
+		videos: videos, slot: make(chan struct{}, maxUploads), tools: newToolGate(maxUploads), stopping: ctx,
 		limit: func(guildID snowflake.ID) int64 {
 			if g, ok := client.Caches.Guild(guildID); ok {
 				return uploadLimit(g.PremiumTier)

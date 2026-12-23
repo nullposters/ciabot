@@ -85,7 +85,9 @@ func TestReplaceFallsBackToReplying(t *testing.T) {
 		{"forum post opener", &post, func(*harness, *discord.Message) {}, ""},
 		{"no Manage Webhooks", &noWebhooks, func(*harness, *discord.Message) {}, ""},
 		{"too long", nil, func(_ *harness, m *discord.Message) { m.Content += " " + strings.Repeat("é", 1971) }, ""},
-		{"posting fails", nil, func(h *harness, _ *discord.Message) { h.api.executeErrs = []error{errors.New("down")} }, "GetWebhooks CreateWebhook Execute"},
+		{"posting fails", nil, func(h *harness, _ *discord.Message) {
+			h.api.executeErrs = []error{discordErr(rest.JSONErrorCodeMissingAccess)}
+		}, "GetWebhooks CreateWebhook Execute"},
 		{"deleting fails", nil, func(h *harness, _ *discord.Message) {
 			h.api.deleteErr = discordErr(rest.JSONErrorCodeMissingAccess)
 		}, "GetWebhooks CreateWebhook Execute DeleteMessage DeleteReplay"},
@@ -128,7 +130,9 @@ func TestReplaceFallsBackToReplying(t *testing.T) {
 // the links go in a reply to that replay.
 func TestReplaceFallsBackToTheCensoredText(t *testing.T) {
 	for name, edit := range map[string]func(*harness, *discord.Message){
-		"posting fails": func(h *harness, _ *discord.Message) { h.api.executeErrs = []error{errors.New("down")} },
+		"posting fails": func(h *harness, _ *discord.Message) {
+			h.api.executeErrs = []error{discordErr(rest.JSONErrorCodeMissingAccess)}
+		},
 		// The fixed link is 2 characters longer than the original, which is just what's too much.
 		"too long": func(_ *harness, m *discord.Message) {
 			m.Content += strings.Repeat("é", 2000-1-len([]rune(m.Content)))

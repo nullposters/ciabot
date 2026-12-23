@@ -134,6 +134,10 @@ type reactionAPI interface {
 	AddReaction(channelID snowflake.ID, messageID snowflake.ID, emoji string, opts ...rest.RequestOpt) error
 }
 
+// countTimeout bounds counting one message, the topic model included. It's a time of its own, so a slow
+// cover-up never costs the count.
+const countTimeout = 5 * time.Second
+
 // tallyCounter counts messages for the server's tallies and reacts on them. Its hook runs in
 // the message pipeline after the cover-up. The tally switch and exclusions gate counting and reactions.
 type tallyCounter struct {
@@ -158,12 +162,14 @@ func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 		slog.String("channel_id", m.ChannelID.String()),
 		slog.String("message_id", m.ID.String()),
 	)
-	tallies, err := c.tallies.Tallies(ctx, in.GuildID)
+	countCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), countTimeout)
+	defer cancel()
+	tallies, err := c.tallies.Tallies(countCtx, in.GuildID)
 	if err != nil {
 		log.Error("tallies: load", slog.Any("err", err))
 		return
 	}
-	matched := matchWithTopics(ctx, c.model, tallies, m.Content)
+	matched := matchWithTopics(countCtx, c.model, tallies, m.Content)
 	if len(matched) == 0 {
 		return
 	}
@@ -180,13 +186,15 @@ func (c *tallyCounter) hook(ctx context.Context, in incoming, out outcome) {
 		at = c.now()
 	}
 	for _, t := range matched {
-		count, counted, err := c.tallies.Increment(ctx, in.GuildID, t.Name, m.Author.ID, at, m.ID)
+		count, counted, err := c.tallies.Increment(countCtx, in.GuildID, t.Name, m.Author.ID, at, m.ID)
 		if err != nil {
 			log.Error("tallies: count", slog.String("tally", t.Name), slog.Any("err", err))
 		} else {
 			log.Debug("tallies: matched", slog.String("tally", t.Name), slog.Bool("counted", counted), slog.Int("count", count))
 		}
-
+	}
+	// Reactions can be slow, so they come once everything is counted.
+	for _, t := range matched {
 		reactions, err := parseReaction(t.Reaction)
 		if err != nil {
 			log.Warn("tallies: stored reaction is not valid", slog.String("tally", t.Name), slog.Any("err", err))

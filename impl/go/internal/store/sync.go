@@ -144,7 +144,7 @@ func (s *Store) AddCount(ctx context.Context, guildID snowflake.ID, tally string
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO tally_counts (guild_id, tally, user_id, count, last_at) VALUES (?, ?, ?, 1, ?)
 			ON CONFLICT (guild_id, tally, user_id) DO UPDATE SET count = count + 1, last_at = MAX(last_at, excluded.last_at)`,
-			int64(guildID), tally, int64(userID), at.Unix())
+			int64(guildID), tally, int64(userID), at.UnixMilli())
 		if err != nil {
 			return err
 		}

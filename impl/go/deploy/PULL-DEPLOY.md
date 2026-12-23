@@ -202,6 +202,11 @@ until the next release.
 
 ## Rollback
 
+An older release refuses a database that a newer one has migrated, and doesn't start. So back up the
+database before an update that has a migration (a new file in `internal/store/migrations`). To roll
+back past one, stop the bot, put that backup in place and then roll back; what the bot stored since is
+lost.
+
 ```sh
 sudo -u ciabot-updater /usr/local/bin/ciabot-updater -rollback -state-dir /var/lib/ciabot-updater
 ```
