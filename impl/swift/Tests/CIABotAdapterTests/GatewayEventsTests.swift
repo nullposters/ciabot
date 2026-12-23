@@ -996,6 +996,17 @@ private actor SyncChannelVisibility {
     func markCloseHandled() { closeHandled = true }
 }
 
+private actor SyncPermissionRecheck {
+    private var armed = false
+    private(set) var entered = false
+    func arm() { armed = true }
+    func waitIfArmed(_ blocked: AsyncStream<Void>) async {
+        guard armed else { return }
+        entered = true
+        for await _ in blocked {}
+    }
+}
+
 private enum SyncStartup: CaseIterable { case roleOnly, state, disconnect, initialDisconnect }
 
 extension SyncGatewayTests {
@@ -1349,6 +1360,75 @@ extension SyncGatewayTests {
         #expect(await sync.ready() == nil)
         #expect(await client.calls.filter { if case .api(.getChannel) = $0.request.endpoint { true } else { false } }.count >= 2)
         #expect(await channel.uploads.isEmpty)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test("A stalled sync recheck keeps unrelated effects and counts available", arguments: [2, 272])
+    func recheckKeepsOtherGuildMoving(winners: Int) async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let channel = TestSyncChannel()
+        let recheck = SyncPermissionRecheck()
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient { call in
+            if case .api(.getGuild(let guild)) = call.request.endpoint, guild == "2" {
+                await recheck.waitIfArmed(blocked)
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
+                               download: channel.download, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: config, store: store)
+        let received = ReceivedMessages()
+        let limit = 272
+        let diagnostic: @Sendable (String) -> Void = { log in
+            #expect(winners == limit && log.hasPrefix("Gateway delivery queue full"), "\(log)")
+        }
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store,
+                                                   botUserID: 3, diagnostic: diagnostic)
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: config.syncState, pendingLimit: limit, diagnostic: diagnostic) {
+            message, settings, policy in
+            await pipeline.handle(message, settings: settings, eligibility: policy)
+            await received.receive(message, settings, policy)
+        }
+        for id: UInt64 in [2, 4] {
+            let details = try decode(Gateway.GuildCreate.self, guild(String(id), channels: [["id": "50", "type": 0]]))
+            try await gateway.handle(.guildCreate(details))
+            try await store.updateSettings(for: id) { $0.enabled = false }
+        }
+        try #require(await sync.ready() == 2)
+        await recheck.arm()
+        let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+        let running = Task { try await gateway.run(events) }
+        defer { release.finish(); input.finish(); running.cancel() }
+        func send(_ payload: Gateway.Event.Payload) { input.yield(.init(opcode: .dispatch, data: payload)) }
+        func sendMessage(_ id: Int, in guild: String) throws {
+            send(.messageCreate(try decode(Gateway.MessageCreate.self,
+                message(["id": String(id), "guild_id": guild]))))
+        }
+        let update = try DiscordGlobalConfiguration.decoder.decode(DiscordChannel.self,
+            from: Data(SyncChannelTests.channel(denyEveryone: true).utf8))
+        send(.channelUpdate(update))
+        try #require(await waitForGatewayCondition { await recheck.entered })
+        try send(Self.peerStatus("online"))
+        for id in (1...2000).lazy.filter(Self.peerWins).prefix(limit + 1) { try sendMessage(id, in: "2") }
+        let accepted = Array((1...2000).lazy.filter { !Self.peerWins($0) }.prefix(winners))
+        for id in accepted { try sendMessage(id, in: "2") }
+        let unrelated = 3001
+        try sendMessage(unrelated, in: "4")
+        #expect(await waitForGatewayCondition { await received.currentIDs == [UInt64(unrelated)] })
+        #expect(await received.entries.map { $0.0.guildID } == [4])
+        #expect(try await store.leaderboard("js", for: 4).entries.map(\.count) == [1])
+
+        release.finish()
+        let ordered = ([unrelated] + accepted).map(UInt64.init)
+        #expect(await waitForGatewayCondition { await received.entries.map { $0.0.messageID } == ordered })
+        input.finish()
+        try await running.value
+        #expect(try await store.leaderboard("js", for: 2).entries.map(\.count) == [UInt64(winners)])
         await sync.shutdown()
         try await store.close()
     }
