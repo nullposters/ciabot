@@ -26,6 +26,29 @@ struct SyncChangesTests {
         return envelope.events
     }
 
+    @Test("A withdrawal during the ordinary uploads invalidates an unsent push", arguments: [false, true])
+    func withdrawalDuringPush(score: Bool) async throws {
+        try await withSync { store in
+            try await store.setRaadsScore(75, for: 1, user: 8)
+            try await store.enlist(for: 1, user: 8, at: now) { _ in true }
+            let delivery = try await store.prepareSyncDelivery(guild: 1, now: now, push: true)
+            try #require(!delivery.batches.isEmpty)
+            try await store.setRaadsScore(80, for: 1, user: 10)
+            #expect(try await store.syncSnapshotData(for: delivery) == delivery.snapshot)
+            if score {
+                try await store.forgetRaadsScore(for: 1, user: 8)
+                try await store.setRaadsScore(12, for: 1, user: 8)
+            } else {
+                try await store.forget(for: 1, user: 8)
+                try await store.enlist(for: 1, user: 8, at: now) { _ in true }
+            }
+            for batch in delivery.batches { await store.acknowledgeSync(batch) }
+            await #expect(throws: TransferError.self) { try await store.syncSnapshotData(for: delivery) }
+            let fresh = try await store.prepareSyncDelivery(guild: 1, now: now, push: true)
+            #expect(try await store.syncSnapshotData(for: fresh) == fresh.snapshot)
+        }
+    }
+
     @Test("Only confirmed imports and committed edits in the active guild produce replacements")
     func confirmedWrites() async throws {
         try await withSync { store in

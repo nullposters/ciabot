@@ -94,7 +94,7 @@ extension GuildStore {
     package func forgetRaadsScore(for guild: UInt64, user: UInt64) async throws -> Bool {
         try await transaction {
             let deleted = try await session.deleteRaadsScore(for: guild, user: user)
-            if deleted { stage(.raads(user), guild: guild) }
+            if deleted { stage(.raads(user, deleted: true), guild: guild) }
             return deleted
         }
     }

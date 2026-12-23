@@ -241,7 +241,7 @@ actor DiscordSync {
                 let boundary = try await store.prepareSyncDelivery(guild: history.guild, now: now(), push: true,
                                                                     diagnostic: diagnostic)
                 try await send(boundary.batches, history: history)
-                guard let data = boundary.snapshot else { throw TransferError("Could not capture the sync snapshot.") }
+                let data = try await store.syncSnapshotData(for: boundary)
                 try checkDelivery(history)
                 receipt = try await SyncUpload.post(data, client: client, channel: history.settings.channel,
                                                     bot: bot, nonce: SyncUpload.makeNonce(), session: sessionIsCurrent)

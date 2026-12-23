@@ -3,7 +3,7 @@ import Foundation
 /// Deltas describe a particular message. For everything else retain the key and read
 /// the most recent committed value when the sender prepares an attachment.
 enum SyncChange: Sendable {
-    case settings, pause, counts(String), raads(UInt64)
+    case settings, pause, counts(String), raads(UInt64, deleted: Bool = false)
     case dossier(UInt64, includeDays: Bool), forget(UInt64), reenlist(UInt64, includeDays: Bool)
     case delta(SyncEvent, generation: UUID? = nil)
 
@@ -14,7 +14,7 @@ enum SyncChange: Sendable {
         case let .counts(name), let .delta(.count(name, _, _, _), _): "counts:" + name
         case let .dossier(user, _), let .forget(user), let .reenlist(user, _),
              let .delta(.record(user, _, _, _), _): "dossier:\(user)"
-        case .raads(let user): "raads:\(user)"
+        case .raads(let user, _): "raads:\(user)"
         case .delta: preconditionFailure("Only count and record are deltas")
         }
     }
@@ -35,7 +35,8 @@ package struct SyncBatch: Sendable {
 /// One finite pass over the queue. The snapshot, if requested, shares its cutoff.
 package struct SyncDelivery: Sendable {
     package let batches: [SyncBatch]
-    package let snapshot: Data?
+    let snapshot: Data?
+    fileprivate let withdrawalID: UUID
 }
 
 /// Confined to the store's connection lock. New edits accumulate separately from frozen batches.
@@ -45,6 +46,7 @@ struct SyncSession {
     var prepared = ArraySlice<SyncBatch>()
     var deltas = ArraySlice<SyncChange>()
     var replacements: [String: SyncChange] = [:]
+    var withdrawalID = UUID()
     var recordsBeforeForget = [SyncChange]()
     // A POST receipt can arrive before an earlier peer event is read.
     var sentReplacements: [String: UInt64] = [:]
@@ -86,6 +88,9 @@ struct SyncSession {
     mutating func append(_ change: SyncChange) {
         switch change {
         case .delta: deltas.append(change)
+        case .forget, .raads(_, true):
+            withdrawalID = UUID()
+            replacements[change.key] = change
         case let .dossier(user, includeDays):
             switch replacements[change.key] {
             case .forget:
@@ -141,7 +146,7 @@ extension GuildStore {
             // Dossier replacements also replicate future days accepted by data imports.
             let recorded = try await days(guild: guild, user: user, from: today - 89, through: .max)
             return .dossier(user: user, enlisted: person.enlistedAt, days: recorded)
-        case .raads(let user):
+        case .raads(let user, _):
             return try await .raads(user: user, score: storedRaadsScore(for: guild, user: user))
         }
     }
@@ -163,13 +168,24 @@ extension GuildStore {
             guard let current = syncSession, current.guild == guild else { throw StoreError.unknownGuild(guild) }
             if !current.prepared.isEmpty {
                 guard !push else { throw TransferError("A previous sync upload is still pending.") }
-                return SyncDelivery(batches: Array(current.prepared), snapshot: nil)
+                return SyncDelivery(batches: Array(current.prepared), snapshot: nil, withdrawalID: current.withdrawalID)
             }
             let batches = try await encodeChanges(current, now: now, diagnostic: diagnostic)
             let snapshot = push ? try await snapshotData(current, now: now) : nil
             frozen = batches
-            return SyncDelivery(batches: batches, snapshot: snapshot)
+            return SyncDelivery(batches: batches, snapshot: snapshot, withdrawalID: current.withdrawalID)
         }
+    }
+
+    /// The ordinary batches can take time to send. A member may have withdrawn
+    /// data in the meantime, even if they have since created a new record.
+    package func syncSnapshotData(for delivery: SyncDelivery) async throws -> Data {
+        await acquireConnection()
+        defer { releaseConnection() }
+        guard let data = delivery.snapshot, syncSession?.withdrawalID == delivery.withdrawalID else {
+            throw TransferError("A member deleted data during the push. Retry with a fresh snapshot.")
+        }
+        return data
     }
 
     private func encodeChanges(_ current: SyncSession, now: Date,
