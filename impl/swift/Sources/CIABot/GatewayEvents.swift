@@ -128,6 +128,7 @@ actor GatewayEvents {
     private var videoGuilds = Set<GuildSnowflake>()
     private var awaitingSession = false
     private var sessionVersion: UInt64 = 0
+    private var sessionIsCurrent: GatewayConnection.IsCurrent?
     private let client: any DiscordClient
     private let botID: UserSnowflake
     private let store: GuildStore
@@ -161,7 +162,8 @@ actor GatewayEvents {
 
     /// Keep message delivery and guild/channel changes ordered. An interaction has a short
     /// response deadline and can be acknowledged while a webhook or reaction is rate-limited.
-    func run<Events: AsyncSequence & Sendable>(_ events: Events, readiness: GatewayReadiness? = nil) async throws
+    func run<Events: AsyncSequence & Sendable>(_ events: Events, readiness: GatewayReadiness? = nil,
+                                               connection: GatewayConnection? = nil) async throws
         where Events.Element == Gateway.Event {
         let presenceProbe = state.map { _ in Task { await reconcilePresence() } }
         defer { presenceProbe?.cancel() }
@@ -176,30 +178,38 @@ actor GatewayEvents {
                     }
                 }
             }
-            group.addTask { try await self.consume(events, into: queue, readiness: readiness) }
+            group.addTask { try await self.consume(events, into: queue, readiness: readiness, connection: connection) }
             while try await group.next() != nil {}
         }
     }
 
     private nonisolated func consume<Events: AsyncSequence & Sendable>(
-        _ events: Events, into queue: AsyncStream<Queued>.Continuation, readiness: GatewayReadiness?
+        _ events: Events, into queue: AsyncStream<Queued>.Continuation, readiness: GatewayReadiness?, connection: GatewayConnection?
     ) async throws where Events.Element == Gateway.Event {
         try await withThrowingDiscardingTaskGroup { interactions in
             var readiness = readiness
+            var session: GatewayConnection.IsCurrent?
             // Intake can end while the delivery worker or an interaction is suspended.
             defer { queue.finish() }
             do {
                 for try await event in events {
-                    try readiness?.observe(event)
                     if event.opcode == .reconnect || event.opcode == .invalidSession || event.opcode == .hello {
+                        try readiness?.observe(event)
+                        session = event.opcode == .hello ? connection?.receiveHello() : nil
                         await invalidateSession()
                         continue
                     }
+                    if connection == nil || session?() == true { try readiness?.observe(event) }
                     guard let payload = event.data else { continue }
                     if case .interactionCreate = payload {
                         interactions.addTask { try await self.handle(payload) }
-                    } else if let work = await enqueue(payload) {
-                        queue.yield(work)
+                    } else {
+                        switch payload {
+                        case .ready, .resumed:
+                            guard connection == nil || session?() == true else { continue }
+                        default: break
+                        }
+                        if let work = await enqueue(payload, session: session) { queue.yield(work) }
                     }
                 }
             } catch {
@@ -217,7 +227,12 @@ actor GatewayEvents {
     }
 
     /// Invalidate at intake while delivery of an unrelated message may still be suspended.
-    private func enqueue(_ payload: Gateway.Event.Payload) async -> Queued? {
+    private func enqueue(_ payload: Gateway.Event.Payload, session: GatewayConnection.IsCurrent? = nil) async -> Queued? {
+        switch payload {
+        case .ready, .resumed:
+            guard session?() != false else { return nil }
+        default: break
+        }
         if state != nil { presence.observe(payload) }
         switch payload {
         case .messageCreate(let raw):
@@ -280,6 +295,7 @@ actor GatewayEvents {
             invalidatePending()
             sessionVersion &+= 1
             awaitingSession = false
+            sessionIsCurrent = session
             await checkSync(payload)
             return .event(payload)
         case .guildCreate, .guildUpdate, .guildDelete, .guildRoleCreate, .guildRoleUpdate, .guildRoleDelete,
@@ -294,7 +310,9 @@ actor GatewayEvents {
     }
 
     private func checkSync(_ payload: Gateway.Event.Payload) async {
-        guard !awaitingSession, let checking = await sync?.gatewayUpdate(payload), state != nil else { return }
+        let session = sessionVersion
+        guard !awaitingSession, let checking = await sync?.gatewayUpdate(payload, session: sessionIsCurrent),
+              state != nil, session == sessionVersion else { return }
         validationVersion &+= 1
         let version = validationVersion
         validation = .pending(checking)
@@ -338,13 +356,18 @@ actor GatewayEvents {
         }
     }
 
-    private func invalidateSession() async {
+    func socketClosed() async { await invalidateSession(socketClosed: true) }
+
+    private func invalidateSession(socketClosed: Bool = false) async {
+        if socketClosed, sessionIsCurrent?() == true { return }
         invalidatePending()
         guard !awaitingSession else { return }
         awaitingSession = true
         sessionVersion &+= 1
         validationVersion &+= 1
-        validation = .settled(await sync?.gatewayDisconnected())
+        let version = validationVersion
+        let guild = await sync?.gatewayDisconnected(socketClosed: socketClosed)
+        if validationVersion == version { validation = .settled(guild) }
     }
 
     private func invalidatePending() {

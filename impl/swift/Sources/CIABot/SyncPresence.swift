@@ -1,5 +1,6 @@
 import CIABotCore
 import DiscordBM
+import Foundation
 import Logging
 
 /// Discord sends guild-scoped presence for members. Track the observation so a REST
@@ -70,28 +71,36 @@ struct SyncPresence {
     }
 }
 
-/// DiscordBM 1.16.2 leaves events and eventFailures open on fatal websocket closes.
-/// BotGatewayManager.onClose emits this structured warning *after* verifying the
-/// connection ID. The gateway ID lets the supervisor ignore superseded managers.
+/// DiscordBM 1.16.2's event stream omits transport closes. Its logger observes
+/// closes and decoded HELLOs in socket order, before intake can inspect them.
 struct GatewayCloseMonitor: LogHandler {
-    let closed: @Sendable (UInt) -> Void
-    var logLevel: Logger.Level = .warning
+    enum Notice: Sendable {
+        case hello(manager: UInt)
+        case closed(manager: UInt, intentsRefused: Bool)
+    }
+
+    let observe: @Sendable (Notice) -> Void
+    var logLevel: Logger.Level = .debug
     var metadata: Logger.Metadata = [:]
     subscript(metadataKey key: String) -> Logger.Metadata.Value? {
         get { metadata[key] }
         set { metadata[key] = newValue }
     }
 
-    static func run(manager: UInt, refusals: AsyncStream<UInt>?,
+    static func run(manager: UInt, closes: AsyncStream<GatewayConnection.Close>?,
+                    disconnected: @escaping @Sendable () async -> Void,
                     intake: @escaping @Sendable () async throws -> Void) async throws -> Bool {
         try await withThrowingTaskGroup(of: Bool.self) { group in
             group.addTask {
                 try await intake()
                 return false
             }
-            if let refusals {
+            if let closes {
                 group.addTask {
-                    for await closed in refusals where closed == manager { return true }
+                    for await close in closes where close.manager == manager {
+                        await disconnected()
+                        if close.intentsRefused { return true }
+                    }
                     return false
                 }
             }
@@ -101,9 +110,74 @@ struct GatewayCloseMonitor: LogHandler {
     }
 
     func log(event: LogEvent) {
-        guard event.level == .warning, event.message.description == "Received connection close notification. Will try to reconnect",
-              event.metadata?["code"]?.description == String(describing: GatewayCloseCode.disallowedIntents),
-              let raw = metadata["gateway-id"]?.description, let manager = UInt(raw) else { return }
-        closed(manager)
+        guard let raw = metadata["gateway-id"]?.description, let manager = UInt(raw) else { return }
+        switch (event.level, event.message.description) {
+        case (.debug, "Decoded event"):
+            let opcode = event.metadata?["opcode"]?.description
+            if opcode == Gateway.Opcode.hello.description {
+                observe(.hello(manager: manager))
+            } else if opcode == Gateway.Opcode.reconnect.description || opcode == Gateway.Opcode.invalidSession.description {
+                observe(.closed(manager: manager, intentsRefused: false))
+            }
+        case (.debug, "Too many unsuccessful pings. Will try to reconnect"), (.debug, "Will disconnect"):
+            observe(.closed(manager: manager, intentsRefused: false))
+        case (.debug, "Received connection close notification. Will try to reconnect"),
+             (.warning, "Received connection close notification. Will try to reconnect"):
+            let refused = event.level == .warning && event.metadata?["code"]?.description
+                == String(describing: GatewayCloseCode.disallowedIntents)
+            observe(.closed(manager: manager, intentsRefused: refused))
+        default: break
+        }
+    }
+}
+
+/// Gate REST delivery as soon as the gateway reports a loss, while the close
+/// listener asynchronously cancels the delivery task. A HELLO buffered before a
+/// close can only authorize its own transport's READY or RESUMED.
+final class GatewayConnection: @unchecked Sendable {
+    typealias IsCurrent = @Sendable () -> Bool
+
+    struct Close: Sendable {
+        let manager: UInt
+        let intentsRefused: Bool
+    }
+
+    let closes: AsyncStream<Close>
+    private let signal: AsyncStream<Close>.Continuation
+    private let lock = NSLock()
+    private var manager: UInt?
+    private var generation: UInt64 = 0
+    private var helloGenerations: [UInt64] = []
+
+    init() { (closes, signal) = AsyncStream.makeStream() }
+
+    func watch(manager: UInt) {
+        lock.withLock {
+            self.manager = manager
+            generation &+= 1
+            helloGenerations.removeAll()
+        }
+    }
+
+    func observe(_ notice: GatewayCloseMonitor.Notice) {
+        lock.withLock {
+            switch notice {
+            case .hello(let source) where source == manager:
+                generation &+= 1
+                helloGenerations.append(generation)
+            case .closed(let source, let intentsRefused) where source == manager:
+                generation &+= 1
+                signal.yield(.init(manager: source, intentsRefused: intentsRefused))
+            default: break
+            }
+        }
+    }
+
+    func receiveHello() -> IsCurrent? {
+        lock.withLock {
+            guard !helloGenerations.isEmpty else { return nil }
+            let observed = helloGenerations.removeFirst()
+            return { [self] in lock.withLock { generation == observed } }
+        }
     }
 }

@@ -27,6 +27,7 @@ actor DiscordSync {
     private var generation: UInt64 = 0
     private(set) var validatedGuild: UInt64?
     private var disconnected = true
+    private var sessionIsCurrent: GatewayConnection.IsCurrent?
     private var stopped = false
     private var roles: Task<Void, Never>?
     private var worker: Task<Void, Never>?
@@ -56,7 +57,7 @@ actor DiscordSync {
 
     /// Intake invalidates the old session synchronously. Only the delivery worker
     /// waits for the REST checks, so a slow channel lookup cannot stall commands.
-    func gatewayUpdate(_ event: Gateway.Event.Payload) -> Task<UInt64?, Never>? {
+    func gatewayUpdate(_ event: Gateway.Event.Payload, session: GatewayConnection.IsCurrent? = nil) -> Task<UInt64?, Never>? {
         guard !stopped, let channel = configuredChannel else { return nil }
         let scope = validatedGuild ?? settings.syncRoles?.guild ?? settings.syncState?.expectedGuild
         // Before the first channel lookup finishes, any guild may be the configured one.
@@ -64,7 +65,10 @@ actor DiscordSync {
             scope.map { guild == GuildSnowflake($0) } ?? (validation != nil)
         }
         switch event {
-        case .ready, .resumed: disconnected = false
+        case .ready, .resumed:
+            guard session?() != false else { return nil }
+            sessionIsCurrent = session
+            disconnected = false
         case .channelCreate(let change), .channelUpdate(let change), .channelDelete(let change):
             guard change.id == ChannelSnowflake(channel) else { return nil }
         case .guildUpdate(let change):
@@ -81,19 +85,22 @@ actor DiscordSync {
             guard relevant(change.guild_id), change.user.id == UserSnowflake(bot) else { return nil }
         default: return nil
         }
-        guard !disconnected else { return nil }
+        guard connected else { return nil }
         return validate(channel: channel)
     }
 
-    func gatewayDisconnected() -> UInt64? {
+    func gatewayDisconnected(socketClosed: Bool = false) -> UInt64? {
+        let guild = stopped || settings.syncState == nil ? nil : validatedGuild
+        if socketClosed, sessionIsCurrent?() == true { return guild }
         disconnected = true
         generation &+= 1
         suspendDelivery()
         // Replayed MESSAGE_CREATE events arrive between HELLO and RESUMED.
-        return stopped || settings.syncState == nil ? nil : validatedGuild
+        return guild
     }
 
     private var configuredChannel: UInt64? { settings.syncState?.channel ?? settings.syncRoles?.channel }
+    private var connected: Bool { !disconnected && sessionIsCurrent?() != false }
 
     @discardableResult
     func ready() async -> UInt64? {
@@ -127,20 +134,21 @@ actor DiscordSync {
         await roles?.value
         await timer?.value
         await worker?.value
-        while !stopped && !disconnected {
+        while !stopped && connected {
             let checking = generation
             let guild: UInt64
             do {
                 guild = try await SyncChannel.validate(client: client, channel: channel, bot: bot,
                     expectedGuild: validatedGuild ?? settings.syncRoles?.guild ?? settings.syncState?.expectedGuild)
             } catch {
-                guard !stopped, !disconnected else { return nil }
+                guard !stopped, connected else { return nil }
+                guard checking == generation else { continue }
                 stopped = true
                 diagnostic("Sync is disabled. \(error.description)")
                 await store.stopSync()
                 return nil
             }
-            guard !stopped, !disconnected else { return nil }
+            guard !stopped, connected else { return nil }
             // Discard a successful check if a permission event arrived during it.
             guard checking == generation else { continue }
             validatedGuild = guild
@@ -152,10 +160,10 @@ actor DiscordSync {
                                       download: download, now: now, diagnostic: diagnostic)
             do {
                 try await history.start()
-                guard !stopped, checking == generation else { continue }
+                guard !stopped, connected, checking == generation else { continue }
                 activeGuild = guild
             } catch {
-                guard !stopped, checking == generation else { continue }
+                guard !stopped, connected, checking == generation else { continue }
                 diagnostic("Could not initialize sync history. Retrying.")
             }
             roles = handshake(guild)
@@ -189,7 +197,7 @@ actor DiscordSync {
     func notify() { wake?.yield(()) }
 
     func push(guild: UInt64) async throws -> Bool {
-        guard !stopped, activeGuild == guild else { return false }
+        guard !stopped, connected, activeGuild == guild else { return false }
         return try await withCheckedThrowingContinuation { continuation in
             pushes.append(continuation)
             notify()
@@ -198,10 +206,11 @@ actor DiscordSync {
 
     private func checkDelivery(_ history: SyncHistory) throws {
         try Task.checkCancellation()
-        guard !stopped, activeGuild == history.guild else { throw CancellationError() }
+        guard !stopped, connected, activeGuild == history.guild else { throw CancellationError() }
     }
 
     private func service(_ history: SyncHistory) async {
+        guard connected else { return }
         let requested = pushes
         pushes.removeAll()
         var finished = 0
@@ -209,6 +218,7 @@ actor DiscordSync {
             if activeGuild == nil {
                 try await history.start()
                 try Task.checkCancellation()
+                guard connected else { throw CancellationError() }
                 activeGuild = history.guild
             }
             // Reconcile the last POST before any slow attachment downloads. A failed
@@ -234,14 +244,14 @@ actor DiscordSync {
                 guard let data = boundary.snapshot else { throw TransferError("Could not capture the sync snapshot.") }
                 try checkDelivery(history)
                 receipt = try await SyncUpload.post(data, client: client, channel: history.settings.channel,
-                                                    bot: bot, nonce: SyncUpload.makeNonce())
+                                                    bot: bot, nonce: SyncUpload.makeNonce(), session: sessionIsCurrent)
                 try await read(history, requiring: receipt)
                 finished += 1
                 request.resume(returning: true)
                 notify()
             }
         } catch {
-            if !Task.isCancelled { diagnostic("Could not complete sync delivery. Pending history and changes will be retried.") }
+            if !Task.isCancelled, connected { diagnostic("Could not complete sync delivery. Pending history and changes will be retried.") }
             for request in requested.dropFirst(finished) { request.resume(throwing: error) }
         }
     }
@@ -361,7 +371,7 @@ actor DiscordSync {
         attempt?.checkedThrough = nil
         do {
             let id = try await SyncUpload.post(data, client: client, channel: history.settings.channel,
-                                               bot: bot, nonce: pending.nonce)
+                                               bot: bot, nonce: pending.nonce, session: sessionIsCurrent)
             await accept(id: id, nonce: pending.nonce)
         } catch let refusal as SyncUpload.Rejected {
             if firstAttempt {

@@ -23,7 +23,8 @@ enum SyncUpload {
         return String(nonce)
     }
 
-    static func post(_ data: Data, client: any DiscordClient, channel: UInt64, bot: UInt64, nonce: String) async throws -> UInt64 {
+    static func post(_ data: Data, client: any DiscordClient, channel: UInt64, bot: UInt64, nonce: String,
+                     session: GatewayConnection.IsCurrent?) async throws -> UInt64 {
         guard data.count <= ActivityDataFile.maxBytes else { throw TransferError("The sync attachment exceeds 8 MiB.") }
         let content = contentPrefix + nonce
         // Message text remains available in REST history after Discord's nonce deduplication window.
@@ -32,6 +33,8 @@ enum SyncUpload {
                                              allowed_mentions: .init(parse: [], replied_user: false),
                                              files: [file], attachments: [.init(index: 0, filename: "sync.json")],
                                              enforce_nonce: true)
+        try Task.checkCancellation()
+        guard session?() != false else { throw CancellationError() }
         let reply = try await client.createMessage(channelId: ChannelSnowflake(channel), payload: payload)
         if (400..<500).contains(reply.httpResponse.status.code), reply.httpResponse.status.code != 408 {
             throw Rejected()

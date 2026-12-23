@@ -1,6 +1,7 @@
 @testable import CIABotCore
 import DiscordBM
 import Foundation
+import Logging
 import Testing
 
 @testable import CIABot
@@ -987,13 +988,90 @@ private actor PeerMembership {
 
 private actor SyncChannelVisibility {
     private(set) var publicChannel = false
+    private(set) var rejected = false
+    private(set) var closeHandled = false
 
     func openChannel() { publicChannel = true }
+    func rejectChannel() { rejected = true }
+    func markCloseHandled() { closeHandled = true }
 }
 
 private enum SyncStartup: CaseIterable { case roleOnly, state, disconnect, initialDisconnect }
 
 extension SyncGatewayTests {
+    @Test("A transport close stops uploads immediately and resume requires fresh privacy checks", arguments: [true, false])
+    func transportClosePausesUploads(publicChannel: Bool) async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: settings)
+        try await store.observe(2)
+        let channel = TestSyncChannel()
+        let visibility = SyncChannelVisibility()
+        let client = RecordingDiscordClient { call in
+            if case .api(.getChannel) = call.request.endpoint, await visibility.publicChannel {
+                return .init(200, json: SyncChannelTests.channel(denyEveryone: false))
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3, download: channel.download) { message in
+            if message.hasPrefix("Sync is disabled.") { Task { await visibility.rejectChannel() } }
+        }
+        let commands = DiscordCommands(client: client, settings: settings, store: store)
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: settings.syncState, diagnostic: { _ in }) { _, _, _ in }
+        let connection = GatewayConnection()
+        connection.watch(manager: 42)
+        var logger = Logger(label: "GatewayManager") { _ in GatewayCloseMonitor(observe: connection.observe) }
+        logger[metadataKey: "gateway-id"] = "42"
+        let hello = try #require(try GatewayBoundary.hello.event())
+        let ready = try #require(try GatewayBoundary.ready.event())
+        let resumed = try #require(try GatewayBoundary.resumed.event())
+        let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+        let (closed, allowClose) = AsyncStream<Void>.makeStream()
+        let running = Task {
+            try await GatewayCloseMonitor.run(manager: 42, closes: connection.closes, disconnected: {
+                for await _ in closed {}
+                await gateway.socketClosed()
+                await visibility.markCloseHandled()
+            }) {
+                try await gateway.run(events, connection: connection)
+            }
+        }
+        defer { allowClose.finish(); input.finish(); running.cancel() }
+        func establish(_ handshake: Gateway.Event) {
+            logger.debug("Decoded event", metadata: ["opcode": .string(Gateway.Opcode.hello.description)])
+            input.yield(hello)
+            input.yield(handshake)
+        }
+        establish(ready)
+        try #require(await waitForGatewayCondition { await sync.activeGuild == 2 })
+
+        logger.debug("Received connection close notification. Will try to reconnect", metadata: ["code": "nil"])
+        try await store.setRaadsScore(44, for: 2, user: 7)
+        #expect(try await sync.push(guild: 2) == false)
+        #expect(await channel.uploads.isEmpty)
+        if publicChannel {
+            allowClose.finish()
+            #expect(await waitForGatewayCondition { await sync.activeGuild == nil })
+            await visibility.openChannel()
+        }
+        establish(resumed)
+        if publicChannel {
+            #expect(await waitForGatewayCondition { await visibility.rejected })
+            #expect(try await sync.push(guild: 2) == false)
+            #expect(await channel.uploads.isEmpty)
+        } else {
+            #expect(await waitForGatewayCondition { await channel.uploads.count == 1 })
+            allowClose.finish()
+            #expect(await waitForGatewayCondition { await visibility.closeHandled })
+            #expect(await sync.activeGuild == 2)
+        }
+        input.finish()
+        #expect(try await running.value == false)
+        await sync.shutdown()
+        try await store.close()
+    }
+
     private static func peerStatus(_ status: String) throws -> Gateway.Event.Payload {
         .presenceUpdate(try decode(Gateway.PresenceUpdate.self, [
             "user": ["id": "9"], "guild_id": "2", "status": status, "client_status": [:], "activities": [],

@@ -210,32 +210,60 @@ actor TestSyncChannel {
 
 extension SyncGatewayTests {
     @Test func disallowedIntentsInterruptsAnOpenEventStream() async throws {
-        let (refusals, signal) = AsyncStream<UInt>.makeStream()
+        let (notices, signal) = AsyncStream<GatewayCloseMonitor.Notice>.makeStream()
         var logger = Logger(label: "GatewayManager") { _ in GatewayCloseMonitor { signal.yield($0) } }
         logger[metadataKey: "gateway-id"] = "42"
         let message: Logger.Message = "Received connection close notification. Will try to reconnect"
+        logger.debug(message, metadata: ["code": "nil"])
         logger.warning(message, metadata: ["code": "authenticationFailed"])
         logger.warning(message, metadata: ["code": "invalidIntents"])
         logger.warning(message, metadata: ["code": "disallowedIntents"])
+        logger.debug("Too many unsuccessful pings. Will try to reconnect")
+        logger.debug("Will disconnect")
         signal.finish()
         var closeIDs: [UInt] = []
-        for await id in refusals { closeIDs.append(id) }
-        #expect(closeIDs == [42])
+        var refusals: [Bool] = []
+        for await notice in notices {
+            if case .closed(let id, let refused) = notice {
+                closeIDs.append(id)
+                refusals.append(refused)
+            }
+        }
+        #expect(closeIDs == Array(repeating: 42, count: 6))
+        #expect(refusals == [false, false, false, true, false, false])
 
-        let (codes, close) = AsyncStream<UInt>.makeStream()
+        let (codes, close) = AsyncStream<GatewayConnection.Close>.makeStream()
         let (events, connected) = AsyncStream<Void>.makeStream()
         let task = Task {
-            try await GatewayCloseMonitor.run(manager: 42, refusals: codes) {
+            try await GatewayCloseMonitor.run(manager: 42, closes: codes, disconnected: {}) {
                 for await _ in events {}
             }
         }
-        close.yield(41)
-        close.yield(42)
+        close.yield(.init(manager: 41, intentsRefused: true))
+        close.yield(.init(manager: 42, intentsRefused: false))
+        close.yield(.init(manager: 42, intentsRefused: true))
         #expect(try await task.value)
         connected.finish()
         close.finish()
         #expect(SyncPresence.intents(requestPresence: true).contains(.guildPresences))
         #expect(!SyncPresence.intents(requestPresence: false).contains(.guildPresences))
+    }
+
+    @Test func bufferedHelloCannotAuthorizeDeliveryAfterItsSocketCloses() throws {
+        let connection = GatewayConnection()
+        connection.watch(manager: 42)
+        var logger = Logger(label: "GatewayManager") { _ in GatewayCloseMonitor(observe: connection.observe) }
+        logger[metadataKey: "gateway-id"] = "42"
+        let metadata: Logger.Metadata = ["opcode": .string(Gateway.Opcode.hello.description)]
+        logger.debug("Decoded event", metadata: metadata)
+        logger.debug("Received connection close notification. Will try to reconnect", metadata: ["code": "nil"])
+        logger.debug("Decoded event", metadata: metadata)
+        let closed = try #require(connection.receiveHello())
+        let resumed = try #require(connection.receiveHello())
+        #expect(!closed())
+        #expect(resumed())
+        connection.observe(.closed(manager: 41, intentsRefused: true))
+        #expect(resumed())
     }
 }
 

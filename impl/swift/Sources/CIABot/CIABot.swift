@@ -46,13 +46,13 @@ struct CIABot {
         }
 
         // The HTTP client can include webhook and interaction tokens in endpoint metadata on warnings.
-        let (refusals, signal) = AsyncStream<UInt>.makeStream()
+        let connection = settings.syncState != nil || settings.syncRoles != nil ? GatewayConnection() : nil
         let makeLogger = DiscordGlobalConfiguration.makeLogger
         DiscordGlobalConfiguration.makeLogger = { label in
             var logger = makeLogger(label)
             if label == "DefaultDiscordClient" { logger.logLevel = max(logger.logLevel, .error) }
-            if label == "GatewayManager", settings.syncState != nil {
-                logger.handler = MultiplexLogHandler([logger.handler, GatewayCloseMonitor { signal.yield($0) }])
+            if label == "GatewayManager", let connection {
+                logger.handler = MultiplexLogHandler([logger.handler, GatewayCloseMonitor(observe: connection.observe)])
             }
             return logger
         }
@@ -103,8 +103,8 @@ struct CIABot {
         var failed = false
         do {
             var denied = try await run(manager, gateway: gateway, readiness: readiness,
-                                       refusals: settings.syncState == nil ? nil : refusals, diagnostic: diagnostic)
-            if denied {
+                                       connection: connection, diagnostic: diagnostic)
+            if denied, settings.syncState != nil {
                 // Discord's 4014 covers all privileged intents. Retry only once, dropping only
                 // GuildPresences. Other fatal closes never trigger this recovery.
                 await manager.disconnect()
@@ -112,11 +112,11 @@ struct CIABot {
                 diagnostic("Discord refused a privileged intent. Enable Presence Intent to see online peers. Retrying without it.")
                 manager = await connectWithPresence(false)
                 denied = try await run(manager, gateway: gateway, readiness: readiness,
-                                       refusals: refusals, diagnostic: diagnostic)
-                if denied {
-                    diagnostic("Discord refused a required intent. Check Message Content Intent before restarting.")
-                    failed = true
-                }
+                                       connection: connection, diagnostic: diagnostic)
+            }
+            if denied {
+                diagnostic("Discord refused a required intent. Check Message Content Intent before restarting.")
+                failed = true
             }
         } catch {
             diagnostic("Could not process gateway state.")
@@ -131,9 +131,9 @@ struct CIABot {
         if failed { exit(EXIT_FAILURE) }
     }
 
-    /// Race intake against DiscordBM's close notification. Its event stream stays open on 4014.
+    /// Monitor transport closures separately because DiscordBM keeps the event stream open.
     private static func run(_ bot: BotGatewayManager, gateway: GatewayEvents, readiness: GatewayReadiness?,
-                            refusals: AsyncStream<UInt>?, diagnostic: @escaping @Sendable (String) -> Void) async throws -> Bool {
+                            connection: GatewayConnection?, diagnostic: @escaping @Sendable (String) -> Void) async throws -> Bool {
         let incoming = await bot.events
         #if DEBUG
         let events = incoming.map { event in
@@ -151,9 +151,11 @@ struct CIABot {
         #else
         let events = incoming
         #endif
+        connection?.watch(manager: bot.id)
         await bot.connect()
-        return try await GatewayCloseMonitor.run(manager: bot.id, refusals: refusals) {
-            try await gateway.run(events, readiness: readiness)
+        return try await GatewayCloseMonitor.run(manager: bot.id, closes: connection?.closes,
+                                                  disconnected: { await gateway.socketClosed() }) {
+            try await gateway.run(events, readiness: readiness, connection: connection)
         }
     }
 
