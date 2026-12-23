@@ -363,6 +363,38 @@ def test_a_message_counted_before_own_settings_is_lost_with_a_tally_deleted_else
     assert monoids(net) == []
 
 
+def test_a_message_counted_before_own_settings_is_lost_with_a_tally_a_push_left_out(net):
+    make_monoids(net, 0)
+    net.settle()
+    net.stores[1].delete_tally(GUILD_ID, "monoids")
+    run(net.bots[1].push(net.now))
+    net.count(0, "monoids")  # goes out before its settings, when the others have no monoids
+    set_prefix(net, 0, "##")
+    net.deliver(0)
+    net.settle()
+    net.assert_same()
+    assert monoids(net) == []
+
+
+def test_counts_from_before_a_tally_was_deleted_elsewhere_stay_gone_when_made_again(net):
+    make_monoids(net, 0)
+    net.settle()
+    net.stores[1].delete_tally(GUILD_ID, "monoids")
+    net.flush(1)
+    net.stores[1].set_raads(GUILD_ID, A, 10)
+    net.flush(1)
+    net.count(0, "monoids")  # goes out after the deletion: the others don't count it
+    net.flush(0)
+    net.deliver(0, len(net.wire.sent) - 2)  # reads the deletion
+    make_monoids(net, 0)
+    net.deliver(0, len(net.wire.sent) - 1)  # and another message, before its own count comes back
+    assert monoids(net) == []
+    net.count(0, "monoids", B)
+    net.settle()
+    net.assert_same()
+    assert monoids(net) == [(B, 1)]
+
+
 def test_a_message_counted_after_own_settings_survives_a_tally_deleted_elsewhere(net):
     make_monoids(net, 0)
     net.settle()
