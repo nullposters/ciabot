@@ -71,7 +71,7 @@ Fixer previews are flaky: sometimes only a thumbnail shows, sometimes nothing. S
 - It needs the **Attach Files** permission; without it, the bot posts links and logs a warning. In `replace` mode nothing is uploaded: the repost's links preview as usual.
 - Turn uploads on or off for a site with `/cia-admin embeds add site:… host:… upload:true` (or `upload:false`). Without yt-dlp (`CIABOT_YTDLP=off`, or not installed), the bot posts links only.
 
-Instagram rate-limits and sometimes asks for a login from cloud servers. When it does, those links fall back to the fixer; nothing breaks. Keep yt-dlp current: the image pins a version that Dependabot updates, and rebuilding picks it up.
+Instagram rate-limits and sometimes asks for a login from cloud servers. When it does, those links fall back to the fixer; nothing breaks. Keep yt-dlp current: the image pins a version that Dependabot checks for daily. Once CI passes on Dependabot's pull request, `.github/workflows/yt-dlp-automerge.yml` merges it, which publishes a release that servers on [release updates](#updates) install. It merges only a pull request that changes nothing but the yt-dlp version, and only once the repository's automerge app is set up ([Keeping yt-dlp current](#keeping-yt-dlp-current)); until then, such pull requests wait for a person.
 
 ##### TikTok and Facebook
 
@@ -481,6 +481,20 @@ From then on:
 - **The newest change wins.** A setting, a pause, a person's RAADS-R score or dossier changed on two bots at once ends up the same on both: whichever change reached the channel last.
 - **Changes go out within a few seconds**, gathered into one message. If the channel can't be written to, they're kept and tried again.
 - **Nothing else is moved:** each bot keeps its own webhooks, and what it only keeps in memory.
+
+### Keeping yt-dlp current
+
+Dependabot checks the Python packages daily. When CI passes on its pull request for a newer yt-dlp, `.github/workflows/yt-dlp-automerge.yml` merges it, and the merge publishes a release. It merges only Dependabot's own pull request, with Dependabot's signed commits, at the head CI ran on, that changes nothing but the `yt-dlp==` line of `requirements.txt` to a newer version, after both CI python jobs passed (`tools/yt_dlp_automerge.py`). Other updates wait for a person.
+
+`main` needs a code owner's review, so the merge is made as a GitHub App that may bypass it. Its token is made fresh in each run and lasts an hour, so nothing needs renewing. To set it up, as a repository admin:
+
+1. Create a GitHub App (Settings → Developer settings → GitHub Apps → New GitHub App), named for example "ciabot automerge". Any homepage URL will do; turn the webhook off. Repository permissions: Contents and Pull requests, read and write. Only on this account.
+2. Install it on this repository only (the app's page → Install App).
+3. Generate a private key on the app's page, and note its Client ID.
+4. In this repository's Settings → Environments, create `automerge`, with deployment branches limited to `main`. Add the variable `AUTOMERGE_CLIENT_ID` (the Client ID) and the secret `AUTOMERGE_APP_KEY` (the whole `.pem` file).
+5. Let the app bypass the review: add it to the bypass list of `main`'s ruleset (Settings → Rules → Rulesets), and under the branch protection rule for `main`, to "Allow specified actors to bypass required pull requests".
+
+Until it's set up, a passing update gets a warning in the workflow run and stays open.
 
 ## Environment variables
 
