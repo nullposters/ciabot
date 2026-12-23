@@ -93,6 +93,42 @@ private func buttons(_ call: Call) throws -> [String] {
 }
 
 @Suite struct SettingsTransferTests {
+    @Test("Cancelled inventory stops during an in-flight lookup, even when Discord ignores cancellation",
+          arguments: [false, true])
+    func cancelInventory(unknown: Bool) async throws {
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        let inFlight = Task { for await _ in blocked {} }
+        let client = RecordingDiscordClient { call in
+            if case .api(.getChannel(let id)) = call.request.endpoint {
+                await inFlight.value
+                if unknown { return .init(404, json: #"{"code":10003,"message":"Unknown Channel"}"#) }
+                return .init(json: #"{"id":"\#(id.rawValue)","type":0,"guild_id":"42"}"#)
+            }
+            return .init(json: "[]")
+        }
+        let inventory = Task {
+            try await SettingsTransfer.syncInventory(client: client, guild: 42, requestedChannels: Set(1...500))
+        }
+        defer { release.finish(); inventory.cancel() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await client.calls.count < 4, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await client.calls.count == 4)
+        let fallback = Task {
+            try await Task.sleep(for: .seconds(3))
+            release.finish()
+        }
+        defer { fallback.cancel() }
+        let start = ContinuousClock.now
+        inventory.cancel()
+        await #expect(throws: CancellationError.self) { try await inventory.value }
+        #expect(ContinuousClock.now - start < .seconds(2))
+        release.finish()
+        await inFlight.value
+        #expect(await client.calls.count == 4)
+    }
+
     @Test func importRechecksUnlistedThreadsWithoutWideningTheAllowlist() async throws {
         let file = Data("format = 1\nchannel_mode = \"allow\"\nchannels = [81,82,83]\n".utf8)
         let lookup: [Response] = Array(inventory.dropLast()) + [
