@@ -65,9 +65,10 @@ class Net:
                 self.deliver(i)
         assert not any(bot.pending for bot in self.bots)
 
-    def count(self, i, tally="js", user=A):
-        """Bot i counts a new message (only one bot acts on each, spec 13.6)."""
-        self.counted += 1
+    def count(self, i, tally="js", user=A, again=False):
+        """Bot i counts a new message (only one bot acts on each, spec 13.6), or the last one again,
+        into another tally."""
+        self.counted += not again
         store = self.stores[i]
         return store.count(
             store.tally(GUILD_ID, tally), user, now=self.now, message_id=message_id(NOW - 60, self.counted)
@@ -316,6 +317,45 @@ def test_a_record_read_while_own_enlisting_is_out_stays_out_where_the_channel_ha
         net.close()
 
 
+def test_a_record_read_after_own_deletion_came_back_counts_in_a_file_made_since(net):
+    net.stores[0].enlist(GUILD_ID, A)
+    net.settle()
+    net.stores[0].forget(GUILD_ID, A)
+    net.flush(0)
+    net.stores[0].enlist(GUILD_ID, A)  # in a message of its own, after the deletion
+    net.deliver(0)
+    net.deliver(1)
+    net.stores[1].enlist(GUILD_ID, A)
+    net.flush(1)
+    net.record(1)
+    net.flush(1)
+    net.deliver(0)
+    assert days(net) == {TODAY: 1}
+    net.settle()
+    net.assert_same()
+    assert days(net) == {TODAY: 1}
+
+
+def test_a_record_read_while_own_enlisting_is_out_stays_out_after_a_deletion_elsewhere(tmp_path):
+    net = Net(tmp_path, 3)
+    try:
+        net.stores[1].enlist(GUILD_ID, A)
+        net.flush(1)
+        net.deliver(2)
+        net.stores[2].forget(GUILD_ID, A)
+        net.flush(2)
+        net.record(1)  # before bot 1 reads the deletion: the others have no file for it
+        net.flush(1)
+        net.stores[0].enlist(GUILD_ID, A)
+        net.deliver(0)
+        assert days(net) == {}
+        net.settle()
+        net.assert_same()
+        assert days(net) == {}
+    finally:
+        net.close()
+
+
 def test_a_record_read_while_own_deletion_is_out_stays_out(net):
     net.stores[0].enlist(GUILD_ID, A)
     net.settle()
@@ -416,6 +456,46 @@ def test_a_deletion_read_while_own_enlisting_is_out_clears_the_days(net):
 
 
 # A push read while this bot's own changes are out
+
+
+def test_a_push_read_late_keeps_a_message_counted_into_two_tallies_in_both(net):
+    make_monoids(net, 0)
+    net.settle()
+    net.count(0)
+    net.count(0, "monoids", again=True)
+    run(net.bots[1].push(net.now))
+    net.deliver(0)
+    assert js(net) == [(A, 1)] and monoids(net) == [(A, 1)]
+    net.settle()
+    net.assert_same()
+    assert js(net) == [(A, 1)] and monoids(net) == [(A, 1)]
+
+
+def test_a_push_read_late_puts_back_a_new_file_without_days_another_bot_recorded_before(tmp_path):
+    net = Net(tmp_path, 3)
+    try:
+        net.stores[0].enlist(GUILD_ID, A)
+        net.settle()
+        net.stores[0].forget(GUILD_ID, A)
+        net.flush(0)
+        deleted = len(net.wire.sent)
+        net.stores[0].enlist(GUILD_ID, A)  # in a message of its own, after the deletion
+        net.deliver(0)
+        net.deliver(2)
+        net.stores[2].enlist(GUILD_ID, A)
+        net.flush(2)
+        net.record(2)
+        net.flush(2)
+        net.deliver(1, deleted)  # bot 1 sees the deletion, not bot 2's file
+        net.stores[1].enlist(GUILD_ID, A)
+        run(net.bots[1].push(net.now))  # without bot 2's record: it's gone everywhere
+        net.deliver(0)
+        assert days(net) == {}
+        net.settle()
+        net.assert_same()
+        assert days(net) == {}
+    finally:
+        net.close()
 
 
 def test_a_push_read_late_keeps_own_counts_and_their_messages_once(net):
@@ -632,6 +712,57 @@ def test_a_deleted_tallys_counts_dont_hold_back_a_new_one_of_the_same_name(net):
     assert monoids(net) == []
 
 
+def test_a_message_counted_into_a_tally_deleted_and_made_again_elsewhere_counts(net):
+    make_monoids(net, 0)
+    net.settle()
+    net.stores[1].delete_tally(GUILD_ID, "monoids")
+    net.flush(1)
+    make_monoids(net, 1)
+    net.flush(1)
+    net.count(0, "monoids")  # goes out after: the others count it
+    net.flush(0)
+    net.deliver(0, len(net.wire.sent) - 1)
+    assert monoids(net) == [(A, 1)]
+    net.settle()
+    net.assert_same()
+    assert monoids(net) == [(A, 1)]
+
+
+def test_another_bots_count_into_a_tally_counts_once_own_settings_bring_it_back(net):
+    make_monoids(net, 0)
+    net.settle()
+    net.stores[1].delete_tally(GUILD_ID, "monoids")
+    net.flush(1)
+    set_prefix(net, 0, "##")  # its settings, with monoids, go out after the deletion
+    net.flush(0)
+    net.deliver(0)
+    net.deliver(1)
+    net.count(1, "monoids")
+    net.flush(1)
+    net.deliver(0)
+    assert monoids(net) == [(A, 1)]
+    net.settle()
+    net.assert_same()
+    assert monoids(net) == [(A, 1)]
+
+
+def test_a_message_counted_after_own_settings_that_failed_to_send_survives_a_tally_deleted_elsewhere(net):
+    make_monoids(net, 0)
+    net.settle()
+    net.stores[1].delete_tally(GUILD_ID, "monoids")
+    net.flush(1)
+    set_prefix(net, 0, "##")
+    net.wire.fail = 1
+    assert not net.flush(0)  # its settings wait to be sent again
+    net.wire.fail = 0
+    net.count(0, "monoids")
+    net.deliver(0)
+    assert monoids(net) == [(A, 1)]
+    net.settle()
+    net.assert_same()
+    assert monoids(net) == [(A, 1)]
+
+
 def test_a_tally_deleted_elsewhere_loses_its_counts_under_newer_own_settings(net):
     make_monoids(net, 0)
     net.count(0, "monoids")
@@ -699,6 +830,7 @@ def test_a_message_counted_after_own_settings_survives_a_tally_deleted_elsewhere
     set_prefix(net, 0, "##")
     net.count(0, "monoids")  # goes out after its settings, which make monoids again
     net.deliver(0)
+    assert monoids(net) == [(A, 1)]
     net.settle()
     net.assert_same()
     assert monoids(net) == [(A, 1)]
