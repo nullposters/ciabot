@@ -48,6 +48,7 @@ struct SyncSession {
     var replacements: [String: SyncChange] = [:]
     var withdrawalID = UUID()
     var recordsBeforeForget = [SyncChange]()
+    var pendingWithdrawal: (post: UInt64, users: Set<UInt64>)?
     // A POST receipt can arrive before an earlier peer event is read.
     var sentReplacements: [String: UInt64] = [:]
     var sentResets: [String: UInt64] = [:]
@@ -321,6 +322,12 @@ extension GuildStore {
     /// score edit may have committed while the sender held its copy.
     package func syncUploadData(for batch: SyncBatch, uncertain: Bool) async throws -> Data? {
         await acquireConnection()
+        do {
+            try await reconcileSyncWithdrawal()
+        } catch {
+            releaseConnection()
+            throw error
+        }
         guard let first = syncSession?.prepared.first, first.id == batch.id else {
             releaseConnection()
             throw CancellationError()

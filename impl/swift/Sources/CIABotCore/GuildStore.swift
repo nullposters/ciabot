@@ -201,10 +201,12 @@ package actor GuildStore {
     }
 
     func transaction<Result: Sendable>(
-        writing: Bool = true, afterCommit: () -> Void = {}, _ operation: () async throws -> Result
+        writing: Bool = true, afterCommit: () -> Void = {}, afterUncertainCommit: () -> Void = {},
+        _ operation: () async throws -> Result
     ) async throws -> Result {
         await acquireConnection()
-        return try await runTransaction(writing: writing, afterCommit: afterCommit, operation)
+        return try await runTransaction(writing: writing, afterCommit: afterCommit,
+                                        afterUncertainCommit: afterUncertainCommit, operation)
     }
 
     private final class ReadTurn {
@@ -238,7 +240,8 @@ package actor GuildStore {
     }
 
     private func runTransaction<Result: Sendable>(
-        writing: Bool, afterCommit: () -> Void = {}, _ operation: () async throws -> Result
+        writing: Bool, afterCommit: () -> Void = {}, afterUncertainCommit: () -> Void = {},
+        _ operation: () async throws -> Result
     ) async throws -> Result {
         defer {
             stagedChanges.removeAll(keepingCapacity: true)
@@ -246,6 +249,7 @@ package actor GuildStore {
         }
         guard !isRetired else { throw StoreError.closed }
         try Task.checkCancellation()
+        try await reconcileSyncWithdrawal()
         try await session.database.begin(writing: writing)
         do {
             let result = try await operation()
@@ -258,6 +262,7 @@ package actor GuildStore {
             // The adapters wait for rollback or discard the connection before returning.
             try? await session.database.rollback()
             if writing, case PostgreSQLStoreError.uncertainCommit = error {
+                afterUncertainCommit()
                 throw StoreError.uncertainWrite
             }
             throw error

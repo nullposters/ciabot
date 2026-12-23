@@ -237,6 +237,27 @@ extension GuildStore {
         }
     }
 
+    /// Resolve a lost commit reply before another transaction or upload uses the queue.
+    /// The caller holds the store reservation throughout the check and queue update.
+    func reconcileSyncWithdrawal() async throws {
+        guard let current = syncSession, let withdrawal = current.pendingWithdrawal else { return }
+        // The PostgreSQL writer lock waits for the original transaction to finish on the server.
+        try await session.database.begin(writing: true)
+        do {
+            // The post marker and retirement of the unsent sources commit together.
+            let rows = try await session.database.query("""
+                SELECT 1 FROM sync_seen WHERE guild = $1 AND kind = 'post' AND message = $2
+                """, [.id(current.guild), .id(withdrawal.post)])
+            try Task.checkCancellation()
+            try await session.database.commit()
+            if !rows.isEmpty { syncSession?.discardRecords(for: withdrawal.users) }
+            syncSession?.pendingWithdrawal = nil
+        } catch {
+            try? await session.database.rollback()
+            throw error
+        }
+    }
+
     /// The caller supplies ordered history. An older unseen post can still contain a new delta.
     /// A failed write or unresolved inventory rolls back even the seen marker.
     @discardableResult
@@ -252,6 +273,8 @@ extension GuildStore {
         var forgotten = Set<UInt64>()
         return try await transaction(afterCommit: {
             syncSession?.discardRecords(for: forgotten)
+        }, afterUncertainCommit: {
+            if !forgotten.isEmpty { syncSession?.pendingWithdrawal = (message, forgotten) }
         }) {
             guard let syncSession, syncSession.guild == guild, syncSession.channel == channel else {
                 throw StoreError.unknownGuild(guild)
