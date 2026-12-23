@@ -77,6 +77,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 	}
 	synced := &syncedGuild{}
 	model := newTopicModel(cfg.TopicSocket)
+	commands := newInteractions(router(st, log, cfg.Dossiers, synced, model, cfg.RaadsURL), redactSecrets(log))
 	var client *disgobot.Client
 	client, err := disgo.New(cfg.Token,
 		// disgo logs REST endpoint URLs, which hold webhook tokens: redact them.
@@ -106,7 +107,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 				return slices.Contains(cfg.SyncPeers, p.PresenceUser.ID)
 			}),
 		),
-		disgobot.WithEventListeners(router(st, log, cfg.Dossiers, synced, model, cfg.RaadsURL)),
+		disgobot.WithEventListeners(commands),
 		// Set up new servers (default settings and tallies) as the bot sees them.
 		disgobot.WithEventListenerFunc(func(e *events.GuildReady) { ensureGuild(ctx, st, e.GuildID, log) }),
 		disgobot.WithEventListenerFunc(func(e *events.GuildJoin) { ensureGuild(ctx, st, e.GuildID, log) }),
@@ -169,9 +170,14 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 	}
 	stopPipeline := startPipeline(ctx, client, st, newVideoFetcher(ctx, cfg.YtDlp, log), log, cfg, acts, model)
 	defer func() {
-		// The pipeline first: what its last messages count still goes out to the other bots.
+		// Messages and commands first, side by side: what the last ones count and change still goes
+		// out to the other bots.
+		var running sync.WaitGroup
+		running.Go(commands.stop)
 		stopPipeline()
+		running.Wait()
 		stopSync()
+		commands.close()
 		closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
 		client.Close(closeCtx)

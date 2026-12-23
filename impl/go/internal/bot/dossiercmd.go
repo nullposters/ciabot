@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -34,9 +33,9 @@ type dossierCommands struct {
 	st  *store.Store
 	log *slog.Logger
 
-	// Serialize admin operations across servers. Activation has Discord side
+	// One admin operation at a time per server. Activation has Discord side
 	// effects before writing the roster, and topic changes read before editing.
-	adminMu sync.Mutex
+	admins *guildSlots
 }
 
 type guildRosterAPI interface {
@@ -130,14 +129,22 @@ func (d *dossierCommands) admin(name string, run func(context.Context, *handler.
 		}
 		ctx, cancel := context.WithTimeout(e.Ctx, dossierCommandTimeout)
 		defer cancel()
-		d.adminMu.Lock()
-		message, err := run(ctx, e, *guild)
-		d.adminMu.Unlock()
+		message, err := d.alone(ctx, *guild, func() (string, error) { return run(ctx, e, *guild) })
 		if err != nil {
 			message = failureReply(d.log, adminCmd+" dossier "+name, guild.String(), err).Content
 		}
 		return updateDossierResponse(e, message)
 	}
+}
+
+// alone runs an admin operation once the server's others are done.
+func (d *dossierCommands) alone(ctx context.Context, guild snowflake.ID, run func() (string, error)) (string, error) {
+	free, ok := d.admins.take(ctx, guild)
+	if !ok {
+		return "", userErrorf("Another dossier command is still running in this server. Try again in a moment.")
+	}
+	defer free()
+	return run()
 }
 
 func updateDossierResponse(e *handler.CommandEvent, content string) error {

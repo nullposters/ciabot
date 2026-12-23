@@ -243,6 +243,8 @@ type pendingImport struct {
 	im      importer
 	userID  snowflake.ID
 	expires time.Time
+	// used: one of its buttons was pressed. It's kept without its file until it expires.
+	used bool
 }
 
 // pendingImports holds the imports waiting for their buttons, by ID.
@@ -270,16 +272,34 @@ func (p *pendingImports) add(imp pendingImport, now time.Time) string {
 	return id
 }
 
-// take removes and returns the import with this ID, if it's there, not expired, and userID's.
+// take returns the import with this ID, once, if it's there, not expired, and userID's.
 func (p *pendingImports) take(id string, userID snowflake.ID, now time.Time) (pendingImport, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	imp, ok := p.m[id]
-	if !ok || imp.userID != userID {
+	if !ok || imp.used || imp.userID != userID {
 		return pendingImport{}, false
 	}
-	delete(p.m, id)
-	return imp, !now.After(imp.expires)
+	if now.After(imp.expires) {
+		delete(p.m, id)
+		return pendingImport{}, false
+	}
+	p.m[id] = pendingImport{userID: imp.userID, expires: imp.expires, used: true}
+	return imp, true
+}
+
+// putBack undoes take, for a press that Discord didn't let the bot answer: the buttons still work.
+func (p *pendingImports) putBack(id string, imp pendingImport) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.m[id] = imp
+}
+
+// used reports whether a button of the import with this ID was pressed before.
+func (p *pendingImports) used(id string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.m[id].used
 }
 
 // fetchAttachment downloads an attached file of at most max bytes.
@@ -411,11 +431,15 @@ func (a admin) confirmImport(e *handler.ComponentEvent) error {
 	}
 	now := a.now()
 	p, ok := a.pending.take(e.Vars["id"], e.User().ID, now)
+	if !ok && a.pending.used(e.Vars["id"]) {
+		return e.DeferUpdateMessage() // the first press says how it went
+	}
 	if !ok {
 		return done(fmt.Sprintf("Not imported: this import has expired. Run `/%s import` again.", adminCommandName))
 	}
 	// A big data file can take longer to save than Discord waits for a reply.
 	if err := e.DeferUpdateMessage(); err != nil {
+		a.pending.putBack(e.Vars["id"], p)
 		return err
 	}
 	done = func(content string) error {
@@ -447,7 +471,14 @@ func (a admin) confirmImport(e *handler.ComponentEvent) error {
 }
 
 func (a admin) cancelImport(e *handler.ComponentEvent) error {
-	a.pending.take(e.Vars["id"], e.User().ID, a.now())
+	p, ok := a.pending.take(e.Vars["id"], e.User().ID, a.now())
+	if !ok && a.pending.used(e.Vars["id"]) {
+		return e.DeferUpdateMessage() // it may be importing: the first press says how it went
+	}
 	content := "Not imported. Nothing changed."
-	return e.UpdateMessage(discord.MessageUpdate{Content: &content, Components: &[]discord.LayoutComponent{}})
+	err := e.UpdateMessage(discord.MessageUpdate{Content: &content, Components: &[]discord.LayoutComponent{}})
+	if err != nil && ok {
+		a.pending.putBack(e.Vars["id"], p)
+	}
+	return err
 }
