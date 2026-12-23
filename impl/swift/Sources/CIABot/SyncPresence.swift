@@ -6,8 +6,17 @@ import Logging
 /// Discord sends guild-scoped presence for members. Track the observation so a REST
 /// response about an earlier membership cannot erase fresh presence after a rejoin.
 struct SyncPresence {
+    private struct Discovery {
+        let guild: GuildSnowflake
+        let nonce: String
+        var peers: Set<UInt64>
+        var retryAt: ContinuousClock.Instant?
+    }
+
     let peers: Set<UInt64>
     private var online: [GuildSnowflake: [UInt64: UInt64]] = [:]
+    private var largeGuilds = Set<GuildSnowflake>()
+    private var discovery: Discovery?
     private var version: UInt64 = 0
     private(set) var enabled = true
 
@@ -16,6 +25,29 @@ struct SyncPresence {
     mutating func refused() {
         enabled = false
         online.removeAll()
+        largeGuilds.removeAll()
+        resetDiscovery()
+    }
+
+    mutating func resetDiscovery() { discovery = nil }
+
+    mutating func request(in guild: GuildSnowflake, excluding bot: UserSnowflake) -> Gateway.RequestGuildMembers? {
+        guard enabled, largeGuilds.contains(guild) else { return nil }
+        if let discovery, discovery.guild == guild {
+            guard let retryAt = discovery.retryAt, retryAt <= .now else { return nil }
+        }
+        var requested = peers
+        if let id = UInt64(bot.rawValue) { requested.remove(id) }
+        guard !requested.isEmpty else { return nil }
+        let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        discovery = Discovery(guild: guild, nonce: nonce, peers: requested, retryAt: .now + .seconds(30))
+        // Sync configuration allows at most 25 peers. Discord allows 100 targeted IDs per request.
+        return .init(guild_id: guild, limit: requested.count, presences: true,
+                     user_ids: requested.sorted().map(String.init), nonce: nonce)
+    }
+
+    func isOutstanding(_ request: Gateway.RequestGuildMembers) -> Bool {
+        discovery?.nonce == request.nonce && discovery?.retryAt != nil
     }
 
     func observations(in guild: GuildSnowflake) -> [UInt64: UInt64] { online[guild] ?? [:] }
@@ -25,6 +57,7 @@ struct SyncPresence {
     mutating func removeDepartedPeer(_ id: UInt64, from guild: GuildSnowflake, observation: UInt64) {
         guard online[guild]?[id] == observation else { return }
         online[guild]?.removeValue(forKey: id)
+        if discovery?.guild == guild { discovery?.peers.remove(id) }
     }
 
     mutating func observe(_ payload: Gateway.Event.Payload) {
@@ -32,27 +65,51 @@ struct SyncPresence {
         switch payload {
         case .ready:
             online.removeAll()
+            largeGuilds.removeAll()
+            resetDiscovery()
         case .guildDelete(let guild):
             online.removeValue(forKey: guild.id)
+            largeGuilds.remove(guild.id)
+            if discovery?.guild == guild.id { resetDiscovery() }
         case .guildCreate(let guild):
             online.removeValue(forKey: guild.id)
+            if discovery?.guild == guild.id { resetDiscovery() }
+            // Above 75,000 members, Discord only includes the bot and members in voice.
+            if guild.member_count > 75_000, guild.unavailable != true { largeGuilds.insert(guild.id) }
+            else { largeGuilds.remove(guild.id) }
             for presence in guild.presences {
                 update(guild.id, presence.user?.id, presence.status)
             }
         case .guildMembersChunk(let chunk):
-            for presence in chunk.presences ?? [] {
-                update(chunk.guild_id, presence.user?.id, presence.status)
-            }
+            observeDiscovery(chunk)
         case .guildMemberRemove(let member):
-            update(member.guild_id, member.user.id, .offline)
+            update(member.guild_id, member.user.id, .offline, live: true)
         case .presenceUpdate(let presence):
-            update(presence.guild_id, presence.user.id, presence.status)
+            update(presence.guild_id, presence.user.id, presence.status, live: true)
         default: break
         }
     }
 
-    private mutating func update(_ guild: GuildSnowflake, _ user: UserSnowflake?, _ status: Gateway.Status?) {
+    private mutating func observeDiscovery(_ chunk: Gateway.GuildMembersChunk) {
+        guard var discovery, discovery.guild == chunk.guild_id, discovery.nonce == chunk.nonce,
+              discovery.retryAt != nil else { return }
+        for presence in chunk.presences ?? [] {
+            guard let user = presence.user?.id, let id = UInt64(user.rawValue),
+                  discovery.peers.remove(id) != nil else { continue }
+            update(chunk.guild_id, user, presence.status)
+        }
+        for missing in chunk.not_found ?? [] {
+            guard let id = UInt64(missing), discovery.peers.remove(id) != nil else { continue }
+            update(chunk.guild_id, UserSnowflake(id), .offline)
+        }
+        if chunk.chunk_index == chunk.chunk_count - 1 { discovery.retryAt = nil }
+        self.discovery = discovery
+    }
+
+    private mutating func update(_ guild: GuildSnowflake, _ user: UserSnowflake?, _ status: Gateway.Status?, live: Bool = false) {
         guard let user, let id = UInt64(user.rawValue), peers.contains(id) else { return }
+        // A delayed chunk must preserve a status or departure received after the request.
+        if live, discovery?.guild == guild { discovery?.peers.remove(id) }
         if status == .online {
             version &+= 1
             online[guild, default: [:]][id] = version

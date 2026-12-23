@@ -966,6 +966,12 @@ private func waitForGatewayCondition(_ condition: () async -> Bool) async -> Boo
     return false
 }
 
+private actor PresenceRequests {
+    private(set) var entries: [Gateway.RequestGuildMembers] = []
+
+    func record(_ request: Gateway.RequestGuildMembers) { entries.append(request) }
+}
+
 private actor PeerMembership {
     private let staleResponse: AsyncStream<Void>
     private(set) var requests = 0
@@ -1201,6 +1207,96 @@ extension SyncGatewayTests {
             #expect(try await store.leaderboard("js", for: 4).entries.map(\.count) == [3])
         }
         #expect(await sync.activeGuild == nil)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test("A large sync guild discovers peers omitted from its initial presence list")
+    func largeGuildDiscoversPresence() async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "3,9"])
+        let store = try await GuildStore.open(settings: settings)
+        let channel = TestSyncChannel()
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient { call in
+            if case .api(.getChannel(let id)) = call.request.endpoint, id == "1" {
+                for await _ in blocked {}
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3,
+                               download: channel.download, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: settings, store: store)
+        let received = ReceivedMessages()
+        let requests = PresenceRequests()
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: settings.syncState, diagnostic: { _ in }, messageHandler: received.receive)
+        let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+        let running = Task { try await gateway.run(events, requestPeerPresences: { await requests.record($0) }) }
+        defer { release.finish(); input.finish(); running.cancel() }
+        input.yield(try #require(try GatewayBoundary.ready.event()))
+        try #require(await waitForGatewayCondition {
+            await client.calls.contains { if case .api(.getChannel(let id)) = $0.request.endpoint { id == "1" } else { false } }
+        })
+
+        func guildDetails(_ id: String, members: Int) throws -> Gateway.Event.Payload {
+            var group = guild(id, channels: [["id": "50", "type": 0]])
+            group["member_count"] = members
+            group["large"] = true
+            return .guildCreate(try decode(Gateway.GuildCreate.self, group))
+        }
+        let large = try guildDetails("2", members: 75_001)
+        try await gateway.handle(guildDetails("4", members: 80_000))
+        try await gateway.handle(large)
+        release.finish()
+        try #require(await waitForGatewayCondition { await requests.entries.count == 1 })
+        let first = try #require(await requests.entries.first)
+        #expect(first.guild_id == "2" && first.user_ids == ["9"] && first.limit == 1 && first.presences == true)
+        let firstNonce = try #require(first.nonce)
+        #expect(firstNonce.utf8.count <= 32)
+
+        let losing = (1...100).filter(Self.peerWins)
+        try #require(losing.count >= 4)
+        func send(_ offset: Int) async throws {
+            try await gateway.handle(.messageCreate(decode(Gateway.MessageCreate.self,
+                message(["id": String(losing[offset]), "guild_id": "2"]))))
+        }
+        func chunk(_ nonce: String) throws -> Gateway.Event.Payload {
+            .guildMembersChunk(try decode(Gateway.GuildMembersChunk.self, [
+                "guild_id": "2", "members": [["user": ["id": "9", "username": "peer", "discriminator": "0"], "roles": []]],
+                "chunk_index": 0, "chunk_count": 1, "nonce": nonce,
+                "presences": [["user": ["id": "9"], "status": "online", "client_status": [:]]],
+            ]))
+        }
+
+        try await gateway.handle(chunk("different-request"))
+        try await send(0)
+        try await gateway.handle(chunk(firstNonce))
+        try await send(1)
+        #expect(await received.entries.map { $0.0.messageID } == [UInt64(losing[0])])
+
+        input.yield(try #require(try GatewayBoundary.hello.event()))
+        input.yield(try #require(try GatewayBoundary.resumed.event()))
+        try #require(await waitForGatewayCondition { await requests.entries.count == 2 })
+        let secondNonce = try #require(await requests.entries.last?.nonce)
+        #expect(secondNonce != firstNonce)
+        try await gateway.handle(Self.peerStatus("offline"))
+        try await gateway.handle(chunk(secondNonce))
+        try await send(2)
+        #expect(await received.entries.map { $0.0.messageID } == [UInt64(losing[0]), UInt64(losing[2])])
+
+        try await gateway.handle(guildDetails("2", members: 75_000))
+        try await gateway.handle(large)
+        try #require(await waitForGatewayCondition { await requests.entries.count == 3 })
+        let thirdNonce = try #require(await requests.entries.last?.nonce)
+        await gateway.presenceRefused()
+        try await gateway.handle(large)
+        try await gateway.handle(chunk(thirdNonce))
+        try await send(3)
+        #expect(await received.entries.map { $0.0.messageID } == [UInt64(losing[0]), UInt64(losing[2]), UInt64(losing[3])])
+        #expect(await requests.entries.count == 3)
+        input.finish()
+        try await running.value
         await sync.shutdown()
         try await store.close()
     }

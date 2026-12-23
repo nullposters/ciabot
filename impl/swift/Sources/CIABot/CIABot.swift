@@ -155,7 +155,8 @@ struct CIABot {
         await bot.connect()
         return try await GatewayCloseMonitor.run(manager: bot.id, closes: connection?.closes,
                                                   disconnected: { await gateway.socketClosed() }) {
-            try await gateway.run(events, readiness: readiness, connection: connection)
+            try await gateway.run(events, readiness: readiness, connection: connection,
+                                  requestPeerPresences: { await bot.requestGuildMembersChunk(payload: $0) })
         }
     }
 

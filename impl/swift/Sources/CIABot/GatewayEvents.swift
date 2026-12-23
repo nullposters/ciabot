@@ -5,6 +5,7 @@ import Foundation
 /// The ordered gateway stream updates just the channel, role and self-member data used by delivery.
 actor GatewayEvents {
     typealias Handler = @Sendable (GatewayMessage, GuildSettings, MessageEligibility) async -> Void
+    typealias PresenceRequest = @Sendable (Gateway.RequestGuildMembers) async -> Void
 
     private struct GuildContext {
         var owner: UserSnowflake
@@ -159,6 +160,7 @@ actor GatewayEvents {
     private var validationVersion: UInt64 = 0
     private var electionWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var presence: SyncPresence
+    private var requestPeerPresences: PresenceRequest?
     private let presenceInterval: Duration
     private let messageHandler: Handler
     private let diagnostic: @Sendable (String) -> Void
@@ -184,8 +186,11 @@ actor GatewayEvents {
     /// Keep message delivery and guild/channel changes ordered. An interaction has a short
     /// response deadline and can be acknowledged while a webhook or reaction is rate-limited.
     func run<Events: AsyncSequence & Sendable>(_ events: Events, readiness: GatewayReadiness? = nil,
-                                               connection: GatewayConnection? = nil) async throws
+                                               connection: GatewayConnection? = nil,
+                                               requestPeerPresences: PresenceRequest? = nil) async throws
         where Events.Element == Gateway.Event {
+        self.requestPeerPresences = requestPeerPresences
+        defer { self.requestPeerPresences = nil }
         await sync?.beginGatewayEvents()
         let presenceProbe = state.map { _ in Task { await reconcilePresence() } }
         defer { presenceProbe?.cancel() }
@@ -378,7 +383,12 @@ actor GatewayEvents {
             sessionIsCurrent = session
             await checkSync(payload)
             return .event(payload)
-        case .guildCreate, .guildUpdate, .guildDelete, .guildRoleCreate, .guildRoleUpdate, .guildRoleDelete,
+        case .guildCreate(let guild):
+            if case .settled(let id?) = validation, GuildSnowflake(id) == guild.id {
+                discoverPresence(in: guild.id)
+            }
+            return .event(payload)
+        case .guildUpdate, .guildDelete, .guildRoleCreate, .guildRoleUpdate, .guildRoleDelete,
              .guildMemberAdd, .guildMemberUpdate, .guildMemberRemove, .channelCreate, .channelUpdate, .channelDelete:
             await checkSync(payload)
             return .event(payload)
@@ -407,7 +417,10 @@ actor GatewayEvents {
         Task {
             let guild = await checking.value
             check.result = .init(guild: guild)
-            if validationVersion == version { validation = .settled(guild) }
+            if validationVersion == version {
+                validation = .settled(guild)
+                if let guild { discoverPresence(in: GuildSnowflake(guild)) }
+            }
             notifyElectionWaiters()
         }
     }
@@ -440,6 +453,15 @@ actor GatewayEvents {
 
     func presenceRefused() { presence.refused() }
 
+    private func discoverPresence(in guild: GuildSnowflake) {
+        guard !awaitingSession, sessionIsCurrent?() != false, let requestPeerPresences,
+              let request = presence.request(in: guild, excluding: botID) else { return }
+        Task {
+            guard presence.isOutstanding(request), sessionIsCurrent?() != false else { return }
+            await requestPeerPresences(request)
+        }
+    }
+
     private func reconcilePresence() async {
         while presence.enabled && !Task.isCancelled {
             do { try await Task.sleep(for: presenceInterval) } catch { return }
@@ -451,8 +473,9 @@ actor GatewayEvents {
             case nil: scopedGuild = await sync?.activeGuild
             case .pending: continue
             }
-            guard let id = scopedGuild else { continue }
+            guard let id = scopedGuild, session == sessionVersion else { continue }
             let guild = GuildSnowflake(id)
+            discoverPresence(in: guild)
             for (peer, observation) in presence.observations(in: guild) {
                 guard presence.enabled, !Task.isCancelled else { return }
                 guard session == sessionVersion else { break }
@@ -484,6 +507,7 @@ actor GatewayEvents {
         invalidatePending()
         guard !awaitingSession else { return }
         awaitingSession = true
+        presence.resetDiscovery()
         sessionVersion &+= 1
         notifyElectionWaiters()
         validationVersion &+= 1
