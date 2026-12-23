@@ -129,6 +129,54 @@ struct SyncChangesTests {
         }
     }
 
+    @Test("A channel mode import keeps the same policy after sync readback",
+          arguments: [ChannelMode.allow, .deny], [false, true])
+    func channelPolicyReadback(mode: ChannelMode, hasChannels: Bool) async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let channels: [UInt64] = hasChannels ? [81] : []
+        let initialMode: ChannelMode = hasChannels ? .deny : .all
+        let expectedMode: ChannelMode = hasChannels ? mode : .all
+        let inventory = GuildInventory(channels: [81], roles: [], stickers: [])
+        let file = try SettingsImport(Data("""
+        format = 1
+        channel_mode = "\(mode.rawValue)"
+        channels_cover = "everything"
+        """.utf8))
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.updateSettings(for: 1) {
+                $0.channels = channels
+                $0.channelMode = initialMode
+            }
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+            var expectedChanges: [String] = []
+            if expectedMode != initialMode { expectedChanges.append("channel_mode → \"\(expectedMode.rawValue)\"") }
+            expectedChanges.append("channels_cover → \"everything\"")
+            let preview = try await file.process(store: store, guild: 1, inventory: inventory, apply: false)
+            #expect(preview.changes == expectedChanges)
+            #expect(try await store.settings(for: 1).channelsCover == .redaction)
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+
+            let applied = try await file.process(store: store, guild: 1, inventory: inventory, apply: true)
+            #expect(applied.changes == expectedChanges)
+            let confirmed = try await store.settings(for: 1)
+            #expect(confirmed.channelMode == expectedMode)
+            #expect(confirmed.channels == channels)
+            #expect(confirmed.channelsCover == .everything)
+            let exported = try await SettingsFile.export(store: store, guild: 1)
+
+            let events = try await take(store, message: 10)
+            try #require(events.count == 1)
+            guard case .settings(let document) = events[0] else { Issue.record("Missing settings replacement"); return }
+            #expect(Data(document.utf8) == exported)
+            let skipped = try await store.applySync(.init(events: events), guild: 1, channel: 2, message: 10,
+                                                    now: now, inventory: inventory, isSelf: true)
+            #expect(skipped.isEmpty)
+            #expect(try await SettingsFile.export(store: store, guild: 1) == exported)
+        }
+    }
+
     @Test("A reset cannot erase the cooldown of a credit made during its upload", arguments: [false, true])
     func cooldownAcrossReset(creditPosted: Bool) async throws {
         try await withSync { store in

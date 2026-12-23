@@ -57,14 +57,14 @@ package struct SettingsImport: Sendable {
         catch { report.problems += error.problems }
         guard report.problems.isEmpty else { throw TransferError(report.problems) }
 
+        let replacesChannels = document.contains(key: "channels")
         if let inventory {
-            if document.contains(key: "channels") {
+            if replacesChannels {
                 settings.channels.removeAll { id in
                     guard !inventory.channels.contains(id) else { return false }
                     skipped.append("Unknown channel \(id)")
                     return true
                 }
-                if settings.channels.isEmpty { settings.channelMode = .all }
             }
             if document.contains(key: "dossier_channels") {
                 settings.dossierChannels.removeAll { id in
@@ -84,6 +84,9 @@ package struct SettingsImport: Sendable {
                 settings.trackingSticker = nil
                 skipped.append("Unknown tracking sticker \(id), cleared")
             }
+        }
+        if settings.channels.isEmpty, replacesChannels || document.contains(key: "channel_mode") {
+            settings.channelMode = .all
         }
         let after = SettingsFile.fields(settings, tallies)
         var changes: [String] = []
@@ -275,7 +278,6 @@ private final class Fields {
         settings.channelsCover = choice("channels_cover", settings.channelsCover)
         if let ids = array("channels", "an integer ID", { try $0.integer(atIndex: $1) }) {
             settings.channels = ids.map { UInt64(exactly: $0) ?? 0 }
-            if ids.isEmpty { settings.channelMode = .all }
         }
         if settings.channelMode == .all, !settings.channels.isEmpty { problem("channels requires allow or deny mode.") }
         settings.talliesEnabled = boolean("tallies_enabled") ?? settings.talliesEnabled
