@@ -234,7 +234,10 @@ extension GuildStore {
     @discardableResult
     package func applySync(_ envelope: SyncEnvelope, guild: UInt64, channel: UInt64, message: UInt64,
                            now: Date, inventory: SyncInventory, isSelf: Bool = false) async throws -> [Int] {
-        try await transaction {
+        var forgotten = Set<UInt64>()
+        return try await transaction(afterCommit: {
+            syncSession?.discardRecords(for: forgotten)
+        }) {
             guard let syncSession, syncSession.guild == guild, syncSession.channel == channel else {
                 throw StoreError.unknownGuild(guild)
             }
@@ -248,7 +251,7 @@ extension GuildStore {
                 do {
                     try await applyEvent(event, guild: guild, version: .init(id: message, position: index),
                                          now: now, inventory: inventory, pending: pending, pendingResets: pendingResets,
-                                         isSelf: isSelf)
+                                         isSelf: isSelf, forgotten: &forgotten)
                 } catch is InvalidSyncEvent {
                     invalid.append(index)
                 } catch is TransferError {
@@ -264,7 +267,7 @@ extension GuildStore {
 
     private func applyEvent(_ event: SyncEvent, guild: UInt64, version: SyncVersion, now: Date,
                             inventory: SyncInventory, pending: Set<String>, pendingResets: Set<String>,
-                            isSelf: Bool) async throws {
+                            isSelf: Bool, forgotten: inout Set<UInt64>) async throws {
         let key: String
         switch event {
         case .invalid: throw InvalidSyncEvent.invalid
@@ -302,7 +305,7 @@ extension GuildStore {
         } else if case let .dossier(user, enlisted, days) = event {
             try await applyDossier(user, enlisted: enlisted, days: days, guild: guild, now: now,
                                    keepEnlistment: pending.contains(key), keepDays: pendingResets.contains(key),
-                                   isSelf: isSelf)
+                                   isSelf: isSelf, forgotten: &forgotten)
         } else if !pending.contains(key) {
             switch event {
             case let .pause(pause):
@@ -319,15 +322,36 @@ extension GuildStore {
                 else { _ = try await session.deleteRaadsScore(for: guild, user: user) }
             case let .state(text, file):
                 try await applyState(text, data: file, guild: guild, version: version, now: now,
-                                     inventory: inventory, pending: pending, pendingResets: pendingResets, isSelf: isSelf)
+                                     inventory: inventory, pending: pending, pendingResets: pendingResets,
+                                     isSelf: isSelf, forgotten: &forgotten)
             default: break
             }
         }
         try await session.saveVersion(version, key: key, guild: guild)
     }
 
+    /// Finalize unsent sources before a later event in this envelope can replay them.
+    /// For prepared batches, wait until the sender establishes whether Discord accepted them.
+    private func retireQueuedRecords(guild: UInt64, forgotten: inout Set<UInt64>,
+                                     matching deleted: (UInt64) -> Bool) async throws {
+        guard let syncSession else { return }
+        var messages = syncSession.deltas.compactMap { change -> UInt64? in
+            guard case let .delta(.record(user, message, _, _)) = change, deleted(user) else { return nil }
+            forgotten.insert(user)
+            return message
+        }
+        for batch in syncSession.prepared {
+            for (user, message) in batch.records where deleted(user) {
+                forgotten.insert(user)
+                if !batch.submitted { messages.append(message) }
+            }
+        }
+        try await session.retireDossierCredits(guild: guild, messages: messages)
+    }
+
     private func applyDossier(_ user: UInt64, enlisted: Date?, days: [Int: DossierTotals]?, guild: UInt64,
-                              now: Date, keepEnlistment: Bool, keepDays: Bool, isSelf: Bool) async throws {
+                              now: Date, keepEnlistment: Bool, keepDays: Bool, isSelf: Bool,
+                              forgotten: inout Set<UInt64>) async throws {
         if !keepDays {
             if keepEnlistment {
                 if (days != nil || enlisted == nil), try await storedPerson(guild: guild, user: user) != nil {
@@ -348,6 +372,7 @@ extension GuildStore {
                     try await session.syncEnlistment(.fresh(guild: guild, user: user, at: enlisted))
                 } else {
                     try await deletePerson(guild: guild, user: user)
+                    try await retireQueuedRecords(guild: guild, forgotten: &forgotten) { $0 == user }
                 }
             }
         }
@@ -412,7 +437,7 @@ extension GuildStore {
 
     private func applyState(_ text: String, data: ActivityDataFile, guild: UInt64, version: SyncVersion,
                             now: Date, inventory: SyncInventory, pending: Set<String>, pendingResets: Set<String>,
-                            isSelf: Bool) async throws {
+                            isSelf: Bool, forgotten: inout Set<UInt64>) async throws {
         // A late snapshot must preserve individual replacements we have already seen from its future.
         let newer = try await session.newerKeys(than: version, guild: guild)
         let keep = pending.union(newer)
@@ -447,10 +472,12 @@ extension GuildStore {
         for user in data.raads?.keys ?? [:].keys where keep.contains("raads:\(user)") {
             replacement.raads?[user] = nil
         }
+        let keepDossier: @Sendable (UInt64) -> Bool = { data.dossiers?[$0] != nil || keep.contains("dossier:\($0)") }
         try await session.deleteOmittedActivity(
-            for: guild, keepingDossier: { data.dossiers?[$0] != nil || keep.contains("dossier:\($0)") },
+            for: guild, keepingDossier: keepDossier,
             keepingScore: { data.raads?[$0] != nil || keep.contains("raads:\($0)") }
         )
+        try await retireQueuedRecords(guild: guild, forgotten: &forgotten) { !keepDossier($0) }
         try await applyActivity(replacement, for: guild, now: now, apply: true, local: false,
                                 preserveDossierEnlistments: isSelf)
         let enlisted = Set((data.dossiers?.keys ?? [:].keys).map(String.init))

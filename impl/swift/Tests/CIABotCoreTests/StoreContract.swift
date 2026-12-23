@@ -247,6 +247,7 @@ struct StoreContract {
 
     private func syncDossierConsent() async throws {
         let channel: UInt64 = 3, reEnlisted: UInt64 = 9, initial: UInt64 = 10, imported: UInt64 = 11
+        let remote: UInt64 = 12
         let day = try GuildStore.day(at: now)
         let source = SyncRoleProtocol.firstID(at: now)
         let users = [reEnlisted, initial, imported]
@@ -255,9 +256,14 @@ struct StoreContract {
             try await store.observe(guild)
             try await store.updateSettings(for: guild) { $0.dossiersEnabled = true }
             try await store.enlist(for: guild, user: reEnlisted, at: now) { _ in true }
+            try await store.enlist(for: guild, user: remote, at: now) { _ in true }
             try await store.startSync(guild: guild, channel: channel, startingAfter: 0, now: { now })
-            try await store.applySync(.init(events: [.dossier(user: reEnlisted, enlisted: nil, days: nil)]),
-                                      guild: guild, channel: channel, message: 1, now: now)
+            let old = try #require(try await store.enlistment(for: guild, user: remote))
+            try #require(try await store.recordDossier(old, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                                      scored: false, interest: nil, messageID: source) { _ in true })
+            try await store.applySync(.init(events: [
+                .dossier(user: reEnlisted, enlisted: nil, days: nil), .dossier(user: remote, enlisted: nil, days: nil)
+            ]), guild: guild, channel: channel, message: 1, now: now)
             try await store.enlist(for: guild, user: reEnlisted, at: now) { _ in true }
             try await store.enlist(for: guild, user: initial, at: now) { _ in true }
             _ = try await store.importActivity(.init(dossiers: [imported: .init(enlistedAt: now, days: [:])]),
@@ -278,9 +284,13 @@ struct StoreContract {
                 #expect(try await store.dossier(for: guild, user: user, now: now)?.days.isEmpty == true)
             }
             try await store.applySync(sent, guild: guild, channel: channel, message: 4, now: now, isSelf: true)
+            // The deleted file's unsent source must remain deduplicated after restart.
+            let replay: [SyncEvent] = [.dossier(user: remote, enlisted: now, days: nil),
+                                       .record(user: remote, message: source, day: day, totals: .init(messages: 1))]
             for id: UInt64 in [5, 6] {
-                try await store.applySync(.init(events: records), guild: guild, channel: channel, message: id, now: now)
+                try await store.applySync(.init(events: records + replay), guild: guild, channel: channel, message: id, now: now)
             }
+            #expect(try await store.dossier(for: guild, user: remote, now: now)?.days.isEmpty == true)
             for user in users {
                 #expect(try await store.dossier(for: guild, user: user, now: now)?.days[day]?.messages == 1)
             }

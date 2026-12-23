@@ -20,9 +20,12 @@ enum SyncChange: Sendable {
 
 package struct SyncBatch: Sendable {
     package let id = UUID()
-    package let data: Data
+    package fileprivate(set) var data: Data
     fileprivate let replacements: Set<String>
     fileprivate let resets: Set<String>
+    fileprivate(set) var records: [(user: UInt64, message: UInt64)]
+    fileprivate(set) var submitted = false
+    fileprivate var withdrawn = Set<UInt64>()
 }
 
 /// One finite pass over the queue. The snapshot, if requested, shares its cutoff.
@@ -31,18 +34,29 @@ package struct SyncDelivery: Sendable {
     package let snapshot: Data?
 }
 
-/// Confined to the store's connection lock. Frozen batches retain their exact bytes
-/// while later edits accumulate separately, even for a key in an earlier batch.
+/// Confined to the store's connection lock. New edits accumulate separately from frozen batches.
 struct SyncSession {
     let guild, channel: UInt64
     let now: @Sendable () -> Date
     var prepared = ArraySlice<SyncBatch>()
     var deltas = ArraySlice<SyncChange>()
-    var enlistmentStarts: [UInt64: Int] = [:]
     var replacements: [String: SyncChange] = [:]
     // A POST receipt can arrive before an earlier peer event is read.
     var sentReplacements: [String: UInt64] = [:]
     var sentResets: [String: UInt64] = [:]
+
+    mutating func discardRecords(for users: Set<UInt64>) {
+        guard !users.isEmpty else { return }
+        deltas.removeAll { change in
+            guard case let .delta(.record(user, _, _, _)) = change else { return false }
+            return users.contains(user)
+        }
+        // A receipt may still arrive. Only change the payload once we know it needs sending.
+        for index in prepared.indices {
+            let withdrawn = prepared[index].records.filter { users.contains($0.user) }.map(\.message)
+            prepared[index].withdrawn.formUnion(withdrawn)
+        }
+    }
 
     func pendingReplacementKeys(after message: UInt64) -> Set<String> {
         var keys = Set(replacements.keys)
@@ -70,10 +84,6 @@ struct SyncSession {
         case let .dossier(user, _) where replacements[change.key] != nil:
             // A forget followed by re-enlistment must also clear the old days on peers.
             replacements[change.key] = .dossier(user, includeDays: true)
-        case let .dossier(user, false):
-            // A peer may have deleted the file while its old records were still queued.
-            enlistmentStarts[user] = deltas.endIndex
-            replacements[change.key] = change
         default: replacements[change.key] = change
         }
     }
@@ -129,7 +139,6 @@ extension GuildStore {
             if let frozen {
                 syncSession?.prepared = frozen[...]
                 syncSession?.deltas = []
-                syncSession?.enlistmentStarts.removeAll()
                 syncSession?.replacements.removeAll()
             }
         }) {
@@ -157,8 +166,12 @@ extension GuildStore {
 
         func finish() throws {
             guard !events.isEmpty else { return }
+            let records = events.compactMap { event -> (UInt64, UInt64)? in
+                if case .record(let user, let message, _, _) = event { return (user, message) }
+                return nil
+            }
             batches.append(try SyncBatch(data: SyncEnvelope.encode(guild: guild, events: events),
-                                         replacements: replacements, resets: resets))
+                                         replacements: replacements, resets: resets, records: records))
             events.removeAll(keepingCapacity: true)
             replacements.removeAll()
             resets.removeAll()
@@ -167,14 +180,21 @@ extension GuildStore {
 
         let deltaKeys = Set(current.deltas.map(\.key))
         let declaresTally = deltaKeys.contains { $0.hasPrefix("counts:") }
-        var activeTallies: Set<String>?
+        var beforeSettings = [SyncChange]()
+        var afterDeclarations = current.deltas
         var declarations = [SyncChange](), remaining = [SyncChange]()
         for change in current.replacements.values.sorted(by: { $0.key < $1.key }) {
             switch change {
             case .settings where declaresTally:
                 // One settings file can delete a tally and introduce another. Peers must
                 // see the old sources before deletion and the new definition before credit.
-                activeTallies = Set(try await storedTallies(for: guild).all.map(\.name))
+                let names = Set(try await storedTallies(for: guild).all.map(\.name))
+                afterDeclarations = []
+                for delta in current.deltas {
+                    if case let .delta(.count(name, _, _, _)) = delta, !names.contains(name) {
+                        beforeSettings.append(delta)
+                    } else { afterDeclarations.append(delta) }
+                }
                 declarations.append(change)
             case .settings: remaining.insert(change, at: 0)
             case let .dossier(user, includeDays) where deltaKeys.contains(change.key):
@@ -184,22 +204,9 @@ extension GuildStore {
             default: remaining.append(change)
             }
         }
-        // Publish records from the deleted file while the channel still has no file.
-        // Records accepted after re-enlistment need the declaration first.
-        var beforeDeclarations = [SyncChange](), afterDeclarations = [SyncChange]()
-        for index in current.deltas.indices {
-            let delta = current.deltas[index]
-            switch delta {
-            case let .delta(.count(name, _, _, _)) where activeTallies?.contains(name) == false:
-                beforeDeclarations.append(delta)
-            case let .delta(.record(user, _, _, _)) where index < (current.enlistmentStarts[user] ?? 0):
-                beforeDeclarations.append(delta)
-            default: afterDeclarations.append(delta)
-            }
-        }
-        let ordered = beforeDeclarations + declarations + afterDeclarations + remaining
+        let ordered = beforeSettings + declarations + afterDeclarations + remaining
         for (index, change) in ordered.enumerated() {
-            if index == beforeDeclarations.count + declarations.count { try finish() }
+            if index == beforeSettings.count + declarations.count { try finish() }
             try Task.checkCancellation()
             let event: SyncEvent
             do {
@@ -236,6 +243,58 @@ extension GuildStore {
     package func nextSyncBatch(guild: UInt64, now: Date) async throws -> SyncBatch? {
         guard syncSession?.guild == guild else { return nil }
         return try await prepareSyncDelivery(guild: guild, now: now).batches.first
+    }
+
+    /// Recheck the oldest batch before each POST. The sender may have been holding its
+    /// copy while a peer withdrew consent, including during recovery from a rejection.
+    package func syncUploadData(for batch: SyncBatch, uncertain: Bool) async throws -> Data? {
+        guard !batch.records.isEmpty else { return batch.data }
+        await acquireConnection()
+        let first = syncSession?.prepared.first
+        if first?.id == batch.id, first?.withdrawn.isEmpty == true, let index = syncSession?.prepared.startIndex {
+            syncSession?.prepared[index].submitted = true
+        }
+        releaseConnection()
+        guard let first, first.id == batch.id else { throw CancellationError() }
+        guard !first.withdrawn.isEmpty else { return first.data }
+        guard !uncertain else { throw TransferError("Waiting for the previous sync upload receipt.") }
+
+        var revised: SyncBatch?
+        return try await transaction(afterCommit: {
+            if let revised, let index = syncSession?.prepared.startIndex {
+                syncSession?.prepared[index] = revised
+            }
+        }) {
+            guard let current = syncSession, var next = current.prepared.first, next.id == batch.id,
+                  let envelope = SyncEnvelope.decode(next.data, guild: current.guild) else { throw StoreError.invalidStoredValue }
+            let kept = envelope.events.filter { event in
+                guard case let .record(_, message, _, _) = event else { return true }
+                return !next.withdrawn.contains(message)
+            }
+            try await session.retireDossierCredits(guild: current.guild, messages: Array(next.withdrawn))
+            guard !kept.isEmpty else { return nil }
+            next.data = try SyncEnvelope.encode(guild: current.guild, events: kept)
+            let withdrawn = next.withdrawn
+            next.records.removeAll { withdrawn.contains($0.message) }
+            next.withdrawn.removeAll()
+            next.submitted = true
+            revised = next
+            return next.data
+        }
+    }
+
+    /// A definite refusal puts the batch back in the unsent queue. A deletion may
+    /// have arrived while the request was in flight.
+    package func rejectSyncUpload(_ batch: SyncBatch) async throws {
+        guard !batch.records.isEmpty else { return }
+        try await transaction(afterCommit: {
+            if syncSession?.prepared.first?.id == batch.id, let index = syncSession?.prepared.startIndex {
+                syncSession?.prepared[index].submitted = false
+            }
+        }) {
+            guard let current = syncSession, let first = current.prepared.first, first.id == batch.id else { return }
+            try await session.retireDossierCredits(guild: current.guild, messages: Array(first.withdrawn))
+        }
     }
 
     package func acknowledgeSync(_ batch: SyncBatch, message: UInt64? = nil) async {

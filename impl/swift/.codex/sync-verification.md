@@ -2,6 +2,14 @@
 
 [Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
+## PR #212 peer deletions and ordinary imports · 2026-12-22
+
+Both writers started at `066716f` under `impl/swift/`. The detached checkout at `/private/tmp/ciabot-212-self-import-066716f` owned `SyncStore.swift` and `SyncStoreTests.swift` for the [ordinary import fix](https://github.com/nullposters/ciabot/pull/212#discussion_r5025124085). The integration checkout at `/Users/emily/Projects/shitposts/ciabot` on `features/CIA-193-swift-sync` owned `DiscordSync.swift`, `StoreSession.swift`, `SyncChanges.swift`, `SyncDeliveryTests.swift`, `StoreContract.swift`, `SyncChangesTests.swift` and this note. It took over `SyncStore.swift` after integrating the import changes.
+
+Both failures reproduced on the base revision. The [peer deletion tests](https://github.com/nullposters/ciabot/pull/212#discussion_r5025124072) cover explicit deletion, omission from a snapshot, local and remote re-enlistment, transaction rollback and replay after restart. An accepted post follows channel order even if the receipt arrives late. A rejected upload drops withdrawn records and retains unrelated changes. The import tests check that ordinary imports and full snapshots preserve in-flight consent only for the sender's matching enlistment.
+
+Swift 6.4.2 passed `swift test --force-resolved-versions` on macOS and Linux arm64. All 466 tests passed on macOS. Linux ran on two CPUs and passed 465 with only `realEmbeddings` skipped. Both platforms passed all 44 scenarios on each of SQLite and PostgreSQL 16. Both executables reported `1.0.0-beta.1`. Discord was simulated.
+
 ## PR #212 receipt recovery and dossiers · 2026-12-22
 
 Four writers started at `846e3e2` and worked under `impl/swift/`. The integration checkout took ownership of combined changes after the parallel assignments finished.

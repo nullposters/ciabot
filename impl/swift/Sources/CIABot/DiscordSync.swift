@@ -350,15 +350,24 @@ actor DiscordSync {
     private func upload(_ pending: Attempt, history: SyncHistory) async throws {
         try checkDelivery(history)
         let firstAttempt = attempt?.uncertainSince == nil
+        guard let data = try await store.syncUploadData(for: pending.batch, uncertain: !firstAttempt) else {
+            attempt = nil
+            await store.acknowledgeSync(pending.batch)
+            return
+        }
+        try checkDelivery(history)
         if firstAttempt { attempt?.uncertainSince = now() }
         // A new POST can make this nonce visible in history, so restart any lookup.
         attempt?.checkedThrough = nil
         do {
-            let id = try await SyncUpload.post(pending.batch.data, client: client, channel: history.settings.channel,
+            let id = try await SyncUpload.post(data, client: client, channel: history.settings.channel,
                                                bot: bot, nonce: pending.nonce)
             await accept(id: id, nonce: pending.nonce)
         } catch let refusal as SyncUpload.Rejected {
-            if firstAttempt { attempt?.uncertainSince = nil }
+            if firstAttempt {
+                attempt?.uncertainSince = nil
+                try await store.rejectSyncUpload(pending.batch)
+            }
             throw refusal
         }
     }

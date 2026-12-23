@@ -495,6 +495,16 @@ struct StoreSession: Sendable {
             """, [.id(guild), .text("dossier:\(user)")])
     }
 
+    func retireDossierCredits(guild: UInt64, messages: [UInt64]) async throws {
+        for batch in Self.importBatches(messages) {
+            let (placeholders, bindings) = Self.userBatch(Array(batch), guild: guild)
+            _ = try await database.query("""
+                UPDATE sync_seen SET pending_item = NULL, displaced = 0
+                WHERE guild = $1 AND kind = 'record' AND message IN (\(placeholders))
+                """, bindings)
+        }
+    }
+
     func displaceLocalCredits(guild: UInt64, item: String) async throws {
         _ = try await database.query("UPDATE sync_seen SET displaced = 1 WHERE guild = $1 AND pending_item = $2",
                                      [.id(guild), .text(item)])

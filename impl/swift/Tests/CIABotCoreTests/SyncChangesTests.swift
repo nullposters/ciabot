@@ -199,24 +199,42 @@ struct SyncChangesTests {
         }
     }
 
-    @Test("A peer forget separates queued records from a fresh enlistment", arguments: [false, true])
-    func reEnlistAfterPeerForget(recordAgain: Bool) async throws {
+    enum Reenlistment: CaseIterable { case local, peer, peerAfterSnapshot }
+
+    @Test("A peer deletion retires queued records before re-enlistment",
+          arguments: Reenlistment.allCases, [false, true])
+    func reEnlistAfterPeerForget(reenlistment: Reenlistment, recordAgain: Bool) async throws {
         try await withSync { sender in
             try await withSync { peer in
                 let person = SyncEvent.dossier(user: 8, enlisted: now, days: nil)
-                let forget = SyncEvent.dossier(user: 8, enlisted: nil, days: nil)
+                let deletion: SyncEvent
+                if reenlistment == .peerAfterSnapshot {
+                    let settings = try await SettingsFile.export(store: sender, guild: 1)
+                    deletion = .state(settings: String(decoding: settings, as: UTF8.self), data: .init(dossiers: [:]))
+                } else {
+                    deletion = .dossier(user: 8, enlisted: nil, days: nil)
+                }
                 for store in [sender, peer] {
                     try await store.applySync(.init(events: [person]), guild: 1, channel: 2, message: 1, now: now)
                 }
                 let old = try #require(try await sender.enlistment(for: 1, user: 8))
                 try #require(try await sender.recordDossier(old, at: now, channel: 7, replyAuthor: nil, redacted: false,
                                                            scored: false, interest: nil, messageID: source) { _ in true })
+                let day = try GuildStore.day(at: now)
+                let totals = try #require(try await sender.dossier(for: 1, user: 8, now: now)?.days[day])
+                let duplicate = SyncEvent.record(user: 8, message: source, day: day, totals: totals)
                 for store in [sender, peer] {
-                    try await store.applySync(.init(events: [forget]), guild: 1, channel: 2, message: 2, now: now)
+                    try await store.applySync(.init(events: [deletion]), guild: 1, channel: 2, message: 2, now: now)
+                    if reenlistment != .local {
+                        try await store.applySync(.init(events: [person]), guild: 1, channel: 2, message: 3, now: now)
+                    }
                 }
                 // Even two enlistments with the same timestamp have distinct consent.
-                try #require(try await sender.enlist(for: 1, user: 8, at: now) { _ in true })
+                if reenlistment == .local {
+                    try #require(try await sender.enlist(for: 1, user: 8, at: now) { _ in true })
+                }
                 let fresh = try #require(try await sender.enlistment(for: 1, user: 8))
+                #expect(fresh != old)
                 if recordAgain {
                     try #require(try await sender.recordDossier(fresh, at: now, channel: 9, replyAuthor: nil, redacted: false,
                                                               scored: false, interest: nil, messageID: source + 1) { _ in true })
@@ -225,20 +243,20 @@ struct SyncChangesTests {
                 let delivery = try await sender.prepareSyncDelivery(guild: 1, now: now, push: true)
                 var sent = [SyncEvent]()
                 for (offset, batch) in delivery.batches.enumerated() {
-                    let message = UInt64(offset + 3)
+                    let message = UInt64(offset + 4)
                     let envelope = try #require(SyncEnvelope.decode(batch.data, guild: 1))
                     sent += envelope.events
                     await sender.acknowledgeSync(batch, message: message)
                     try await sender.applySync(envelope, guild: 1, channel: 2, message: message, now: now, isSelf: true)
                     try await peer.applySync(envelope, guild: 1, channel: 2, message: message, now: now)
                 }
-                try #require(sent.count == (recordAgain ? 3 : 2))
-                guard case .record(8, source, _, _) = sent[0], case .dossier(8, now, nil) = sent[1] else {
-                    Issue.record("The old source must precede the new enlistment")
-                    return
+                let records = sent.compactMap { event -> UInt64? in
+                    if case let .record(_, id, _, _) = event { return id }
+                    return nil
                 }
+                #expect(records == (recordAgain ? [source + 1] : []))
                 // A duplicate arriving after the declaration cannot reclaim the old local credit.
-                try await sender.applySync(.init(events: [sent[0]]), guild: 1, channel: 2, message: 5, now: now)
+                try await sender.applySync(.init(events: [duplicate]), guild: 1, channel: 2, message: 6, now: now)
                 for store in [sender, peer] {
                     #expect(try await store.dossier(for: 1, user: 8, now: now) == expected)
                 }
@@ -249,6 +267,68 @@ struct SyncChangesTests {
                     return
                 }
                 #expect(data.dossiers?[8] == expected)
+            }
+        }
+    }
+
+    @Test("A rolled-back peer deletion preserves the queue and a committed one retires only that file")
+    func forgetQueueCommit() async throws {
+        try await withSync { store in
+            let forget = SyncEvent.dossier(user: 8, enlisted: nil, days: nil)
+            let people = [8, 9].map { SyncEvent.dossier(user: UInt64($0), enlisted: now, days: nil) }
+            try await store.applySync(.init(events: people), guild: 1, channel: 2, message: 1, now: now)
+            for user: UInt64 in [8, 9] {
+                let token = try #require(try await store.enlistment(for: 1, user: user))
+                try #require(try await store.recordDossier(token, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                                          scored: false, interest: nil, messageID: source + user) { _ in true })
+            }
+            _ = try await store.recordMatch("js", for: 1, originalAuthorID: 8, at: now, messageID: source + 8)
+            let settings = try await SettingsFile.export(store: store, guild: 1)
+            let failed = SyncEnvelope(events: [forget, .settings(String(decoding: settings, as: UTF8.self))])
+            await #expect(throws: SyncInventory.Failure.unavailable) {
+                try await store.applySync(failed, guild: 1, channel: 2, message: 2, now: now,
+                                          inventory: SyncInventory(nil, guildFailure: .unavailable))
+            }
+            #expect(await store.syncSession?.deltas.count == 3)
+            try await store.applySync(.init(events: [forget, people[0]]), guild: 1, channel: 2, message: 2, now: now)
+            let sent = try await take(store)
+            try #require(sent.count == 2)
+            guard case .record(9, _, _, _) = sent[0], case .count("js", 8, _, _) = sent[1] else {
+                Issue.record("Expected the other person's record and the same message's tally credit")
+                return
+            }
+        }
+    }
+
+    @Test("A peer deletion drops queued records while a post already on Discord follows channel order",
+          arguments: [false, true])
+    func sentAndQueuedRecordsAfterForget(receiptKnown: Bool) async throws {
+        try await withSync { sender in
+            try await withSync { peer in
+                let person = SyncEvent.dossier(user: 8, enlisted: now, days: nil)
+                let forget = SyncEvent.dossier(user: 8, enlisted: nil, days: nil)
+                for store in [sender, peer] {
+                    try await store.applySync(.init(events: [person]), guild: 1, channel: 2, message: 1, now: now)
+                }
+                let token = try #require(try await sender.enlistment(for: 1, user: 8))
+                try await sender.recordDossier(token, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                               scored: false, interest: nil, messageID: source) { _ in true }
+                let posted = try #require(try await sender.nextSyncBatch(guild: 1, now: now))
+                let bytes = try #require(try await sender.syncUploadData(for: posted, uncertain: false))
+                let envelope = try #require(SyncEnvelope.decode(bytes, guild: 1))
+                if receiptKnown { await sender.acknowledgeSync(posted, message: 4) }
+                try await sender.recordDossier(token, at: now, channel: 9, replyAuthor: nil, redacted: false,
+                                               scored: false, interest: nil, messageID: source + 1) { _ in true }
+                for store in [sender, peer] {
+                    try await store.applySync(.init(events: [forget, person]), guild: 1, channel: 2, message: 2, now: now)
+                }
+                if !receiptKnown { await sender.acknowledgeSync(posted, message: 4) }
+                for store in [sender, peer] {
+                    try await store.applySync(envelope, guild: 1, channel: 2, message: 4, now: now, isSelf: store === sender)
+                    let dossier = try #require(try await store.dossier(for: 1, user: 8, now: now))
+                    #expect(dossier.days.values.first?.channels == ["7": 1])
+                    #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+                }
             }
         }
     }
