@@ -494,7 +494,7 @@ import Testing
                                    if address.hasSuffix("/\(peer)") { for await _ in paused {} }
                                    return data
                                }, now: clock.now,
-                               sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { Issue.record($0) })
+                               sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { Issue.record("\($0)") })
         try #require(await sync.ready() == 2)
         try #require(try await eventually { await channel.reads == 1 })
 
