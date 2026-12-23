@@ -37,9 +37,13 @@ extension GuildStore {
         if includeDossiers {
             let today = try Self.day(at: now)
             var people = [UInt64: DossierSnapshot]()
-            for (user, enlistedAt) in try await session.people(for: guild) {
-                let recorded = try await days(guild: guild, user: user, from: today - 89, through: today)
-                people[user] = .init(enlistedAt: enlistedAt, days: recorded)
+            let enlisted = try await session.people(for: guild)
+            for batch in StoreSession.importBatches(enlisted) {
+                try Task.checkCancellation()
+                let recorded = try await session.days(for: batch.map(\.user), guild: guild, from: today - 89, through: today)
+                for (user, enlistedAt) in batch {
+                    people[user] = .init(enlistedAt: enlistedAt, days: recorded[user] ?? [:])
+                }
             }
             document.dossiers = people
         }

@@ -123,8 +123,40 @@ extension GuildStore {
         return try String(decoding: SettingsFile.encode(settings, tallies), as: UTF8.self)
     }
 
-    private func outgoing(_ change: SyncChange, current: SyncSession, now: Date) async throws -> SyncEvent? {
-        let guild = current.guild
+    private struct OutgoingValues {
+        let people: [UInt64: DossierEnlistment]
+        let days: [UInt64: [Int: DossierTotals]]
+        let scores: [UInt64: Int]
+    }
+
+    // Only look up the members in this page of changes, within the delivery's read transaction.
+    private func outgoingValues(for changes: ArraySlice<SyncChange>, guild: UInt64, now: Date) async throws -> OutgoingValues {
+        try Task.checkCancellation()
+        var personUsers = Set<UInt64>(), dayUsers = Set<UInt64>()
+        var scoreUsers = [UInt64]()
+        for change in changes {
+            switch change {
+            case let .dossier(user, includeDays):
+                personUsers.insert(user)
+                if includeDays { dayUsers.insert(user) }
+            case let .reenlist(user, _): personUsers.insert(user)
+            case let .raads(user, _): scoreUsers.append(user)
+            default: break
+            }
+        }
+        let people = try await session.people(for: Array(personUsers), guild: guild)
+        let dayUsersWithPeople = dayUsers.filter { people[$0] != nil }
+        var days = [UInt64: [Int: DossierTotals]]()
+        if !dayUsersWithPeople.isEmpty {
+            // Imported dossier replacements also replicate future days.
+            let today = try Self.day(at: now)
+            days = try await session.days(for: Array(dayUsersWithPeople), guild: guild, from: today - 89)
+        }
+        let scores = try await session.raadsScores(for: scoreUsers, guild: guild)
+        return OutgoingValues(people: people, days: days, scores: scores)
+    }
+
+    private func outgoing(_ change: SyncChange, guild: UInt64, now: Date, values: OutgoingValues) async throws -> SyncEvent? {
         switch change {
         case .delta(let event, _): return event
         case .settings: return try await .settings(settingsDocument(guild: guild))
@@ -139,16 +171,12 @@ extension GuildStore {
             return try await .counts(tally: name, counts: countMap(name, guild: guild))
         case .forget(let user): return .dossier(user: user, enlisted: nil, days: nil)
         case .reenlist(let user, _), .dossier(let user, false):
-            guard let person = try await storedPerson(guild: guild, user: user) else { return nil }
+            guard let person = values.people[user] else { return nil }
             return .dossier(user: user, enlisted: person.enlistedAt, days: nil)
         case .dossier(let user, true):
-            guard let person = try await storedPerson(guild: guild, user: user) else { return nil }
-            let today = try Self.day(at: now)
-            // Dossier replacements also replicate future days accepted by data imports.
-            let recorded = try await days(guild: guild, user: user, from: today - 89, through: .max)
-            return .dossier(user: user, enlisted: person.enlistedAt, days: recorded)
-        case .raads(let user, _):
-            return try await .raads(user: user, score: storedRaadsScore(for: guild, user: user))
+            guard let person = values.people[user] else { return nil }
+            return .dossier(user: user, enlisted: person.enlistedAt, days: values.days[user] ?? [:])
+        case .raads(let user, _): return .raads(user: user, score: values.scores[user])
         }
     }
 
@@ -217,6 +245,11 @@ extension GuildStore {
 
         let deltaKeys = Set(current.deltas.map(\.key))
         let oldRecordKeys = Set(current.recordsBeforeForget.map(\.key))
+        let reenlistmentsWithOldRecords = current.replacements.compactMap { key, change -> String? in
+            guard case .reenlist = change, oldRecordKeys.contains(key) else { return nil }
+            return key
+        }
+        let existingDeclarations = try await session.channelItems(reenlistmentsWithOldRecords, guild: guild)
         let declaresTally = deltaKeys.contains { $0.hasPrefix("counts:") }
         var originalDeclarations = [SyncChange]()
         var beforeDeclarations = current.recordsBeforeForget
@@ -239,7 +272,7 @@ extension GuildStore {
             case let .reenlist(user, includeDays):
                 // If the first enlistment never reached the channel, peers need a file
                 // to remember the old record IDs before the deletion clears those days.
-                if oldRecordKeys.contains(change.key), try await !session.channelHas(change.key, guild: guild) {
+                if oldRecordKeys.contains(change.key), !existingDeclarations.contains(change.key) {
                     originalDeclarations.append(.dossier(user, includeDays: false))
                 }
                 declarations.append(change)
@@ -251,27 +284,13 @@ extension GuildStore {
             default: remaining.append(change)
             }
         }
-        let ordered = originalDeclarations + beforeDeclarations + declarations + afterDeclarations + remaining
-        let declarationsEnd = originalDeclarations.count + beforeDeclarations.count + declarations.count
-        for (index, change) in ordered.enumerated() {
-            if index == originalDeclarations.count || index == declarationsEnd { try finish() }
-            try Task.checkCancellation()
-            let event: SyncEvent
-            do {
-                guard let value = try await outgoing(change, current: current, now: now) else { continue }
-                event = value
-            } catch let error as TransferError {
-                guard case .settings = change else { throw error }
-                diagnostic("Sync skipped settings. \(error.description) Reduce the settings export and run sync push.")
-                continue
-            }
+        func append(_ event: SyncEvent, for change: SyncChange, values: OutgoingValues) throws {
             // Peers must see a real deletion even when the new enlistment has the same
             // timestamp. Keep it adjacent to the declaration across both batch limits.
             let generation: UUID?
             switch change {
             case .delta(_, let id): generation = id
-            case .reenlist(let user, _):
-                generation = try await storedPerson(guild: guild, user: user)?.syncGeneration
+            case .reenlist(let user, _): generation = values.people[user]?.syncGeneration
             default: generation = nil
             }
             var deletion: SyncEvent?
@@ -288,7 +307,7 @@ extension GuildStore {
             guard size <= ActivityDataFile.maxBytes - overhead else {
                 let kind = change.key.prefix { $0 != ":" }
                 diagnostic("Sync skipped a \(kind) event over 8 MiB. Reduce the activity data and run sync push.")
-                continue
+                return
             }
             let eventCount = deletion == nil ? 1 : 2
             if events.count + eventCount > 1_000 || bytes + size + (events.isEmpty ? 0 : 1) > ActivityDataFile.maxBytes {
@@ -302,13 +321,33 @@ extension GuildStore {
             generations[events.count] = generation
             events.append(event)
             switch event {
-            case .count, .record: continue
+            case .count, .record: return
             case .counts, .dossier(_, nil, _), .dossier(_, _, .some): resets.insert(change.key)
             default: break
             }
             replacements.insert(change.key)
         }
 
+        let ordered = originalDeclarations + beforeDeclarations + declarations + afterDeclarations + remaining
+        let declarationsEnd = originalDeclarations.count + beforeDeclarations.count + declarations.count
+        for page in StoreSession.importBatches(ordered) {
+            let values = try await outgoingValues(for: page, guild: guild, now: now)
+            for index in page.indices {
+                if index == originalDeclarations.count || index == declarationsEnd { try finish() }
+                try Task.checkCancellation()
+                let change = page[index]
+                let event: SyncEvent
+                do {
+                    guard let value = try await outgoing(change, guild: guild, now: now, values: values) else { continue }
+                    event = value
+                } catch let error as TransferError {
+                    guard case .settings = change else { throw error }
+                    diagnostic("Sync skipped settings. \(error.description) Reduce the settings export and run sync push.")
+                    continue
+                }
+                try append(event, for: change, values: values)
+            }
+        }
         try finish()
         return batches
     }
@@ -355,15 +394,20 @@ extension GuildStore {
         }) {
             guard let current = syncSession, var next = current.prepared.first, next.id == batch.id,
                   let envelope = SyncEnvelope.decode(next.data, guild: current.guild) else { throw StoreError.invalidStoredValue }
+            let refreshed = Set(envelope.events.compactMap { event -> UInt64? in
+                guard case let .raads(user, _) = event,
+                      case .raads? = current.replacements[SyncChange.raads(user).key] else { return nil }
+                return user
+            })
+            let scores = try await session.raadsScores(for: Array(refreshed), guild: current.guild)
             var events = [SyncEvent]()
             var generations: [Int: UUID] = [:]
             for (index, event) in envelope.events.enumerated() {
                 if case let .record(_, message, _, _) = event, next.withdrawn.contains(message) { continue }
                 generations[events.count] = envelope.dossierGenerations[index]
-                if case let .raads(user, _) = event, case .raads? = current.replacements[SyncChange.raads(user).key] {
+                if case let .raads(user, _) = event, refreshed.contains(user) {
                     // Keep the edit queued beyond this pass's cutoff, including past any captured snapshot.
-                    let score = try await storedRaadsScore(for: current.guild, user: user)
-                    events.append(.raads(user: user, score: score))
+                    events.append(.raads(user: user, score: scores[user]))
                 } else {
                     events.append(event)
                 }

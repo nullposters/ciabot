@@ -253,7 +253,22 @@ struct StoreSession: Sendable {
         let rows = try await database.query("""
             SELECT enlisted, generation FROM dossier_people WHERE guild_id = $1 AND user_id = $2
             """, [.id(guild), .id(user)])
-        guard let row = rows.first else { return nil }
+        return try rows.first.map { try Self.person($0, guild: guild, user: user) }
+    }
+
+    func people(for users: [UInt64], guild: UInt64) async throws -> [UInt64: DossierEnlistment] {
+        guard !users.isEmpty else { return [:] }
+        let (placeholders, bindings) = Self.userBatch(users, guild: guild)
+        let rows = try await database.query("""
+            SELECT user_id, enlisted, generation FROM dossier_people WHERE guild_id = $1 AND user_id IN (\(placeholders))
+            """, bindings)
+        return try Dictionary(uniqueKeysWithValues: rows.map { row in
+            let user = try row.id("user_id")
+            return (user, try Self.person(row, guild: guild, user: user))
+        })
+    }
+
+    private static func person(_ row: StoreRow, guild: UInt64, user: UInt64) throws -> DossierEnlistment {
         guard let generation = row.column("generation")?.string else { throw GuildStore.StoreError.invalidStoredValue }
         return try DossierEnlistment(guild: guild, user: user, generation: generation, enlistedAt: row.enlistedAt())
     }
@@ -268,6 +283,19 @@ struct StoreSession: Sendable {
         try await !database.query("""
             SELECT 1 FROM sync_channel_items WHERE guild_id = $1 AND item = $2
             """, [.id(guild), .text(key)]).isEmpty
+    }
+
+    func channelItems(_ keys: [String], guild: UInt64) async throws -> Set<String> {
+        var present = Set<String>()
+        for batch in Self.importBatches(keys) {
+            try Task.checkCancellation()
+            let placeholders = (2...batch.count + 1).map { "$\($0)" }.joined(separator: ", ")
+            let rows = try await database.query("""
+                SELECT item FROM sync_channel_items WHERE guild_id = $1 AND item IN (\(placeholders))
+                """, [.id(guild)] + batch.map(StoreValue.text))
+            present.formUnion(rows.compactMap { $0.column("item")?.string })
+        }
+        return present
     }
 
     func saveChannelItems(_ keys: [String], present: Bool, guild: UInt64) async throws {
@@ -465,6 +493,21 @@ struct StoreSession: Sendable {
         return result
     }
 
+    func days(for users: [UInt64], guild: UInt64, from: Int, through: Int = .max) async throws -> [UInt64: [Int: DossierTotals]] {
+        guard !users.isEmpty else { return [:] }
+        let (placeholders, bindings) = Self.userBatch(users, guild: guild)
+        let rows = try await database.query("""
+            SELECT user_id, day, totals FROM dossier_days
+            WHERE guild_id = $1 AND user_id IN (\(placeholders)) AND day BETWEEN $\(bindings.count + 1) AND $\(bindings.count + 2)
+            """, bindings + [.integer(from), .integer(through)])
+        var result = [UInt64: [Int: DossierTotals]]()
+        for row in rows {
+            let (day, totals) = try Self.dossierDay(row)
+            result[try row.id("user_id"), default: [:]][day] = totals
+        }
+        return result
+    }
+
     private static func dossierDay(_ row: StoreRow) throws -> (Int, DossierTotals) {
         guard let day = row.column("day")?.integer, day >= 0 else { throw GuildStore.StoreError.invalidStoredValue }
         let totals: DossierTotals = try row.decode("totals")
@@ -567,11 +610,16 @@ struct StoreSession: Sendable {
     }
 
     func raadsScores(for users: [UInt64], guild: UInt64) async throws -> [UInt64: Int] {
-        let (placeholders, bindings) = Self.userBatch(users, guild: guild)
-        let rows = try await database.query("""
-            SELECT user_id, score FROM raads_scores WHERE guild_id = $1 AND user_id IN (\(placeholders))
-            """, bindings)
-        return try Dictionary(uniqueKeysWithValues: rows.map { try ($0.id("user_id"), Self.score($0)) })
+        var scores = [UInt64: Int]()
+        for batch in Self.importBatches(users) {
+            try Task.checkCancellation()
+            let (placeholders, bindings) = Self.userBatch(Array(batch), guild: guild)
+            let rows = try await database.query("""
+                SELECT user_id, score FROM raads_scores WHERE guild_id = $1 AND user_id IN (\(placeholders))
+                """, bindings)
+            for row in rows { scores[try row.id("user_id")] = try Self.score(row) }
+        }
+        return scores
     }
 
     func saveRaadsScoreBatch(_ scores: [(key: UInt64, value: Int)], for guild: UInt64) async throws {
