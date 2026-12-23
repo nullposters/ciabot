@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -34,35 +33,9 @@ type dossierCommands struct {
 	st  *store.Store
 	log *slog.Logger
 
-	// Serialize admin operations within a server. Activation has Discord side
+	// One admin operation at a time per server. Activation has Discord side
 	// effects before writing the roster, and topic changes read before editing.
-	admins guildLocks
-}
-
-// guildLocks is a lock for each server. The zero value is ready to use.
-type guildLocks struct {
-	mu sync.Mutex
-	m  map[snowflake.ID]chan struct{}
-}
-
-// lock waits for the server's lock until ctx is done, and returns what releases it.
-func (l *guildLocks) lock(ctx context.Context, guild snowflake.ID) (unlock func(), err error) {
-	l.mu.Lock()
-	if l.m == nil {
-		l.m = map[snowflake.ID]chan struct{}{}
-	}
-	held, ok := l.m[guild]
-	if !ok {
-		held = make(chan struct{}, 1)
-		l.m[guild] = held
-	}
-	l.mu.Unlock()
-	select {
-	case held <- struct{}{}:
-		return func() { <-held }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
+	admins *guildSlots
 }
 
 type guildRosterAPI interface {
@@ -156,7 +129,7 @@ func (d *dossierCommands) admin(name string, run func(context.Context, *handler.
 		}
 		ctx, cancel := context.WithTimeout(e.Ctx, dossierCommandTimeout)
 		defer cancel()
-		message, err := d.runAdmin(ctx, e, *guild, run)
+		message, err := d.alone(ctx, *guild, func() (string, error) { return run(ctx, e, *guild) })
 		if err != nil {
 			message = failureReply(d.log, adminCmd+" dossier "+name, guild.String(), err).Content
 		}
@@ -164,14 +137,14 @@ func (d *dossierCommands) admin(name string, run func(context.Context, *handler.
 	}
 }
 
-// runAdmin runs an admin operation once the server's earlier ones are done.
-func (d *dossierCommands) runAdmin(ctx context.Context, e *handler.CommandEvent, guild snowflake.ID, run func(context.Context, *handler.CommandEvent, snowflake.ID) (string, error)) (string, error) {
-	unlock, err := d.admins.lock(ctx, guild)
-	if err != nil {
-		return "", userErrorf("Another dossier change is still running in this server. Try again in a moment.")
+// alone runs an admin operation once the server's others are done.
+func (d *dossierCommands) alone(ctx context.Context, guild snowflake.ID, run func() (string, error)) (string, error) {
+	free, ok := d.admins.take(ctx, guild)
+	if !ok {
+		return "", userErrorf("Another dossier command is still running in this server. Try again in a moment.")
 	}
-	defer unlock()
-	return run(ctx, e, guild)
+	defer free()
+	return run()
 }
 
 func updateDossierResponse(e *handler.CommandEvent, content string) error {

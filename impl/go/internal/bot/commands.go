@@ -55,7 +55,7 @@ func commandSet(st *store.Store, log *slog.Logger, dossiers string, synced *sync
 	admin := adminCommand(st, log, dossiers, synced, model)
 	switch dossiers {
 	case config.DossiersRoster:
-		d := &dossierCommands{st: st, log: log}
+		d := &dossierCommands{st: st, log: log, admins: newGuildSlots(1)}
 		cia = cia.with(dossierViewOptions(), func(r handler.Router) { r.Command("/dossier/view", d.view) })
 		admin = admin.with(dossierAdminOptions(), func(r handler.Router) { r.Route("/dossier", d.adminRoutes) })
 	case config.DossiersEnlist:

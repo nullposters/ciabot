@@ -155,30 +155,30 @@ func TestExcludedMembersCantBeAddedOrViewed(t *testing.T) {
 }
 
 func TestServersDontWaitForEachOther(t *testing.T) {
-	d := &dossierCommands{}
+	d := &dossierCommands{admins: newGuildSlots(1)}
 	holding, release := make(chan struct{}), make(chan struct{})
-	slow := func(context.Context, *handler.CommandEvent, snowflake.ID) (string, error) {
+	slow := func() (string, error) {
 		close(holding)
 		<-release
 		return "slow", nil
 	}
-	quick := func(context.Context, *handler.CommandEvent, snowflake.ID) (string, error) { return "quick", nil }
+	quick := func() (string, error) { return "quick", nil }
 	done := make(chan error, 1)
 	go func() {
-		_, err := d.runAdmin(context.Background(), nil, 1, slow)
+		_, err := d.alone(context.Background(), 1, slow)
 		done <- err
 	}()
 	<-holding
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if got, err := d.runAdmin(ctx, nil, 2, quick); got != "quick" || err != nil {
+	if got, err := d.alone(ctx, 2, quick); got != "quick" || err != nil {
 		t.Errorf("another server: %q, %v; want it to run at once", got, err)
 	}
 	// The same server waits, and gives up in time to reply.
 	short, cancelShort := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancelShort()
-	_, err := d.runAdmin(short, nil, 1, quick)
+	_, err := d.alone(short, 1, quick)
 	if !errors.As(err, new(userError)) || !strings.Contains(err.Error(), "still running") {
 		t.Errorf("the same server: err = %v, want it to say one is running", err)
 	}
@@ -186,7 +186,7 @@ func TestServersDontWaitForEachOther(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Error(err)
 	}
-	if got, err := d.runAdmin(ctx, nil, 1, quick); got != "quick" || err != nil {
+	if got, err := d.alone(ctx, 1, quick); got != "quick" || err != nil {
 		t.Errorf("the same server afterwards: %q, %v", got, err)
 	}
 }
