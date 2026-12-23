@@ -111,7 +111,8 @@ package struct SettingsImport: Sendable {
         let report = Diagnostics()
         Fields(table: document, prefix: "", report: report).read(&settings, &tallies)
         var skipped: [String] = []
-        settings.normalizeAndValidateImport(guildID: guild, problems: &report.problems, skipped: &skipped)
+        settings.normalizeAndValidateImport(guildID: guild, sourceRows: report.dossierRows,
+                                            problems: &report.problems, skipped: &skipped)
         guard report.problems.isEmpty else { throw TransferError(report.problems) }
         return (report.ignored, skipped)
     }
@@ -120,6 +121,7 @@ package struct SettingsImport: Sendable {
 private final class Diagnostics {
     var problems: [String] = []
     var ignored: [String] = []
+    var dossierRows: [String: [Int]] = [:]
 }
 
 /// A cursor for one schema table. Sibling cursors share diagnostics, so one mistyped field
@@ -184,7 +186,12 @@ private final class Fields {
 
     func rows<T>(_ key: String, transform: (Fields) throws -> T) -> [T]? {
         array(key, "a table") { values, index in
-            Fields(table: try values.table(atIndex: index), prefix: "\(prefix)\(key)[\(index + 1)].", report: report)
+            let table = try values.table(atIndex: index)
+            // The array reader omits non-tables. Dossier values are checked later against the new interests.
+            if key == "dossier_examples" || key == "dossier_reactions" {
+                report.dossierRows[key, default: []].append(index + 1)
+            }
+            return Fields(table: table, prefix: "\(prefix)\(key)[\(index + 1)].", report: report)
         }?.compactMap { row in
             defer { row.finish() }
             do { return try transform(row) }

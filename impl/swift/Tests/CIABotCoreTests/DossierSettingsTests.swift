@@ -98,6 +98,27 @@ private struct DossierSettingsCase: Decodable, Sendable, CustomTestStringConvert
         ])
     }
 
+    @Test("A malformed dossier row does not shift the diagnostic for the next invalid reaction")
+    func malformedDossierRow() throws {
+        let file = try SettingsImport(Data("""
+            format = 1
+            dossier_reactions = [
+                7,
+                { interest = "gaming", reaction = "🎮" },
+                { interest = "pets", reaction = "🐾 🐶" },
+            ]
+            """.utf8))
+        var settings = GuildSettings.defaults
+        var tallies = TallyDefinitions.defaults
+        let error = #expect(throws: TransferError.self) {
+            try file.project(guild: 99, inventory: nil, settings: &settings, tallies: &tallies)
+        }
+        #expect(error?.problems == [
+            "dossier_reactions[1] must be a table.",
+            "dossier_reactions[3].reaction must be an emoji or spelled word.",
+        ])
+    }
+
     @Test func legacyGuildSettings() async throws {
         let db = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: db.directory) }

@@ -149,18 +149,22 @@ package struct GuildSettings: Codable, Sendable {
     }
 
     /// Collect dossier diagnostics in input order as the entries are resolved for import.
-    mutating func normalizeAndValidateImport(guildID: UInt64, problems: inout [String], skipped: inout [String]) {
-        resolveDossierEntries(problems: &problems, skipped: &skipped)
+    mutating func normalizeAndValidateImport(guildID: UInt64, sourceRows: [String: [Int]],
+                                            problems: inout [String], skipped: inout [String]) {
+        resolveDossierEntries(sourceRows: sourceRows, problems: &problems, skipped: &skipped)
         problems += validationProblems(guildID: guildID)
     }
 
-    private mutating func resolveDossierEntries(problems: inout [String], skipped: inout [String]) {
+    private mutating func resolveDossierEntries(sourceRows: [String: [Int]] = [:],
+                                               problems: inout [String], skipped: inout [String]) {
         guard !dossierExamples.isEmpty || !dossierReactions.isEmpty else { return }
         dossierExamples = DossierInterests.resolve(dossierExamples, key: "dossier_examples", names: dossierInterests,
-                                                  rejectsBuiltIns: true, problems: &problems, skipped: &skipped)
+                                                  rejectsBuiltIns: true, sourceRows: sourceRows["dossier_examples"],
+                                                  problems: &problems, skipped: &skipped)
         let names = DossierInterests.builtIn.map(\.name) + dossierInterests
         dossierReactions = DossierInterests.resolve(dossierReactions, key: "dossier_reactions", names: names,
-                                                   rejectsBuiltIns: false, problems: &problems, skipped: &skipped)
+                                                   rejectsBuiltIns: false, sourceRows: sourceRows["dossier_reactions"],
+                                                   problems: &problems, skipped: &skipped)
     }
 
     private enum CodingKeys: String, CodingKey {

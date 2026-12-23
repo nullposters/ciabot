@@ -79,7 +79,7 @@ package enum DossierInterests {
     /// Resolve after reading the new interest list, including entries carried over from earlier imports.
     static func resolve<Entry: DossierInterestEntry>(
         _ entries: [Entry], key: String, names: [String], rejectsBuiltIns: Bool,
-        problems: inout [String], skipped: inout [String]
+        sourceRows: [Int]?, problems: inout [String], skipped: inout [String]
     ) -> [Entry] {
         guard !entries.isEmpty else { return [] }
         var indices: [[Unicode.Scalar]: Int] = [:]
@@ -90,7 +90,7 @@ package enum DossierInterests {
         var seen: Set<[Unicode.Scalar]> = []
         for (index, var entry) in entries.enumerated() {
             let identity = entry.interest.unicodeScalars.map(\.simpleLowercase)
-            let path = "\(key)[\(index + 1)]"
+            let path = "\(key)[\(sourceRows?[index] ?? (index + 1))]"
             if !validText(entry.interest, limit: 40) { problems.append("\(path).interest needs 1–40 characters without surrounding whitespace.") }
             if let problem = entry.valueProblem { problems.append("\(path).\(problem)") }
             if !seen.insert(identity).inserted { problems.append("\(path) repeats an interest.") }
