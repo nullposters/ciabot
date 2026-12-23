@@ -240,8 +240,9 @@ import Testing
         try await store.close()
     }
 
-    @Test("A rejected upload drops forgotten records before retrying other events", arguments: [false, true])
-    func forgetBeforeRetry(mixed: Bool) async throws {
+    @Test("A rejected upload drops forgotten records before retrying other events",
+          arguments: [false, true], [false, true])
+    func forgetBeforeRetry(mixed: Bool, firstRetrySucceeds: Bool) async throws {
         let config = try settings()
         let store = try await GuildStore.open(settings: config)
         let clock = DeliveryClock()
@@ -257,17 +258,17 @@ import Testing
         if mixed { try await store.setRaadsScore(80, for: 2, user: 50) }
         let channel = TestSyncChannel()
         let client = RecordingDiscordClient { call in
-            if !call.files.isEmpty && clock.now() == now { return .init(403) }
+            if !call.files.isEmpty && clock.now().timeIntervalSince(now) < 5 { return .init(403) }
             return try await channel.respond(call)
         }
         let sync = DiscordSync(client: client, store: store, settings: config, bot: 3, download: channel.download,
-                               now: clock.now, sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { _ in })
+                               now: clock.now, sleep: { try await Task.sleep(for: .seconds(600)) },
+                               diagnostic: { if $0.contains("Could not complete sync delivery") { clock.advance(by: 1) } })
         #expect(await sync.ready() == 2)
-        let attempted = try await eventually { await client.calls.contains { !$0.files.isEmpty } }
+        let attempted = try await eventually { clock.now() > now }
         try #require(attempted)
         let original = try #require(await client.calls.compactMap { $0.files.first }.first)
         let record = try firstEvent(in: Data(original.data.readableBytesView))
-        // The second rejection allows inbound history to catch up before the next attempt.
         await channel.appendPeerPost(Data(#"""
             {"ciabot_sync":1,"server":"2","events":[{"type":"dossier","user":"8","enlisted":null},
              {"type":"dossier","user":"8","enlisted":1800000000}]}
@@ -275,8 +276,9 @@ import Testing
         await channel.appendPeerPost(try JSONSerialization.data(withJSONObject: [
             "ciabot_sync": 1, "server": "2", "events": [record]
         ]))
+        if firstRetrySucceeds { clock.advance(by: 5) }
         await sync.notify()
-        let caughtUp = try await eventually { try await store.syncCursor(guild: 2, channel: 1) == 102 }
+        let caughtUp = try await eventually { (try await store.syncCursor(guild: 2, channel: 1) ?? 0) >= 102 }
         try #require(caughtUp)
         #expect(try await store.dossier(for: 2, user: 8, now: now)?.days.isEmpty == true)
         clock.advance(by: 5)
@@ -285,6 +287,7 @@ import Testing
         #expect(drained)
         let sent = await channel.uploads
         #expect(sent.count == (mixed ? 1 : 0))
+        #expect(try await store.dossier(for: 2, user: 8, now: now)?.days.isEmpty == true)
         if let data = sent.first {
             let json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
             let events = try #require(json["events"] as? [[String: Any]])

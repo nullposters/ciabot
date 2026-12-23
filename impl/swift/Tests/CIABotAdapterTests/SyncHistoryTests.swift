@@ -117,6 +117,33 @@ extension MissingSyncAttachment: @unchecked Sendable {}
 }
 
 extension SyncHistoryTests {
+    @Test("Unrelated Discord payloads do not block the initial cursor, receipt scans or replay")
+    func ignoresUnrelatedMessageDetails() async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let state = try #require(config.syncState)
+        let nonce = SyncUpload.makeNonce()
+        let forwarded = historyMessage(100, author: 7, bot: false).dropLast()
+            + #","message_snapshots":[{"message":{"type":0,"content":"forwarded","attachments":[]}}]}"#
+        let components = historyMessage(101, author: 7).dropLast()
+            + #","components":[{"type":10,"content":"text"}]}"#
+        let receipt = historyMessage(102, author: 3, content: "CIABot sync \(nonce)")
+        let page = "[\(receipt),\(components)]"
+        let client = RecordingDiscordClient([.init(json: "[\(forwarded)]"), .init(json: page), .init(json: page)])
+        let history = SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3,
+                                  download: { address, _ in
+                                      #expect(address.hasSuffix("/102"))
+                                      return Data(#"{"ciabot_sync":1,"server":"2","events":[{"type":"raads","user":"11","score":90}]}"#.utf8)
+                                  }, now: Date.init, diagnostic: { Issue.record("\($0)") })
+        try await history.start()
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 100)
+        #expect(try await history.findPost(nonce: nonce, after: 100) { _ in } == 102)
+        #expect(try await history.read() == 102)
+        #expect(try await store.raadsScore(for: 2, user: 11) == 90)
+        try await store.close()
+    }
+
     @Test("A later message cannot confirm a deleted or stripped snapshot", arguments: [true, false])
     func missingReceipt(deleted: Bool) async throws {
         let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
