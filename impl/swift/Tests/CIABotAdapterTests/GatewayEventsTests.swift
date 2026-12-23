@@ -1219,6 +1219,7 @@ extension SyncGatewayTests {
         let channel = TestSyncChannel()
         let (blocked, release) = AsyncStream<Void>.makeStream()
         let client = RecordingDiscordClient { call in
+            if case .api(.listGuildApplicationCommands) = call.request.endpoint { return .init(json: "[]") }
             if case .api(.getChannel(let id)) = call.request.endpoint, id == "1" {
                 for await _ in blocked {}
             }
