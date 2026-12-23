@@ -120,7 +120,7 @@ func run(ctx context.Context, cfg config.Config, st *store.Store, log *slog.Logg
 		}),
 	)
 	if err != nil {
-		return fmt.Errorf("create client: %w", err)
+		return stoppedEarly(ctx, fmt.Errorf("create client: %w", err))
 	}
 	if cfg.DevGuildID == 0 {
 		// Global mode: drop guild-scoped commands left over from dev mode, or they show twice.

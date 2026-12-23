@@ -15,9 +15,10 @@ All commands below run from this folder (`impl/go`).
 
 - Go (the version in [go.mod](go.mod)) to build. Nothing else is needed on the machine that runs it,
   except for video uploads (below).
-- A Discord application with a bot user. In the [Developer Portal](https://discord.com/developers/applications),
-  on the **Bot** tab, switch on the **Message Content Intent** (privileged) and copy the token.
-  Use your own application and a test server for development; see [CONTRIBUTING.md](../../CONTRIBUTING.md).
+- A Discord application with a bot user and the **Message Content Intent** switched on; see
+  [Discord Developer Portal setup](#discord-developer-portal-setup). Use your own application and a
+  test server for development; see [CONTRIBUTING.md](../../CONTRIBUTING.md).
+- To run it as a service: Linux with systemd; see [Run under systemd](#run-under-systemd).
 
 ## Configuration
 
@@ -50,7 +51,9 @@ Only with `/cia-admin set embeds_mode:reply`: replacing messages, the default fo
 nothing. For embed-fix rules with `upload` on (Instagram by default), the bot posts the post's video itself
 and falls back to the fixer link when it can't ([spec section 8.8](../../spec/SPEC.md)). It needs
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) on the host: the standalone `yt-dlp_linux` release binary
-next to `ciabot` works. Keep it current (`yt-dlp -U`), since sites change and old versions stop working.
+works, installed as `/usr/local/bin/yt-dlp` or wherever `CIABOT_YTDLP` points. With
+[pull deploy](deploy/PULL-DEPLOY.md), don't put it next to `ciabot`: each release gets a new folder and
+the old ones are deleted. The same goes for `ffmpeg` and `ffprobe`. Keep yt-dlp current (`yt-dlp -U`), since sites change and old versions stop working.
 Without yt-dlp the bot logs a warning at startup and only posts links.
 
 - The video is held in memory, not kept anywhere, and dropped once it's posted (the smaller-version
@@ -132,14 +135,116 @@ go run ./cmd/ciabot
 
 Logs go to stdout. `Ctrl+C` (SIGINT) or SIGTERM shuts it down cleanly.
 
-## Inviting the bot
+## Discord Developer Portal setup
 
-Gateway intents: Guilds, Guild Messages, Message Content, and Guild Presences when sync is set up. Permissions the bot needs: View Channels, Send Messages, Send Messages in Threads, Read Message History,
-Manage Messages, Manage Webhooks, Add Reactions, Use External Emojis, Embed Links, Attach Files. Embed fixes need Manage Messages
-and Manage Webhooks to replace the message, Embed Links
-to reply with a preview, Attach Files to upload videos, and Manage Messages to hide the original's; a bot invited before them needs Embed Links
-and Attach Files (and Send Messages in Threads, for threads) added to its role. Administrator works too but isn't needed, and is a bigger blast radius
-if the token ever leaks.
+One application per running bot. For development, make your own and use your own test server.
+
+1. In the [Developer Portal](https://discord.com/developers/applications), click **New Application**
+   and name it.
+2. **Bot** tab: this is the bot user (Discord creates it with the application).
+   - Click **Reset Token** and copy the token into `DISCORD_TOKEN`. Discord shows it only once. Treat
+     it like a password: never commit it or paste it anywhere. If it leaks, reset it here right away.
+   - Under **Privileged Gateway Intents**, switch on **Message Content Intent** and save. Without it
+     Discord closes the connection and the bot exits with an error. Switch on **Presence Intent** only
+     for [sync](#sync), and **Server Members Intent** only for [`roster` dossiers](#roster).
+   - Optional: switch off **Public Bot** so only you can add it to servers.
+3. **General Information** tab: copy the **Application ID** for the invite URL below.
+
+### Invite URL
+
+Replace `YOUR_APPLICATION_ID` and open the link while signed in as someone who can manage the server:
+
+```
+https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=275415166016
+```
+
+The scopes are `bot` (join the server) and `applications.commands` (slash commands). The number is
+exactly the permissions in [spec section 7](../../spec/SPEC.md#7-discord-permissions-and-intents):
+
+| Permission | Why |
+|---|---|
+| View Channels | See messages. |
+| Send Messages, Send Messages in Threads | Command replies and embed-fix replies. |
+| Read Message History | Act on messages and quote the message they reply to. |
+| Manage Messages | Delete the original of a message it replaces, and hide the original's preview. |
+| Manage Webhooks | Create the per-channel webhook that reposts a message under the author's name and avatar. |
+| Add Reactions, Use External Emojis | Reactions, also with custom emoji. |
+| Embed Links | Embed-fix replies show a preview. |
+| Attach Files | Upload videos, and `sync.json` with sync. |
+
+You can also pick these on the **OAuth2 > URL Generator** tab of the portal. A bot invited with fewer
+needs the missing ones added to its role. **Administrator** works too but isn't needed: with it, a
+leaked token hands over the whole server.
+
+## Run under systemd
+
+[deploy/ciabot.service.example](deploy/ciabot.service.example) is a generic, hardened unit: a
+throwaway user (`DynamicUser`), a read-only system except its own state directory and a private `/tmp`,
+no capabilities, a system call filter, memory and task limits, and local and private network addresses
+blocked. The bot listens on no port, so there's nothing to open in a firewall. The paths below
+are examples; if you change them, change them in the unit too.
+
+1. **Get the binary.** [Build](#build) it on any machine, which gives you `bin/ciabot`. Or download
+   `ciabot-linux-amd64` and its `.sha256` from a
+   [release](https://github.com/nullposters/ciabot/releases) and check them:
+
+   ```sh
+   gh attestation verify ciabot-linux-amd64 --repo nullposters/ciabot \
+     --signer-workflow nullposters/ciabot/.github/workflows/release.yml --source-ref refs/heads/main
+   sha256sum -c ciabot-linux-amd64.sha256
+   mkdir -p bin && cp ciabot-linux-amd64 bin/ciabot
+   ```
+
+   To have the host install new releases by itself, follow
+   [deploy/PULL-DEPLOY.md](deploy/PULL-DEPLOY.md) instead of steps 1 and 2, and leave `--now` out of
+   step 4: that guide starts the bot once there is a release to run.
+2. **Install it:** `sudo install -m 0755 bin/ciabot /usr/local/bin/ciabot`
+3. **Fill in the env file:**
+
+   ```sh
+   sudo install -d -m 0700 /etc/ciabot
+   sudo install -m 0600 .env.example /etc/ciabot/ciabot.env
+   sudoedit /etc/ciabot/ciabot.env
+   ```
+
+   Set `DISCORD_TOKEN`; the other settings are in [Configuration](#configuration). Leave `CIABOT_DB`
+   unset, so the database goes to `/var/lib/ciabot/ciabot.db`, where the unit lets the bot write.
+   systemd reads the file as root before it drops privileges, so it stays `root:root` with mode `0600`.
+4. **Install and start the unit:**
+
+   ```sh
+   sudo install -m 0644 deploy/ciabot.service.example /etc/systemd/system/ciabot.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now ciabot
+   ```
+5. **Check the logs:** `journalctl -u ciabot -f`. A good start logs `starting ciabot` and then
+   `connected to gateway`.
+
+Things to know:
+
+- **When it exits.** After an error or a crash, or when Discord can't be reached at startup, it is
+  started again 5 minutes later, for as long as it takes. So a mistake in the settings doesn't show as
+  `failed`: check the logs. After fixing one, `sudo systemctl restart ciabot` skips the wait. Don't
+  shorten it: Discord resets the token of a bot that logs in more than 1,000 times a day, and with
+  sync one start can log in twice.
+- **Memory.** `MemoryMax` covers the bot and the video tools it runs. When they reach it, the kernel
+  kills the biggest process, normally the tool, and `OOMPolicy=continue` keeps the bot running; that
+  video goes out as a link. In a unit of your own, set `OOMPolicy=continue` too: systemd's default
+  stops the bot.
+- **DNS.** The unit blocks loopback and private addresses except `127.0.0.53`, the systemd-resolved
+  stub. If the host resolves names some other way, allow that address with `systemctl edit ciabot`
+  and an `IPAddressAllow=` line under `[Service]`.
+- **What the network block leaves open.** Services on the same machine that listen on all addresses can
+  still be reached through `127.0.0.53`, and so can public addresses of the machine and its network.
+  Add those, and for IPv6 the network's prefix, to `IPAddressDeny=` the same way.
+- **Topic worker.** For the bot to open its socket, set `SupplementaryGroups=` to the socket's group.
+- **Upgrading.** Install the new binary over the old one and `sudo systemctl restart ciabot`.
+- **Backups.** The database holds webhook tokens, so keep copies root-only. Stop the service and copy
+  `ciabot.db`, or, while it runs,
+  `sudo sh -c 'umask 077; sqlite3 /var/lib/ciabot/ciabot.db ".backup /root/ciabot-backup.db"'`.
+- **More than one bot.** Each needs its own application and token. Copy the unit under a new name and
+  give it its own `EnvironmentFile` and `StateDirectory`. With pull deploy, see
+  [More than one bot](deploy/PULL-DEPLOY.md#more-than-one-bot) there.
 
 ## Commands
 
