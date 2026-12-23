@@ -11,71 +11,140 @@ import (
 	"time"
 )
 
-// site is how one site's links are fetched.
+// errNoSite: the link isn't one of the pages the bot fetches a video from.
+var errNoSite = errors.New("not a link to a video on a site uploads cover")
+
+// site is how one site's links are fetched. yt-dlp never gets a member's link: it gets an address
+// built here from the ids in it.
 type site struct {
-	// extractors is yt-dlp's --use-extractors value: nothing else may read the link.
+	// extractors is yt-dlp's --use-extractors value: nothing else may read the page, nor anything
+	// the page leads to. Each is a full name, and never one that reads other sites' pages.
 	extractors string
-	// rewrite gives the host and path yt-dlp knows the link by; nil: they stay as they are.
-	rewrite func(host, path string) (string, string)
-	// redirect gives the address to ask where a link leads when the link is only a redirect to the
+	// options are more of yt-dlp's options.
+	options []string
+	// page is the address of the video's page for a link's path and query, "" when the link isn't to
+	// a video; nil: the domain has only short links.
+	page func(path string, query url.Values) string
+	// short gives the address to ask where a link leads when the link is only a redirect to the
 	// video's page, "" when it's not; nil: the site has no such links.
-	redirect func(host, path string) string
+	short func(host, path string) string
+	// next is the page to try after yt-dlp failed with err on page, "" for none; nil: the site has none.
+	next func(page string, err error) string
 	// noPairing: the site's separate video and audio tracks are never joined into one file.
 	noPairing bool
 }
 
-// defaultSite reads a link with whatever yt-dlp has for its site, but never the generic extractor,
-// which fetches any address.
-var defaultSite = site{extractors: "default,-generic"}
-
-// sites are the sites fetched their own way, by domain.
+// sites are the sites videos are fetched from, by domain. A link to any other isn't fetched. Before
+// adding one, read its extractors in yt-dlp's source: every address they ask for has to be the
+// site's own. Bluesky's also asks other servers, so it isn't here.
 var sites = []struct {
 	domain string
 	site
 }{
-	// Only a video's page and the short links to one: a profile link would upload the account's
-	// newest video and a live one never ends, so neither gets an extractor and both fail at once,
-	// without a request. And the "audio" format is the post's music track, not the video's sound.
-	{"tiktok.com", site{extractors: "TikTok,vm.tiktok", rewrite: tiktokLink, noPairing: true}},
-	// Only the extractors for a video and a reel. Another of yt-dlp's takes
-	// facebook.com/flx/warn/?u=<address> and hands <address> to whichever extractor knows it: with
-	// the others on, a link to Facebook could make the bot fetch from any site, or a local address.
-	{"facebook.com", site{extractors: facebookExtractors, redirect: facebookShare}},
+	{"instagram.com", site{extractors: "Instagram", page: instagramPage}},
+	// The "audio" format is the post's music track, not the video's sound.
+	{"tiktok.com", site{extractors: "TikTok", page: tiktokPage, short: tiktokShort, noPairing: true}},
+	{"facebook.com", site{extractors: facebookExtractors, page: facebookPage, short: facebookShare}},
 	// Facebook's short links: each is a redirect to a video's page there.
-	{"fb.watch", site{extractors: facebookExtractors, redirect: fbWatch}},
+	{"fb.watch", site{extractors: facebookExtractors, short: fbWatch}},
+	{"reddit.com", site{extractors: "Reddit", page: redditPage}},
+	{"twitter.com", twitter},
+	{"x.com", twitter},
 }
 
 const facebookExtractors = "facebook,facebook:reel"
 
-// siteFor returns how links on host are fetched: the row of its domain, or the default.
-func siteFor(host string) site {
+// twitter: a post's page names the video in it, and with --no-playlist that's all that is read, not
+// the cards and links the post has besides.
+var twitter = site{extractors: "twitter", options: []string{"--no-playlist"}, page: twitterPage, next: twitterNext}
+
+// siteFor returns how links on host are fetched; ok is false for a site that isn't covered.
+func siteFor(host string) (s site, ok bool) {
+	if strings.Contains(host, "@") {
+		return site{}, false // a name to sign in with, and then the host
+	}
 	for _, s := range sites {
 		if host == s.domain || strings.HasSuffix(host, "."+s.domain) {
-			return s.site
+			return s.site, true
 		}
 	}
-	return defaultSite
+	return site{}, false
 }
 
-var tiktokOldPath = regexp.MustCompile(`^/v/([0-9]+)\.html$`)
+var instagramPath = regexp.MustCompile(`^(?:/([A-Za-z0-9_.]+))?/(p|tv|reel)s?/([A-Za-z0-9_-]{1,64})(?:/.*)?$`)
 
-// tiktokLink puts a video's page where yt-dlp looks for it: on www.tiktok.com (it doesn't know
-// tiktok.com or m.tiktok.com), and not at the mobile site's /v/<id>.html. A page opens under any
-// account name, so the old path needs none.
-func tiktokLink(host, path string) (string, string) {
-	if host == "tiktok.com" || host == "m.tiktok.com" {
-		host = "www.tiktok.com"
+func instagramPage(path string, _ url.Values) string {
+	m := instagramPath.FindStringSubmatch(path)
+	if m == nil || m[1] == "share" || m[3] == "audio" { // a code that's no post's id; a sound's page
+		return ""
 	}
-	if m := tiktokOldPath.FindStringSubmatch(path); m != nil && host == "www.tiktok.com" {
-		path = "/@/video/" + m[1]
-	}
-	return host, path
+	return "https://www.instagram.com/" + m[2] + "/" + m[3] + "/"
 }
 
 var (
+	tiktokPath  = regexp.MustCompile(`^/(?:@([A-Za-z0-9_.-]*)/video|embed(?:/v2)?|share/video|v)/([0-9]{1,32})(?:\.html|/.*)?$`)
+	tiktokShare = regexp.MustCompile(`^(/t)?/([A-Za-z0-9_]{1,64})/?$`)
+)
+
+// tiktokPage is a video's page. It opens under any account name, so a link without one needs none.
+func tiktokPage(path string, _ url.Values) string {
+	m := tiktokPath.FindStringSubmatch(path)
+	if m == nil {
+		return ""
+	}
+	return "https://www.tiktok.com/@" + m[1] + "/video/" + m[2]
+}
+
+// tiktokShort is where to ask what a short link leads to: vm.tiktok.com/<code>, vt.tiktok.com/<code>
+// and tiktok.com/t/<code>.
+func tiktokShort(host, path string) string {
+	m := tiktokShare.FindStringSubmatch(path)
+	short := host == "vm.tiktok.com" || host == "vt.tiktok.com"
+	if m == nil || short != (m[1] == "") {
+		return ""
+	}
+	if !short {
+		host = "www.tiktok.com"
+	}
+	return "https://" + host + m[1] + "/" + m[2] + "/"
+}
+
+var (
+	facebookPath      = regexp.MustCompile(`^/(?:(reel)|([A-Za-z0-9_.%-]+)/(videos|posts)(?:/[^/]+)?|groups/([A-Za-z0-9_.-]+)/(permalink|posts)(?:/[0-9a-f]+)?)/(pfbid[A-Za-z0-9]{1,128}|[0-9]{1,32})/?$`)
+	facebookWatch     = regexp.MustCompile(`^/(?:watch(?:/live)?/?|video\.php|photo\.php|video/video\.php)$`)
+	facebookStory     = regexp.MustCompile(`^/(?:story|permalink)\.php$`)
+	facebookPost      = regexp.MustCompile(`^(?:pfbid[A-Za-z0-9]{1,128}|[0-9]{1,32})$`)
 	facebookSharePath = regexp.MustCompile(`^/share/(?:([rv])/)?([A-Za-z0-9_-]{1,64})/?$`)
 	fbWatchPath       = regexp.MustCompile(`^/([A-Za-z0-9_-]{1,64})/?$`)
+	videoID           = regexp.MustCompile(`^[0-9]{1,32}$`)
 )
+
+func facebookPage(path string, query url.Values) string {
+	const www = "https://www.facebook.com/"
+	if facebookWatch.MatchString(path) {
+		if v := query.Get("v"); videoID.MatchString(v) {
+			return www + "watch/?v=" + v
+		}
+		return ""
+	}
+	if facebookStory.MatchString(path) {
+		post, by := query.Get("story_fbid"), query.Get("id")
+		if facebookPost.MatchString(post) && videoID.MatchString(by) {
+			return www + "permalink.php?story_fbid=" + post + "&id=" + by
+		}
+		return ""
+	}
+	m := facebookPath.FindStringSubmatch(path)
+	switch {
+	case m == nil:
+		return ""
+	case m[1] != "":
+		return www + "reel/" + m[6] + "/"
+	case m[4] != "":
+		return www + "groups/" + m[4] + "/" + m[5] + "/" + m[6] + "/"
+	}
+	return www + m[2] + "/" + m[3] + "/" + m[6] + "/"
+}
 
 // facebookShare is where to ask what a share link leads to: /share/r/<code>/, /share/v/<code>/
 // and /share/<code>/ are what the app's share button makes, and yt-dlp doesn't read them. The
@@ -101,69 +170,105 @@ func fbWatch(_, path string) string {
 	return "https://fb.watch/" + m[1] + "/"
 }
 
-var linkScheme = regexp.MustCompile(`(?i)^https?://`)
+var redditPath = regexp.MustCompile(`^(/(?:r|user)/[A-Za-z0-9_-]{1,64})?/comments/([a-z0-9]{1,16})(?:/.*)?$`)
 
-// splitLink cuts a link as text, the way the embed fixer built it: the authority up to the first
-// "/", "?" or "#", the path up to the first "?" or "#", and the rest as tail. host is the authority
-// in lower case without userinfo, port or trailing dots. The link is never parsed as a URL: one
-// that Go refuses and yt-dlp reads must still get its site's row. ok is false without http(s)://.
-func splitLink(link string) (authority, host, path, tail string, ok bool) {
-	loc := linkScheme.FindStringIndex(link)
-	if loc == nil {
-		return "", "", "", "", false
+func redditPage(path string, _ url.Values) string {
+	m := redditPath.FindStringSubmatch(path)
+	if m == nil {
+		return ""
 	}
-	rest := link[loc[1]:]
-	end := len(rest)
-	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
-		end = i
-	}
-	authority, rest = rest[:end], rest[end:]
-	path = rest
-	if i := strings.IndexAny(rest, "?#"); i >= 0 {
-		path, tail = rest[:i], rest[i:]
-	}
-	host = strings.ToLower(authority)
-	if i := strings.LastIndexByte(host, '@'); i >= 0 {
-		host = host[i+1:]
-	}
-	if i := strings.IndexByte(host, ':'); i >= 0 {
-		host = host[:i]
-	}
-	return authority, strings.TrimRight(host, "."), path, tail, true
+	return "https://www.reddit.com" + m[1] + "/comments/" + m[2] + "/"
 }
 
-// prepare returns the address to give yt-dlp for link, and how its site is fetched. The site's
-// extractors always apply, whatever the link looks like. Its redirect and its rewrite only run when
-// the authority is the bare host, which is all the bot sends: no userinfo, no port. A link that is
-// only a redirect costs one request, and the page it leads to is the address; errors about it are
-// fixed text, without that page's address or any other.
-func (f *Fetcher) prepare(ctx context.Context, link string) (target string, s site, err error) {
-	authority, host, path, tail, ok := splitLink(link)
+var twitterPath = regexp.MustCompile(`^/(?:(?:i/web|[A-Za-z0-9_]{1,64})/status|statuses)/([0-9]{1,32})(?:/(?:video|photo)/([1-9]))?(?:/.*)?$`)
+
+// twitterPage is the page of one of a post's videos: the one the link names, or the first.
+func twitterPage(path string, _ url.Values) string {
+	m := twitterPath.FindStringSubmatch(path)
+	if m == nil {
+		return ""
+	}
+	if m[2] == "" {
+		m[2] = "1"
+	}
+	return "https://x.com/i/status/" + m[1] + "/video/" + m[2]
+}
+
+// twitterNext is the page of a post's next attachment when yt-dlp says that page's isn't a video: a
+// post has up to four, photos and videos mixed.
+func twitterNext(page string, err error) string {
+	last := len(page) - 1
+	if page[last] >= '4' || !strings.Contains(err.Error(), "Media #"+page[last:]+" is not a video") {
+		return ""
+	}
+	return page[:last] + string(page[last]+1)
+}
+
+var linkScheme = regexp.MustCompile(`(?i)^https?://`)
+
+// splitLink cuts a link as text, the way the embed fixer built it: the host up to the first "/", "?"
+// or "#", in lower case, the path up to the first "?" or "#", and the query. ok is false without
+// http(s)://.
+func splitLink(link string) (host, path string, query url.Values, ok bool) {
+	loc := linkScheme.FindStringIndex(link)
+	if loc == nil {
+		return "", "", nil, false
+	}
+	rest, _, _ := strings.Cut(link[loc[1]:], "#")
+	rest, raw, _ := strings.Cut(rest, "?")
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest, path = rest[:i], rest[i:]
+	}
+	query, _ = url.ParseQuery(raw) // what it could read
+	return strings.ToLower(rest), path, query, true
+}
+
+// readLink finds how link is fetched: its video's page, or the address to ask where it leads. Both are ""
+// when it isn't a link to a video on one of the sites.
+func readLink(link string) (s site, page, short string) {
+	host, path, query, ok := splitLink(link)
 	if !ok {
-		return link, defaultSite, nil
+		return site{}, "", ""
 	}
-	s = siteFor(host)
-	if strings.ToLower(authority) != host {
-		return link, s, nil
+	if s, ok = siteFor(host); !ok {
+		return site{}, "", ""
 	}
-	if s.redirect != nil {
-		if addr := s.redirect(host, path); addr != "" {
-			loc, err := f.location(ctx, addr)
-			if err != nil {
-				return "", s, err
-			}
-			if target, ok = redirectTarget(addr, loc); !ok {
-				return "", s, errors.New("share link: it leads somewhere that isn't a page on Facebook")
-			}
-			return target, s, nil
-		}
+	if s.page != nil {
+		page = s.page(path, query)
 	}
-	if s.rewrite != nil {
-		if h, p := s.rewrite(host, path); h != host || p != path {
-			return "https://" + h + p + tail, s, nil
-		}
+	if page == "" && s.short != nil {
+		short = s.short(host, path)
 	}
-	return link, s, nil
+	return s, page, short
+}
+
+// Covers reports whether link looks like a video's on a site the bot fetches from. Any other never
+// gets as far as a request.
+func Covers(link string) bool {
+	_, page, short := readLink(link)
+	return page != "" || short != ""
+}
+
+// prepare returns the address to give yt-dlp for link, and how its site is fetched. A link that is
+// only a redirect costs one request, and has to lead to a video's page on the same site; that page is
+// never asked for a redirect of its own. Errors are fixed text, without any address.
+func (f *Fetcher) prepare(ctx context.Context, link string) (string, site, error) {
+	s, page, short := readLink(link)
+	if page == "" && short == "" {
+		return "", s, errNoSite
+	}
+	if page != "" {
+		return page, s, nil
+	}
+	loc, err := f.location(ctx, short)
+	if err != nil {
+		return "", s, err
+	}
+	page, ok := redirectTarget(short, loc, s)
+	if !ok {
+		return "", s, errors.New("share link: it leads somewhere that isn't a video's page on its site")
+	}
+	return page, s, nil
 }
 
 // redirectTimeout is how long the one request for a share link's redirect may take.
@@ -171,17 +276,6 @@ const redirectTimeout = 10 * time.Second
 
 // maxRedirectHeader caps the header of the answer to that request. Its body is never read.
 const maxRedirectHeader = 16 << 10
-
-// redirectTransport is the default transport with the cap on an answer's header, on connections of
-// its own.
-func redirectTransport() http.RoundTripper {
-	t := &http.Transport{Proxy: http.ProxyFromEnvironment}
-	if d, ok := http.DefaultTransport.(*http.Transport); ok {
-		t = d.Clone()
-	}
-	t.MaxResponseHeaderBytes = maxRedirectHeader
-	return t
-}
 
 // location asks addr, once, where it redirects to, and returns the answer's Location as it came.
 // The request goes straight to the transport, so nothing follows the redirect, and nothing parses
@@ -214,18 +308,10 @@ func (f *Fetcher) location(ctx context.Context, addr string) (string, error) {
 	return "", errors.New("share link: it leads nowhere")
 }
 
-var (
-	facebookHost = regexp.MustCompile(`^(?:[a-z0-9-]+\.)*facebook\.com$`)
-	watchID      = regexp.MustCompile(`^[0-9]{1,32}$`)
-)
-
-// redirectTarget turns the Location that asked was answered with into the address to give yt-dlp:
-// ok only for an https page on facebook.com or a host under it, with no userinfo and no port. The
-// host is matched whole, not by its ending: Go parses hosts like "evil.example;.facebook.com". The
-// address is built again from the host and the path alone, so the tracking parameters Facebook adds
-// to the Location go nowhere; only /watch keeps its v, the video's id. The target is never asked for
-// its own redirect.
-func redirectTarget(asked, location string) (string, bool) {
+// redirectTarget turns the Location that asked was answered with into the address to give yt-dlp: ok
+// only for an https address of a video's page on the site s fetches. Like any page's address, it is
+// built from the ids alone, so the tracking parameters in the Location go nowhere.
+func redirectTarget(asked, location string, s site) (string, bool) {
 	base, err := url.Parse(asked)
 	if err != nil {
 		return "", false
@@ -235,15 +321,10 @@ func redirectTarget(asked, location string) (string, bool) {
 		return "", false
 	}
 	u := base.ResolveReference(ref)
-	host := strings.ToLower(u.Hostname())
-	if u.Scheme != "https" || u.User != nil || u.Port() != "" || !facebookHost.MatchString(host) {
+	to, ok := siteFor(strings.ToLower(u.Hostname()))
+	if u.Scheme != "https" || u.User != nil || u.Port() != "" || !ok || to.page == nil || to.extractors != s.extractors {
 		return "", false
 	}
-	target := url.URL{Scheme: "https", Host: host, Path: u.Path}
-	if u.Path == "/watch" || u.Path == "/watch/" {
-		if v := u.Query().Get("v"); watchID.MatchString(v) {
-			target.RawQuery = "v=" + v
-		}
-	}
-	return target.String(), true
+	page := to.page(u.EscapedPath(), u.Query())
+	return page, page != ""
 }

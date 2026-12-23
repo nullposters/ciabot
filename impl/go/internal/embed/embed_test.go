@@ -75,6 +75,30 @@ func TestFixLink(t *testing.T) {
 	}
 }
 
+func TestLinksNeedADomain(t *testing.T) {
+	// A host that isn't a name is no site's, also when a stored rule would fit its last parts.
+	rules := []Rule{{Site: "0.1", Host: "a.example"}, {Site: "1", Host: "b.example"}, {Site: "instagram.com", Host: "kkinstagram.com"}}
+	for _, host := range []string{"127.0.0.1", "10.1", "0x7f.0.0.0x1", "0177.0.0.01", "1", "2130706433", "localhost", "[::1]", "[::ffff:127.0.0.1]",
+		"instagram.com.", "www..instagram.com", "-.instagram.com", "a_b.instagram.com", "%31.instagram.com", strings.Repeat("a.", 130) + "instagram.com"} {
+		if got, ok := FixLink("https://"+host+"/p/A", rules); ok {
+			t.Errorf("FixLink of a link to %s = %q, want none", host, got)
+		}
+	}
+	for _, value := range []string{"127.0.0.1", "0.1", "10.1", "0x7f.0.0.0x1", "0177.0.0.01", "https://169.254.169.254/x", "www.0.1", "[::1]", "localhost", "a.123", "a.0x1"} {
+		if got, err := ParseSite(value); err == nil {
+			t.Errorf("ParseSite(%q) = %q, want it refused", value, got)
+		}
+		if got, err := ParseHost(value, "instagram.com"); err == nil {
+			t.Errorf("ParseHost(%q) = %q, want it refused", value, got)
+		}
+	}
+	for _, value := range []string{"instagram.com", "1.example", "4chan.org", "example.co1", "xn--e1afmkfd.xn--p1ai"} {
+		if got, err := ParseSite(value); err != nil || got != value {
+			t.Errorf("ParseSite(%q) = %q, %v", value, got, err)
+		}
+	}
+}
+
 func TestFindRepeatPastLimitStillHides(t *testing.T) {
 	// A repeat of a link already in the reply is fixed, even once the reply is full.
 	text := strings.Repeat("https://instagram.com/p/A ", 1) +

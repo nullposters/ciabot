@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"maps"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -303,6 +304,11 @@ func (f *embedFixer) stickerDue(in incoming, settings store.Settings) (undo func
 // kept anywhere, and dropped once it's posted.
 func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, ch channelInfo, ref *discord.MessageReference, fixes embed.Fixes) []bool {
 	uploaded := make([]bool, len(fixes.Links))
+	// A link that can't have a video to upload doesn't wait for the slot to find that out.
+	uploads := slices.DeleteFunc(slices.Clone(fixes.Uploads), func(u embed.Upload) bool { return !media.Covers(u.Source) })
+	if len(uploads) == 0 {
+		return uploaded
+	}
 	if missing := ch.missing(discord.PermissionAttachFiles); len(missing) > 0 {
 		log.Warn("embed fixes: can't upload videos, posting links", slog.String("missing", strings.Join(missing, ", ")))
 		return uploaded
@@ -325,7 +331,7 @@ func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, c
 	stopTyping := f.keepTyping(base, channelID)
 	defer stopTyping()
 
-	for _, u := range fixes.Uploads {
+	for _, u := range uploads {
 		uploaded[u.Index] = f.inTurn(ctx, guildID, func() bool {
 			return f.uploadOne(ctx, base, log.With(slog.String("source", u.Source)), channelID, ref, u.Source, limit)
 		})
