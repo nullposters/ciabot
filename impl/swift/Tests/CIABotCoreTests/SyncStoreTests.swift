@@ -35,6 +35,10 @@ struct SyncStoreTests {
     func displacedTallyCooldownAfterReopen() async throws {
         let db = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: db.directory) }
+        try await verifyDisplacedCooldown(on: StoreContract { try await GuildStore.open(settings: db.settings) })
+    }
+
+    func verifyDisplacedCooldown(on db: StoreContract) async throws {
         let first = SyncRoleProtocol.firstID(at: now)
         try await db.withStore { store in
             try await store.observe(1)

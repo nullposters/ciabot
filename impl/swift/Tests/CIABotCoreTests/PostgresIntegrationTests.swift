@@ -5,6 +5,21 @@ import Testing
 // Each case opens an administrative connection and one or more store handles.
 @Suite(.serialized, .enabled(if: PostgreSQLTestSchema.configured))
 struct PostgresIntegrationTests {
+    @Test func displacedTallyCooldownAfterReopen() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, _ in
+            let database = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            try await SyncStoreTests().verifyDisplacedCooldown(on: database)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func deferredPeerCountAfterRestart(reset: Bool) async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, _ in
+            let database = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            try await SyncChangesTests().verifyDeferredCredit(reset: reset, on: database)
+        }
+    }
+
     @Test("Shared sync cases on PostgreSQL", arguments: try SharedFixtures.cases("sync.json", as: SyncFixtures.Row.self))
     func sync(_ row: SyncFixtures.Row) async throws {
         try await PostgreSQLTestSchema.withSchema { location, schema, _ in

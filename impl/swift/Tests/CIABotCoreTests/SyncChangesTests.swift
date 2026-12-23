@@ -708,6 +708,10 @@ struct SyncChangesTests {
     func deferredPeerCountAfterRestart(reset: Bool) async throws {
         let db = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: db.directory) }
+        try await verifyDeferredCredit(reset: reset, on: StoreContract { try await GuildStore.open(settings: db.settings) })
+    }
+
+    func verifyDeferredCredit(reset: Bool, on db: StoreContract) async throws {
         let pets = try TallyDefinition(name: "pets", words: [.init(text: "dog")], reaction: "🐶")
         let tallies = try TallyDefinitions(TallyDefinitions.defaults.all + [pets])
         let settings = String(decoding: try SettingsFile.encode(.defaults, tallies), as: UTF8.self)
