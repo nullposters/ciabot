@@ -83,6 +83,84 @@ struct SyncChangesTests {
         }
     }
 
+    @Test("Retrying a refused upload omits withdrawn dossier days", arguments: [false, true])
+    func withdrawnDossierBeforeRetry(reenlist: Bool) async throws {
+        try await withSync { store in
+            let day = try GuildStore.day(at: now)
+            let withdrawn = DossierSnapshot(enlistedAt: now, days: [day: .init(messages: 42)])
+            let retained = DossierSnapshot(enlistedAt: now, days: [day: .init(messages: 10)])
+            let fresh = DossierSnapshot(enlistedAt: now, days: [day: .init(messages: 2)])
+            _ = try await store.importActivity(.init(dossiers: [8: withdrawn, 9: retained]), for: 1, now: now, apply: true)
+            let batch = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+            #expect(try await store.syncUploadData(for: batch, uncertain: false) == batch.data)
+            let original = try #require(SyncEnvelope.decode(batch.data, guild: 1))
+            try #require(original.events.count == 2)
+            guard case .dossier(8, now, let originalDays) = original.events[0] else {
+                Issue.record("The first upload should carry the imported dossier")
+                return
+            }
+            #expect(originalDays == withdrawn.days)
+            try await store.rejectSyncUpload(batch)
+            try #require(try await store.forget(for: 1, user: 8))
+            if reenlist {
+                _ = try await store.importActivity(.init(dossiers: [8: fresh]), for: 1, now: now, apply: true)
+            }
+
+            let bytes = try #require(try await store.syncUploadData(for: batch, uncertain: false))
+            let retry = try #require(SyncEnvelope.decode(bytes, guild: 1))
+            try #require(retry.events.count == 1)
+            guard case .dossier(9, now, let retainedDays) = retry.events[0] else {
+                Issue.record("The retry should carry only the other user's dossier")
+                return
+            }
+            #expect(retainedDays == retained.days)
+            #expect(try await store.syncUploadData(for: batch, uncertain: true) == bytes)
+            await store.acknowledgeSync(batch, message: 3)
+
+            let deletion = try await take(store)
+            try #require(deletion.count == (reenlist ? 2 : 1))
+            guard case .dossier(8, nil, nil) = deletion[0] else {
+                Issue.record("The following batch should carry the deletion")
+                return
+            }
+            if reenlist {
+                guard case .dossier(8, now, nil) = deletion[1],
+                      case .dossier(8, now, let days)? = try await take(store).first else {
+                    Issue.record("Expected the new enlistment and its imported days")
+                    return
+                }
+                #expect(days == fresh.days)
+            }
+            #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+        }
+    }
+
+    @Test("A withdrawn dossier waits for receipt resolution before the empty batch is skipped")
+    func withdrawnDossierAwaitingReceipt() async throws {
+        try await withSync { store in
+            let day = try GuildStore.day(at: now)
+            let snapshot = DossierSnapshot(enlistedAt: now, days: [day: .init(messages: 42)])
+            _ = try await store.importActivity(.init(dossiers: [8: snapshot]), for: 1, now: now, apply: true)
+            let batch = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+            #expect(try await store.syncUploadData(for: batch, uncertain: false) == batch.data)
+            try #require(try await store.forget(for: 1, user: 8))
+            await #expect(throws: TransferError.self) {
+                try await store.syncUploadData(for: batch, uncertain: true)
+            }
+            #expect(try await store.nextSyncBatch(guild: 1, now: now)?.data == batch.data)
+
+            try await store.rejectSyncUpload(batch)
+            #expect(try await store.syncUploadData(for: batch, uncertain: false) == nil)
+            await store.acknowledgeSync(batch)
+            let deletion = try await take(store)
+            try #require(deletion.count == 1)
+            guard case .dossier(8, nil, nil) = deletion[0] else {
+                Issue.record("The skipped retry should leave the deletion queued")
+                return
+            }
+        }
+    }
+
     @Test("Only confirmed imports and committed edits in the active guild produce replacements")
     func confirmedWrites() async throws {
         try await withSync { store in

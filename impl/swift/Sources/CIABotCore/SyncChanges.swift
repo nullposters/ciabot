@@ -23,8 +23,9 @@ enum SyncChange: Sendable {
 package struct SyncBatch: Sendable {
     package let id = UUID()
     package fileprivate(set) var data: Data
-    fileprivate let replacements: Set<String>
-    fileprivate let resets: Set<String>
+    fileprivate var replacements: Set<String>
+    fileprivate var resets: Set<String>
+    fileprivate var dossierSnapshots: Set<String>
     fileprivate(set) var records: [(user: UInt64, message: UInt64)]
     fileprivate(set) var submitted = false
     fileprivate var withdrawn = Set<UInt64>()
@@ -84,6 +85,15 @@ struct SyncSession {
         for batch in prepared { keys.formUnion(batch.resets) }
         for (key, id) in sentResets where id > message { keys.insert(key) }
         return keys
+    }
+
+    fileprivate func withdrawnDossierSnapshots(in batch: SyncBatch) -> Set<String> {
+        batch.dossierSnapshots.filter { key in
+            switch replacements[key] {
+            case .forget, .reenlist: true
+            default: false
+            }
+        }
     }
 
     mutating func append(_ change: SyncChange) {
@@ -225,7 +235,7 @@ extension GuildStore {
         var bytes = overhead
         var events = [SyncEvent]()
         var generations: [Int: UUID] = [:]
-        var replacements = Set<String>(), resets = Set<String>()
+        var replacements = Set<String>(), resets = Set<String>(), dossierSnapshots = Set<String>()
         var batches = [SyncBatch]()
 
         func finish() throws {
@@ -235,11 +245,13 @@ extension GuildStore {
                 return nil
             }
             let data = try SyncEnvelope.encode(guild: guild, events: events, dossierGenerations: generations)
-            batches.append(SyncBatch(data: data, replacements: replacements, resets: resets, records: records))
+            batches.append(SyncBatch(data: data, replacements: replacements, resets: resets,
+                                     dossierSnapshots: dossierSnapshots, records: records))
             events.removeAll(keepingCapacity: true)
             generations.removeAll(keepingCapacity: true)
             replacements.removeAll()
             resets.removeAll()
+            dossierSnapshots.removeAll()
             bytes = overhead
         }
 
@@ -330,7 +342,10 @@ extension GuildStore {
             case .count, .record: return
             // The settings event carries the reset when a deleted tally has no counts event of its own.
             case .settings: resets.formUnion(removedTallyKeys)
-            case .counts, .dossier(_, nil, _), .dossier(_, _, .some): resets.insert(change.key)
+            case .dossier(_, _, .some):
+                dossierSnapshots.insert(change.key)
+                resets.insert(change.key)
+            case .counts, .dossier(_, nil, _): resets.insert(change.key)
             default: break
             }
             replacements.insert(change.key)
@@ -375,15 +390,15 @@ extension GuildStore {
             releaseConnection()
             throw error
         }
-        guard let first = syncSession?.prepared.first, first.id == batch.id else {
+        guard let current = syncSession, let first = current.prepared.first, first.id == batch.id else {
             releaseConnection()
             throw CancellationError()
         }
         let refreshScores = !uncertain && first.replacements.contains { key in
-            if case .raads? = syncSession?.replacements[key] { return true }
+            if case .raads? = current.replacements[key] { return true }
             return false
         }
-        if first.withdrawn.isEmpty, !refreshScores {
+        if first.withdrawn.isEmpty, current.withdrawnDossierSnapshots(in: first).isEmpty, !refreshScores {
             if !first.records.isEmpty, let index = syncSession?.prepared.startIndex {
                 syncSession?.prepared[index].submitted = true
             }
@@ -408,10 +423,14 @@ extension GuildStore {
                 return user
             })
             let scores = try await session.raadsScores(for: Array(refreshed), guild: current.guild)
+            let withdrawnSnapshots = current.withdrawnDossierSnapshots(in: next)
             var events = [SyncEvent]()
             var generations: [Int: UUID] = [:]
             for (index, event) in envelope.events.enumerated() {
                 if case let .record(_, message, _, _) = event, next.withdrawn.contains(message) { continue }
+                // The later queue still carries the deletion in order after any old records.
+                if case .dossier(let user, _, .some) = event,
+                   withdrawnSnapshots.contains(SyncChange.forget(user).key) { continue }
                 generations[events.count] = envelope.dossierGenerations[index]
                 if case let .raads(user, _) = event, refreshed.contains(user) {
                     // Keep the edit queued beyond this pass's cutoff, including past any captured snapshot.
@@ -428,6 +447,10 @@ extension GuildStore {
             let withdrawn = next.withdrawn
             next.records.removeAll { withdrawn.contains($0.message) }
             next.withdrawn.removeAll()
+            // The encoder puts declarations and days replacements for the same user in separate batches.
+            next.dossierSnapshots.subtract(withdrawnSnapshots)
+            next.replacements.subtract(withdrawnSnapshots)
+            next.resets.subtract(withdrawnSnapshots)
             next.submitted = true
             revised = next
             return next.data
@@ -451,12 +474,12 @@ extension GuildStore {
     package func acknowledgeSync(_ batch: SyncBatch, message: UInt64? = nil) async {
         await acquireConnection()
         defer { releaseConnection() }
-        guard syncSession?.prepared.first?.id == batch.id else { return }
+        guard let first = syncSession?.prepared.first, first.id == batch.id else { return }
         syncSession?.prepared.removeFirst()
         if syncSession?.prepared.isEmpty == true { syncSession?.prepared = [] }
         if let message {
-            for key in batch.replacements { syncSession?.sentReplacements[key] = message }
-            for key in batch.resets { syncSession?.sentResets[key] = message }
+            for key in first.replacements { syncSession?.sentReplacements[key] = message }
+            for key in first.resets { syncSession?.sentResets[key] = message }
         }
     }
 
