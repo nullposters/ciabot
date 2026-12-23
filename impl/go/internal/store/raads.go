@@ -64,7 +64,11 @@ func (s *Store) DeleteRaads(ctx context.Context, guildID, userID snowflake.ID) e
 
 // RaadsScores returns every score in a server, ordered by user ID.
 func (s *Store) RaadsScores(ctx context.Context, guildID snowflake.ID) ([]RaadsScore, error) {
-	return listRaads(ctx, s.db, "SELECT user_id, score FROM raads_scores WHERE guild_id = ? ORDER BY user_id", int64(guildID))
+	return raadsScores(ctx, s.db, guildID)
+}
+
+func raadsScores(ctx context.Context, db querier, guildID snowflake.ID) ([]RaadsScore, error) {
+	return listRaads(ctx, db, "SELECT user_id, score FROM raads_scores WHERE guild_id = ? ORDER BY user_id", int64(guildID))
 }
 
 // RaadsLeaderboard returns a server's n highest scores; ties go to the lower user ID (spec

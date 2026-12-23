@@ -335,6 +335,47 @@ func TestSyncStateFromAnotherBot(t *testing.T) {
 	}
 }
 
+// Another bot may have saved a time past the latest one this bot takes. Its counts still have to match.
+func TestSyncCapsLateTimes(t *testing.T) {
+	const late, latest = 1796126400000, 253402300799
+	counts := []any{map[string]any{"user": "7", "count": 4, "last": late}}
+	day := store.EnlistDay(syncTestNow)
+	days := []any{map[string]any{"day": day, "totals": map[string]any{"messages": 2}}}
+	for name, event := range map[string][]map[string]any{
+		"counts and dossier": {
+			{"type": "counts", "tally": "pets", "counts": counts},
+			{"type": "dossier", "user": "7", "enlisted": late, "days": days},
+		},
+		"dossier without days": {
+			{"type": "counts", "tally": "pets", "counts": counts},
+			{"type": "dossier", "user": "7", "enlisted": late},
+		},
+		"state": {{
+			"type":     "state",
+			"settings": "format = 1\n[[tallies]]\nname = \"pets\"\nreaction = \"🐾\"\nwords = { word = [\"cat\"] }\n",
+			"data": map[string]any{
+				"ciabot_data": 1, "tallies": []any{map[string]any{"name": "pets", "counts": counts}},
+				"dossiers": []any{map[string]any{"user": "7", "enlisted": late, "days": days}},
+			},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, st, _, _ := newTestSyncer(t)
+			s.dossiers = true
+			events, _ := s.read(syncFile(t, event...))
+			if err := s.apply(t.Context(), 9000, events, syncTestNow); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := st.TallyCounts(t.Context(), syncTestGuild, "pets"); err != nil || len(got) != 1 || got[0].Count != 4 || got[0].Last.Unix() != latest {
+				t.Errorf("counts = %+v, %v", got, err)
+			}
+			if f, err := st.EnlistFile(t.Context(), syncTestGuild, 7); err != nil || f.Enlisted.Unix() != latest {
+				t.Errorf("dossier = %+v, %v", f, err)
+			}
+		})
+	}
+}
+
 // fakeSyncAPI is a sync channel: its messages, oldest first, and what was posted to it.
 type fakeSyncAPI struct {
 	messages []discord.Message

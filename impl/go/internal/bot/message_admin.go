@@ -67,6 +67,9 @@ func addBulkWords(input, mode string) settingsChange {
 			}
 			offset++
 		}
+		if len(seen)+lengthCut+long == 0 {
+			return "", userErrorf("Give at least one word (several are comma-separated).")
+		}
 		how := "whole word"
 		if matchMode == store.MatchSubstring {
 			how = "substring"
@@ -247,9 +250,7 @@ func changeExclusion(target store.Exclusion, add bool, input string) settingsCha
 				return "", userErrorf("%s isn't left out of %s.", exclusionTarget(target), featureNames(features))
 			}
 		}
-		slices.SortFunc(target.Features, func(a, b store.Feature) int {
-			return slices.Index(store.Features(), a) - slices.Index(store.Features(), b)
-		})
+		target.Features = sortedFeatures(target.Features)
 		switch {
 		case i < 0:
 			s.Exclusions = append(s.Exclusions, target)

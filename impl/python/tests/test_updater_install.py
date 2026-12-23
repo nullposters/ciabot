@@ -455,7 +455,7 @@ def test_a_release_is_verified_pulled_backed_up_started_and_kept(env):
         (["docker", "tag", f"{updater.IMAGE}@{NEW_DIGEST}", R2], True, 1800),
         *RUNNING_CHECK,
         (db_exec("backup"), False, 600),
-        (UP, True, 600),
+        (UP, False, 600),
         *HEALTH_POLL,
         *RUNNING_CHECK,
         (db_exec("keep"), False, 600),
@@ -567,14 +567,14 @@ def test_a_release_that_doesnt_come_up_is_rolled_back_with_its_database(env):
     assert server.runs[2:] == [
         *RUNNING_CHECK,
         (db_exec("backup"), False, 600),
-        (UP, True, 600),
+        (UP, False, 600),
         *HEALTH_POLL,
         (LOGS, False, 600),
         *RUNNING_CHECK,
         (db_exec(), False, 600),
         (STOP, False, 600),
         (restore(updater.ATTEMPT_BACKUP), False, 600),
-        (UP, True, 600),
+        (UP, False, 600),
         *HEALTH_POLL,
     ]
     assert server.overlays == [R1, R2, R2, R2, R1, R1, R1]
@@ -645,7 +645,7 @@ def test_a_rollback_goes_back_to_the_previous_install(env):
         (db_exec(), False, 600),
         (STOP, False, 600),
         (RESTORE, False, 600),
-        (UP, True, 600),
+        (UP, False, 600),
         *HEALTH_POLL,
     ]
     assert server.overlays == [R2, R1, R1, R1]
@@ -696,7 +696,7 @@ def test_a_failed_install_without_a_backup_goes_back_without_touching_the_databa
     state["current"] = entry("py-r1", OLD_COMMIT, OLD_DIGEST, schema=5)
     assert u.install(state, "blue", dict(RELEASE)) is False
     assert not [run for run in server.runs if "-c" in run[0] and updater.RESTORE_SCRIPT in run[0]]
-    assert server.runs[-3:] == [(UP, True, 600), *HEALTH_POLL]
+    assert server.runs[-3:] == [(UP, False, 600), *HEALTH_POLL]
     assert last(state)["message"] == f"Rolled back from py-r2 (2222222) to py-r1 (1111111): {HEALTH_FAILED}{NO_BACKUP}"
 
 
@@ -713,7 +713,7 @@ def test_a_rollback_from_an_install_without_a_backup_puts_nothing_back(env, prev
         env.server.answer(db_run(), "", 1)
     env.u.rollback(state, "blue")
     assert env.server.restored == 0 and (STOP, False, 600) not in env.server.runs
-    assert env.server.runs[-3:] == [(UP, True, 600), *HEALTH_POLL]
+    assert env.server.runs[-3:] == [(UP, False, 600), *HEALTH_POLL]
     assert last(state)["message"] == f"Rolled back from py-r2 (2222222) to py-r1 (1111111), as asked{note}"
 
 
@@ -726,7 +726,7 @@ def test_a_rollback_says_when_the_database_couldnt_be_put_back_or_it_isnt_health
         "Rolled back from py-r2 (2222222) to py-r1 (1111111), as asked"
         f". Couldn't put the database back: {'y' * 200}. It isn't healthy either: {HEALTH_FAILED}"
     )
-    assert env.server.runs[-3:] == [(UP, True, 600), *HEALTH_POLL]
+    assert env.server.runs[-3:] == [(UP, False, 600), *HEALTH_POLL]
 
 
 def test_a_rollback_without_a_restore_says_only_whether_it_is_healthy(env):

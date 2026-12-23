@@ -158,12 +158,77 @@ type DataImport struct {
 	ExactFiles bool
 }
 
+// ServerData is what a server's settings and data files hold, all read at one moment.
+type ServerData struct {
+	Settings Settings
+	Tallies  []Tally
+	// Counts are each tally's counts, by tally name and ordered by user ID. Every tally has an entry.
+	Counts map[string][]TallyCount
+	Raads  []RaadsScore
+	Files  []EnlistFile
+}
+
+// ServerData reads everything a server's settings and data files hold, in one transaction.
+func (s *Store) ServerData(ctx context.Context, guildID snowflake.ID) (ServerData, error) {
+	var out ServerData
+	err := s.inTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		out, err = serverData(ctx, tx, guildID)
+		return err
+	})
+	if err != nil {
+		return ServerData{}, fmt.Errorf("read data of guild %s: %w", guildID, err)
+	}
+	return out, nil
+}
+
+func serverData(ctx context.Context, tx *sql.Tx, guildID snowflake.ID) (ServerData, error) {
+	out := ServerData{Counts: map[string][]TallyCount{}}
+	var err error
+	if out.Settings, err = loadSettings(ctx, tx, guildID); err != nil {
+		return ServerData{}, err
+	}
+	if out.Tallies, err = listTallies(ctx, tx, guildID); err != nil {
+		return ServerData{}, err
+	}
+	for _, t := range out.Tallies {
+		if out.Counts[t.Name], err = tallyCounts(ctx, tx, guildID, t.Name); err != nil {
+			return ServerData{}, fmt.Errorf("counts of tally %q: %w", t.Name, err)
+		}
+	}
+	if out.Raads, err = raadsScores(ctx, tx, guildID); err != nil {
+		return ServerData{}, err
+	}
+	if out.Files, err = enlistFilesOf(ctx, tx, guildID); err != nil {
+		return ServerData{}, err
+	}
+	return out, nil
+}
+
 // ImportData applies d to the server in one transaction. It returns the tallies in d.Counts that
 // the server doesn't have, which are skipped.
 func (s *Store) ImportData(ctx context.Context, guildID snowflake.ID, d DataImport) (skipped []string, err error) {
+	return s.importData(ctx, guildID, d, nil)
+}
+
+// ImportDataOver is ImportData, giving before the server's data as it was just before d is applied,
+// in the same transaction: what before sees is exactly what d replaces.
+func (s *Store) ImportDataOver(ctx context.Context, guildID snowflake.ID, d DataImport, before func(ServerData)) error {
+	_, err := s.importData(ctx, guildID, d, before)
+	return err
+}
+
+func (s *Store) importData(ctx context.Context, guildID snowflake.ID, d DataImport, before func(ServerData)) (skipped []string, err error) {
 	defer s.changing(ctx)()
 	var changes []Change
 	err = s.inTx(ctx, func(tx *sql.Tx) error {
+		if before != nil {
+			cur, err := serverData(ctx, tx, guildID)
+			if err != nil {
+				return err
+			}
+			before(cur)
+		}
 		var applyErr error
 		skipped, changes, applyErr = importData(ctx, tx, guildID, d)
 		return applyErr

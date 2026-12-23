@@ -3,7 +3,6 @@ package bot
 import (
 	"cmp"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 
@@ -60,42 +59,46 @@ func (r *fileReader) dossierSetting(key string, v any, s *store.Settings) {
 	case "dossiers_enabled":
 		r.boolean(key, v, &s.DossiersEnabled)
 	case "dossier_interests":
-		if names, ok := r.textList(key, v); ok {
-			s.DossierInterests = names
-		}
+		s.DossierInterests, _ = r.textList(key, v)
 	case "dossier_channels":
-		if ids, ok := r.ids(key, v, "a list of channel IDs"); ok {
-			slices.Sort(ids)
-			s.DossierChannels = ids
-		}
+		s.DossierChannels = r.ids(key, v, "a list of channel IDs")
+		slices.Sort(s.DossierChannels)
 	case "dossier_examples":
-		tables, ok := r.tables(key, v, map[string]tableField{
+		tables := r.tables(key, v, map[string]tableField{
 			"interest": {isText, "text"}, "examples": {isList, "a list of text"},
 		}, "interest", "examples")
-		if !ok {
-			return
-		}
 		s.DossierExamples = nil
 		for i, t := range tables {
-			if examples, ok := r.textList(fmt.Sprintf("%s[%d].examples", key, i+1), t["examples"]); ok {
-				s.DossierExamples = append(s.DossierExamples, store.InterestExamples{Interest: t["interest"].(string), Examples: examples})
+			examples, ok := []string(nil), false
+			if isList(t["examples"]) {
+				examples, ok = r.textList(fmt.Sprintf("%s[%d].examples", key, i+1), t["examples"])
+			}
+			if !ok && len(examples) == 0 {
+				examples = []string{"x"} // for the checks of the whole list: the problem is recorded
+			}
+			if interest, isName := t["interest"].(string); isName {
+				s.DossierExamples = append(s.DossierExamples, store.InterestExamples{Interest: interest, Examples: examples})
 			}
 		}
 	case "dossier_reactions":
-		tables, ok := r.tables(key, v, map[string]tableField{
+		tables := r.tables(key, v, map[string]tableField{
 			"interest": {isText, "text"}, "reaction": {isText, "text"},
 		}, "interest", "reaction")
-		if !ok {
-			return
-		}
 		s.DossierReactions = nil
 		for i, t := range tables {
-			reaction := strings.TrimSpace(t["reaction"].(string))
-			if _, err := parseReaction(reaction); err != nil {
-				r.problem("`%s[%d].reaction`: %v", key, i+1, err)
-				continue
+			reaction, ok := t["reaction"].(string)
+			if reaction = strings.TrimSpace(reaction); ok {
+				if _, err := parseReaction(reaction); err != nil {
+					r.problem("`%s[%d].reaction`: %v", key, i+1, err)
+					ok = false
+				}
 			}
-			s.DossierReactions = append(s.DossierReactions, store.InterestReaction{Interest: t["interest"].(string), Reaction: reaction})
+			if !ok {
+				reaction = "x" // for the checks of the whole list: the problem is recorded
+			}
+			if interest, isName := t["interest"].(string); isName {
+				s.DossierReactions = append(s.DossierReactions, store.InterestReaction{Interest: interest, Reaction: reaction})
+			}
 		}
 	}
 }
@@ -150,18 +153,43 @@ func dropMissingDossierChannels(s *store.Settings, has func(snowflake.ID) bool) 
 	return note + "."
 }
 
-// dossierSettingChanges lists what an import changes in the dossier lists.
-func dossierSettingChanges(a, b settingsData) []string {
-	var lines []string
+// dossierSettingChanges lists what an import changes in the dossier lists: the examples and
+// reactions it removes, and everything else.
+func dossierSettingChanges(a, b settingsData) (gone, lines []string) {
+	entries := func(g, changed []string) { gone, lines = append(gone, g...), append(lines, changed...) }
 	if !slices.Equal(a.DossierInterests, b.DossierInterests) {
-		lines = append(lines, listChange("Dossier interests", a.DossierInterests, b.DossierInterests))
+		entries(splitListChange("Dossier interests", a.DossierInterests, b.DossierInterests))
 	}
-	if !reflect.DeepEqual(a.DossierExamples, b.DossierExamples) {
-		lines = append(lines, "Examples of dossier interests change.")
+	examplesOf := func(e fileInterestExamples) string {
+		return "Examples of interest **" + escapeMarkdown(e.Interest) + "**"
 	}
-	if !slices.Equal(a.DossierReactions, b.DossierReactions) {
-		lines = append(lines, "Reactions for dossier interests change.")
-	}
+	entries(entryChanges(a.DossierExamples, b.DossierExamples,
+		func(e fileInterestExamples) string { return e.Interest },
+		func(a, b fileInterestExamples) bool {
+			return a.Interest == b.Interest && slices.Equal(a.Examples, b.Examples)
+		},
+		entryTexts[fileInterestExamples]{
+			added:   func(e fileInterestExamples) string { return listChange(examplesOf(e), nil, e.Examples) },
+			removed: func(e fileInterestExamples) string { return listChange(examplesOf(e), e.Examples, nil) },
+			changed: func(old, e fileInterestExamples) string { return listChange(examplesOf(e), old.Examples, e.Examples) },
+			loses:   func(old, e fileInterestExamples) bool { return losesAny(old.Examples, e.Examples) },
+			order:   "Examples of interests: new order",
+		}))
+	entries(entryChanges(a.DossierReactions, b.DossierReactions,
+		func(r fileInterestReaction) string { return r.Interest },
+		func(a, b fileInterestReaction) bool { return a == b },
+		entryTexts[fileInterestReaction]{
+			added: func(r fileInterestReaction) string {
+				return fmt.Sprintf("New reaction for interest **%s**: %s", escapeMarkdown(r.Interest), r.Reaction)
+			},
+			removed: func(r fileInterestReaction) string {
+				return fmt.Sprintf("No more reaction for interest **%s** (%s)", escapeMarkdown(r.Interest), r.Reaction)
+			},
+			changed: func(old, r fileInterestReaction) string {
+				return fmt.Sprintf("Reaction for interest **%s**: %s → %s", escapeMarkdown(r.Interest), old.Reaction, r.Reaction)
+			},
+			order: "Reactions for interests: new order",
+		}))
 	if !slices.Equal(a.DossierChannels, b.DossierChannels) {
 		show := func(ids []int64) string {
 			if len(ids) == 0 {
@@ -169,7 +197,12 @@ func dossierSettingChanges(a, b settingsData) []string {
 			}
 			return "only " + pluralCount(len(ids), "channel")
 		}
-		lines = append(lines, "Dossiers record in: "+show(a.DossierChannels)+" → "+show(b.DossierChannels))
+		line := []string{"Dossiers record in: " + show(a.DossierChannels) + " → " + show(b.DossierChannels)}
+		if losesAny(a.DossierChannels, b.DossierChannels) {
+			entries(line, nil)
+		} else {
+			entries(nil, line)
+		}
 	}
-	return lines
+	return gone, lines
 }

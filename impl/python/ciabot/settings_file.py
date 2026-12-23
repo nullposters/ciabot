@@ -82,14 +82,10 @@ def dump(settings: GuildSettings, tallies: list[Tally], header: str = "") -> str
     # written only when it has a topic.
     if data["random_mode"] == "words":
         del data["random_mode"]
-    # Dossiers are planned in the spec (section 10), so while other implementations lack them (spec
-    # 2.3 allows this) their keys are written only when set, and an exclusion from every feature
-    # leaves out its features, which every implementation reads as all of its own.
-    if not data["dossiers_enabled"]:
-        del data["dossiers_enabled"]
-    for key in ("dossier_interests", "dossier_examples", "dossier_reactions", "dossier_channels"):
-        if not data[key]:
-            del data[key]
+    # The dossier keys are always written (spec 2.3): a key left out keeps the importer's value, so a
+    # file without them wouldn't turn another bot's dossiers off or empty its lists, and a sync
+    # push (spec 13.5) wouldn't make the bots the same. An exclusion from every feature leaves out
+    # its features, which every implementation reads as all of its own.
     # Python only, not in the spec yet (#160): written only when a model is picked.
     if not data["dossier_model"]:
         del data["dossier_model"]

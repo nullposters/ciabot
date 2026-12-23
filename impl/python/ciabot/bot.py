@@ -81,10 +81,17 @@ def channel_ids(channel: MessageableChannel) -> set[int]:
     return ids
 
 
+_WEBHOOK_REFUSED = re.compile(r"discord|clyde", re.IGNORECASE)
+
+
 def webhook_username(name: str) -> str:
-    # Discord refuses webhook names containing "discord" or "clyde", and longer than 80 characters.
-    cleaned = re.sub(r"discord|clyde", "", name, flags=re.IGNORECASE).strip()
-    return (cleaned or "Citizen")[:80]
+    """The name a replay goes out under (spec 4.5). Discord refuses webhook names containing
+    "discord" or "clyde", and longer than 80 characters. Removing one can join the letters around
+    it into another ("disdiscordcord"), so they're removed until none is left."""
+    cleaned = name
+    while (shorter := _WEBHOOK_REFUSED.sub("", cleaned)) != cleaned:
+        cleaned = shorter
+    return (cleaned.strip() or "Citizen")[:80]
 
 
 # A text-only bot: don't warn that voice libraries are missing.

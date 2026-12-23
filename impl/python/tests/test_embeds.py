@@ -180,3 +180,17 @@ def test_rule_problems():
     assert rule_problems([Rule("www.a.com", "fixer.app")]) == [
         "the embed fix for www.a.com must be written like instagram.com → kkinstagram.com"
     ]
+
+
+# A link ends at any whitespace (spec 3.1, 3.5), so the text after it is kept as the user wrote it.
+@pytest.mark.parametrize("space", ["\u3000", "\u00a0", "\u2028"])
+def test_text_after_a_link_and_unicode_whitespace_is_kept(space):
+    assert fix_text(f"https://x.com/a/status/1#f{space}secret words", DEFAULT_RULES) == (
+        f"https://fxtwitter.com/a/status/1{space}secret words"
+    )
+    fixed = fix_text(f"https://x.com/a/status/1?s=20{space}hello=world bye", DEFAULT_RULES, random.Random(1))
+    assert fixed is not None and fixed.endswith(f"{space}hello=world bye")
+    assert find_fixes(f"https://x.com/a/status/1{space}https://x.com/b/status/2", DEFAULT_RULES).links == [
+        "https://fxtwitter.com/a/status/1",
+        "https://fxtwitter.com/b/status/2",
+    ]

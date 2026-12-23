@@ -444,6 +444,22 @@ def test_webhook_username():
     assert len(webhook_username("x" * 100)) == 80
 
 
+@pytest.mark.parametrize(
+    ("name", "sent"),
+    [
+        ("disdiscordcord", "Citizen"),
+        ("clclydeyde", "Citizen"),
+        ("DisDISCORDcord Fan", "Fan"),
+        ("cldiscordyde fan", "fan"),
+        ("dis clyde cord", "dis  cord"),
+        ("Clyde" * 20 + "x", "x"),
+        ("  Fan  ", "Fan"),
+    ],
+)
+def test_a_webhook_name_never_holds_a_refused_word(name, sent):
+    assert webhook_username(name) == sent
+
+
 def forbidden():
     response = type("R", (), {"status": 403, "reason": "Forbidden"})()
     return discord.Forbidden(response, {"code": 50001, "message": "Missing Access"})
