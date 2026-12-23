@@ -446,7 +446,11 @@ def test_the_checkout_follows_its_branch_when_github_signed_it(setup):
 
     def handle(args):
         if args[0] == "deploy/signatures.sh":
-            return "", 0 if args[1] == "installed" else signed["value"]
+            if args[1] == "installed":
+                return "", 0
+            return ("Not deploying 3333333: commit 4444444 isn't signed\n" if signed["value"] == 1 else ""), signed[
+                "value"
+            ]
         if args[:2] == ["git", "merge"]:
             return "", 0
         return real(args)
@@ -458,4 +462,10 @@ def test_the_checkout_follows_its_branch_when_github_signed_it(setup):
     signed["value"] = 1
     u.run({"check"})
     assert not [c for c in server.calls if c[:2] == ["git", "merge"]]
-    assert "Not updating the checkout" in logs[-1] or any("Not updating the checkout" in line for line in logs)
+    refusals = [line for line in logs if line.startswith("Not updating the checkout")]
+    assert refusals == ["Not updating the checkout: Not deploying 3333333: commit 4444444 isn't signed"]
+    # signatures.sh says it only once; later runs add nothing to the log.
+    signed["value"] = 2
+    u.run({"check"})
+    assert [line for line in logs if line.startswith("Not updating the checkout")] == refusals
+    assert not [c for c in server.calls if c[:2] == ["git", "merge"]]

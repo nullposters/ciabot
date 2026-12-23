@@ -448,12 +448,15 @@ class GitServer(FakeServer):
 
     def __init__(self, root):
         super().__init__(root)
-        self.signatures = "signed"  # or "unsigned", or "missing" when GitHub's key isn't installed
+        # Or "unsigned"; "refused" when it was already, and said so; "missing" when GitHub's key isn't installed.
+        self.signatures = "signed"
 
     def handle(self, args):
         if args[0] == "deploy/signatures.sh":
             if args[1] == "installed":
                 return "", 1 if self.signatures == "missing" else 0
+            if self.signatures == "refused":
+                return "", 1
             return ("3333333 isn't signed by GitHub\n", 1) if self.signatures == "unsigned" else ("", 0)
         if args[:2] == ["git", "merge"]:
             return "", 0
@@ -585,6 +588,7 @@ MERGE = (["git", "merge", "--ff-only", "--quiet", UPSTREAM], False, 1800)
             [SYMBOLIC_REF, HEAD, FETCH, UPSTREAM_REF, INSTALLED, SIGNED],
             ["Not updating the checkout: 3333333 isn't signed by GitHub"],
         ),
+        (True, UPSTREAM, "refused", "", [SYMBOLIC_REF, HEAD, FETCH, UPSTREAM_REF, INSTALLED, SIGNED], []),
         (
             True,
             UPSTREAM,
@@ -594,7 +598,17 @@ MERGE = (["git", "merge", "--ff-only", "--quiet", UPSTREAM], False, 1800)
             ["git merge failed: local changes, or the branch history was rewritten"],
         ),
     ],
-    ids=["pinned", "no upstream", "up to date", "fetch fails", "signed", "no key", "unsigned", "merge fails"],
+    ids=[
+        "pinned",
+        "no upstream",
+        "up to date",
+        "fetch fails",
+        "signed",
+        "no key",
+        "unsigned",
+        "refused before",
+        "merge fails",
+    ],
 )
 def test_the_checkout_follows_its_branch(bot, branch, upstream, signatures, fails, calls, logged):
     bot.server.branch, bot.server.upstream, bot.server.signatures = branch, upstream, signatures

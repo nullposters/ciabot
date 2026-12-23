@@ -419,7 +419,9 @@ class Updater:
         if self.cmd("deploy/signatures.sh", "installed", check=False).returncode == 0:
             check = self.cmd("deploy/signatures.sh", "check", before, upstream, check=False)
             if check.returncode != 0:
-                self.log(f"Not updating the checkout: {(check.stdout + check.stderr).strip()}")
+                # signatures.sh says why once per refused commit, and nothing on later runs.
+                if reason := (check.stdout + check.stderr).strip():
+                    self.log(f"Not updating the checkout: {reason}")
                 return
         if self.cmd("git", "merge", "--ff-only", "--quiet", upstream, check=False).returncode != 0:
             self.log("git merge failed: local changes, or the branch history was rewritten")
