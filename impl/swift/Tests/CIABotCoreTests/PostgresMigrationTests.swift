@@ -49,9 +49,9 @@ extension PostgresIntegrationTests {
             async let first: Void = openAndClose(location, schema)
             async let second: Void = openAndClose(location, schema)
             _ = try await (first, second)
-            #expect(try await versions(admin) == [1, 2, 3, 4])
+            #expect(try await versions(admin) == [1, 2, 3, 4, 5])
             try await openAndClose(location, schema)
-            #expect(try await versions(admin) == [1, 2, 3, 4])
+            #expect(try await versions(admin) == [1, 2, 3, 4, 5])
         }
     }
 
@@ -73,7 +73,7 @@ extension PostgresIntegrationTests {
             #expect(scores.first?.column("score")?.integer == 100)
             try await admin.query("DROP INDEX dossier_expiry")
             try await openAndClose(location, schema)
-            #expect(try await versions(admin) == [1, 2, 3, 4])
+            #expect(try await versions(admin) == [1, 2, 3, 4, 5])
             let upgraded = try await admin.query("SELECT score FROM raads_scores WHERE user_id = '456'")
             #expect(upgraded.first?.column("score")?.integer == 100)
         }
@@ -97,7 +97,7 @@ extension PostgresIntegrationTests {
             #expect(partial.isEmpty)
             try await admin.query("DROP TABLE sync_versions")
             let upgraded = try await GuildStore.open(postgresql: location, schema: schema)
-            #expect(try await versions(admin) == [1, 2, 3, 4])
+            #expect(try await versions(admin) == [1, 2, 3, 4, 5])
             #expect(try await upgraded.raadsScore(for: 1, user: 5) == 0)
             #expect(try await upgraded.startSync(guild: 1, channel: 2, startingAfter: .max) == .max)
             try await upgraded.close()
@@ -114,10 +114,11 @@ extension PostgresIntegrationTests {
             try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
             try await store.close()
             try await admin.query("DROP TABLE sync_channel_items")
-            try await admin.query("DELETE FROM schema_migrations WHERE version = 4")
+            try await admin.query("ALTER TABLE sync_seen DROP COLUMN pending_count_author, DROP COLUMN pending_count_at")
+            try await admin.query("DELETE FROM schema_migrations WHERE version >= 4")
 
             let upgraded = try await GuildStore.open(postgresql: location, schema: schema)
-            #expect(try await versions(admin) == [1, 2, 3, 4])
+            #expect(try await versions(admin) == [1, 2, 3, 4, 5])
             try await upgraded.startSync(guild: 1, channel: 2, startingAfter: 0)
             let day = try GuildStore.day(at: now)
             try await upgraded.applySync(.init(events: [
@@ -136,9 +137,9 @@ extension PostgresIntegrationTests {
             #expect(ledger.isEmpty)
             try await admin.query("DROP TABLE unrelated")
             try await openAndClose(location, schema)
-            try await admin.query("INSERT INTO schema_migrations (version) VALUES (5)")
+            try await admin.query("INSERT INTO schema_migrations (version) VALUES (6)")
             await #expect(throws: PostgreSQLStoreError.schema) { try await openAndClose(location, schema) }
-            #expect(try await versions(admin) == [1, 2, 3, 4, 5])
+            #expect(try await versions(admin) == [1, 2, 3, 4, 5, 6])
         }
     }
 

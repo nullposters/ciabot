@@ -42,10 +42,12 @@ package struct TallyCountUpdate: Sendable {
 
     /// Read the previous value for `key` and save the result in the same transaction.
     /// A nil result leaves the stored value untouched. The match still carries its reaction.
-    package func countToSave(after previous: TallyCount?) throws(CountError) -> TallyCount? {
-        if cooldownSeconds > 0, let previous, previous.total > 0,
-            messageTimestamp < previous.lastCountedAt.addingTimeInterval(TimeInterval(cooldownSeconds)) {
-            return nil
+    package func countToSave(after previous: TallyCount?, lastDisplacedCreditAt: Date? = nil) throws(CountError) -> TallyCount? {
+        if cooldownSeconds > 0 {
+            if let previous, previous.total > 0,
+               messageTimestamp < previous.lastCountedAt.addingTimeInterval(TimeInterval(cooldownSeconds)) { return nil }
+            if let lastDisplacedCreditAt,
+               messageTimestamp < lastDisplacedCreditAt.addingTimeInterval(TimeInterval(cooldownSeconds)) { return nil }
         }
         let total = previous?.total ?? 0
         guard total < .max else { throw .overflow }

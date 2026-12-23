@@ -159,6 +159,30 @@ struct StoreSession: Sendable {
         return try rows.first.map(Self.count)
     }
 
+    /// Replacements can remove a locally accepted count until its event appears in history.
+    /// Its timestamp still participates in the cooldown check while the credit awaits replay.
+    func countForCooldown(for key: TallyCount.Key) async throws -> (count: TallyCount?, lastDisplacedCreditAt: Date?) {
+        let rows = try await database.query("""
+            SELECT total, last_counted_at, last_displaced_at FROM (
+                SELECT MAX(pending_count_at) AS last_displaced_at FROM sync_seen
+                WHERE guild = $1 AND pending_item = $2 AND pending_count_author = $3 AND displaced = 1
+            ) pending
+            LEFT JOIN tally_counts ON guild_id = $1 AND tally_name = $4 AND author_id = $3
+            """, [.id(key.guildID), .text("counts:" + key.tallyName), .id(key.originalAuthorID), .text(key.tallyName)])
+        guard let row = rows.first else { throw GuildStore.StoreError.invalidStoredValue }
+        let count = row.column("total") == nil ? nil : try Self.count(row)
+        let lastDisplacedCreditAt = row.column("last_displaced_at")?.double.map(Date.init(timeIntervalSinceReferenceDate:))
+        return (count, lastDisplacedCreditAt)
+    }
+
+    /// A local replacement ends the cooldown for earlier local credits, even while they await replay.
+    func clearPendingTallyCooldowns(_ name: String, guild: UInt64) async throws {
+        _ = try await database.query("""
+            UPDATE sync_seen SET pending_count_author = NULL, pending_count_at = NULL
+            WHERE guild = $1 AND pending_item = $2 AND pending_count_author IS NOT NULL
+            """, [.id(guild), .text("counts:" + name)])
+    }
+
     func saveCount(_ count: TallyCount, for key: TallyCount.Key) async throws {
         _ = try await database.query("""
             INSERT INTO tally_counts (guild_id, tally_name, author_id, total, last_counted_at)

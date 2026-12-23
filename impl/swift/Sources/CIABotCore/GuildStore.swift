@@ -172,6 +172,7 @@ package actor GuildStore {
             for removed in oldTallies.all where !names.contains(removed.name) {
                 try await session.deleteTally(removed.name, for: guildID)
                 if local {
+                    try await session.clearPendingTallyCooldowns(removed.name, guild: guildID)
                     stage(.counts(removed.name), guild: guildID)
                 } else {
                     // Deletion cascades to the counts. A later definition can reuse this name
@@ -333,6 +334,7 @@ extension GuildStore {
         try await transaction {
             _ = try await requireTally(name, for: guildID)
             try await session.resetTally(name, for: guildID)
+            try await session.clearPendingTallyCooldowns(name, guild: guildID)
             stage(.counts(name), guild: guildID)
         }
     }
@@ -340,6 +342,7 @@ extension GuildStore {
     package func deleteTally(_ name: String, for guildID: UInt64) async throws {
         try await transaction {
             guard try await session.deleteTally(name, for: guildID) else { throw StoreError.unknownTally(name) }
+            try await session.clearPendingTallyCooldowns(name, guild: guildID)
             stage(.settings, guild: guildID)
             // A tally recreated before the next send must lose the old counts on peers.
             stage(.counts(name), guild: guildID)
@@ -369,11 +372,19 @@ extension GuildStore {
             let update = TallyCountUpdate(
                 tally: tally, guildID: guildID, originalAuthorID: originalAuthorID, messageTimestamp: timestamp
             )
-            let previous = try await session.count(for: update.key)
-            guard var next = try update.countToSave(after: previous) else { return (nil, update.reaction) }
-            if let messageID, syncSession?.guild == guildID {
-                guard try await rememberSyncSource(guild: guildID, tally: name, message: messageID,
-                                                   pending: "counts:" + name) else { return (nil, update.reaction) }
+            let isSyncing = syncSession?.guild == guildID
+            let (previous, lastDisplacedCreditAt) = if isSyncing && tally.cooldownSeconds > 0 {
+                try await session.countForCooldown(for: update.key)
+            } else {
+                (try await session.count(for: update.key), nil as Date?)
+            }
+            guard var next = try update.countToSave(after: previous, lastDisplacedCreditAt: lastDisplacedCreditAt) else {
+                return (nil, update.reaction)
+            }
+            if let messageID, isSyncing {
+                guard try await rememberPendingTallyCredit(update.key, message: messageID, at: timestamp) else {
+                    return (nil, update.reaction)
+                }
                 if let previous, previous.lastCountedAt > timestamp {
                     next = TallyCount(total: next.total, lastCountedAt: previous.lastCountedAt)
                 }

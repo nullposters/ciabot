@@ -223,9 +223,15 @@ final class SQLiteStoreDatabase: StoreDatabase {
             CREATE TABLE IF NOT EXISTS sync_seen (
                 guild TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, seen_at REAL NOT NULL,
                 pending_item TEXT, displaced INTEGER NOT NULL DEFAULT 0,
+                pending_count_author TEXT, pending_count_at REAL,
                 PRIMARY KEY (guild, kind, message)
             )
             """)
+        let seenColumns = try await database.query("PRAGMA table_info(sync_seen)")
+        if !seenColumns.contains(where: { $0.column("name")?.string == "pending_count_author" }) {
+            _ = try await database.query("ALTER TABLE sync_seen ADD COLUMN pending_count_author TEXT")
+            _ = try await database.query("ALTER TABLE sync_seen ADD COLUMN pending_count_at REAL")
+        }
         _ = try await database.query("""
             CREATE INDEX IF NOT EXISTS sync_pending ON sync_seen (guild,pending_item) WHERE pending_item IS NOT NULL
             """)

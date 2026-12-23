@@ -108,7 +108,8 @@ private extension StoreSession {
     func finishCredit(guild: UInt64, tally: String?, message: UInt64, now: Date) async throws {
         _ = try await database.query("""
             INSERT INTO sync_seen (guild,kind,message,seen_at) VALUES ($1,$2,$3,$4)
-            ON CONFLICT (guild,kind,message) DO UPDATE SET pending_item = NULL, displaced = 0
+            ON CONFLICT (guild,kind,message) DO UPDATE SET
+                pending_item = NULL, displaced = 0, pending_count_author = NULL, pending_count_at = NULL
             """, [.id(guild), .text(tally.map { "count:" + $0 } ?? "record"), .id(message),
                   .float(now.timeIntervalSince1970)])
     }
@@ -179,6 +180,17 @@ extension GuildStore {
         if pending != nil && !fresh(message, now: now) { return false }
         return try await session.remember(guild: guild, kind: tally.map { "count:" + $0 } ?? "record",
                                           message: message, now: now, pending: pending)
+    }
+
+    func rememberPendingTallyCredit(_ key: TallyCount.Key, message: UInt64, at: Date) async throws -> Bool {
+        let now = syncSession?.now() ?? Date()
+        guard fresh(message, now: now) else { return false }
+        let rows = try await session.database.query("""
+            INSERT INTO sync_seen (guild,kind,message,seen_at,pending_item,pending_count_author,pending_count_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING RETURNING message
+            """, [.id(key.guildID), .text("count:" + key.tallyName), .id(message), .float(now.timeIntervalSince1970),
+                  .text("counts:" + key.tallyName), .id(key.originalAuthorID), .float(at.timeIntervalSinceReferenceDate)])
+        return !rows.isEmpty
     }
 
     func rememberDossierGeneration(guild: UInt64, message: UInt64, generation: UUID) async throws {

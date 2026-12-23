@@ -359,5 +359,8 @@ actor PostgreSQLDatabase: StoreDatabase {
         UNION ALL
         SELECT guild_id, 'counts:' || name FROM tallies WHERE guild_id IN (SELECT guild FROM sync_cursor)
         """,
+    ], [
+        "ALTER TABLE sync_seen ADD COLUMN pending_count_author text COLLATE \"C\"",
+        "ALTER TABLE sync_seen ADD COLUMN pending_count_at double precision",
     ]]
 }

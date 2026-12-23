@@ -90,7 +90,10 @@ extension GuildStore {
                 guard counts != before else { continue }
                 if apply {
                     try await session.replaceCounts(counts, for: name, guild: guild)
-                    if local { stage(.counts(name), guild: guild) }
+                    if local {
+                        try await session.clearPendingTallyCooldowns(name, guild: guild)
+                        stage(.counts(name), guild: guild)
+                    }
                 }
                 if counts.isEmpty {
                     result.changes.append("Clear all \(before.count) stored counts for tally \(name).")

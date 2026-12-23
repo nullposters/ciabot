@@ -18,6 +18,8 @@ struct SyncStoreTests {
         }
         try await db.withSQL { sql in
             _ = try await sql.query("DROP TABLE sync_channel_items")
+            _ = try await sql.query("ALTER TABLE sync_seen DROP COLUMN pending_count_author")
+            _ = try await sql.query("ALTER TABLE sync_seen DROP COLUMN pending_count_at")
         }
         try await db.withStore { store in
             try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
@@ -26,6 +28,33 @@ struct SyncStoreTests {
                 .record(user: 5, message: SyncRoleProtocol.firstID(at: now), day: day, totals: .init(messages: 1))
             ]), guild: 1, channel: 2, message: 1, now: now)
             #expect(try await store.dossier(for: 1, user: 5, now: now)?.days[day]?.messages == 1)
+        }
+    }
+
+    @Test("A displaced tally credit keeps its cooldown through restart until a later local reset")
+    func displacedTallyCooldownAfterReopen() async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let first = SyncRoleProtocol.firstID(at: now)
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.createTally(.init(name: "slow", words: [.init(text: "js")], reaction: "👀", cooldownSeconds: 60), for: 1)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+            let credit = try await store.recordMatch("slow", for: 1, originalAuthorID: 8, at: now, messageID: first)
+            #expect(credit.count?.total == 1)
+            let batch = try #require(try await store.nextSyncBatch(guild: 1, now: now))
+            await store.acknowledgeSync(batch, message: 2)
+            try await store.applySync(.init(events: [.counts(tally: "slow", counts: [:])]),
+                                      guild: 1, channel: 2, message: 1, now: now)
+        }
+        try await db.withStore { store in
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+            let duringReplay = try await store.recordMatch("slow", for: 1, originalAuthorID: 8, at: now + 2, messageID: first + 1)
+            #expect(duringReplay.count == nil)
+
+            try await store.resetTally("slow", for: 1)
+            let afterReset = try await store.recordMatch("slow", for: 1, originalAuthorID: 8, at: now + 4, messageID: first + 2)
+            #expect(afterReset.count?.total == 1)
         }
     }
 
