@@ -388,6 +388,56 @@ import Testing
         try await store.close()
     }
 
+    @Test("Rejected uploads keep retrying without restarting a slow ordered download")
+    func uploadRejectionsDuringDownload() async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100)
+        try await store.setRaadsScore(80, for: 2, user: 50)
+        let channel = TestSyncChannel()
+        let (blocked, resume) = AsyncStream<Void>.makeStream()
+        let (ticks, timer) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient { call in
+            if case .api(.createMessage) = call.request.endpoint { return .init(403) }
+            return try await channel.respond(call)
+        }
+        func attempts() async -> Int {
+            await client.calls.filter { call in
+                if case .api(.createMessage) = call.request.endpoint { return true }
+                return false
+            }.count
+        }
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
+                               download: { address, limit in
+                                   let data = try await channel.download(address, limit: limit)
+                                   for await _ in blocked {}
+                                   try Task.checkCancellation()
+                                   return data
+                               }, sleep: {
+                                   for await _ in ticks { return }
+                                   throw CancellationError()
+                               }, diagnostic: { _ in })
+        #expect(await sync.ready() == 2)
+        #expect(try await eventually { await attempts() == 1 })
+        let post = Data(#"{"ciabot_sync":1,"server":"2","events":[{"type":"raads","user":"11","score":90}]}"#.utf8)
+        await channel.appendPeerPost(post)
+        await sync.notify()
+        #expect(try await eventually { await channel.reads == 1 })
+        let previous = await attempts()
+        timer.yield(())
+        #expect(try await eventually { await attempts() > previous })
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 100)
+        resume.finish()
+        #expect(try await eventually { try await store.syncCursor(guild: 2, channel: 1) == 101 })
+        #expect(try await store.raadsScore(for: 2, user: 11) == 90)
+        #expect(await channel.reads == 1)
+        #expect(try await store.nextSyncBatch(guild: 2, now: Date()) != nil)
+        timer.finish()
+        await sync.shutdown()
+        try await store.close()
+    }
+
     @Test func retriesAnOutstandingPostWhileHistoryRemainsUnavailable() async throws {
         let config = try settings()
         let store = try await GuildStore.open(settings: config)
