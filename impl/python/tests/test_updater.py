@@ -96,7 +96,7 @@ class FakeServer:
                 if how:
                     # The old container is already gone, and the new one never started.
                     self.running = ""
-                    return f"Container created\nError response from daemon: {how}\n", 1
+                    return f"Network created\nContainer created\nError response from daemon: {how}\n", 1
                 self.running = self.overlay_image()
                 self.schema = max(self.schema, self.migrates.get(self.running, self.schema))
                 return "", 0

@@ -645,7 +645,17 @@ def test_export_stays_portable():
     from ciabot.settings_file import dump
 
     plain = dump(GuildSettings(GUILD_ID, exclusions=[Exclusion("user", 5, frozenset(FEATURES))]), [])
-    assert "dossier" not in plain
+    # Every dossier key, off and empty too (spec 2.3): left out, an import would keep the other bot's.
+    for line in (
+        "dossiers_enabled = false",
+        "dossier_interests = []",
+        "dossier_examples = []",
+        "dossier_reactions = []",
+        "dossier_channels = []",
+    ):
+        assert line in plain
+    off = load(read(plain.encode()), GuildSettings(1, dossiers_enabled=True, dossier_interests=["zelda"]))
+    assert not off.settings.dossiers_enabled and off.settings.dossier_interests == []
     assert "exclusions = [\n    { user = 5 },\n]" in plain or "exclusions = [{ user = 5 }]" in plain
     some = Exclusion("role", 6, frozenset({"tallies", "dossiers"}))
     s = GuildSettings(GUILD_ID, dossiers_enabled=True, dossier_interests=["zelda"], exclusions=[some])
