@@ -31,6 +31,18 @@ package struct SettingsImport: Sendable {
         return ids
     }
 
+    /// Preflight only constraints that can be verified without replaying earlier settings events.
+    func syncRequestedChannels(guild: UInt64) -> Set<UInt64>? {
+        guard (try? document.integer(forKey: "format")) == 1, var tallies = try? TallyDefinitions([]) else { return nil }
+        var settings = GuildSettings.defaults
+        // Omitted counterparts can inherit any valid value. Replay checks them against the actual settings.
+        settings.baseChance = 0
+        settings.maxChance = 100
+        settings.channelMode = .allow
+        guard (try? readSettings(guild: guild, settings: &settings, tallies: &tallies)) != nil else { return nil }
+        return Set(settings.channels).union(settings.dossierChannels)
+    }
+
     package func process(store: GuildStore, guild: UInt64, inventory: GuildInventory?, apply: Bool) async throws -> Result {
         guard let inventory else { throw TransferError("Could not verify this server’s channels, roles and stickers.") }
         return try await process(store: store, guild: guild, checking: inventory, apply: apply)
@@ -48,14 +60,8 @@ package struct SettingsImport: Sendable {
                  tallies: inout TallyDefinitions) throws -> Result {
         let before = SettingsFile.fields(settings, tallies)
         let old = tallies.all.map(\.name)
-        let report = Diagnostics()
-        let fields = Fields(table: document, prefix: "", report: report)
-        fields.read(&settings, &tallies)
-        var skipped: [String] = []
-        settings.resolveDossierEntries(problems: &report.problems, skipped: &skipped)
-        do { try settings.validate(guildID: guild) }
-        catch { report.problems += error.problems }
-        guard report.problems.isEmpty else { throw TransferError(report.problems) }
+        let (ignored, skippedEntries) = try readSettings(guild: guild, settings: &settings, tallies: &tallies)
+        var skipped = skippedEntries
 
         let replacesChannels = document.contains(key: "channels")
         if let inventory {
@@ -97,7 +103,19 @@ package struct SettingsImport: Sendable {
         for name in old where !names.contains(name) {
             changes.append("Delete tally \(name) and all its counts.")
         }
-        return Result(changes: changes, ignored: report.ignored.sorted(), skipped: skipped)
+        return Result(changes: changes, ignored: ignored.sorted(), skipped: skipped)
+    }
+
+    private func readSettings(guild: UInt64, settings: inout GuildSettings, tallies: inout TallyDefinitions) throws
+        -> (ignored: [String], skipped: [String]) {
+        let report = Diagnostics()
+        Fields(table: document, prefix: "", report: report).read(&settings, &tallies)
+        var skipped: [String] = []
+        settings.resolveDossierEntries(problems: &report.problems, skipped: &skipped)
+        do { try settings.validate(guildID: guild) }
+        catch { report.problems += error.problems }
+        guard report.problems.isEmpty else { throw TransferError(report.problems) }
+        return (report.ignored, skipped)
     }
 }
 

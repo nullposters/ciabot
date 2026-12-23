@@ -161,7 +161,7 @@ struct SyncHistory: Sendable {
             return
         }
         let inventory: SyncInventory
-        if let channels = envelope.requestedChannels {
+        if let channels = envelope.requestedChannels(guild: guild) {
             inventory = try await SettingsTransfer.syncInventory(client: client, guild: guild, requestedChannels: channels)
         } else { inventory = SyncInventory(nil) }
         let invalid = try await store.applySync(envelope, guild: guild, channel: settings.channel, message: id,

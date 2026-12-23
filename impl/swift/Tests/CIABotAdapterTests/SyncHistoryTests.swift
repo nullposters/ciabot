@@ -266,7 +266,7 @@ extension SyncHistoryTests {
             .init(403, json: #"{"code":50001,"message":"Missing Access"}"#),
             .init(404, json: #"{"code":10003,"message":"Unknown Channel"}"#),
             .init(json: #"{"id":"83","type":12,"guild_id":"2"}"#),
-            .init(503),
+            .init(json: #"{"id":"85","type":12,"guild_id":"2"}"#),
             .init(json: "[]")
         ])
         let data = Data(#"""
@@ -276,7 +276,7 @@ extension SyncHistoryTests {
                 {"type":"state","settings":"format=1\ndossier_channels=[81]","data":{"ciabot_data":1}},
                 {"type":"settings","file":"format=1\nchannel_mode='allow'\nchannels=[82,83]\nbase_chance=0"},
                 {"type":"settings","file":"format=1\nchannel_mode='allow'\nchannels=[84]\nbase_chance=-1"},
-                {"type":"settings","file":"format=1\nmax_chance=0"}
+                {"type":"settings","file":"format=1\nchannels=[85,82]\nmax_chance=0"}
             ]}
             """#.utf8)
         let (diagnostics, report) = AsyncStream<String>.makeStream()
@@ -291,13 +291,43 @@ extension SyncHistoryTests {
         #expect(messages == [1, 2, 4].map { "Sync skipped invalid event \($0) in message 1." })
         let applied = try await store.settings(for: 2)
         #expect(applied.enabled)
-        #expect(applied.channelMode == .allow && applied.channels == [83])
+        #expect(applied.channelMode == .allow && applied.channels == [85])
         #expect(applied.baseChance == 0 && applied.maxChance == 0)
         #expect(try await store.raadsScore(for: 2, user: 11) == 120)
         #expect(await client.calls.compactMap {
             if case .api(.getChannel(let id)) = $0.request.endpoint { return id.rawValue }
             return nil
-        } == ["81", "82", "83", "84"])
+        } == ["81", "82", "83", "85"])
+        try await store.close()
+    }
+
+    @Test func independentlyInvalidSettingsAndStateSkipInventory() async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let state = try #require(config.syncState)
+        let client = RecordingDiscordClient([.init(json: "[]"), .init(json: "[\(historyMessage(1))]")])
+        let data = Data(#"""
+            {"ciabot_sync":1,"server":"2","events":[
+                {"type":"settings","file":"format=2\nchannel_mode='allow'\nchannels=[81]\ndossier_channels=[82]"},
+                {"type":"state","settings":"format=1\ndossier_channels=[83]\nexclusions=[{role=2}]","data":{"ciabot_data":1}},
+                {"type":"raads","user":"11","score":90}
+            ]}
+            """#.utf8)
+        let (diagnostics, report) = AsyncStream<String>.makeStream()
+        let history = SyncHistory(client: client, store: store, settings: state, guild: 2, bot: 3,
+                                  download: { _, _ in data }, now: Date.init, diagnostic: { report.yield($0) })
+        try await history.start()
+        #expect(try await history.read() == 1)
+        #expect(await client.calls.count == 2)
+        #expect(try await store.raadsScore(for: 2, user: 11) == 90)
+        let settings = try await store.settings(for: 2)
+        #expect(settings.channels.isEmpty && settings.dossierChannels.isEmpty)
+
+        report.finish()
+        var messages: [String] = []
+        for await message in diagnostics { messages.append(message) }
+        #expect(messages == [0, 1].map { "Sync skipped invalid event \($0) in message 1." })
         try await store.close()
     }
 

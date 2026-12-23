@@ -1,17 +1,17 @@
 import Foundation
 
 extension SyncEnvelope {
-    /// Share lookups across events. The store checks each result after validating the settings it belongs to.
-    package var requestedChannels: Set<UInt64>? {
+    /// Share lookups across events whose settings pass preflight.
+    package func requestedChannels(guild: UInt64) -> Set<UInt64>? {
         var channels = Set<UInt64>()
         var needed = false
         for event in events {
             switch event {
             case .settings(let text), .state(let text, _):
-                if let file = try? SettingsImport(Data(text.utf8)) {
-                    needed = true
-                    channels.formUnion(file.requestedChannels)
-                }
+                guard let file = try? SettingsImport(Data(text.utf8)),
+                      let requested = file.syncRequestedChannels(guild: guild) else { continue }
+                needed = true
+                channels.formUnion(requested)
             default: break
             }
         }
