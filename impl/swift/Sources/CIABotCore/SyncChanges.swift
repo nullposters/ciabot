@@ -251,6 +251,13 @@ extension GuildStore {
         }
         let existingDeclarations = try await session.channelItems(reenlistmentsWithOldRecords, guild: guild)
         let declaresTally = deltaKeys.contains { $0.hasPrefix("counts:") }
+        let tallyNames = if current.replacements["settings"] != nil {
+            Set(try await storedTallies(for: guild).all.map(\.name))
+        } else { Set<String>() }
+        let removedTallyKeys = current.replacements.values.compactMap { change -> String? in
+            guard case .counts(let name) = change, !tallyNames.contains(name) else { return nil }
+            return change.key
+        }
         var originalDeclarations = [SyncChange]()
         var beforeDeclarations = current.recordsBeforeForget
         var afterDeclarations = current.deltas
@@ -260,10 +267,9 @@ extension GuildStore {
             case .settings where declaresTally:
                 // One settings file can delete a tally and introduce another. Peers must
                 // see the old sources before deletion and the new definition before credit.
-                let names = Set(try await storedTallies(for: guild).all.map(\.name))
                 afterDeclarations = []
                 for delta in current.deltas {
-                    if case let .delta(.count(name, _, _, _), _) = delta, !names.contains(name) {
+                    if case let .delta(.count(name, _, _, _), _) = delta, !tallyNames.contains(name) {
                         beforeDeclarations.append(delta)
                     } else { afterDeclarations.append(delta) }
                 }
@@ -322,6 +328,8 @@ extension GuildStore {
             events.append(event)
             switch event {
             case .count, .record: return
+            // The settings event carries the reset when a deleted tally has no counts event of its own.
+            case .settings: resets.formUnion(removedTallyKeys)
             case .counts, .dossier(_, nil, _), .dossier(_, _, .some): resets.insert(change.key)
             default: break
             }

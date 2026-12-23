@@ -185,12 +185,7 @@ extension GuildStore {
     func rememberPendingTallyCredit(_ key: TallyCount.Key, message: UInt64, at: Date) async throws -> Bool {
         let now = syncSession?.now() ?? Date()
         guard fresh(message, now: now) else { return false }
-        let rows = try await session.database.query("""
-            INSERT INTO sync_seen (guild,kind,message,seen_at,pending_item,pending_count_author,pending_count_at)
-            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING RETURNING message
-            """, [.id(key.guildID), .text("count:" + key.tallyName), .id(message), .float(now.timeIntervalSince1970),
-                  .text("counts:" + key.tallyName), .id(key.originalAuthorID), .float(at.timeIntervalSinceReferenceDate)])
-        return !rows.isEmpty
+        return try await session.rememberTallyCredit(key, message: message, at: at, now: now, local: true)
     }
 
     func rememberDossierGeneration(guild: UInt64, message: UInt64, generation: UUID) async throws {
@@ -224,6 +219,7 @@ extension GuildStore {
             _ = try await requireSettings(for: guild)
             if let current = try await session.storedCursor(guild, channel) { return current }
             // A new channel starts at its head with this bot's existing files as its baseline.
+            try await session.retireDeferredTallyCredits(guild: guild)
             _ = try await session.database.query("DELETE FROM sync_channel_items WHERE guild_id = $1", [.id(guild)])
             _ = try await session.database.query("""
                 INSERT INTO sync_channel_items (guild_id,item)
@@ -400,9 +396,14 @@ extension GuildStore {
                 try await applyActivity(file, for: guild, now: now, apply: true, local: false)
             case let .counts(name, counts):
                 try await checkChannelTally(name, guild: guild)
-                guard try await session.tally(name, for: guild) != nil else { throw InvalidSyncEvent.invalid }
-                try await session.replaceCounts(counts, for: name, guild: guild)
-                try await session.displaceLocalCredits(guild: guild, item: key)
+                if try await session.tally(name, for: guild) != nil {
+                    try await session.replaceCounts(counts, for: name, guild: guild)
+                    try await session.displaceLocalCredits(guild: guild, item: key)
+                } else if counts.isEmpty {
+                    try await session.retireDeferredTallyCredits(["count:" + name], guild: guild)
+                } else {
+                    throw InvalidSyncEvent.invalid
+                }
             case let .raads(user, score):
                 if let score { try await session.saveRaadsScore(score, for: guild, user: user) }
                 else { _ = try await session.deleteRaadsScore(for: guild, user: user) }
@@ -480,13 +481,17 @@ extension GuildStore {
                               masked: Bool) async throws {
         try await checkChannelTally(name, guild: guild)
         guard fresh(message, now: now) else { return }
-        // A local deletion can remove the live tally before its settings reach the channel.
-        guard !masked, try await session.tally(name, for: guild) != nil else {
+        guard !masked else {
             try await session.finishCredit(guild: guild, tally: name, message: message, now: now)
             return
         }
-        guard try await session.needsCredit(guild: guild, tally: name, message: message, now: now) else { return }
         let key = TallyCount.Key(guildID: guild, tallyName: name, originalAuthorID: user)
+        // The definition may be declared in history while a local settings write hides it.
+        guard try await session.tally(name, for: guild) != nil else {
+            _ = try await session.rememberTallyCredit(key, message: message, at: at, now: now, local: false)
+            return
+        }
+        guard try await session.needsCredit(guild: guild, tally: name, message: message, now: now) else { return }
         let previous = try await session.count(for: key)
         let total = previous?.total ?? 0
         guard total < .max else { throw InvalidSyncEvent.invalid }
@@ -513,7 +518,11 @@ extension GuildStore {
         _ = try file.project(guild: guild, inventory: inventory.current, settings: &settings, tallies: &tallies)
         try inventory.verify(file)
         let names = Set(tallies.all.map(\.name))
-        if !newerSettings { try await session.replaceChannelItems("counts:", keys: names, guild: guild) }
+        if !newerSettings {
+            let removed = try await session.replaceChannelItems("counts:", keys: names, guild: guild)
+            try await session.retireDeferredTallyCredits(Set(removed.map { "count:" + $0.dropFirst("counts:".count) }),
+                                                        guild: guild)
+        }
         if write {
             try await saveConfiguration(settings, tallies, previous: previous, oldTallies: oldTallies,
                                         guildID: guild, local: false)
@@ -539,6 +548,7 @@ extension GuildStore {
         let channelTallies = try await applySettings(text, guild: guild, inventory: inventory,
                                                     write: !keep.contains("settings"), keepingCounts: keepActivity,
                                                     newerSettings: newer.contains("settings"))
+        try await session.retireDeferredTallyCredits(guild: guild, keeping: keepActivity)
         try await session.displaceLocalCredits(guild: guild, keeping: keepActivity)
         var replacement = data
         if keep.contains("pause") { replacement.pause = nil }

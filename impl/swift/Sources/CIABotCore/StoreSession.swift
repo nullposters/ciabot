@@ -183,6 +183,57 @@ struct StoreSession: Sendable {
             """, [.id(guild), .text("counts:" + name)])
     }
 
+    /// A receipt with a tally payload and no pending local item is a deferred peer credit.
+    func rememberTallyCredit(_ key: TallyCount.Key, message: UInt64, at: Date, now: Date, local: Bool) async throws -> Bool {
+        let rows = try await database.query("""
+            INSERT INTO sync_seen (guild,kind,message,seen_at,pending_item,pending_count_author,pending_count_at)
+            VALUES ($1,$2,$3,$4,NULLIF($5,''),$6,$7) ON CONFLICT DO NOTHING RETURNING message
+            """, [.id(key.guildID), .text("count:" + key.tallyName), .id(message), .float(now.timeIntervalSince1970),
+                  .text(local ? "counts:" + key.tallyName : ""), .id(key.originalAuthorID),
+                  .float(at.timeIntervalSinceReferenceDate)])
+        return !rows.isEmpty
+    }
+
+    /// This tally has just been installed, so its counts can now hold the accepted peer credits.
+    func restoreDeferredTallyCredits(_ name: String, guild: UInt64) async throws {
+        let rows = try await database.query("""
+            SELECT pending_count_author, COUNT(*) AS credits, MAX(pending_count_at) AS latest
+            FROM sync_seen WHERE guild = $1 AND kind = $2 AND pending_item IS NULL AND pending_count_author IS NOT NULL
+            GROUP BY pending_count_author
+            """, [.id(guild), .text("count:" + name)])
+        guard !rows.isEmpty else { return }
+        for row in rows {
+            guard let credits = row.column("credits")?.integer, credits > 0,
+                  let latest = row.column("latest")?.double, latest.isFinite else {
+                throw GuildStore.StoreError.invalidStoredValue
+            }
+            let key = TallyCount.Key(guildID: guild, tallyName: name, originalAuthorID: try row.id("pending_count_author"))
+            try await saveCount(.init(total: UInt64(credits), lastCountedAt: Date(timeIntervalSinceReferenceDate: latest)),
+                                for: key)
+        }
+        try await retireDeferredTallyCredits(["count:" + name], guild: guild)
+    }
+
+    /// A channel deletion or a snapshot retires the payload while preserving source deduplication.
+    func retireDeferredTallyCredits(_ kinds: Set<String>, guild: UInt64) async throws {
+        for kind in kinds {
+            _ = try await database.query("""
+                UPDATE sync_seen SET pending_count_author = NULL, pending_count_at = NULL
+                WHERE guild = $1 AND kind = $2 AND pending_item IS NULL AND pending_count_author IS NOT NULL
+                """, [.id(guild), .text(kind)])
+        }
+    }
+
+    func retireDeferredTallyCredits(guild: UInt64, keeping keys: Set<String> = []) async throws {
+        let rows = try await database.query("""
+            SELECT DISTINCT kind FROM sync_seen
+            WHERE guild = $1 AND pending_item IS NULL AND pending_count_author IS NOT NULL
+            """, [.id(guild)])
+        let keptKinds = Set(keys.filter { $0.hasPrefix("counts:") }.map { "count:" + $0.dropFirst("counts:".count) })
+        let kinds = Set(rows.compactMap { $0.column("kind")?.string }).subtracting(keptKinds)
+        try await retireDeferredTallyCredits(kinds, guild: guild)
+    }
+
     func saveCount(_ count: TallyCount, for key: TallyCount.Key) async throws {
         _ = try await database.query("""
             INSERT INTO tally_counts (guild_id, tally_name, author_id, total, last_counted_at)
@@ -336,7 +387,8 @@ struct StoreSession: Sendable {
         }
     }
 
-    func replaceChannelItems(_ prefix: String, keys: Set<String>, guild: UInt64, newer: Set<String> = []) async throws {
+    @discardableResult
+    func replaceChannelItems(_ prefix: String, keys: Set<String>, guild: UInt64, newer: Set<String> = []) async throws -> Set<String> {
         let rows = try await database.query("""
             SELECT item FROM sync_channel_items WHERE guild_id = $1 AND item LIKE $2
             """, [.id(guild), .text(prefix + "%")])
@@ -346,6 +398,7 @@ struct StoreSession: Sendable {
         let removed = previous.subtracting(current).subtracting(newer)
         try await saveChannelItems(Array(added), present: true, guild: guild)
         try await saveChannelItems(Array(removed), present: false, guild: guild)
+        return removed
     }
 
     func dossierSummaries(for users: [UInt64], guild: UInt64) async throws
@@ -591,9 +644,9 @@ struct StoreSession: Sendable {
     }
 
     func pruneSyncSources(now: Date) async throws {
-        _ = try await database.query("DELETE FROM sync_seen WHERE seen_at < $1", [
-            .float(now.timeIntervalSince1970 - 14 * 86_400)
-        ])
+        _ = try await database.query("""
+            DELETE FROM sync_seen WHERE seen_at < $1 AND (pending_item IS NOT NULL OR pending_count_author IS NULL)
+            """, [.float(now.timeIntervalSince1970 - 14 * 86_400)])
     }
 
     /// An authoritative snapshot can omit an entire server's worth of scores or dossiers.

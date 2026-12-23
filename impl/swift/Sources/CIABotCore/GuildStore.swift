@@ -181,7 +181,13 @@ package actor GuildStore {
                 }
             }
             // Reorder retained tallies without replacing their generation or counts.
-            for tally in tallies.all { try await session.reorderTally(tally, for: guildID) }
+            let previousNames = Set(oldTallies.all.map(\.name))
+            for tally in tallies.all {
+                try await session.reorderTally(tally, for: guildID)
+                if !previousNames.contains(tally.name) {
+                    try await session.restoreDeferredTallyCredits(tally.name, guild: guildID)
+                }
+            }
         }
         if local && (changeSettings || changeTallies) { stage(.settings, guild: guildID) }
     }
@@ -303,6 +309,7 @@ extension GuildStore {
             let previous = try await storedTallies(for: guildID)
             _ = try TallyDefinitions(previous.all + [tally])
             try await session.insertTally(tally, for: guildID)
+            try await session.restoreDeferredTallyCredits(tally.name, guild: guildID)
             stage(.settings, guild: guildID)
         }
     }

@@ -235,6 +235,7 @@ struct SyncStoreTests {
         try await db.withStore { store in
             try await store.observe(1)
             let settings = try await SettingsFile.export(store: store, guild: 1)
+            let tally = try #require(try await store.tallies(for: 1).all.first { $0.name == "js" })
             try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
             try await store.deleteTally("js", for: 1)
             if prepared {
@@ -245,6 +246,10 @@ struct SyncStoreTests {
             let batch = try #require(try await store.nextSyncBatch(guild: 1, now: now))
             let deletion = try #require(SyncEnvelope.decode(batch.data, guild: 1))
             await store.acknowledgeSync(batch, message: 2)
+            if prepared {
+                try await store.createTally(tally, for: 1)
+                #expect(try await store.leaderboard("js", for: 1).entries.isEmpty)
+            }
             try await store.applySync(deletion, guild: 1, channel: 2, message: 2, now: now, isSelf: true)
             #expect(try await store.applySync(count, guild: 1, channel: 2, message: 3, now: now) == [0])
 

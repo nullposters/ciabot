@@ -691,6 +691,7 @@ struct SyncChangesTests {
                                                       now: now, isSelf: store === peer).isEmpty)
                 }
                 try await local.createTally(pets, for: 1)
+                #expect(try await local.leaderboard("pets", for: 1).entries.map(\.count) == [1])
                 let settings = SyncEnvelope(events: try await take(local, message: 3))
                 for store in [local, peer] {
                     try await store.applySync(settings, guild: 1, channel: 2, message: 3, now: now, isSelf: store === local)
@@ -700,6 +701,37 @@ struct SyncChangesTests {
                     #expect(try await !store.settings(for: 1).dossiersEnabled)
                 }
             }
+        }
+    }
+
+    @Test("Deferred peer tally credits survive reopening and honor resets", arguments: [false, true])
+    func deferredPeerCountAfterRestart(reset: Bool) async throws {
+        let db = try TemporaryGuildDatabase()
+        defer { try? FileManager.default.removeItem(at: db.directory) }
+        let pets = try TallyDefinition(name: "pets", words: [.init(text: "dog")], reaction: "🐶")
+        let tallies = try TallyDefinitions(TallyDefinitions.defaults.all + [pets])
+        let settings = String(decoding: try SettingsFile.encode(.defaults, tallies), as: UTF8.self)
+        let first = SyncEvent.count(tally: "pets", user: 8, message: source, at: now)
+        let later = SyncEvent.count(tally: "pets", user: 8, message: source + 1, at: now - 10)
+
+        try await db.withStore { store in
+            try await store.observe(1)
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+            try await store.updateSettings(for: 1) { $0.dossiersEnabled.toggle() }
+            #expect(try await store.applySync(.init(events: [.settings(settings), first]),
+                                              guild: 1, channel: 2, message: 1, now: now).isEmpty)
+            if reset {
+                #expect(try await store.applySync(.init(events: [.counts(tally: "pets", counts: [:])]),
+                                                  guild: 1, channel: 2, message: 2, now: now).isEmpty)
+            }
+        }
+
+        try await db.withStore { store in
+            try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+            #expect(try await store.applySync(.init(events: [first, later, .settings(settings)]),
+                                              guild: 1, channel: 2, message: 3, now: now).isEmpty)
+            let saved = try await store.activityData(for: 1, includeDossiers: false, now: now)
+            #expect(saved.tallies?["pets"] == [8: .init(total: reset ? 1 : 2, lastCountedAt: reset ? now - 10 : now)])
         }
     }
 
