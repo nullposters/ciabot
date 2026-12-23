@@ -9,9 +9,10 @@ pull request. It merges only a pull request that:
 - changes nothing but the `yt-dlp==` line of impl/python/requirements.txt, to a newer version;
 - passed every required check (REQUIRED below).
 
-Anything else is left for a person, without failing. The merge uses MERGE_TOKEN, a repository
-admin's token: main needs a code owner's review, which no workflow can give, and a merge made with
-the workflow's own token wouldn't start the release (python-release.yml).
+Anything else is left for a person, without failing. The merge uses MERGE_TOKEN, the token of the
+repository's automerge GitHub App: main needs a code owner's review, which only that app may
+bypass, and a merge made with the workflow's own token wouldn't start the release
+(python-release.yml).
 
 Environment: GH_TOKEN (reads), MERGE_TOKEN (merges; empty: only says what it would do), REPO
 (owner/name), HEAD_SHA and HEAD_BRANCH (the run's), and GITHUB_API_URL.
@@ -124,7 +125,7 @@ def run(read: Api, merge: Api | None, repo: str, head_sha: str, head_branch: str
         out(f"Not merging: {e}.")
         return 0
     if merge is None:
-        out(f"::warning::#{number} (yt-dlp {old} to {new}) passed; set CIABOT_AUTOMERGE_TOKEN to merge it.")
+        out(f"::warning::#{number} (yt-dlp {old} to {new}) passed; set up the automerge app to merge it.")
         return 0
     try:
         merge("PUT", f"/repos/{repo}/pulls/{number}/merge", {"sha": head_sha, "merge_method": "merge"})

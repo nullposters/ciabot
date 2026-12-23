@@ -99,7 +99,7 @@ def test_a_passing_yt_dlp_update_is_merged_at_the_checked_head(gh):
 def test_without_the_merge_token_it_only_says_so(gh):
     code, said = run(gh, merge=False)
     assert code == 0 and merges(gh) == []
-    assert said == ["::warning::#240 (yt-dlp 2026.12.12 to 2026.12.20) passed; set CIABOT_AUTOMERGE_TOKEN to merge it."]
+    assert said == ["::warning::#240 (yt-dlp 2026.12.12 to 2026.12.20) passed; set up the automerge app to merge it."]
 
 
 def refuse(gh, reason):

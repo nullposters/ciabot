@@ -6,10 +6,12 @@
 # but the yt-dlp line of impl/python/requirements.txt to a newer version, with both CI python jobs
 # passed. Anything else is left for a person.
 #
-# The merge needs the CIABOT_AUTOMERGE_TOKEN secret: a fine-grained token of a repository admin
-# for this repository only, with Contents and Pull requests read and write. Main needs a code
-# owner's review, which no workflow can give, and a merge made with the workflow's own token
-# wouldn't start the release. Without the secret, a passing update gets a warning and stays open.
+# The merge is made as a GitHub App of this repository's (impl/python/README.md, "Keeping yt-dlp
+# current"), whose token lasts an hour and is made fresh each run: main needs a code owner's
+# review, which only the app may bypass, and a merge made with the workflow's own token wouldn't
+# start the release. The app's client ID (variable AUTOMERGE_CLIENT_ID) and private key (secret
+# AUTOMERGE_APP_KEY) live in the automerge environment, which only main may use. Without them, a
+# passing update gets a warning and stays open.
 name: Merge yt-dlp updates
 
 on:
@@ -33,6 +35,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    environment: automerge
     permissions:
       contents: read
       pull-requests: read
@@ -50,10 +53,21 @@ jobs:
         with:
           persist-credentials: false
 
+      # Only the two permissions a merge needs, and revoked when the job ends.
+      - name: Get the app's token
+        id: app
+        if: vars.AUTOMERGE_CLIENT_ID != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.AUTOMERGE_CLIENT_ID }}
+          private-key: ${{ secrets.AUTOMERGE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Merge it if it's only a newer yt-dlp
         env:
           GH_TOKEN: ${{ github.token }}
-          MERGE_TOKEN: ${{ secrets.CIABOT_AUTOMERGE_TOKEN }}
+          MERGE_TOKEN: ${{ steps.app.outputs.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
