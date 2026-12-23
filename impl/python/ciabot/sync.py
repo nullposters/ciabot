@@ -514,7 +514,7 @@ class Sync:
                 raise SyncError(f"this server has no tally {name}")
             if message_time(message) < now - REMEMBER_S or self.store.seen(g, "count", name, message):
                 return
-            if self._held(f"counts:{name}", user):
+            if self._held(f"counts:{name}"):
                 self.store.remember(g, "count", name, message)
                 return
             self.store.add_count(g, name, user, at, message)
@@ -533,7 +533,7 @@ class Sync:
             totals = files[0][2].get(day)
             if totals is None or day > today or self.store.enlisted_at(g, user) is None:
                 return
-            if self._held(f"dossier:{user}", user):
+            if self._held(f"dossier:{user}"):
                 self.store.remember(g, "record", "", message)
                 return
             self.store.add_day(g, user, day, totals, message)
@@ -543,16 +543,17 @@ class Sync:
             self._state(event, version, now)
         # Anything else is from a newer version of the spec: skipped quietly.
 
-    def _held(self, key: str, user: int) -> bool:
+    def _held(self, key: str) -> bool:
         """Whether another bot's message counted or recorded into key stays out of this bot's records:
         this bot's own value for it, which goes out after, already went without it, or there's no
         file on the person in the channel for it to go in."""
         unread = self._unread_sets.get(key)
         if unread is None:
             return False
-        if key.startswith("counts:") or unread[1]["days"]:
-            return self._built.get(key) == unread[0]
-        return user in self._forgets or not self._channel_file[user]
+        number, change = unread
+        if change["kind"] == "counts" or change["days"]:
+            return self._built.get(key) == number
+        return change["user"] in self._forgets or not self._channel_file[change["user"]]
 
     def _set(
         self, kind: str, event: dict[str, Any], version: tuple[int, int] | None, today: int, mine: _Carried | None

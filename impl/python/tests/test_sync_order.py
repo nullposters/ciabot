@@ -172,6 +172,11 @@ def messages(net, i=0, user=A):
     return net.stores[i].dossier_days(GUILD_ID, user)[TODAY].messages
 
 
+def counts_import(user, count):
+    counts = [{"user": str(user), "count": count, "last": 1}]
+    return json.dumps({"ciabot_data": 1, "tallies": [{"name": "js", "counts": counts}]}).encode()
+
+
 def dossier_import(user, count):
     totals = Totals()
     for _ in range(count):
@@ -234,7 +239,7 @@ def test_a_count_read_after_own_reset_went_out_stays_out(net):
     net.stores[0].reset_tally(GUILD_ID, "js")
     net.flush(0)  # without bot 1's count: the others count it, then reset
     net.deliver(0, len(net.wire.sent) - 1)  # bot 1's count, before its own reset comes back
-    assert js(net) == []
+    assert js(net) == [] and net.stores[0].seen(GUILD_ID, "count", "js", message_id(NOW - 60, 1))
     net.settle()
     net.assert_same()
     assert js(net) == []
@@ -259,7 +264,7 @@ def test_a_record_read_after_own_dossier_import_went_out_stays_out(net):
     data_file.apply(net.stores[0], GUILD_ID, dossier_import(A, 10))
     net.flush(0)
     net.deliver(0, len(net.wire.sent) - 1)
-    assert messages(net) == 10
+    assert messages(net) == 10 and net.stores[0].seen(GUILD_ID, "record", "", message_id(NOW - 60, 1))
     net.settle()
     net.assert_same()
     assert messages(net) == 10
@@ -408,6 +413,101 @@ def test_a_deletion_read_while_own_enlisting_is_out_clears_the_days(net):
     net.settle()
     net.assert_same()
     assert days(net) == {} and net.stores[1].enlisted_at(GUILD_ID, A) == enlisted
+
+
+# A push read while this bot's own changes are out
+
+
+def test_a_push_read_late_keeps_own_counts_and_their_messages_once(net):
+    net.count(0)
+    net.settle()
+    data_file.apply(net.stores[0], GUILD_ID, data_file.load(counts_import(A, 5), today=TODAY))
+    net.count(0)  # counted into the imported counts, which go out after it
+    run(net.bots[1].push(net.now))
+    net.deliver(0)
+    assert js(net) == [(A, 6)]
+    net.settle()
+    net.assert_same()
+    assert js(net) == [(A, 6)]
+
+
+def test_a_push_read_late_keeps_own_days_and_their_messages_once(net):
+    net.stores[0].enlist(GUILD_ID, A)
+    net.settle()
+    data_file.apply(net.stores[0], GUILD_ID, dossier_import(A, 10))
+    net.record(0)
+    run(net.bots[1].push(net.now))
+    net.deliver(0)
+    assert messages(net) == 11
+    net.settle()
+    net.assert_same()
+    assert messages(net) == 11
+
+
+def test_a_push_read_late_keeps_own_changes_after_one_it_cant_put_back(net, caplog):
+    make_monoids(net, 0)
+    net.settle()
+    net.stores[0].reset_tally(GUILD_ID, "monoids")  # put back first, before its settings make monoids again
+    set_prefix(net, 0, "##")
+    net.stores[0].set_raads(GUILD_ID, A, 9)
+    net.stores[1].delete_tally(GUILD_ID, "monoids")
+    run(net.bots[1].push(net.now))
+    net.deliver(0)  # the push, before its own changes go out
+    assert net.stores[0].raads(GUILD_ID, A) == 9 and net.stores[0].tally(GUILD_ID, "monoids") is not None
+    assert caplog.messages == [
+        "Couldn't put back a change of this bot's after a push: this server has no tally monoids"
+    ]
+    net.settle()
+    net.assert_same()
+    assert net.assert_same()["raads"][A] == 9
+
+
+def test_a_push_read_late_keeps_own_changes_after_a_deleted_tallys_counts(net):
+    make_monoids(net, 0)
+    net.settle()
+    net.stores[0].delete_tally(GUILD_ID, "monoids")
+    net.stores[0].set_raads(GUILD_ID, A, 9)
+    run(net.bots[1].push(net.now))
+    net.deliver(0)
+    assert net.stores[0].raads(GUILD_ID, A) == 9
+    net.settle()
+    assert net.assert_same()["raads"][A] == 9
+
+
+def test_counts_from_before_a_push_without_their_tally_stay_gone_when_it_is_made_again(tmp_path):
+    net = Net(tmp_path, 3)
+    try:
+        make_monoids(net, 0)
+        net.flush(0)
+        net.deliver(0)
+        net.deliver(1)  # bot 2 never sees monoids
+        run(net.bots[2].push(net.now))
+        net.stores[1].set_raads(GUILD_ID, A, 9)
+        net.flush(1)
+        net.count(0, "monoids")  # goes out after the push: the others don't count it
+        net.flush(0)
+        net.deliver(0, len(net.wire.sent) - 2)  # the push
+        make_monoids(net, 0)
+        net.deliver(0, len(net.wire.sent) - 1)  # and bot 1's message, before its own count comes back
+        assert monoids(net) == []
+        net.settle()
+        net.assert_same()
+        assert monoids(net) == []
+    finally:
+        net.close()
+
+
+def test_a_record_read_after_a_push_with_the_file_counts_while_own_enlisting_is_out(net):
+    net.stores[1].enlist(GUILD_ID, A)
+    run(net.bots[1].push(net.now))
+    net.record(1)
+    net.flush(1)
+    net.stores[0].enlist(GUILD_ID, A)  # before it reads the push
+    net.deliver(0)
+    assert days(net) == {TODAY: 1}
+    net.settle()
+    net.assert_same()
+    assert days(net) == {TODAY: 1}
 
 
 # Things set
@@ -640,8 +740,7 @@ def test_random_runs_end_the_same(tmp_path, seed):
             elif action < 0.6:
                 set_prefix(net, i, rng.choice((">>", "##", "!!")))
             elif action < 0.63:
-                counts = [{"user": str(rng.choice((A, B))), "count": rng.randint(1, 9), "last": 1}]
-                raw = json.dumps({"ciabot_data": 1, "tallies": [{"name": "js", "counts": counts}]}).encode()
+                raw = counts_import(rng.choice((A, B)), rng.randint(1, 9))
                 data_file.apply(net.stores[i], GUILD_ID, data_file.load(raw, today=TODAY))
             elif action < 0.65:
                 run(net.bots[i].push(net.now))
