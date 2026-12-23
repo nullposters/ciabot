@@ -2,6 +2,60 @@
 
 [Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
+## PR #212 follow-up fixes · 2026-12-23
+
+The [29 numbered findings](https://github.com/nullposters/ciabot/pull/212) refer to `ec6e6a3` on `features/CIA-193-swift-sync`. Each row identifies a separate writer. For finding `NN`, the branch was `swift/212-fix-NN` and the checkout was `/private/tmp/cia212-fix-NN/impl/swift`. Each writer owned the indicated behavior and its regression coverage. The integration checkout combined shared files and owned the immediate-retry, unrelated-message and lost-commit tests, plus the moderator snapshot withdrawal check.
+
+| Finding | Base | Assigned behavior and primary files |
+| --- | --- | --- |
+| P1 01 | `ec6e6a3` | Additive dossier records and re-enlistment in `SyncChanges`, `SyncStore`, `SyncEnvelope`, `DossierStore`, `ActivityDataStore` and `StoreSession` |
+| P1 02 | `ec6e6a3` | Record retry ordering in `DiscordSync` and batch metadata in `SyncChanges` |
+| P1 03 | `ec6e6a3` | Transport loss in `CIABot`, `SyncPresence`, `GatewayEvents`, `DiscordSync` and `SyncUpload` |
+| P1 04 | `4ce09b4` | Capture before command writes in `DiscordCommands`, `SettingsTransfer`, `GatewayEvents`, `DiscordSync`, `SyncChannel` and `SyncHistory` |
+| P1 15 | `ec6e6a3` | Portable settings defaults in `SyncStore` |
+| P1 16 | `b09ae19` | Restart replay before sensitive reads and recording in the Discord adapter |
+| P1 17 | `ec6e6a3` | Message metadata in `SyncHistory` |
+| P1 22 | `6f8af69` | Refresh superseded score uploads in `SyncChanges` |
+| P1 23 | `6f8af69` | Lost commit replies in `GuildStore`, `SyncStore` and `SyncChanges` |
+| P2 05 | `91ccbd0` | Lagging peer after empty flushes in `SyncDossierReenlistmentTests`, using the fix for finding 01 |
+| P2 06 | `08c38ed` | Initial history boundary in `DiscordSync` and `SyncHistory` |
+| P2 07 | `b57dd45` | Interrupted guild discovery in `GatewayEvents` and `DiscordSync` |
+| P2 08 | `be6c1e7` | Pending elections and queue capacity in `GatewayEvents` |
+| P2 09 | `08c38ed` | Deleted receipts in `DiscordSync` and `SyncHistory` |
+| P2 10 | `d0a402d` | Large guild presence requests in `CIABot`, `GatewayEvents` and `SyncPresence` |
+| P2 11 | `91ccbd0` | Batched activity reads in `ActivityDataStore`, `StoreSession` and `SyncChanges` |
+| P2 18 | `08c38ed` | Pending tally cooldowns in `SyncStore`, `TallyCounts`, `GuildStore`, `StoreSession`, `ActivityDataStore` and both database schemas |
+| P2 19 | `a17daae` | Snapshot completion and subsequent history in `DiscordSync` and `SyncHistory` |
+| P2 20 | `d0a402d` | Timer retries during ordered reads in `DiscordSync` |
+| P2 24 | `8e63752` | Deferred peer credits in `SyncStore`, `SyncChanges`, `GuildStore` and `StoreSession` |
+| P2 25 | `05f2e62` | Empty channel policy in `SettingsImport` |
+| P2 26 | `5850252` | Interest reaction decisions in `MessagePipeline`, `DossierStore` and `GuildSettings` |
+| P2 27 | `96c1ad1` | Interruptible inventory lookups in `SettingsTransfer` |
+| P2 28 | `5850252` | Moderator push deadlines in `DiscordSync`, `CIABot`, `DiscordCommands` and `CommandDispatch` |
+| P3 12 | `355dbb2` | Settings validation before inventory in `SyncStore`, `SyncHistory` and `SettingsImport` |
+| P3 13 | `355dbb2` | Original reaction indices in `SettingsImport` and `GuildSettings` |
+| P3 14 | `3984801` | Missing tally diagnostics in `SyncStore` |
+| P3 21 | `3984801` | Role claim continuity in `DiscordSyncRoles` |
+| P3 29 | `3984801` | Cross-implementation export steps in the Swift README |
+
+The original branch passed 469 tests on macOS. New tests reproduced a successful retry sending a withdrawn record and an unrelated forwarded message blocking history on macOS and Linux. On PostgreSQL 16, losing a successful commit reply leaked both queued and prepared records before the fix. The regression covers both transaction outcomes and a second lost reply during recovery. Two settings fixtures matched the Python exporter byte for byte.
+
+The integration checkout also reproduced an unverifiable deleted receipt, a later download hiding a successful push, expiry during an upload, rejection interrupting a slow read, inventory continuing after cancellation, loss of a pending cooldown and loss of a new tally’s first peer credit. The database restart cases run against both SQLite and PostgreSQL. Each engine also exercises a 5,000-member export and refresh with bounded query counts.
+
+### Integrated checks at `a4f84d7`
+
+Both platforms used Swift 6.4.2 on arm64, SQLite and a disposable PostgreSQL 16.16 instance. The final runs covered 352 core and 158 adapter tests. The integration checkout also fixed and tested original row numbers when the TOML parser skips a malformed entry before an invalid reaction.
+
+| Runtime | Command from `impl/swift` | Result |
+| --- | --- | --- |
+| macOS | `swift test --force-resolved-versions --jobs 6 -Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing` | 510 passed with real embeddings enabled |
+| Linux, `swift:6.4.2-noble` | `swift test --force-resolved-versions --jobs 4` | 509 passed, optional `realEmbeddings` skipped |
+| Local checkout | `git diff --check ec6e6a3..a4f84d7` and `.build/debug/ciabot --version` | Clean diff check and version `1.0.0-beta.1` |
+
+Discord calls were simulated. The large-guild test exercises targeted [member requests](https://docs.discord.com/developers/events/gateway-events#request-guild-members) and ignores stale responses. A queued push checks the [interaction deadline](https://docs.discord.com/developers/interactions/receiving-and-responding#interaction-response) before preparing and sending the snapshot. That deadline and the first history boundary depend on an accurate system clock. Cancellation stops further inventory requests, though an in-flight request can outlive the caller.
+
+Older peers can ignore the optional dossier generation and miss a duplicate source across re-enlistment. Swift suspends dossier recording during restart catch-up. A pre-upgrade pending credit lacks the author and timestamp needed to restore its cooldown. The new deferred tally tests cover individual peer credits and empty resets. Importing nonempty replacement totals while the tally is still absent locally remains a separate case. No live Discord session or direct cross-language exchange was run.
+
 ## PR #212 deletion before re-enlistment · 2026-12-22
 
 One writer worked from `419798a` on `features/CIA-193-swift-sync` in `/Users/emily/Projects/shitposts/ciabot/impl/swift`, editing `DossierStore.swift`, `SyncChanges.swift`, `SyncStore.swift`, `SyncChangesTests.swift` and this note.
