@@ -139,6 +139,10 @@ package struct GuildSettings: Codable, Sendable {
         if !problems.isEmpty { throw ValidationError(problems: problems) }
     }
 
+    func dossierReaction(for interest: String) -> DossierReaction? {
+        dossierReactions.first { $0.interest.utf8.elementsEqual(interest.utf8) }
+    }
+
     mutating func resolveDossierEntries(problems: inout [String], skipped: inout [String]) {
         guard !dossierExamples.isEmpty || !dossierReactions.isEmpty else { return }
         dossierExamples = DossierInterests.resolve(dossierExamples, key: "dossier_examples", names: dossierInterests,

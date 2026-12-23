@@ -210,10 +210,19 @@ extension GuildStore {
     package func recordDossier(_ token: DossierEnlistment, at timestamp: Date, channel: UInt64, replyAuthor: UInt64?,
                                redacted: Bool, scored: Bool, interest: String?, messageID: UInt64? = nil,
                                eligible: @Sendable (GuildSettings) -> Bool) async throws -> Bool {
+        try await recordedDossierSettings(token, at: timestamp, channel: channel, replyAuthor: replyAuthor,
+                                          redacted: redacted, scored: scored, interest: interest,
+                                          messageID: messageID, eligible: eligible) != nil
+    }
+
+    /// Return the settings that authorized the confirmed record.
+    func recordedDossierSettings(_ token: DossierEnlistment, at timestamp: Date, channel: UInt64, replyAuthor: UInt64?,
+                                 redacted: Bool, scored: Bool, interest: String?, messageID: UInt64?,
+                                 eligible: @Sendable (GuildSettings) -> Bool) async throws -> GuildSettings? {
         try await transaction {
             let settings = try await requireSettings(for: token.guild)
             guard settings.dossiersEnabled, eligible(settings),
-                  try await storedPerson(guild: token.guild, user: token.user) == token else { return false }
+                  try await storedPerson(guild: token.guild, user: token.user) == token else { return nil }
             let day = try Self.day(at: timestamp)
             let seconds = timestamp.timeIntervalSince1970.truncatingRemainder(dividingBy: 86_400)
             let hour = Int((seconds < 0 ? seconds + 86_400 : seconds) / 3600)
@@ -227,7 +236,7 @@ extension GuildStore {
             if scored, let interest { delta.interests[interest] = 1 }
             if let messageID, syncSession?.guild == token.guild {
                 guard try await rememberSyncSource(guild: token.guild, tally: nil, message: messageID,
-                                                   pending: "dossier:\(token.user)") else { return false }
+                                                   pending: "dossier:\(token.user)") else { return nil }
                 let generation = token.syncGeneration
                 if let generation {
                     try await rememberDossierGeneration(guild: token.guild, message: messageID, generation: generation)
@@ -238,7 +247,18 @@ extension GuildStore {
             var totals = try await days(guild: token.guild, user: token.user, from: day, through: day)[day] ?? .init()
             try totals.add(delta)
             try await session.saveDay(guild: token.guild, user: token.user, day: day, totals: totals)
-            return true
+            return settings
+        }
+    }
+
+    func permitsDossierReaction(_ reaction: ReactionValue, for interest: String, consent: DossierEnlistment,
+                                eligible: @Sendable (GuildSettings) -> Bool) async throws -> Bool {
+        try await transaction(writing: false) {
+            let settings = try await requireSettings(for: consent.guild)
+            guard let entry = settings.dossierReaction(for: interest),
+                  entry.reaction.utf8.elementsEqual(reaction.stored.utf8),
+                  settings.dossiersEnabled, eligible(settings) else { return false }
+            return try await storedPerson(guild: consent.guild, user: consent.user) == consent
         }
     }
 

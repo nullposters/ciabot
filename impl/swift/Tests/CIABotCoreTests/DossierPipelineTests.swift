@@ -10,10 +10,11 @@ private let dossierPermissions = MessagePermissions(viewChannel: true, manageMes
 
 private func original(_ text: String, id: UInt64 = 1, roles: Set<UInt64>? = [], parent: UInt64? = nil,
                       canReplace: Bool = true, reply: ReplayText.Reply.Author? = nil,
+                      videoDelivery: VideoDelivery = .inline, permissions: MessagePermissions = dossierPermissions,
                       current: @escaping @Sendable () -> Bool = { true }) -> GatewayMessage {
     GatewayMessage(guildID: 7, channelID: 22, messageID: id, authorID: 33, content: text, authorRoles: roles,
-                   timestamp: messageTime, isReply: reply != nil, parentID: parent, permissions: dossierPermissions,
-                   canReplace: canReplace,
+                   videoDelivery: videoDelivery, timestamp: messageTime, isReply: reply != nil, parentID: parent,
+                   permissions: permissions, canReplace: canReplace,
                    reply: reply.map { .init(guildID: "7", channelID: "22", messageID: "100", author: $0) },
                    isCurrent: current)
 }
@@ -22,20 +23,30 @@ private final class DossierEffects: MessageEffects, @unchecked Sendable {
     enum Event: Equatable { case replay(String), reply, sticker, suppress, upload, react(UInt64, String), diagnostic(String) }
     private let lock = NSLock()
     private var recorded: [Event] = []
+    private let afterReaction: @Sendable (String) async throws -> Void
+
+    init(afterReaction: @escaping @Sendable (String) async throws -> Void = { _ in }) {
+        self.afterReaction = afterReaction
+    }
+
     var events: [Event] { lock.withLock { recorded } }
     func record(_ event: Event) { lock.withLock { recorded.append(event) } }
     func upload(channelID: UInt64, messageID: UInt64, video: Video) async throws { record(.upload) }
     func reply(channelID: UInt64, messageID: UInt64, content: String) async throws { record(.reply) }
     func suppress(channelID: UInt64, messageID: UInt64, flags: UInt64) async throws { record(.suppress) }
     func sticker(channelID: UInt64, messageID: UInt64, stickerID: UInt64) async throws { record(.sticker) }
-    func react(channelID: UInt64, messageID: UInt64, emoji: String) async throws { record(.react(messageID, emoji)) }
+    func react(channelID: UInt64, messageID: UInt64, emoji: String) async throws {
+        record(.react(messageID, emoji))
+        try await afterReaction(emoji)
+    }
 }
 
 private func pipeline(_ store: GuildStore, _ effects: DossierEffects, model: TopicScoring = .off,
                       outcome: ReplayOutcome = .replaced(messageID: 44),
+                      fetcher: (any VideoFetcher)? = nil,
                       draw: @escaping @Sendable (Int) -> Int = { _ in 0 }) -> MessagePipeline {
     .init(store: store, effects: effects, replay: { _, body in effects.record(.replay(body)); return outcome },
-          diagnostic: { effects.record(.diagnostic($0)) }, topicModel: model, draw: draw, fakeQuery: { $0 })
+          diagnostic: { effects.record(.diagnostic($0)) }, fetcher: fetcher, topicModel: model, draw: draw, fakeQuery: { $0 })
 }
 
 private func process(_ message: GatewayMessage, store: GuildStore, pipeline: MessagePipeline) async throws {
@@ -62,6 +73,29 @@ private func withDossier(_ body: (GuildStore, TemporaryGuildDatabase) async thro
 
 private func day(_ store: GuildStore) async throws -> DossierTotals? {
     try await store.dossier(for: 7, user: 33, now: messageTime)?.days[20_000]
+}
+
+private func configureReactions(_ store: GuildStore) async throws {
+    try await store.updateSettings(for: 7) {
+        $0.embedsMode = .reply
+        $0.dossierReactions = [.init(interest: "pets", reaction: "🐈")]
+        $0.reactions = [try UserReactionRule(userID: 33, reaction: "🌿", chance: 100)]
+    }
+    try await store.createTally(TallyDefinition(name: "cats", words: [.init(text: "kitten")], reaction: "🐾"), for: 7)
+}
+
+private func importPetsReaction(_ reaction: String?, store: GuildStore) async throws {
+    let rows = reaction.map { "[{interest = \"pets\", reaction = \"\($0)\"}]" } ?? "[]"
+    let file = try SettingsImport(Data("format = 1\ndossier_reactions = \(rows)\n".utf8))
+    _ = try await file.process(store: store, guild: 7, inventory: .init(channels: [], roles: [], stickers: []), apply: true)
+}
+
+private let petsModel = TopicScoring(state: { .ready }, similarities: { _, examples in
+    examples.map { $0 == "cats" ? 1 : 0 }
+})
+
+private struct DossierTestVideo: VideoFetcher {
+    func fetch(_ url: String, limit: Int) async throws -> Video { Video(bytes: Data([1])) }
 }
 
 @Suite private struct DossierPipelineTests {
@@ -313,6 +347,84 @@ private func day(_ store: GuildStore) async throws -> DossierTotals? {
             }
             try await process(original("hyrule again", id: 2), store: store, pipeline: engine)
             #expect(effects.events.last == .react(44, "🗡️"))
+        }
+    }
+
+    @Test(arguments: [nil, "🐕"] as [String?])
+    func importedReactionChangesDuringScoring(_ replacement: String?) async throws {
+        try await withDossier { store, _ in
+            try await configureReactions(store)
+            let requests = TopicRequests(), release = DispatchSemaphore(value: 0)
+            let model = TopicScoring(state: { .ready }, similarities: { text, examples in
+                requests.append([text])
+                if release.wait(timeout: .now() + 10) == .timedOut { Issue.record("Reaction import stalled during inference") }
+                return examples.map { $0 == "cats" ? 1 : 0 }
+            })
+            let effects = DossierEffects(), engine = pipeline(store, effects, model: model)
+            let pending = Task.detached { try await process(original("kitten plays"), store: store, pipeline: engine) }
+            defer { release.signal() }
+            let deadline = ContinuousClock.now + .seconds(5)
+            while requests.requests.isEmpty, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(2)) }
+            try #require(!requests.requests.isEmpty)
+            try await importPetsReaction(replacement, store: store)
+            release.signal()
+            try await pending.value
+
+            #expect(try await day(store)?.interests == ["pets": 1])
+            let expected: [DossierEffects.Event] = [.react(1, "🐾"), .react(1, "🌿")]
+                + (replacement.map { [.react(1, $0)] } ?? [])
+            #expect(effects.events == expected)
+        }
+    }
+
+    enum DeferredReactionChange: CaseIterable { case unchanged, removed, replaced, reenlisted, excluded }
+
+    @Test(arguments: DeferredReactionChange.allCases)
+    func interestReactionIsRecheckedBeforeDeferredDelivery(_ change: DeferredReactionChange) async throws {
+        try await withDossier { store, _ in
+            try await configureReactions(store)
+            let (jobs, input) = AsyncStream<VideoDelivery.Job>.makeStream()
+            let effects = DossierEffects(), engine = pipeline(store, effects, model: petsModel, fetcher: DossierTestVideo())
+            var permissions = dossierPermissions
+            permissions.attachFiles = true
+            let message = original("kitten plays https://instagram.com/p/1", videoDelivery: .deferred { input.yield($0) },
+                                   permissions: permissions)
+            try await process(message, store: store, pipeline: engine)
+            input.finish()
+            var iterator = jobs.makeAsyncIterator()
+            let job = try #require(await iterator.next())
+            #expect(effects.events.isEmpty)
+            #expect(try await day(store)?.interests == ["pets": 1])
+
+            switch change {
+            case .unchanged: break
+            case .removed: try await importPetsReaction(nil, store: store)
+            case .replaced: try await importPetsReaction("🐕", store: store)
+            case .reenlisted:
+                try #require(try await store.forget(for: 7, user: 33))
+                try #require(try await store.enlist(for: 7, user: 33, at: messageTime, eligible: { _ in true }))
+            case .excluded:
+                try await store.updateSettings(for: 7) { $0.exclusions = [.init(target: .user(33), features: [.dossiers])] }
+            }
+            await job()
+
+            #expect(effects.events.contains(.upload))
+            let reactions = effects.events.filter { if case .react = $0 { true } else { false } }
+            let expected: [DossierEffects.Event] = [.react(1, "🐾"), .react(1, "🌿")]
+                + (change == .unchanged ? [.react(1, "🐈")] : [])
+            #expect(reactions == expected)
+        }
+    }
+
+    @Test func reactionRemovedDuringOrdinaryDelivery() async throws {
+        try await withDossier { store, _ in
+            try await configureReactions(store)
+            let effects = DossierEffects { emoji in
+                if emoji == "🌿" { try await importPetsReaction(nil, store: store) }
+            }
+            try await process(original("kitten plays"), store: store, pipeline: pipeline(store, effects, model: petsModel))
+            #expect(try await day(store)?.interests == ["pets": 1])
+            #expect(effects.events == [.react(1, "🐾"), .react(1, "🌿")])
         }
     }
 
