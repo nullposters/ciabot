@@ -304,7 +304,8 @@ func TestSyncSaysWhenAPushMayBeMissing(t *testing.T) {
 }
 
 // While a server is down its roles and channels aren't known, which doesn't mean they are gone. Once
-// it is back they are, in a new session too. The events go through disgo's own handlers.
+// it is back they are, in a new session too. Discord may also send a server that is still down, with
+// nothing in it. The events go through disgo's own handlers.
 func TestSyncInfoThroughAnOutage(t *testing.T) {
 	for name, newSession := range map[string]bool{"same session": false, "new session": true} {
 		t.Run(name, func(t *testing.T) {
@@ -323,6 +324,10 @@ func TestSyncInfoThroughAnOutage(t *testing.T) {
 				Roles:      []discord.Role{{ID: testGuild}, {ID: modRole}},
 				Channels:   []discord.GuildChannel{textChannel(t, testChannel, "")},
 			}}
+			down := gateway.EventGuildCreate{GatewayGuild: discord.GatewayGuild{
+				CacheGuild:  discord.CacheGuild{Guild: discord.Guild{ID: testGuild}},
+				Unavailable: true,
+			}}
 			info := clientSyncInfo{caches: client.Caches}
 			check := func(when string, up bool) {
 				t.Helper()
@@ -338,15 +343,28 @@ func TestSyncInfoThroughAnOutage(t *testing.T) {
 			}
 			send(gateway.EventTypeReady, ready)
 			check("connecting", false)
+			// disgo adds the server first, then what is in it.
+			client.Caches.AddGuild(create.CacheGuild)
+			if info.loaded(testGuild) {
+				t.Error("loaded while it is being added")
+			}
+			send(gateway.EventTypeGuildCreate, down)
+			check("connected, sent while down", false)
+			send(gateway.EventTypeGuildCreate, down)
+			check("sent while down again", false)
 			send(gateway.EventTypeGuildCreate, create)
 			check("connected", true)
+			send(gateway.EventTypeGuildDelete, gateway.EventGuildDelete{UnavailableGuild: discord.UnavailableGuild{ID: testGuild}})
+			send(gateway.EventTypeGuildCreate, down)
+			check("joined while down", false)
+			send(gateway.EventTypeGuildCreate, create)
+			check("joined", true)
 			send(gateway.EventTypeGuildDelete, gateway.EventGuildDelete{UnavailableGuild: discord.UnavailableGuild{ID: testGuild, Unavailable: true}})
 			check("in the outage", false)
 			if newSession {
 				send(gateway.EventTypeReady, ready)
 				check("in the outage, connected again", false)
 			}
-			// disgo adds the server first, then what is in it.
 			client.Caches.AddGuild(create.CacheGuild)
 			check("coming back", false)
 			send(gateway.EventTypeGuildCreate, create)

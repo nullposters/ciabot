@@ -682,10 +682,9 @@ func (r *syncRunner) listen(ctx context.Context, client *disgobot.Client) (stop 
 				}
 			})
 		}),
-		disgobot.NewListenerFunc(func(e *events.GuildReady) {
-			// disgo doesn't do this for a server that comes back from an outage in a new session.
-			client.Caches.SetGuildUnavailable(e.GuildID, false)
-		}),
+		disgobot.NewListenerFunc(func(e *events.GuildReady) { markAvailable(client.Caches, e.GuildID) }),
+		disgobot.NewListenerFunc(func(e *events.GuildAvailable) { markAvailable(client.Caches, e.GuildID) }),
+		disgobot.NewListenerFunc(func(e *events.GuildJoin) { markAvailable(client.Caches, e.GuildID) }),
 		disgobot.NewListenerFunc(func(*events.GuildsReady) { start() }),
 		disgobot.NewListenerFunc(func(e *events.GuildMessageCreate) {
 			if e.ChannelID == r.channel {
@@ -741,6 +740,14 @@ func (c clientSyncInfo) guildOf(channelID snowflake.ID) (snowflake.ID, bool) {
 		return 0, false
 	}
 	return ch.GuildID(), true
+}
+
+// markAvailable notes whether a server Discord just sent is up. disgo leaves one that comes back in a
+// new session marked as unavailable, and takes one that is sent while still down for up. Only one that
+// is up has its roles, @everyone at least, which has the server's own ID.
+func markAvailable(caches cache.Caches, guildID snowflake.ID) {
+	_, up := caches.Role(guildID, guildID)
+	caches.SetGuildUnavailable(guildID, !up)
 }
 
 // loaded reports whether Discord has sent a server and it is up. Otherwise its roles and channels
