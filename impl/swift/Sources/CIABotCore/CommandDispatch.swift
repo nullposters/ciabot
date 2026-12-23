@@ -16,9 +16,22 @@ package struct CommandDispatch: Sendable {
     package func handle(
         _ request: CommandRequest, now: Date = Date(), stickers: [CommandSticker] = [],
         dossierMember: DossierCommandMember? = nil, caller: UInt64? = nil,
+        syncPush: @Sendable (UInt64) async throws -> Bool = { _ in false },
         deferBoard: @Sendable () async throws -> Void = {},
         memberRoles: @Sendable (UInt64) async -> Set<UInt64>? = { _ in nil }
     ) async throws -> CommandResponse {
+        if request.root == .admin, request.path == ["sync", "push"] {
+            do {
+                guard try await syncPush(request.guildID) else {
+                    return .failure("Sync isn't set up for this server.")
+                }
+                return .reply("Sent this bot's settings and data to the other bots. Every bot will match this one once it reads them.", for: request)
+            } catch let error as TransferError {
+                return .failure(error.description)
+            } catch let error as ActivityDataFile.Invalid {
+                return .failure(error.description)
+            }
+        }
         // An interaction can arrive while the first guild-create event is still being handled.
         try await store.observe(request.guildID)
         do {

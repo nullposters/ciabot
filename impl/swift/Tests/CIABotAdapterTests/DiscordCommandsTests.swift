@@ -855,3 +855,41 @@ private func roleFilteredDossierCommands() async throws {
         #expect(log.text.contains("Resolve member roles") && !log.text.contains(interactionToken))
     }
 }
+
+@Suite private struct SyncPushTests {
+    @Test func acknowledgmentBeforePushAndPrivateReplies() async throws {
+        let responses: [RecordingDiscordClient.Reply] = [.init(400)] + Array(repeating: .init(204), count: 8)
+        try await withAdapter(replies: responses) { _, client, store, log in
+            let settings = try StartupSettings(environment: ["DISCORD_TOKEN": botToken, "CIABOT_COMMAND_NAME": "agency"])
+            let commands = DiscordCommands(client: client, settings: settings, store: store, syncPush: { guild, createdAt in
+                #expect(createdAt == Date(timeIntervalSince1970: 1_420_070_400))
+                let calls = await client.calls
+                switch guild {
+                case 41:
+                    Issue.record("An unacknowledged push started")
+                    return true
+                case 42:
+                    #expect(calls.count == 2)
+                    return true
+                case 43:
+                    return false
+                case 44:
+                    throw TransferError("Sync attachment exceeds 8 MiB.")
+                default:
+                    throw URLError(.networkConnectionLost)
+                }
+            }, diagnostic: log.add)
+            for guild in 41...45 {
+                await commands.handle(try interaction("agency-admin", options: [group("sync", sub("push"))], guild: String(guild)))
+            }
+            let calls = await client.calls
+            try #require(calls.count == 9)
+            for i in [0, 1, 3, 5, 7] { try verifyDeferral(calls[i]) }
+            #expect(try verifyEdit(calls[2])["content"] as? String ==
+                    "Sent this bot's settings and data to the other bots. Every bot will match this one once it reads them.")
+            #expect(try verifyEdit(calls[4])["content"] as? String == "Sync isn't set up for this server.")
+            #expect(try verifyEdit(calls[6])["content"] as? String == "Sync attachment exceeds 8 MiB.")
+            #expect(try verifyEdit(calls[8])["content"] as? String == "Something went wrong. Please try again later.")
+        }
+    }
+}

@@ -326,5 +326,39 @@ actor PostgreSQLDatabase: StoreDatabase {
         """,
         "CREATE INDEX dossier_expiry ON dossier_days (day)",
         "CREATE INDEX raads_ranking ON raads_scores (guild_id, score DESC, length(user_id), user_id)",
+    ], [
+        """
+        CREATE TABLE sync_cursor (
+            guild text COLLATE "C" NOT NULL, channel text COLLATE "C" NOT NULL,
+            message text COLLATE "C" NOT NULL, PRIMARY KEY (guild, channel))
+        """,
+        """
+        CREATE TABLE sync_seen (
+            guild text COLLATE "C" NOT NULL, kind text COLLATE "C" NOT NULL,
+            message text COLLATE "C" NOT NULL, seen_at double precision NOT NULL,
+            pending_item text COLLATE "C", displaced integer NOT NULL DEFAULT 0,
+            pending_count_author text COLLATE "C", pending_count_at double precision,
+            PRIMARY KEY (guild, kind, message))
+        """,
+        "CREATE INDEX sync_pending ON sync_seen (guild, pending_item) WHERE pending_item IS NOT NULL",
+        "CREATE INDEX sync_expiry ON sync_seen (seen_at)",
+        """
+        CREATE TABLE sync_versions (
+            guild text COLLATE "C" NOT NULL, item text COLLATE "C" NOT NULL,
+            message text COLLATE "C" NOT NULL, position integer NOT NULL,
+            PRIMARY KEY (guild, item))
+        """,
+        """
+        CREATE TABLE sync_channel_items (
+            guild_id text COLLATE "C" NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+            item text COLLATE "C" NOT NULL, PRIMARY KEY (guild_id, item))
+        """,
+        """
+        CREATE TABLE sync_deferred_tally_counts (
+            guild_id text COLLATE "C" NOT NULL, item text COLLATE "C" NOT NULL, author_id text COLLATE "C" NOT NULL,
+            total text COLLATE "C" NOT NULL CHECK (total ~ '^[1-9][0-9]*$'), last_counted_at double precision NOT NULL,
+            PRIMARY KEY (guild_id, item, author_id),
+            FOREIGN KEY (guild_id, item) REFERENCES sync_channel_items(guild_id, item) ON DELETE CASCADE)
+        """,
     ]]
 }

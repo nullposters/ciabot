@@ -93,6 +93,81 @@ private func buttons(_ call: Call) throws -> [String] {
 }
 
 @Suite struct SettingsTransferTests {
+    @Test("Cancelled inventory stops during an in-flight lookup, even when Discord ignores cancellation",
+          arguments: [false, true])
+    func cancelInventory(unknown: Bool) async throws {
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        let inFlight = Task { for await _ in blocked {} }
+        let client = RecordingDiscordClient { call in
+            if case .api(.getChannel(let id)) = call.request.endpoint {
+                await inFlight.value
+                if unknown { return .init(404, json: #"{"code":10003,"message":"Unknown Channel"}"#) }
+                return .init(json: #"{"id":"\#(id.rawValue)","type":0,"guild_id":"42"}"#)
+            }
+            return .init(json: "[]")
+        }
+        let inventory = Task {
+            try await SettingsTransfer.syncInventory(client: client, guild: 42, requestedChannels: Set(1...500))
+        }
+        defer { release.finish(); inventory.cancel() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await client.calls.count < 4, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await client.calls.count == 4)
+        let fallback = Task {
+            try await Task.sleep(for: .seconds(3))
+            release.finish()
+        }
+        defer { fallback.cancel() }
+        let start = ContinuousClock.now
+        inventory.cancel()
+        await #expect(throws: CancellationError.self) { try await inventory.value }
+        #expect(ContinuousClock.now - start < .seconds(2))
+        release.finish()
+        await inFlight.value
+        #expect(await client.calls.count == 4)
+    }
+
+    @Test("An unresponsive Discord request stops inventory and marks unverified lookups unavailable", arguments: [false, true])
+    func inventoryTimeout(guildList: Bool) async throws {
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        let inFlight = Task { for await _ in blocked {} }
+        let client = RecordingDiscordClient { call in
+            switch call.request.endpoint {
+            case .api(.listGuildRoles) where guildList:
+                await inFlight.value
+                return .init(json: "[]")
+            case .api(.getChannel(let id)) where id.rawValue == "1":
+                return .init(403)
+            case .api(.getChannel(let id)):
+                #expect(id.rawValue == "2")
+                await inFlight.value
+                return .init(json: #"{"id":"2","type":0,"guild_id":"42"}"#)
+            default:
+                return .init(json: "[]")
+            }
+        }
+        let fallback = Task {
+            try await Task.sleep(for: .seconds(3))
+            release.finish()
+        }
+        defer { fallback.cancel(); release.finish() }
+        let start = ContinuousClock.now
+        let result = try await SettingsTransfer.syncInventory(client: client, guild: 42, requestedChannels: [1, 2, 3],
+                                                               requestTimeout: .seconds(1))
+        #expect(ContinuousClock.now - start < .seconds(2))
+        release.finish()
+        await inFlight.value
+        #expect(await client.calls.count == (guildList ? 2 : 5))
+        let earlier = try SettingsImport(Data("format = 1\nchannels = [1]".utf8))
+        let pending = try SettingsImport(Data("format = 1\nchannels = [2,3]".utf8))
+        #expect(throws: SyncInventory.Failure.unavailable) { try result.verify(pending) }
+        if !guildList {
+            #expect(throws: SyncInventory.Failure.refused) { try result.verify(earlier) }
+        }
+    }
+
     @Test func importRechecksUnlistedThreadsWithoutWideningTheAllowlist() async throws {
         let file = Data("format = 1\nchannel_mode = \"allow\"\nchannels = [81,82,83]\n".utf8)
         let lookup: [Response] = Array(inventory.dropLast()) + [

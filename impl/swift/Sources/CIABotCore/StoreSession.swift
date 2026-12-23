@@ -159,6 +159,113 @@ struct StoreSession: Sendable {
         return try rows.first.map(Self.count)
     }
 
+    /// Replacements can remove a locally accepted count until its event appears in history.
+    /// Its timestamp still participates in the cooldown check while the credit awaits replay.
+    func countForCooldown(for key: TallyCount.Key) async throws -> (count: TallyCount?, lastDisplacedCreditAt: Date?) {
+        let rows = try await database.query("""
+            SELECT total, last_counted_at, last_displaced_at FROM (
+                SELECT MAX(pending_count_at) AS last_displaced_at FROM sync_seen
+                WHERE guild = $1 AND pending_item = $2 AND pending_count_author = $3 AND displaced = 1
+            ) pending
+            LEFT JOIN tally_counts ON guild_id = $1 AND tally_name = $4 AND author_id = $3
+            """, [.id(key.guildID), .text("counts:" + key.tallyName), .id(key.originalAuthorID), .text(key.tallyName)])
+        guard let row = rows.first else { throw GuildStore.StoreError.invalidStoredValue }
+        let count = row.column("total") == nil ? nil : try Self.count(row)
+        let lastDisplacedCreditAt = row.column("last_displaced_at")?.double.map(Date.init(timeIntervalSinceReferenceDate:))
+        return (count, lastDisplacedCreditAt)
+    }
+
+    /// A local replacement ends the cooldown for earlier local credits, even while they await replay.
+    func clearPendingTallyCooldowns(_ name: String, guild: UInt64) async throws {
+        _ = try await database.query("""
+            UPDATE sync_seen SET pending_count_author = NULL, pending_count_at = NULL
+            WHERE guild = $1 AND pending_item = $2 AND pending_count_author IS NOT NULL
+            """, [.id(guild), .text("counts:" + name)])
+    }
+
+    func rememberPendingTallyCredit(_ key: TallyCount.Key, message: UInt64, at: Date, now: Date) async throws -> Bool {
+        let rows = try await database.query("""
+            INSERT INTO sync_seen (guild,kind,message,seen_at,pending_item,pending_count_author,pending_count_at)
+            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING RETURNING message
+            """, [.id(key.guildID), .text("count:" + key.tallyName), .id(message), .float(now.timeIntervalSince1970),
+                  .text("counts:" + key.tallyName), .id(key.originalAuthorID), .float(at.timeIntervalSinceReferenceDate)])
+        return !rows.isEmpty
+    }
+
+    // Prior schemas kept deferred peer credits as payloads on the source receipts.
+    static let migrateDeferredTallyCredits = [
+        """
+        INSERT INTO sync_deferred_tally_counts (guild_id, item, author_id, total, last_counted_at)
+        SELECT items.guild_id, items.item, seen.pending_count_author, CAST(COUNT(*) AS TEXT), MAX(seen.pending_count_at)
+        FROM sync_seen seen JOIN sync_channel_items items
+            ON items.guild_id = seen.guild AND items.item = 'counts:' || substr(seen.kind, 7)
+        WHERE seen.kind LIKE 'count:%' AND seen.pending_item IS NULL AND seen.pending_count_author IS NOT NULL
+        GROUP BY items.guild_id, items.item, seen.pending_count_author
+        """,
+        """
+        UPDATE sync_seen SET pending_count_author = NULL, pending_count_at = NULL
+        WHERE kind LIKE 'count:%' AND pending_item IS NULL AND pending_count_author IS NOT NULL
+        """,
+    ]
+
+    func deferredTallyCount(for key: TallyCount.Key) async throws -> TallyCount? {
+        let rows = try await database.query("""
+            SELECT total, last_counted_at FROM sync_deferred_tally_counts
+            WHERE guild_id = $1 AND item = $2 AND author_id = $3
+            """, [.id(key.guildID), .text("counts:" + key.tallyName), .id(key.originalAuthorID)])
+        return try rows.first.map(Self.count)
+    }
+
+    func saveDeferredTallyCount(_ count: TallyCount, for key: TallyCount.Key) async throws {
+        _ = try await database.query("""
+            INSERT INTO sync_deferred_tally_counts (guild_id, item, author_id, total, last_counted_at)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (guild_id, item, author_id) DO UPDATE SET
+                total = excluded.total, last_counted_at = excluded.last_counted_at
+            """, [.id(key.guildID), .text("counts:" + key.tallyName), .id(key.originalAuthorID), .id(count.total),
+                  .float(count.lastCountedAt.timeIntervalSinceReferenceDate)])
+    }
+
+    func replaceDeferredTallyCounts(_ counts: [UInt64: TallyCount], for name: String, guild: UInt64) async throws {
+        let item = "counts:" + name
+        try await clearDeferredTallyCounts(item: item, guild: guild)
+        for batch in Self.importBatches(counts.sorted { $0.key < $1.key }) {
+            try await insertBatch(batch, into: "sync_deferred_tally_counts (guild_id, item, author_id, total, last_counted_at)",
+                                  sharing: [.id(guild), .text(item)]) { user, count in
+                [.id(user), .id(count.total), .float(count.lastCountedAt.timeIntervalSinceReferenceDate)]
+            }
+        }
+    }
+
+    /// Installing the tally moves its accepted channel counts to the live store.
+    func restoreDeferredTallyCounts(_ name: String, guild: UInt64) async throws {
+        let item = "counts:" + name
+        _ = try await database.query("""
+            INSERT INTO tally_counts (guild_id, tally_name, author_id, total, last_counted_at)
+            SELECT guild_id, $1, author_id, total, last_counted_at FROM sync_deferred_tally_counts
+            WHERE guild_id = $2 AND item = $3
+            """, [.text(name), .id(guild), .text(item)])
+        try await clearDeferredTallyCounts(item: item, guild: guild)
+    }
+
+    private func clearDeferredTallyCounts(item: String, guild: UInt64) async throws {
+        _ = try await database.query("DELETE FROM sync_deferred_tally_counts WHERE guild_id = $1 AND item = $2",
+                                     [.id(guild), .text(item)])
+    }
+
+    func clearDeferredTallyCounts(guild: UInt64, keeping keys: Set<String>) async throws {
+        if keys.isEmpty {
+            _ = try await database.query("DELETE FROM sync_deferred_tally_counts WHERE guild_id = $1", [.id(guild)])
+            return
+        }
+        let rows = try await database.query("""
+            SELECT DISTINCT item FROM sync_deferred_tally_counts WHERE guild_id = $1
+            """, [.id(guild)])
+        for item in rows.compactMap({ $0.column("item")?.string }) where !keys.contains(item) {
+            try await clearDeferredTallyCounts(item: item, guild: guild)
+        }
+    }
+
     func saveCount(_ count: TallyCount, for key: TallyCount.Key) async throws {
         _ = try await database.query("""
             INSERT INTO tally_counts (guild_id, tally_name, author_id, total, last_counted_at)
@@ -222,16 +329,53 @@ struct StoreSession: Sendable {
         return !rows.isEmpty
     }
 
-    func deletePerson(guild: UInt64, user: UInt64) async throws -> Bool {
-        try await !database.query("DELETE FROM dossier_people WHERE guild_id = $1 AND user_id = $2 RETURNING user_id",
-                                  [.id(guild), .id(user)]).isEmpty
+    /// An enlistment without days keeps existing activity. A changed timestamp invalidates queued consent.
+    func syncEnlistment(_ person: DossierEnlistment) async throws {
+        _ = try await database.query("""
+            INSERT INTO dossier_people (guild_id,user_id,enlisted,generation) VALUES ($1,$2,$3,$4)
+            ON CONFLICT (guild_id,user_id) DO UPDATE
+            SET enlisted = excluded.enlisted, generation = excluded.generation
+            WHERE dossier_people.enlisted != excluded.enlisted
+            """, [.id(person.guild), .id(person.user), .float(person.enlistedAt.timeIntervalSince1970),
+                  .text(person.generation)])
+    }
+
+    func deletePerson(guild: UInt64, user: UInt64, now: Date) async throws -> Bool {
+        let rows = try await database.query("DELETE FROM dossier_people WHERE guild_id = $1 AND user_id = $2 RETURNING generation",
+                                            [.id(guild), .id(user)])
+        guard let row = rows.first else { return false }
+        try await withdrawDossierGeneration(row, guild: guild, user: user, now: now)
+        return true
+    }
+
+    private func withdrawDossierGeneration(_ row: StoreRow, guild: UInt64, user: UInt64, now: Date) async throws {
+        guard let token = row.column("generation")?.string, let generation = DossierEnlistment.syncGeneration(in: token) else { return }
+        _ = try await database.query("""
+            INSERT INTO sync_seen (guild,kind,message,seen_at) VALUES ($1,$2,$3,$4)
+            ON CONFLICT (guild,kind,message) DO UPDATE SET seen_at = excluded.seen_at
+            """, [.id(guild), .text("withdrawn-dossier:" + generation.uuidString), .id(user), .float(now.timeIntervalSince1970)])
     }
 
     func person(guild: UInt64, user: UInt64) async throws -> DossierEnlistment? {
         let rows = try await database.query("""
             SELECT enlisted, generation FROM dossier_people WHERE guild_id = $1 AND user_id = $2
             """, [.id(guild), .id(user)])
-        guard let row = rows.first else { return nil }
+        return try rows.first.map { try Self.person($0, guild: guild, user: user) }
+    }
+
+    func people(for users: [UInt64], guild: UInt64) async throws -> [UInt64: DossierEnlistment] {
+        guard !users.isEmpty else { return [:] }
+        let (placeholders, bindings) = Self.userBatch(users, guild: guild)
+        let rows = try await database.query("""
+            SELECT user_id, enlisted, generation FROM dossier_people WHERE guild_id = $1 AND user_id IN (\(placeholders))
+            """, bindings)
+        return try Dictionary(uniqueKeysWithValues: rows.map { row in
+            let user = try row.id("user_id")
+            return (user, try Self.person(row, guild: guild, user: user))
+        })
+    }
+
+    private static func person(_ row: StoreRow, guild: UInt64, user: UInt64) throws -> DossierEnlistment {
         guard let generation = row.column("generation")?.string else { throw GuildStore.StoreError.invalidStoredValue }
         return try DossierEnlistment(guild: guild, user: user, generation: generation, enlistedAt: row.enlistedAt())
     }
@@ -241,8 +385,56 @@ struct StoreSession: Sendable {
             .map { try ($0.id("user_id"), $0.enlistedAt()) }
     }
 
+    // A local edit can change the visible definitions before its declaration reaches the channel.
+    func channelHas(_ key: String, guild: UInt64) async throws -> Bool {
+        try await !database.query("""
+            SELECT 1 FROM sync_channel_items WHERE guild_id = $1 AND item = $2
+            """, [.id(guild), .text(key)]).isEmpty
+    }
+
+    func channelItems(_ keys: [String], guild: UInt64) async throws -> Set<String> {
+        var present = Set<String>()
+        for batch in Self.importBatches(keys) {
+            try Task.checkCancellation()
+            let placeholders = (2...batch.count + 1).map { "$\($0)" }.joined(separator: ", ")
+            let rows = try await database.query("""
+                SELECT item FROM sync_channel_items WHERE guild_id = $1 AND item IN (\(placeholders))
+                """, [.id(guild)] + batch.map(StoreValue.text))
+            present.formUnion(rows.compactMap { $0.column("item")?.string })
+        }
+        return present
+    }
+
+    func saveChannelItems(_ keys: [String], present: Bool, guild: UInt64) async throws {
+        for batch in Self.importBatches(keys) {
+            if present {
+                try await insertBatch(batch, into: "sync_channel_items (guild_id,item)", sharing: [.id(guild)],
+                                      onConflict: "ON CONFLICT DO NOTHING") { [.text($0)] }
+            } else {
+                let placeholders = (2...batch.count + 1).map { "$\($0)" }.joined(separator: ", ")
+                _ = try await database.query("""
+                    DELETE FROM sync_channel_items WHERE guild_id = $1 AND item IN (\(placeholders))
+                    """, [.id(guild)] + batch.map(StoreValue.text))
+            }
+        }
+    }
+
+    @discardableResult
+    func replaceChannelItems(_ prefix: String, keys: Set<String>, guild: UInt64, newer: Set<String> = []) async throws -> Set<String> {
+        let rows = try await database.query("""
+            SELECT item FROM sync_channel_items WHERE guild_id = $1 AND item LIKE $2
+            """, [.id(guild), .text(prefix + "%")])
+        let previous = Set(rows.compactMap { $0.column("item")?.string })
+        let current = Set(keys.map { prefix + $0 })
+        let added = current.subtracting(previous).subtracting(newer)
+        let removed = previous.subtracting(current).subtracting(newer)
+        try await saveChannelItems(Array(added), present: true, guild: guild)
+        try await saveChannelItems(Array(removed), present: false, guild: guild)
+        return removed
+    }
+
     func dossierSummaries(for users: [UInt64], guild: UInt64) async throws
-        -> [UInt64: (enlistedAt: Date, dayCount: Int)] {
+        -> [UInt64: (enlistedAt: Date, dayCount: Int, syncGeneration: UUID?)] {
         let (placeholders, bindings) = Self.userBatch(users, guild: guild)
         let rows = try await database.query("""
             SELECT p.user_id, p.enlisted, p.generation,
@@ -251,10 +443,10 @@ struct StoreSession: Sendable {
             WHERE p.guild_id = $1 AND p.user_id IN (\(placeholders))
             """, bindings)
         return try Dictionary(uniqueKeysWithValues: rows.map { row in
-            guard row.column("generation")?.string != nil, let dayCount = row.column("day_count")?.integer else {
+            guard let token = row.column("generation")?.string, let dayCount = row.column("day_count")?.integer else {
                 throw GuildStore.StoreError.invalidStoredValue
             }
-            return (try row.id("user_id"), (try row.enlistedAt(), dayCount))
+            return (try row.id("user_id"), (try row.enlistedAt(), dayCount, DossierEnlistment.syncGeneration(in: token)))
         })
     }
 
@@ -348,21 +540,38 @@ struct StoreSession: Sendable {
     }
 
     /// The import transaction covers the cascading delete and every insert.
-    func replaceDossierBatch(_ dossiers: [(user: UInt64, snapshot: DossierSnapshot)], for guild: UInt64) async throws {
+    func replaceDossierBatch(_ dossiers: [(user: UInt64, snapshot: DossierSnapshot, syncGeneration: UUID?)],
+                             for guild: UInt64) async throws {
         guard !dossiers.isEmpty else { return }
         let (placeholders, bindings) = Self.userBatch(dossiers.map(\.user), guild: guild)
         _ = try await database.query("""
             DELETE FROM dossier_people WHERE guild_id = $1 AND user_id IN (\(placeholders))
             """, bindings)
         try await insertBatch(dossiers, into: "dossier_people (guild_id, user_id, enlisted, generation)",
-                              sharing: [.id(guild)]) { user, snapshot in
-            // Replacing a dossier changes consent even when the timestamp stays the same.
-            let person = try DossierEnlistment.fresh(guild: guild, user: user, at: snapshot.enlistedAt)
+                              sharing: [.id(guild)]) { user, snapshot, generation in
+            // Replacing a dossier changes local consent even when the timestamp stays the same.
+            let person = try DossierEnlistment.fresh(guild: guild, user: user, at: snapshot.enlistedAt,
+                                                     syncGeneration: generation)
             return [.id(user), .float(person.enlistedAt.timeIntervalSince1970), .text(person.generation)]
         }
+        try await insertDossierDays(dossiers.map { ($0.user, $0.snapshot.days) }, for: guild)
+    }
+
+    /// A newer local enlistment keeps its generation while the older channel event sets its activity.
+    func replaceDossierDays(_ dossiers: [(user: UInt64, days: [Int: DossierTotals])], for guild: UInt64) async throws {
+        for batch in Self.importBatches(dossiers) {
+            let (placeholders, bindings) = Self.userBatch(batch.map(\.user), guild: guild)
+            _ = try await database.query("""
+                DELETE FROM dossier_days WHERE guild_id = $1 AND user_id IN (\(placeholders))
+                """, bindings)
+        }
+        try await insertDossierDays(dossiers, for: guild)
+    }
+
+    private func insertDossierDays(_ dossiers: [(user: UInt64, days: [Int: DossierTotals])], for guild: UInt64) async throws {
         var days = [(user: UInt64, day: Int, totals: DossierTotals)]()
-        for (user, snapshot) in dossiers {
-            for (day, totals) in snapshot.days.sorted(by: { $0.key < $1.key }) {
+        for (user, recorded) in dossiers {
+            for (day, totals) in recorded.sorted(by: { $0.key < $1.key }) {
                 days.append((user, day, totals))
                 if days.count == Self.importBatchSize {
                     try await insertDossierDayBatch(days, for: guild)
@@ -389,6 +598,21 @@ struct StoreSession: Sendable {
         for row in rows {
             let (day, totals) = try Self.dossierDay(row)
             result[day] = totals
+        }
+        return result
+    }
+
+    func days(for users: [UInt64], guild: UInt64, from: Int, through: Int = .max) async throws -> [UInt64: [Int: DossierTotals]] {
+        guard !users.isEmpty else { return [:] }
+        let (placeholders, bindings) = Self.userBatch(users, guild: guild)
+        let rows = try await database.query("""
+            SELECT user_id, day, totals FROM dossier_days
+            WHERE guild_id = $1 AND user_id IN (\(placeholders)) AND day BETWEEN $\(bindings.count + 1) AND $\(bindings.count + 2)
+            """, bindings + [.integer(from), .integer(through)])
+        var result = [UInt64: [Int: DossierTotals]]()
+        for row in rows {
+            let (day, totals) = try Self.dossierDay(row)
+            result[try row.id("user_id"), default: [:]][day] = totals
         }
         return result
     }
@@ -430,6 +654,56 @@ struct StoreSession: Sendable {
         _ = try await database.query("DELETE FROM dossier_days WHERE day < $1", [.integer(oldest)])
     }
 
+    func retireDossierCredits(guild: UInt64, user: UInt64) async throws {
+        _ = try await database.query("""
+            UPDATE sync_seen SET pending_item = NULL, displaced = 0 WHERE guild = $1 AND pending_item = $2
+            """, [.id(guild), .text("dossier:\(user)")])
+    }
+
+    func retireDossierCredits(guild: UInt64, messages: [UInt64]) async throws {
+        for batch in Self.importBatches(messages) {
+            let (placeholders, bindings) = Self.userBatch(Array(batch), guild: guild)
+            _ = try await database.query("""
+                UPDATE sync_seen SET pending_item = NULL, displaced = 0
+                WHERE guild = $1 AND kind = 'record' AND message IN (\(placeholders))
+                """, bindings)
+        }
+    }
+
+    func displaceLocalCredits(guild: UInt64, item: String) async throws {
+        _ = try await database.query("UPDATE sync_seen SET displaced = 1 WHERE guild = $1 AND pending_item = $2",
+                                     [.id(guild), .text(item)])
+    }
+
+    func pruneSyncSources(now: Date) async throws {
+        _ = try await database.query("DELETE FROM sync_seen WHERE seen_at < $1",
+                                     [.float(now.timeIntervalSince1970 - 14 * 86_400)])
+    }
+
+    /// An authoritative snapshot can omit an entire server's worth of scores or dossiers.
+    /// Only read IDs and keep the deletes within the same binding budget as activity imports.
+    func deleteOmittedActivity(for guild: UInt64, now: Date, keepingDossier: @Sendable (UInt64) -> Bool,
+                               keepingScore: @Sendable (UInt64) -> Bool) async throws {
+        for table in ["dossier_people", "raads_scores"] {
+            let dossier = table == "dossier_people"
+            let columns = dossier ? "user_id, generation" : "user_id"
+            let rows = try await database.query("SELECT \(columns) FROM \(table) WHERE guild_id = $1", [.id(guild)])
+            var omitted = [UInt64]()
+            for row in rows {
+                let id = try row.id("user_id")
+                if dossier ? keepingDossier(id) : keepingScore(id) { continue }
+                if dossier { try await withdrawDossierGeneration(row, guild: guild, user: id, now: now) }
+                omitted.append(id)
+            }
+            for batch in Self.importBatches(omitted) {
+                let (placeholders, bindings) = Self.userBatch(Array(batch), guild: guild)
+                _ = try await database.query("""
+                    DELETE FROM \(table) WHERE guild_id = $1 AND user_id IN (\(placeholders))
+                    """, bindings)
+            }
+        }
+    }
+
     func raadsScore(for guild: UInt64, user: UInt64) async throws -> Int? {
         let rows = try await database.query("SELECT score FROM raads_scores WHERE guild_id = $1 AND user_id = $2",
                                             [.id(guild), .id(user)])
@@ -444,11 +718,16 @@ struct StoreSession: Sendable {
     }
 
     func raadsScores(for users: [UInt64], guild: UInt64) async throws -> [UInt64: Int] {
-        let (placeholders, bindings) = Self.userBatch(users, guild: guild)
-        let rows = try await database.query("""
-            SELECT user_id, score FROM raads_scores WHERE guild_id = $1 AND user_id IN (\(placeholders))
-            """, bindings)
-        return try Dictionary(uniqueKeysWithValues: rows.map { try ($0.id("user_id"), Self.score($0)) })
+        var scores = [UInt64: Int]()
+        for batch in Self.importBatches(users) {
+            try Task.checkCancellation()
+            let (placeholders, bindings) = Self.userBatch(Array(batch), guild: guild)
+            let rows = try await database.query("""
+                SELECT user_id, score FROM raads_scores WHERE guild_id = $1 AND user_id IN (\(placeholders))
+                """, bindings)
+            for row in rows { scores[try row.id("user_id")] = try Self.score(row) }
+        }
+        return scores
     }
 
     func saveRaadsScoreBatch(_ scores: [(key: UInt64, value: Int)], for guild: UInt64) async throws {
@@ -492,10 +771,10 @@ struct StoreSession: Sendable {
     }
 }
 
-private extension StoreValue {
+extension StoreValue {
     static func id(_ value: UInt64) -> StoreValue { .text(String(value)) }
 
-    static func json(_ value: some Encodable) throws -> StoreValue {
+    fileprivate static func json(_ value: some Encodable) throws -> StoreValue {
         .text(String(decoding: try JSONEncoder().encode(value), as: UTF8.self))
     }
 }

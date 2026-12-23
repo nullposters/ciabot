@@ -31,8 +31,8 @@ enum PostgreSQLTestSchema {
     }
 }
 
-@Suite(.enabled(if: PostgreSQLTestSchema.configured))
-struct PostgresIntegrationTestsMigrations {
+// Migrations and writes take the same database-wide advisory lock, even in separate schemas.
+extension PostgresIntegrationTests {
     private func openAndClose(_ location: PostgreSQLConnection, _ schema: String) async throws {
         let database = try await PostgreSQLDatabase.open(location, schema: schema)
         try await database.close()
@@ -44,14 +44,22 @@ struct PostgresIntegrationTestsMigrations {
         }
     }
 
+    private func restoreV2Schema(_ admin: PostgreSQLDatabase) async throws {
+        try await admin.query("""
+            DROP TABLE sync_deferred_tally_counts, sync_channel_items, sync_versions, sync_seen, sync_cursor
+            """)
+        try await admin.query("DELETE FROM schema_migrations WHERE version = 3")
+        try #require(try await versions(admin) == [1, 2])
+    }
+
     @Test func concurrentStartupAndReopen() async throws {
         try await PostgreSQLTestSchema.withSchema { location, schema, admin in
             async let first: Void = openAndClose(location, schema)
             async let second: Void = openAndClose(location, schema)
             _ = try await (first, second)
-            #expect(try await versions(admin) == [1, 2])
+            #expect(try await versions(admin) == [1, 2, 3])
             try await openAndClose(location, schema)
-            #expect(try await versions(admin) == [1, 2])
+            #expect(try await versions(admin) == [1, 2, 3])
         }
     }
 
@@ -59,6 +67,7 @@ struct PostgresIntegrationTestsMigrations {
         try await PostgreSQLTestSchema.withSchema { location, schema, admin in
             try await openAndClose(location, schema)
             try await admin.query("INSERT INTO raads_scores VALUES ('123', '456', 100)")
+            try await restoreV2Schema(admin)
             try await admin.query("DROP INDEX tally_ranking, dossier_expiry, raads_ranking")
             try await admin.query("DELETE FROM schema_migrations WHERE version = 2")
             // Conflict on the second v2 statement after the first index has been built.
@@ -71,9 +80,61 @@ struct PostgresIntegrationTestsMigrations {
             #expect(scores.first?.column("score")?.integer == 100)
             try await admin.query("DROP INDEX dossier_expiry")
             try await openAndClose(location, schema)
-            #expect(try await versions(admin) == [1, 2])
+            #expect(try await versions(admin) == [1, 2, 3])
             let upgraded = try await admin.query("SELECT score FROM raads_scores WHERE user_id = '456'")
             #expect(upgraded.first?.column("score")?.integer == 100)
+        }
+    }
+
+    @Test func upgradeFromV2RollsBackIncompleteSyncSchema() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            let store = try await GuildStore.open(postgresql: location, schema: schema)
+            try await store.observe(1)
+            try await store.setRaadsScore(0, for: 1, user: 5)
+            try await store.close()
+            try await restoreV2Schema(admin)
+            // Fail the last statement of migration 3 after the other sync tables and indexes exist.
+            try await admin.query("CREATE TABLE sync_deferred_tally_counts (conflict integer)")
+            await #expect(throws: PostgreSQLStoreError.schema) { try await openAndClose(location, schema) }
+            #expect(try await versions(admin) == [1, 2])
+            let partial = try await admin.query("""
+                SELECT tablename FROM pg_tables WHERE schemaname = $1
+                AND tablename IN ('sync_cursor', 'sync_seen', 'sync_versions', 'sync_channel_items')
+                """, [.text(schema)])
+            #expect(partial.isEmpty)
+            try await admin.query("DROP TABLE sync_deferred_tally_counts")
+            let upgraded = try await GuildStore.open(postgresql: location, schema: schema)
+            #expect(try await versions(admin) == [1, 2, 3])
+            #expect(try await upgraded.raadsScore(for: 1, user: 5) == 0)
+            #expect(try await upgraded.startSync(guild: 1, channel: 2, startingAfter: .max) == .max)
+            try await upgraded.close()
+        }
+    }
+
+    @Test func firstSyncAfterV2UpgradePreservesDossierConsentAndTallyCounts() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let store = try await GuildStore.open(postgresql: location, schema: schema)
+            try await store.observe(1)
+            try await store.updateSettings(for: 1) { $0.dossiersEnabled = true }
+            try await store.enlist(for: 1, user: 5, at: now) { _ in true }
+            _ = try await store.recordMatch("js", for: 1, originalAuthorID: 5, at: now)
+            try await store.close()
+            try await restoreV2Schema(admin)
+
+            let upgraded = try await GuildStore.open(postgresql: location, schema: schema)
+            #expect(try await versions(admin) == [1, 2, 3])
+            try await upgraded.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
+            let day = try GuildStore.day(at: now)
+            let source = SyncRoleProtocol.firstID(at: now)
+            let invalid = try await upgraded.applySync(.init(events: [
+                .count(tally: "js", user: 5, message: source, at: now),
+                .record(user: 5, message: source, day: day, totals: .init(messages: 1))
+            ]), guild: 1, channel: 2, message: 1, now: now)
+            #expect(invalid.isEmpty)
+            #expect(try await upgraded.leaderboard("js", for: 1).entries.first?.count == 2)
+            #expect(try await upgraded.dossier(for: 1, user: 5, now: now)?.days[day]?.messages == 1)
+            try await upgraded.close()
         }
     }
 
@@ -85,9 +146,9 @@ struct PostgresIntegrationTestsMigrations {
             #expect(ledger.isEmpty)
             try await admin.query("DROP TABLE unrelated")
             try await openAndClose(location, schema)
-            try await admin.query("INSERT INTO schema_migrations (version) VALUES (3)")
+            try await admin.query("INSERT INTO schema_migrations (version) VALUES (4)")
             await #expect(throws: PostgreSQLStoreError.schema) { try await openAndClose(location, schema) }
-            #expect(try await versions(admin) == [1, 2, 3])
+            #expect(try await versions(admin) == [1, 2, 3, 4])
         }
     }
 

@@ -73,9 +73,12 @@ package struct MessagePipeline: Sendable {
             let rules = eligibility.canFixEmbeds ? try? EmbedRules(settings.embedFixes, trackingMode: settings.trackingMode) : nil
             delivery = await deliver(message, censored: censored, rules: rules, settings: settings)
         }
+        let interestReaction: InterestReaction?
         if let consent {
             let redacted = censored != nil && delivery != nil && delivery?.target != message.messageID
-            await recordDossier(consent, message: message, settings: settings, redacted: redacted, model: model)
+            interestReaction = await recordDossier(consent, message: message, settings: settings, redacted: redacted, model: model)
+        } else {
+            interestReaction = nil
         }
         guard let delivery, message.canTarget(delivery.target) else { return }
         // Keep uploads, residual links, suppression, stickers and reactions ordered for this survivor.
@@ -86,16 +89,16 @@ package struct MessagePipeline: Sendable {
                 && settings.trackingStickerCooldown > 0
             if watch { await stickers.watch(message, cooldown: settings.trackingStickerCooldown) }
             schedule {
-                await finish(delivery, message: message, settings: settings, eligibility: eligibility, tallies: tallies)
+                await finish(delivery, message: message, settings: settings, eligibility: eligibility, tallies: tallies, interestReaction: interestReaction)
                 if watch { await stickers.unwatch(message) }
             }
         } else {
-            await finish(delivery, message: message, settings: settings, eligibility: eligibility, tallies: tallies)
+            await finish(delivery, message: message, settings: settings, eligibility: eligibility, tallies: tallies, interestReaction: interestReaction)
         }
     }
 
     private func finish(_ delivery: Delivery, message: GatewayMessage, settings: GuildSettings,
-                        eligibility: MessageEligibility, tallies: [ReactionValue]) async {
+                        eligibility: MessageEligibility, tallies: [ReactionValue], interestReaction: InterestReaction?) async {
         let survivor = delivery.target
         if let fix = delivery.reply {
             await sendReply(fix, settings: settings, on: survivor, message: message)
@@ -105,7 +108,7 @@ package struct MessagePipeline: Sendable {
             let personal = try eligibility.canReact
                 ? UserReactionRules(settings.reactions).selected(for: message.authorID, tallies: tallies, draw: draw) : []
             let reactions = tallies + personal
-            guard !reactions.isEmpty else { return }
+            guard !reactions.isEmpty || interestReaction != nil else { return }
             guard message.permissions.addReactions else {
                 diagnostic("Missing Add Reactions for message \(message.messageID).")
                 return
@@ -117,26 +120,59 @@ package struct MessagePipeline: Sendable {
                     catch { break } // A failed letter stops this word. Later rules still run.
                 }
             }
+            if let interestReaction, !interestReaction.value.isSpelling || !reactions.contains(where: \.isSpelling) {
+                await sendDossierReaction(interestReaction, message: message, on: survivor)
+            }
         } catch {
             diagnostic("Invalid stored message rules for guild \(message.guildID).")
         }
     }
 
+    private struct InterestReaction: Sendable {
+        let consent: DossierEnlistment
+        let interest: String
+        let value: ReactionValue
+    }
+
     private func recordDossier(_ token: DossierEnlistment, message: GatewayMessage, settings: GuildSettings,
-                               redacted: Bool, model: TopicScoring) async {
+                               redacted: Bool, model: TopicScoring) async -> InterestReaction? {
         let result = await model.perform {
-            DossierInterests.classify(TopicText(message.content), custom: settings.dossierInterests, model: model)
+            DossierInterests.classify(TopicText(message.content), custom: settings.dossierInterests,
+                                     examples: settings.dossierExamples, model: model)
         }
         var replyAuthor: UInt64?
         if case .user(let id) = message.reply?.author { replyAuthor = UInt64(id) }
         do {
-            try await store.recordDossier(token, at: message.timestamp, channel: message.parentID ?? message.channelID,
-                                          replyAuthor: replyAuthor, redacted: redacted, scored: result.scored,
-                                          interest: result.interest) { latest in
+            let recordedSettings = try await store.recordedDossierSettings(
+                token, at: message.timestamp, channel: message.parentID ?? message.channelID, replyAuthor: replyAuthor,
+                redacted: redacted, scored: result.scored, interest: result.interest, messageID: message.messageID
+            ) { latest in
                 MessageEligibility.evaluate(message, settings: latest, now: message.timestamp)?.canRecord == true
             }
+            guard let interest = result.interest, let entry = recordedSettings?.dossierReaction(for: interest) else { return nil }
+            return try InterestReaction(consent: token, interest: interest, value: ReactionValue(entry.reaction))
         } catch {
             diagnostic("Could not record dossier totals for guild \(message.guildID).")
+            return nil
+        }
+    }
+
+    private func sendDossierReaction(_ reaction: InterestReaction, message: GatewayMessage, on target: UInt64) async {
+        for emoji in reaction.value.reactions {
+            guard message.canTarget(target), !Task.isCancelled else { return }
+            do {
+                let allowed = try await store.permitsDossierReaction(
+                    reaction.value, for: reaction.interest, consent: reaction.consent
+                ) { latest in
+                    MessageEligibility.evaluate(message, settings: latest, now: message.timestamp)?.canRecord == true
+                }
+                guard allowed, message.canTarget(target), !Task.isCancelled else { return }
+            } catch {
+                diagnostic("Could not check dossier reaction for guild \(message.guildID).")
+                return
+            }
+            do { try await effects.react(channelID: message.channelID, messageID: target, emoji: emoji) }
+            catch { return } // A failed letter stops this word.
         }
     }
 
@@ -151,7 +187,7 @@ package struct MessagePipeline: Sendable {
                 do {
                     let match = try await store.recordMatch(
                         tally.name, for: message.guildID, originalAuthorID: message.authorID, at: message.timestamp,
-                        matchedIn: snapshot
+                        matchedIn: snapshot, messageID: message.messageID
                     )
                     reactions.append(match.reaction)
                 } catch GuildStore.StoreError.unknownTally {

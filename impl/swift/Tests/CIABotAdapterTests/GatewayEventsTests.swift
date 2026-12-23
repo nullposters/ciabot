@@ -1,6 +1,7 @@
 @testable import CIABotCore
 import DiscordBM
 import Foundation
+import Logging
 import Testing
 
 @testable import CIABot
@@ -277,7 +278,7 @@ private func decode<T: Decodable>(_ type: T.Type, _ object: JSON) throws -> T {
 private actor ReceivedMessages {
     var entries: [(GatewayMessage, MessageEligibility)] = []
     var currentIDs: [UInt64] = []
-    func receive(_ message: GatewayMessage, _ settings: GuildSettings, _ eligibility: MessageEligibility) {
+    func receive(_ message: GatewayMessage, _ settings: GuildSettings, _ eligibility: MessageEligibility) async {
         entries.append((message, eligibility))
         if message.isCurrent() { currentIDs.append(message.messageID) }
     }
@@ -901,5 +902,721 @@ private func replayDeletes() async throws {
         }
         release.finish()
         try await processing
+    }
+}
+
+@Suite struct SyncGatewayTests {
+    @Test(arguments: [true, false]) func electionAtIntake(act: Bool) async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_DEV_GUILD_ID": "2", "CIABOT_SYNC_MODE": "both", "CIABOT_SYNC_ROLE_GUILD": "2",
+            "CIABOT_SYNC_ROLES": "none", "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_SYNC_ACT": String(act)])
+        let store = try await GuildStore.open(settings: settings)
+        let channel = TestSyncChannel()
+        let client = RecordingDiscordClient(responder: channel.respond)
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3,
+                               download: channel.download, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: settings, store: store)
+        let received = ReceivedMessages()
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: settings.syncState, diagnostic: { _ in }, messageHandler: received.receive)
+        #expect(SyncPresence.advertised(settings.syncState)?.status == (act ? .online : .afk))
+        let event = try #require(try GatewayBoundary.ready.event()?.data)
+        try await gateway.handle(event)
+        var group = guild("2", channels: [["id": "50", "type": 0]])
+        let peer: JSON = ["id": "9", "username": "peer", "discriminator": "0", "bot": true]
+        group["presences"] = [["user": peer, "status": "online", "client_status": [:]]]
+        try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, group)))
+        try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, guild("4", channels: [["id": "50", "type": 0]]))))
+        let id = try #require((1...100).first { SyncElection.winner(message: UInt64($0), bot: 3, act: true, onlinePeers: [9]) == 9 })
+        func send(_ guild: String = "2") async throws {
+            try await gateway.handle(.messageCreate(decode(Gateway.MessageCreate.self, message(["id": String(id), "guild_id": guild]))))
+        }
+        func status(_ status: String) async throws {
+            try await gateway.handle(.presenceUpdate(decode(Gateway.PresenceUpdate.self,
+                ["user": peer, "guild_id": "2", "status": status, "client_status": [:], "activities": []])))
+        }
+        try await send()
+        #expect(await received.entries.isEmpty)
+        try await gateway.handle(#require(try GatewayBoundary.hello.event()?.data))
+        #expect(await sync.activeGuild == nil)
+        try await send()
+        #expect(await received.entries.isEmpty)
+        try await gateway.handle(.resumed)
+        try await send("4")
+        for value in ["idle", "dnd", "offline", "invisible"] {
+            try await status(value)
+            try await send()
+        }
+        try await status("online")
+        await gateway.presenceRefused()
+        try await status("online")
+        try await send()
+        #expect(await received.entries.count == (act ? 6 : 1))
+        await sync.shutdown()
+        try await store.close()
+    }
+}
+
+private func waitForGatewayCondition(_ condition: () async -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while ContinuousClock.now < deadline, !Task.isCancelled {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return false
+}
+
+private actor PresenceRequests {
+    private(set) var entries: [Gateway.RequestGuildMembers] = []
+
+    func record(_ request: Gateway.RequestGuildMembers) { entries.append(request) }
+}
+
+private actor PeerMembership {
+    private let staleResponse: AsyncStream<Void>
+    private(set) var requests = 0
+    private var left = false
+
+    init(staleResponse: AsyncStream<Void>) { self.staleResponse = staleResponse }
+
+    func leave() { left = true }
+
+    func get() async -> RecordingDiscordClient.Reply {
+        requests += 1
+        let absent = RecordingDiscordClient.Reply(404, json: #"{"code":10007,"message":"Unknown Member"}"#)
+        if requests == 1 {
+            for await _ in staleResponse {}
+            return absent
+        }
+        return left ? absent : .init(200, json: #"{"roles":[],"flags":0}"#)
+    }
+}
+
+private actor SyncChannelVisibility {
+    private(set) var publicChannel = false
+    private(set) var rejected = false
+    private(set) var closeHandled = false
+
+    func openChannel() { publicChannel = true }
+    func rejectChannel() { rejected = true }
+    func markCloseHandled() { closeHandled = true }
+}
+
+private actor SyncPermissionRecheck {
+    private var armed = false
+    private(set) var entered = false
+    func arm() { armed = true }
+    func waitIfArmed(_ blocked: AsyncStream<Void>) async {
+        guard armed else { return }
+        entered = true
+        for await _ in blocked {}
+    }
+}
+
+private enum SyncStartup: CaseIterable { case roleOnly, state, disconnect, initialDisconnect }
+
+extension SyncGatewayTests {
+    @Test("A transport close stops uploads immediately and resume requires fresh privacy checks", arguments: [true, false])
+    func transportClosePausesUploads(publicChannel: Bool) async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: settings)
+        try await store.observe(2)
+        let channel = TestSyncChannel()
+        let visibility = SyncChannelVisibility()
+        let client = RecordingDiscordClient { call in
+            if case .api(.getChannel) = call.request.endpoint, await visibility.publicChannel {
+                return .init(200, json: SyncChannelTests.channel(denyEveryone: false))
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3, download: channel.download) { message in
+            if message.hasPrefix("Sync is disabled.") { Task { await visibility.rejectChannel() } }
+        }
+        let commands = DiscordCommands(client: client, settings: settings, store: store)
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: settings.syncState, diagnostic: { _ in }) { _, _, _ in }
+        let connection = GatewayConnection()
+        connection.watch(manager: 42)
+        var logger = Logger(label: "GatewayManager") { _ in GatewayCloseMonitor(observe: connection.observe) }
+        logger[metadataKey: "gateway-id"] = "42"
+        let hello = try #require(try GatewayBoundary.hello.event())
+        let ready = try #require(try GatewayBoundary.ready.event())
+        let resumed = try #require(try GatewayBoundary.resumed.event())
+        let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+        let (closed, allowClose) = AsyncStream<Void>.makeStream()
+        let running = Task {
+            try await GatewayCloseMonitor.run(manager: 42, closes: connection.closes, disconnected: {
+                for await _ in closed {}
+                await gateway.socketClosed()
+                await visibility.markCloseHandled()
+            }) {
+                try await gateway.run(events, connection: connection)
+            }
+        }
+        defer { allowClose.finish(); input.finish(); running.cancel() }
+        func establish(_ handshake: Gateway.Event) {
+            logger.debug("Decoded event", metadata: ["opcode": .string(Gateway.Opcode.hello.description)])
+            input.yield(hello)
+            input.yield(handshake)
+        }
+        establish(ready)
+        try #require(await waitForGatewayCondition { await sync.activeGuild == 2 })
+
+        logger.debug("Received connection close notification. Will try to reconnect", metadata: ["code": "nil"])
+        try await store.setRaadsScore(44, for: 2, user: 7)
+        #expect(try await sync.push(guild: 2) == false)
+        #expect(await channel.uploads.isEmpty)
+        if publicChannel {
+            allowClose.finish()
+            #expect(await waitForGatewayCondition { await sync.activeGuild == nil })
+            await visibility.openChannel()
+        }
+        establish(resumed)
+        if publicChannel {
+            #expect(await waitForGatewayCondition { await visibility.rejected })
+            #expect(try await sync.push(guild: 2) == false)
+            #expect(await channel.uploads.isEmpty)
+        } else {
+            #expect(await waitForGatewayCondition { await channel.uploads.count == 1 })
+            allowClose.finish()
+            #expect(await waitForGatewayCondition { await visibility.closeHandled })
+            #expect(await sync.activeGuild == 2)
+        }
+        input.finish()
+        #expect(try await running.value == false)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    private static func peerStatus(_ status: String) throws -> Gateway.Event.Payload {
+        .presenceUpdate(try decode(Gateway.PresenceUpdate.self, [
+            "user": ["id": "9"], "guild_id": "2", "status": status, "client_status": [:], "activities": [],
+        ]))
+    }
+
+    private static func peerWins(_ id: Int) -> Bool {
+        SyncElection.winner(message: UInt64(id), bot: 3, act: true, onlinePeers: [9]) == 9
+    }
+
+    @Test("Sync startup leaves interactions responsive and keeps the presence at receipt", arguments: SyncStartup.allCases)
+    fileprivate func responsivenessDuringStartup(_ startup: SyncStartup) async throws {
+        let roleOnly = startup == .roleOnly
+        let initialDisconnect = startup == .initialDisconnect
+        let blockChannelLookup = roleOnly || initialDisconnect
+        var env = ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:", "CIABOT_DEV_GUILD_ID": "2",
+                   "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_COMMAND_NAME": "fbi"]
+        if roleOnly { env["CIABOT_SYNC_ROLE_GUILD"] = "2"; env["CIABOT_SYNC_ROLES"] = "none" }
+        if initialDisconnect { env["CIABOT_SYNC_ACT"] = "false" }
+        let settings = try StartupSettings(environment: env)
+        let store = try await GuildStore.open(settings: settings)
+        let channel = TestSyncChannel()
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        let (permissionsBlocked, releasePermissions) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient { call in
+            switch call.request.endpoint {
+            case .api(.getChannel(let id)) where blockChannelLookup && id == "1",
+                 .api(.listMessages(let id)) where !blockChannelLookup && id == "1":
+                for await _ in blocked {}
+            case .api(.getGuild(let id)) where initialDisconnect && id == "2":
+                for await _ in permissionsBlocked {}
+            case .api(.createInteractionResponse): return .init(204)
+            case .api(.updateOriginalInteractionResponse): return .init()
+            default: break
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3,
+                               download: channel.download, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: settings, store: store)
+        let received = ReceivedMessages()
+        let pipeline = initialDisconnect ? GatewayEvents.makePipeline(client: client, replayWrites: client, store: store,
+                                                                       botUserID: 3, diagnostic: { _ in }) : nil
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: settings.syncState, diagnostic: { _ in }) { message, settings, eligibility in
+            await received.receive(message, settings, eligibility)
+            await pipeline?.handle(message, settings: settings, eligibility: eligibility)
+        }
+        let interaction = try decode(Interaction.self, [
+            "id": "250", "application_id": "100", "guild_id": "4", "type": 2,
+            "member": ["roles": [], "user": ["id": "51", "username": "test", "discriminator": "0"]],
+            "data": ["id": "150", "name": "fbi", "type": 1, "options": [["name": "status", "type": 1]]],
+            "token": "dummy", "version": 1, "entitlements": [],
+        ])
+        let losing = Array((1...100).filter(Self.peerWins).prefix(2))
+        try #require(losing.count == 2)
+        let creates = try losing.map {
+            try decode(Gateway.MessageCreate.self, message(["id": String($0), "guild_id": "2"]))
+        }
+        let details = try decode(Gateway.GuildCreate.self, guild("2", channels: [["id": "50", "type": 0]]))
+        var payloads: [Gateway.Event.Payload] = try [
+            .guildCreate(details),
+            Self.peerStatus("online"), .messageCreate(creates[0]), Self.peerStatus("offline"),
+            .messageCreate(creates[1]), Self.peerStatus("online"),
+        ]
+        let unrelated = losing.map { $0 + 100 }
+        if initialDisconnect {
+            let elsewhere = try decode(Gateway.GuildCreate.self, guild("4", channels: [["id": "51", "type": 0]]))
+            payloads.append(.guildCreate(elsewhere))
+            payloads += try unrelated.map {
+                .messageCreate(try decode(Gateway.MessageCreate.self,
+                    message(["id": String($0), "guild_id": "4", "channel_id": "51"])))
+            }
+        }
+        let ready = try #require(try GatewayBoundary.ready.event())
+        let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+        let running = Task { try await gateway.run(events) }
+        defer { release.finish(); releasePermissions.finish(); input.finish(); running.cancel() }
+        input.yield(ready)
+        #expect(await waitForGatewayCondition {
+            await client.calls.contains {
+                switch $0.request.endpoint {
+                case .api(.getChannel(let id)): return blockChannelLookup && id == "1"
+                case .api(.listMessages): return !blockChannelLookup
+                default: return false
+                }
+            }
+        })
+        for payload in payloads { input.yield(.init(opcode: .dispatch, data: payload)) }
+        if startup == .disconnect || initialDisconnect { input.yield(.init(opcode: .reconnect)) }
+        let replayedUnrelated = unrelated[0] + 200
+        if initialDisconnect {
+            let inSyncGuild = try decode(Gateway.MessageCreate.self,
+                message(["id": String(losing[0] + 200), "guild_id": "2"]))
+            let outsideSync = try decode(Gateway.MessageCreate.self,
+                message(["id": String(replayedUnrelated), "guild_id": "4", "channel_id": "51"]))
+            input.yield(.init(opcode: .dispatch, data: .messageCreate(inSyncGuild)))
+            input.yield(.init(opcode: .dispatch, data: .messageCreate(outsideSync)))
+        }
+        input.yield(.init(opcode: .dispatch, data: .interactionCreate(interaction)))
+        #expect(await waitForGatewayCondition {
+            await client.calls.contains { if case .api(.createInteractionResponse) = $0.request.endpoint { true } else { false } }
+        })
+        if roleOnly { #expect(await waitForGatewayCondition { await received.entries.count == 2 }) }
+        else if startup == .state || initialDisconnect { #expect(await received.entries.isEmpty) }
+        release.finish()
+        let expected = initialDisconnect ? (unrelated + [replayedUnrelated]).map(UInt64.init) :
+            (roleOnly ? losing.map(UInt64.init) : [UInt64(losing[1])])
+        #expect(await waitForGatewayCondition { await received.entries.map { $0.0.messageID } == expected })
+        releasePermissions.finish()
+        input.finish()
+        try await running.value
+        if initialDisconnect {
+            #expect(await received.currentIDs.isEmpty)
+            #expect(try await store.leaderboard("js", for: 2).entries.isEmpty)
+            #expect(try await store.leaderboard("js", for: 4).entries.map(\.count) == [3])
+        }
+        #expect(await sync.activeGuild == nil)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test("A large sync guild discovers peers omitted from its initial presence list")
+    func largeGuildDiscoversPresence() async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "3,9"])
+        let store = try await GuildStore.open(settings: settings)
+        let channel = TestSyncChannel()
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient { call in
+            if case .api(.listGuildApplicationCommands) = call.request.endpoint { return .init(json: "[]") }
+            if case .api(.getChannel(let id)) = call.request.endpoint, id == "1" {
+                for await _ in blocked {}
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3,
+                               download: channel.download, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: settings, store: store)
+        let received = ReceivedMessages()
+        let requests = PresenceRequests()
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: settings.syncState, diagnostic: { _ in }, messageHandler: received.receive)
+        let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+        let running = Task { try await gateway.run(events, requestPeerPresences: { await requests.record($0) }) }
+        defer { release.finish(); input.finish(); running.cancel() }
+        input.yield(try #require(try GatewayBoundary.ready.event()))
+        try #require(await waitForGatewayCondition {
+            await client.calls.contains { if case .api(.getChannel(let id)) = $0.request.endpoint { id == "1" } else { false } }
+        })
+
+        func guildDetails(_ id: String, members: Int) throws -> Gateway.Event.Payload {
+            var group = guild(id, channels: [["id": "50", "type": 0]])
+            group["member_count"] = members
+            group["large"] = true
+            return .guildCreate(try decode(Gateway.GuildCreate.self, group))
+        }
+        let large = try guildDetails("2", members: 75_001)
+        try await gateway.handle(guildDetails("4", members: 80_000))
+        try await gateway.handle(large)
+        release.finish()
+        try #require(await waitForGatewayCondition { await requests.entries.count == 1 })
+        let first = try #require(await requests.entries.first)
+        #expect(first.guild_id == "2" && first.user_ids == ["9"] && first.limit == 1 && first.presences == true)
+        let firstNonce = try #require(first.nonce)
+        #expect(firstNonce.utf8.count <= 32)
+
+        let losing = (1...100).filter(Self.peerWins)
+        try #require(losing.count >= 4)
+        func send(_ offset: Int) async throws {
+            try await gateway.handle(.messageCreate(decode(Gateway.MessageCreate.self,
+                message(["id": String(losing[offset]), "guild_id": "2"]))))
+        }
+        func chunk(_ nonce: String) throws -> Gateway.Event.Payload {
+            .guildMembersChunk(try decode(Gateway.GuildMembersChunk.self, [
+                "guild_id": "2", "members": [["user": ["id": "9", "username": "peer", "discriminator": "0"], "roles": []]],
+                "chunk_index": 0, "chunk_count": 1, "nonce": nonce,
+                "presences": [["user": ["id": "9"], "status": "online", "client_status": [:]]],
+            ]))
+        }
+
+        try await gateway.handle(chunk("different-request"))
+        try await send(0)
+        try await gateway.handle(chunk(firstNonce))
+        try await send(1)
+        #expect(await received.entries.map { $0.0.messageID } == [UInt64(losing[0])])
+
+        input.yield(try #require(try GatewayBoundary.hello.event()))
+        input.yield(try #require(try GatewayBoundary.resumed.event()))
+        try #require(await waitForGatewayCondition { await requests.entries.count == 2 })
+        let secondNonce = try #require(await requests.entries.last?.nonce)
+        #expect(secondNonce != firstNonce)
+        try await gateway.handle(Self.peerStatus("offline"))
+        try await gateway.handle(chunk(secondNonce))
+        try await send(2)
+        #expect(await received.entries.map { $0.0.messageID } == [UInt64(losing[0]), UInt64(losing[2])])
+
+        try await gateway.handle(guildDetails("2", members: 75_000))
+        try await gateway.handle(large)
+        try #require(await waitForGatewayCondition { await requests.entries.count == 3 })
+        let thirdNonce = try #require(await requests.entries.last?.nonce)
+        await gateway.presenceRefused()
+        try await gateway.handle(large)
+        try await gateway.handle(chunk(thirdNonce))
+        try await send(3)
+        #expect(await received.entries.map { $0.0.messageID } == [UInt64(losing[0]), UInt64(losing[2]), UInt64(losing[3])])
+        #expect(await requests.entries.count == 3)
+        input.finish()
+        try await running.value
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test("A departed peer is evicted without a gateway member removal, and a stale probe preserves a rejoin")
+    func peerDepartureWithoutMemberEvents() async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_DEV_GUILD_ID": "2", "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: settings)
+        let channel = TestSyncChannel()
+        let (staleResponse, release) = AsyncStream<Void>.makeStream()
+        let member = PeerMembership(staleResponse: staleResponse)
+        let client = RecordingDiscordClient { call in
+            if case .api(.getGuildMember(let guild, let user)) = call.request.endpoint, user == "9" {
+                #expect(guild == "2")
+                return await member.get()
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3,
+                               download: channel.download, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: settings, store: store)
+        let received = ReceivedMessages()
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands, sync: sync,
+                                    state: settings.syncState, presenceInterval: .milliseconds(20), diagnostic: { _ in },
+                                    messageHandler: received.receive)
+        #expect(await sync.ready() == 2)
+        try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, guild("2", channels: [["id": "50", "type": 0]]))))
+        try await gateway.handle(Self.peerStatus("online"))
+        let losing = try #require((1...100).first(where: Self.peerWins))
+        let create = try decode(Gateway.MessageCreate.self, message(["id": String(losing), "guild_id": "2"]))
+        let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+        let running = Task { try await gateway.run(events) }
+        defer { release.finish(); input.finish(); running.cancel() }
+        #expect(await waitForGatewayCondition { await member.requests == 1 })
+        try await gateway.handle(Self.peerStatus("offline"))
+        try await gateway.handle(Self.peerStatus("online"))
+        try await gateway.handle(.messageCreate(create))
+        #expect(await received.entries.isEmpty)
+        release.finish()
+        #expect(await waitForGatewayCondition { await member.requests >= 2 })
+        try await gateway.handle(.messageCreate(create))
+        #expect(await received.entries.isEmpty)
+        await member.leave()
+        #expect(await waitForGatewayCondition {
+            try? await gateway.handle(.messageCreate(create))
+            return await received.entries.count == 1
+        })
+        input.finish()
+        try await running.value
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test("A role change during the first membership lookup invalidates the permission check")
+    func permissionsChangeDuringValidation() async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: settings)
+        let channel = TestSyncChannel()
+        let visibility = SyncChannelVisibility()
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient { call in
+            switch call.request.endpoint {
+            case .api(.getChannel) where await visibility.publicChannel:
+                return .init(200, json: SyncChannelTests.channel(denyEveryone: false))
+            case .api(.getGuildMember):
+                for await _ in blocked {}
+            default: break
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3,
+                               download: channel.download, diagnostic: { _ in })
+        let ready = try #require(try GatewayBoundary.ready.event()?.data)
+        let validation = try #require(await sync.gatewayUpdate(ready))
+        let waiting = await waitForGatewayCondition {
+            await client.calls.contains { if case .api(.getGuildMember) = $0.request.endpoint { true } else { false } }
+        }
+        await visibility.openChannel()
+        let change = try decode(Gateway.GuildRoleDelete.self, ["guild_id": "2", "role_id": "17"])
+        _ = await sync.gatewayUpdate(.guildRoleDelete(change))
+        release.finish()
+        #expect(waiting)
+        #expect(await validation.value == nil)
+        #expect(await sync.activeGuild == nil)
+        #expect(await sync.gatewayUpdate(ready) == nil)
+        #expect(await channel.uploads.isEmpty)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test("A fresh session checks channel privacy before restarting sync", arguments: [GatewayBoundary.ready, .resumed])
+    fileprivate func freshSessionChecksPrivacy(_ boundary: GatewayBoundary) async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: settings)
+        let channel = TestSyncChannel()
+        let visibility = SyncChannelVisibility()
+        let client = RecordingDiscordClient { call in
+            if case .api(.getChannel) = call.request.endpoint, await visibility.publicChannel {
+                return .init(200, json: SyncChannelTests.channel(denyEveryone: false))
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3,
+                               download: channel.download, diagnostic: { _ in })
+        #expect(await sync.ready() == 2)
+        await visibility.openChannel()
+        let fresh = try #require(try boundary.event()?.data)
+        let validation = try #require(await sync.gatewayUpdate(fresh))
+        #expect(await validation.value == nil)
+        #expect(try await sync.push(guild: 2) == false)
+        #expect(await sync.ready() == nil)
+        #expect(await channel.uploads.isEmpty)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test("A gateway channel update blocks state uploads when the private channel becomes public")
+    func channelUpdateRevalidatesBeforeUploading() async throws {
+        let settings = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_DEV_GUILD_ID": "2", "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: settings)
+        let channel = TestSyncChannel()
+        let visibility = SyncChannelVisibility()
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient { call in
+            if case .api(.getChannel(let id)) = call.request.endpoint, id == "1", await visibility.publicChannel {
+                for await _ in blocked {}
+                return .init(200, json: SyncChannelTests.channel(denyEveryone: false))
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3,
+                               download: channel.download, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: settings, store: store)
+        let received = ReceivedMessages()
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: settings.syncState, diagnostic: { _ in }, messageHandler: received.receive)
+        #expect(await sync.ready() == 2)
+        let unrelated = try decode(Gateway.GuildCreate.self, guild("4", channels: [["id": "50", "type": 0]]))
+        try await gateway.handle(.guildCreate(unrelated))
+        await visibility.openChannel()
+        let update = try DiscordGlobalConfiguration.decoder.decode(DiscordChannel.self,
+            from: Data(SyncChannelTests.channel(denyEveryone: false).utf8))
+        try await gateway.handle(.channelUpdate(update))
+        #expect(await sync.activeGuild == nil)
+        let elsewhere = try decode(Gateway.MessageCreate.self, message(["guild_id": "4"]))
+        let delivery = Task { try await gateway.handle(.messageCreate(elsewhere)) }
+        defer { release.finish(); delivery.cancel() }
+        #expect(await waitForGatewayCondition { await received.entries.map { $0.0.guildID } == [4] })
+        try await store.setRaadsScore(44, for: 2, user: 7)
+        #expect(try await sync.push(guild: 2) == false)
+        release.finish()
+        try await delivery.value
+        #expect(await sync.ready() == nil)
+        #expect(await client.calls.filter { if case .api(.getChannel) = $0.request.endpoint { true } else { false } }.count >= 2)
+        #expect(await channel.uploads.isEmpty)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test("A stalled sync recheck keeps unrelated effects and counts available", arguments: [2, 272])
+    func recheckKeepsOtherGuildMoving(winners: Int) async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let channel = TestSyncChannel()
+        let recheck = SyncPermissionRecheck()
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        let client = RecordingDiscordClient { call in
+            if case .api(.listGuildApplicationCommands) = call.request.endpoint { return .init(json: "[]") }
+            if case .api(.addMessageReaction) = call.request.endpoint { return .init(204) }
+            if case .api(.getGuild(let guild)) = call.request.endpoint, guild == "2" {
+                await recheck.waitIfArmed(blocked)
+            }
+            return try await channel.respond(call)
+        }
+        let now = Date(timeIntervalSince1970: 1_767_323_045)
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
+                               download: channel.download, now: { now }, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: config, store: store)
+        let received = ReceivedMessages()
+        let limit = 272
+        let diagnostic: @Sendable (String) -> Void = { log in
+            #expect(winners == limit && log.hasPrefix("Gateway delivery queue full"), "\(log)")
+        }
+        let pipeline = GatewayEvents.makePipeline(client: client, replayWrites: client, store: store,
+                                                   botUserID: 3, diagnostic: diagnostic)
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: config.syncState, pendingLimit: limit, diagnostic: diagnostic) {
+            message, settings, policy in
+            await pipeline.handle(message, settings: settings, eligibility: policy)
+            await received.receive(message, settings, policy)
+        }
+        for id: UInt64 in [2, 4] {
+            var server = guild(String(id), channels: [["id": "50", "type": 0]])
+            server["owner_id"] = "3"
+            let details = try decode(Gateway.GuildCreate.self, server)
+            try await gateway.handle(.guildCreate(details))
+            try await store.updateSettings(for: id) { $0.enabled = false }
+        }
+        try #require(await sync.ready() == 2)
+        await recheck.arm()
+        let (events, input) = AsyncStream<Gateway.Event>.makeStream()
+        let running = Task { try await gateway.run(events) }
+        defer { release.finish(); input.finish(); running.cancel() }
+        func send(_ payload: Gateway.Event.Payload) { input.yield(.init(opcode: .dispatch, data: payload)) }
+        func sendMessage(_ id: Int, in guild: String) throws {
+            send(.messageCreate(try decode(Gateway.MessageCreate.self,
+                message(["id": String(id), "guild_id": guild]))))
+        }
+        let update = try DiscordGlobalConfiguration.decoder.decode(DiscordChannel.self,
+            from: Data(SyncChannelTests.channel(denyEveryone: true).utf8))
+        send(.channelUpdate(update))
+        try #require(await waitForGatewayCondition { await recheck.entered })
+        try send(Self.peerStatus("online"))
+        let start = Int(SyncRoleProtocol.firstID(at: now))
+        let ids = start..<(start + 2000)
+        for id in ids.lazy.filter(Self.peerWins).prefix(limit + 1) { try sendMessage(id, in: "2") }
+        let accepted = Array(ids.lazy.filter { !Self.peerWins($0) }.prefix(winners))
+        for id in accepted { try sendMessage(id, in: "2") }
+        let unrelated = start + 3001
+        try sendMessage(unrelated, in: "4")
+        #expect(await waitForGatewayCondition { await received.currentIDs == [UInt64(unrelated)] })
+        #expect(await received.entries.map { $0.0.guildID } == [4])
+        #expect(await client.calls.contains {
+            if case .api(.addMessageReaction(_, let target, _)) = $0.request.endpoint {
+                return target.rawValue == String(unrelated)
+            }
+            return false
+        })
+        #expect(try await store.leaderboard("js", for: 4).entries.map(\.count) == [1])
+
+        release.finish()
+        let ordered = ([unrelated] + accepted).map(UInt64.init)
+        #expect(await waitForGatewayCondition { await received.entries.map { $0.0.messageID } == ordered })
+        input.finish()
+        try await running.value
+        #expect(try await store.leaderboard("js", for: 2).entries.map(\.count) == [UInt64(winners)])
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test func laterPresenceCannotChangeAQueuedDecision() async throws {
+        let config = try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:",
+            "CIABOT_DEV_GUILD_ID": "2", "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])
+        let store = try await GuildStore.open(settings: config)
+        let channel = TestSyncChannel()
+        let client = RecordingDiscordClient(responder: channel.respond)
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
+                               download: channel.download, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: config, store: store)
+        let received = ReceivedMessages()
+        let (entered, start) = AsyncStream<Void>.makeStream()
+        let (released, release) = AsyncStream<Void>.makeStream()
+        let (drained, drain) = AsyncStream<Void>.makeStream()
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: config.syncState, pendingLimit: 3, diagnostic: { _ in }) {
+            event, settings, eligibility in
+            await received.receive(event, settings, eligibility)
+            if event.messageID == 1 {
+                start.finish()
+                for await _ in released {}
+            }
+            if event.messageID == 999 { drain.finish() }
+        }
+        #expect(await sync.ready() == 2)
+        try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, guild("2", channels: [["id": "50", "type": 0]]))))
+        func create(_ id: Int) throws -> Gateway.Event.Payload {
+            .messageCreate(try decode(Gateway.MessageCreate.self, message(["id": String(id), "guild_id": "2"])))
+        }
+        func status(_ status: String) throws -> Gateway.Event.Payload {
+            .presenceUpdate(try decode(Gateway.PresenceUpdate.self,
+                ["user": ["id": "9"], "guild_id": "2", "status": status, "client_status": [:], "activities": []]))
+        }
+        let losingIDs = (2...100).filter { SyncElection.winner(message: UInt64($0), bot: 3, act: true, onlinePeers: [9]) == 9 }
+        let admitted = try #require(losingIDs.first)
+        var burst = try [create(1), create(admitted), status("online")]
+        burst += try losingIDs.dropFirst().map(create)
+        burst += try [status("offline"), create(999), status("online")]
+        let watchdog = Task {
+            do { try await Task.sleep(for: .seconds(6)) } catch { return }
+            Issue.record("Timed out waiting for the queued election")
+            start.finish(); release.finish(); drain.finish()
+        }
+        let inputs = PendingInputs(burst, entered: entered, release: release, drained: drained)
+        try await gateway.run(AsyncStream(unfolding: { await inputs.next() }))
+        watchdog.cancel()
+        #expect(await received.entries.map { $0.0.messageID } == [1, UInt64(admitted), 999])
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    @Test(arguments: [true, false]) func ordinaryMessagesWhenStateIsUnavailable(roleOnly: Bool) async throws {
+        var env = ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:", "CIABOT_DEV_GUILD_ID": "2",
+                   "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9", "CIABOT_SYNC_ACT": "false"]
+        if roleOnly { env["CIABOT_SYNC_ROLE_GUILD"] = "2"; env["CIABOT_SYNC_ROLES"] = "none" }
+        let config = try StartupSettings(environment: env)
+        let store = try await GuildStore.open(settings: config)
+        let channel = TestSyncChannel(publicChannel: !roleOnly)
+        let client = RecordingDiscordClient(responder: channel.respond)
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: config, store: store)
+        let received = ReceivedMessages()
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: config.syncState, diagnostic: { _ in }, messageHandler: received.receive)
+        try await gateway.handle(#require(try GatewayBoundary.ready.event()?.data))
+        try await gateway.handle(.resumed)
+        #expect(try await sync.push(guild: 2) == false)
+        try await gateway.handle(.guildCreate(decode(Gateway.GuildCreate.self, guild("2", channels: [["id": "50", "type": 0]]))))
+        try await gateway.handle(.messageCreate(decode(Gateway.MessageCreate.self, message(["guild_id": "2"]))))
+        #expect(await received.entries.count == 1)
+        #expect(await channel.reads == 0)
+        #expect(await channel.uploads.isEmpty)
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == nil)
+        if roleOnly { #expect(SyncPresence.advertised(config.syncState) == nil) }
+        await sync.shutdown()
+        try await store.close()
     }
 }

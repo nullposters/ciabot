@@ -204,10 +204,70 @@ final class SQLiteStoreDatabase: StoreDatabase {
                 """)
             try await createDossierTables()
             try await createRaadsTable()
+            try await createSyncTables()
             try await commit()
         } catch {
             try? await rollback()
             throw error
+        }
+    }
+
+    private func createSyncTables() async throws {
+        _ = try await database.query("""
+            CREATE TABLE IF NOT EXISTS sync_cursor (
+                guild TEXT NOT NULL, channel TEXT NOT NULL, message TEXT NOT NULL,
+                PRIMARY KEY (guild, channel)
+            )
+            """)
+        _ = try await database.query("""
+            CREATE TABLE IF NOT EXISTS sync_seen (
+                guild TEXT NOT NULL, kind TEXT NOT NULL, message TEXT NOT NULL, seen_at REAL NOT NULL,
+                pending_item TEXT, displaced INTEGER NOT NULL DEFAULT 0,
+                pending_count_author TEXT, pending_count_at REAL,
+                PRIMARY KEY (guild, kind, message)
+            )
+            """)
+        let seenColumns = try await database.query("PRAGMA table_info(sync_seen)")
+        if !seenColumns.contains(where: { $0.column("name")?.string == "pending_count_author" }) {
+            _ = try await database.query("ALTER TABLE sync_seen ADD COLUMN pending_count_author TEXT")
+            _ = try await database.query("ALTER TABLE sync_seen ADD COLUMN pending_count_at REAL")
+        }
+        _ = try await database.query("""
+            CREATE INDEX IF NOT EXISTS sync_pending ON sync_seen (guild,pending_item) WHERE pending_item IS NOT NULL
+            """)
+        _ = try await database.query("CREATE INDEX IF NOT EXISTS sync_expiry ON sync_seen (seen_at)")
+        _ = try await database.query("""
+            CREATE TABLE IF NOT EXISTS sync_versions (
+                guild TEXT NOT NULL, item TEXT NOT NULL, message TEXT NOT NULL, position INTEGER NOT NULL,
+                PRIMARY KEY (guild, item)
+            )
+            """)
+        let previous = try await database.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_channel_items'")
+        if previous.isEmpty {
+            _ = try await database.query("""
+                CREATE TABLE sync_channel_items (
+                    guild_id TEXT NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
+                    item TEXT NOT NULL, PRIMARY KEY (guild_id, item))
+                """)
+            _ = try await database.query("""
+                INSERT INTO sync_channel_items (guild_id, item)
+                SELECT guild_id, 'dossier:' || user_id FROM dossier_people WHERE guild_id IN (SELECT guild FROM sync_cursor)
+                UNION ALL
+                SELECT guild_id, 'counts:' || name FROM tallies WHERE guild_id IN (SELECT guild FROM sync_cursor)
+                """)
+        }
+        let deferredCounts = try await database.query("""
+            SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_deferred_tally_counts'
+            """)
+        if deferredCounts.isEmpty {
+            _ = try await database.query("""
+                CREATE TABLE sync_deferred_tally_counts (
+                    guild_id TEXT NOT NULL, item TEXT NOT NULL, author_id TEXT NOT NULL,
+                    total TEXT NOT NULL CHECK (total <> '0'), last_counted_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, item, author_id),
+                    FOREIGN KEY (guild_id, item) REFERENCES sync_channel_items(guild_id, item) ON DELETE CASCADE)
+                """)
+            for statement in StoreSession.migrateDeferredTallyCredits { _ = try await database.query(statement) }
         }
     }
 

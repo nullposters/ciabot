@@ -71,6 +71,7 @@ extension GuildStore {
     package func setRaadsScore(_ score: Int, for guild: UInt64, user: UInt64) async throws {
         try await transaction {
             try await session.saveRaadsScore(score, for: guild, user: user)
+            stage(.raads(user), guild: guild)
         }
     }
 
@@ -92,7 +93,9 @@ extension GuildStore {
     @discardableResult
     package func forgetRaadsScore(for guild: UInt64, user: UInt64) async throws -> Bool {
         try await transaction {
-            try await session.deleteRaadsScore(for: guild, user: user)
+            let deleted = try await session.deleteRaadsScore(for: guild, user: user)
+            if deleted { stage(.raads(user, deleted: true), guild: guild) }
+            return deleted
         }
     }
 }

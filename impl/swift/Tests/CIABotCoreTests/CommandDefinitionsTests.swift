@@ -13,7 +13,7 @@ private func completeCommandTree(name: String) throws {
     let expected: [[String]] = [
         ["status", "leaderboard tally", "dossier enlist", "dossier forget", "dossier view agent? share?",
          "raads set score", "raads view", "raads forget", "raads take", "raads leaderboard"],
-        ["pause duration", "resume", "export data? dossiers?", "import file", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
+        ["pause duration", "resume", "sync push", "export data? dossiers?", "import file", "words add text match?", "words add-bulk words match?", "words remove text", "words list",
          "styles add text", "styles remove text", "styles list",
          "set base_chance? escalation? max_chance? random_chance? random_word_chance? random_mode? bypass_prefix? enabled? tallies? dossiers? reactions? embeds? embeds_mode? tracking_mode?",
          "channels allow channel", "channels deny channel", "channels clear channel?", "channels list", "channels scope covers",

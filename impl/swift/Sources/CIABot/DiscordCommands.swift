@@ -12,18 +12,21 @@ actor DiscordCommands {
     private let dispatch: CommandDispatch
     private let transfer: SettingsTransfer
     private let devGuildID: UInt64?
+    private let syncPush: @Sendable (UInt64, Date) async throws -> Bool
     private let diagnostic: @Sendable (String) -> Void
     private var checkedGuilds: Set<UInt64> = []
 
     init(
         client: any DiscordClient, settings: StartupSettings, store: GuildStore, topicModel: TopicScoring = .off,
         download: @escaping SettingsTransfer.Download = AttachmentDownload.read,
+        syncPush: @escaping @Sendable (UInt64, Date) async throws -> Bool = { _, _ in false },
         diagnostic: @escaping @Sendable (String) -> Void = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }
     ) {
         self.client = client
         transfer = SettingsTransfer(client: client, store: store, download: download, diagnostic: diagnostic)
         dispatch = CommandDispatch(commandName: settings.commandName, store: store, topicModel: topicModel, raadsURL: settings.raadsURL)
         devGuildID = settings.devGuildID
+        self.syncPush = syncPush
         self.diagnostic = diagnostic
     }
 
@@ -63,9 +66,9 @@ actor DiscordCommands {
         }
     }
 
-    func handle(_ interaction: Interaction) async {
+    func handle(_ interaction: Interaction, sync: DiscordSync? = nil) async {
         if interaction.type == .messageComponent {
-            await transfer.handle(interaction)
+            await transfer.handle(interaction, sync: sync)
             return
         }
         let autocomplete = interaction.type == .applicationCommandAutocomplete
@@ -77,13 +80,15 @@ actor DiscordCommands {
         do {
             let request = try request(from: interaction, guildID: guildID, autocomplete: autocomplete)
             let dossier = request.root == .general && request.path.first == "dossier"
+            let sharedDossier = dossier && request.boolean("share") == true
+            let holdSharedDossier = sharedDossier ? await sync?.mayNeedReplay(guild: request.guildID) == true : false
             // Even read-only commands wait for guild observation. Leaderboard visibility
             // depends on whether the tally exists, so its acknowledgement stays separate.
             if !autocomplete, !request.isLeaderboard {
                 do {
                     try await client.createInteractionResponse(
                         id: interaction.id, token: interaction.token,
-                        payload: .deferredChannelMessageWithSource(isEphemeral: !(dossier && request.boolean("share") == true))
+                        payload: .deferredChannelMessageWithSource(isEphemeral: !sharedDossier || holdSharedDossier)
                     ).guardSuccess()
                     deferred = true
                 } catch {
@@ -92,8 +97,14 @@ actor DiscordCommands {
                 }
             }
             if deferred, request.root == .admin, request.path == ["export"] || request.path == ["import"] {
-                await transfer.handle(interaction, request: request)
+                await transfer.handle(interaction, request: request, sync: sync)
                 return
+            }
+            if holdSharedDossier {
+                throw CommandInputError(DiscordSync.replayPendingReply)
+            }
+            if Self.readsSensitiveSyncState(request), await sync?.isReplayPending(guild: request.guildID) == true {
+                throw CommandInputError(DiscordSync.replayPendingReply)
             }
             var stickers: [CommandSticker] = []
             if request.root == .admin, request.path == ["embeds", "sticker"], request.string("sticker") != nil {
@@ -105,7 +116,12 @@ actor DiscordCommands {
             }
             let member = dossier ? Self.dossierMember(for: request, interaction: interaction) : nil
             let caller = (interaction.member?.user ?? interaction.user).flatMap { UInt64($0.id.rawValue) }
-            response = try await dispatch.handle(request, stickers: stickers, dossierMember: member, caller: caller, deferBoard: { [client] in
+            if Self.changesSyncState(request) { try await sync?.waitForCapture(guild: request.guildID) }
+            response = try await dispatch.handle(request, stickers: stickers, dossierMember: member, caller: caller,
+                                                syncPush: { [syncPush, id = interaction.id] guild in
+                guard let createdAt = id.parse()?.date else { throw CommandInputError("Invalid interaction ID.") }
+                return try await syncPush(guild, createdAt)
+            }, deferBoard: { [client] in
                 try await boardAcknowledgement.send(client: client, interaction: interaction)
             }, memberRoles: { user in await self.roles(of: user, guild: request.guildID) })
         } catch AdapterError.acknowledgement {
@@ -129,6 +145,30 @@ actor DiscordCommands {
         } catch {
             // A transport failure may have occurred after Discord accepted the callback.
             report("Send interaction response", guildID: guildID, error: error)
+        }
+    }
+
+    private static func readsSensitiveSyncState(_ request: CommandRequest) -> Bool {
+        guard request.root == .general else { return false }
+        switch request.path {
+        case ["status"], ["dossier", "view"], ["raads", "view"], ["raads", "leaderboard"]: return true
+        default: return false
+        }
+    }
+
+    private static func changesSyncState(_ request: CommandRequest) -> Bool {
+        guard request.focused == nil else { return false }
+        switch request.root {
+        case .general:
+            switch request.path {
+            case ["dossier", "enlist"], ["dossier", "forget"], ["raads", "set"], ["raads", "forget"]: return true
+            default: return false
+            }
+        case .admin:
+            switch request.path {
+            case ["import"], ["export"], ["dossiers", "interests"], ["sync", "push"], ["tally", "test"]: return false
+            default: return request.path.last != "list"
+            }
         }
     }
 

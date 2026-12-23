@@ -1,8 +1,10 @@
 # Swift implementation plan
 
+[Stage 19](implementation-plan-sync.md) implements shared server sync and message election for [Swift #211](https://github.com/nullposters/ciabot/issues/211). See the [local verification report](sync-verification.md) and [numbered assignments](prompts/stage-19/README.md).
+
 Stages 1–8 implemented the base spec and its original nine fixture files at `6aced6c`. The merge at `301642c` brought in seven more fixture files and changes to two existing ones. Continue with the [gap analysis and implementation plan for stages 9–18](implementation-plan-extensions.md). The [shared spec](../../../spec/SPEC.md) and [fixture catalog](../../../spec/cases/README.md) define current behavior.
 
-[Stage 20](implementation-plan-postgresql.md) adds optional PostgreSQL storage while keeping SQLite as the default. The [first two assignments](prompts/stage-20/README.md) can start independently of the sync work.
+[Stage 20](implementation-plan-postgresql.md) adds optional PostgreSQL storage while keeping SQLite as the default. The [Stage 19 refresh](sync-verification.md) uses the Stage 20 store interface and tests sync on both engines.
 
 ## Base implementation order (stages 1–8)
 

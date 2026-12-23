@@ -86,10 +86,21 @@ package struct DossierEnlistment: Equatable, Sendable {
     let generation: String
     package let enlistedAt: Date
 
-    static func fresh(guild: UInt64, user: UInt64, at date: Date) throws -> Self {
+    // The local token changes on any replacement. A paired sync enlistment also has a
+    // shared generation that lasts until the file is deleted.
+    var syncGeneration: UUID? { Self.syncGeneration(in: generation) }
+
+    static func syncGeneration(in token: String) -> UUID? {
+        guard let separator = token.firstIndex(of: ":") else { return nil }
+        return UUID(uuidString: String(token[token.index(after: separator)...]))
+    }
+
+    static func fresh(guild: UInt64, user: UInt64, at date: Date, syncGeneration: UUID? = nil) throws -> Self {
         let timestamp = date.timeIntervalSince1970
         guard timestamp.isFinite, timestamp >= 0, user != 0 else { throw GuildStore.StoreError.invalidStoredValue }
-        return .init(guild: guild, user: user, generation: UUID().uuidString, enlistedAt: date)
+        let local = UUID().uuidString
+        let generation = syncGeneration.map { local + ":" + $0.uuidString } ?? local
+        return .init(guild: guild, user: user, generation: generation, enlistedAt: date)
     }
 }
 
@@ -98,6 +109,7 @@ package struct DossierIntake: Sendable {
     let enlistment: DossierEnlistment
     let channelMode: ChannelMode
     let channels: [UInt64]
+    let dossierChannels: [UInt64]
 }
 
 extension GuildStore {
@@ -118,18 +130,32 @@ extension GuildStore {
         try await transaction {
             let settings = try await requireSettings(for: guild)
             guard settings.dossiersEnabled && eligible(settings) else { return false }
-            return try await session.insertPerson(.fresh(guild: guild, user: user, at: now))
+            var generation: UUID?
+            if syncSession?.guild == guild, case .forget = syncSession?.replacements[SyncChange.forget(user).key] {
+                generation = UUID()
+            }
+            let added = try await session.insertPerson(.fresh(guild: guild, user: user, at: now, syncGeneration: generation))
+            if added, syncSession?.guild == guild {
+                // Keep the old sources for deduplication, but never restore their credit in a new file.
+                try await session.retireDossierCredits(guild: guild, user: user)
+                stage(.dossier(user, includeDays: false), guild: guild)
+            }
+            return added
         }
     }
 
     @discardableResult
     package func forget(for guild: UInt64, user: UInt64) async throws -> Bool {
-        try await transaction { try await deletePerson(guild: guild, user: user) }
+        try await transaction {
+            let deleted = try await deletePerson(guild: guild, user: user)
+            if deleted { stage(.forget(user), guild: guild) }
+            return deleted
+        }
     }
 
     @discardableResult
-    func deletePerson(guild: UInt64, user: UInt64) async throws -> Bool {
-        try await session.deletePerson(guild: guild, user: user)
+    func deletePerson(guild: UInt64, user: UInt64, now: Date? = nil) async throws -> Bool {
+        try await session.deletePerson(guild: guild, user: user, now: now ?? syncSession?.now() ?? Date())
     }
 
     package func enlistment(for guild: UInt64, user: UInt64) async throws -> DossierEnlistment? {
@@ -154,7 +180,7 @@ extension GuildStore {
             }
             return DossierIntake(enlistment: consent,
                                  channelMode: settings.channelsCover == .everything ? settings.channelMode : .all,
-                                 channels: settings.channels)
+                                 channels: settings.channels, dossierChannels: settings.dossierChannels)
         }
     }
 
@@ -182,38 +208,63 @@ extension GuildStore {
 
     @discardableResult
     package func recordDossier(_ token: DossierEnlistment, at timestamp: Date, channel: UInt64, replyAuthor: UInt64?,
-                               redacted: Bool, scored: Bool, interest: String?, eligible: @Sendable (GuildSettings) -> Bool) async throws -> Bool {
+                               redacted: Bool, scored: Bool, interest: String?, messageID: UInt64? = nil,
+                               eligible: @Sendable (GuildSettings) -> Bool) async throws -> Bool {
+        try await recordedDossierSettings(token, at: timestamp, channel: channel, replyAuthor: replyAuthor,
+                                          redacted: redacted, scored: scored, interest: interest,
+                                          messageID: messageID, eligible: eligible) != nil
+    }
+
+    /// Return the settings that authorized the confirmed record.
+    func recordedDossierSettings(_ token: DossierEnlistment, at timestamp: Date, channel: UInt64, replyAuthor: UInt64?,
+                                 redacted: Bool, scored: Bool, interest: String?, messageID: UInt64?,
+                                 eligible: @Sendable (GuildSettings) -> Bool) async throws -> GuildSettings? {
         try await transaction {
             let settings = try await requireSettings(for: token.guild)
             guard settings.dossiersEnabled, eligible(settings),
-                  try await storedPerson(guild: token.guild, user: token.user) == token else { return false }
+                  try await storedPerson(guild: token.guild, user: token.user) == token else { return nil }
             let day = try Self.day(at: timestamp)
             let seconds = timestamp.timeIntervalSince1970.truncatingRemainder(dividingBy: 86_400)
             let hour = Int((seconds < 0 ? seconds + 86_400 : seconds) / 3600)
-            var totals = try await days(guild: token.guild, user: token.user, from: day, through: day)[day] ?? .init()
-            func increment(_ count: inout Int) throws {
-                guard count >= 0 && count < Int.max else { throw StoreError.invalidStoredValue }
-                count += 1
-            }
-            guard totals.hours.count == 24, channel != 0 else { throw StoreError.invalidStoredValue }
-            try increment(&totals.messages)
-            try increment(&totals.hours[hour])
-            try increment(&totals.channels[String(channel), default: 0])
+            guard channel != 0 else { throw StoreError.invalidStoredValue }
+            var delta = DossierTotals(messages: 1, scored: scored ? 1 : 0, redactions: redacted ? 1 : 0)
+            delta.hours[hour] = 1
+            delta.channels[String(channel)] = 1
             if let replyAuthor, replyAuthor != token.user && replyAuthor != 0 {
-                try increment(&totals.replies[String(replyAuthor), default: 0])
+                delta.replies[String(replyAuthor)] = 1
             }
-            if redacted { try increment(&totals.redactions) }
-            if scored {
-                try increment(&totals.scored)
-                if let interest { try increment(&totals.interests.counts[Data(interest.utf8), default: 0]) }
+            if scored, let interest { delta.interests[interest] = 1 }
+            if let messageID, syncSession?.guild == token.guild {
+                guard try await rememberSyncSource(guild: token.guild, tally: nil, message: messageID,
+                                                   pending: "dossier:\(token.user)") else { return nil }
+                let generation = token.syncGeneration
+                if let generation {
+                    try await rememberDossierGeneration(guild: token.guild, message: messageID, generation: generation)
+                }
+                let event = SyncEvent.record(user: token.user, message: messageID, day: day, totals: delta)
+                stage(.delta(event, generation: generation), guild: token.guild)
             }
+            var totals = try await days(guild: token.guild, user: token.user, from: day, through: day)[day] ?? .init()
+            try totals.add(delta)
             try await session.saveDay(guild: token.guild, user: token.user, day: day, totals: totals)
-            return true
+            return settings
+        }
+    }
+
+    func permitsDossierReaction(_ reaction: ReactionValue, for interest: String, consent: DossierEnlistment,
+                                eligible: @Sendable (GuildSettings) -> Bool) async throws -> Bool {
+        try await transaction(writing: false) {
+            let settings = try await requireSettings(for: consent.guild)
+            guard let entry = settings.dossierReaction(for: interest),
+                  entry.reaction.utf8.elementsEqual(reaction.stored.utf8),
+                  settings.dossiersEnabled, eligible(settings) else { return false }
+            return try await storedPerson(guild: consent.guild, user: consent.user) == consent
         }
     }
 
     package func pruneDossiers(now: Date) async throws {
         try await transaction {
+            try await session.pruneSyncSources(now: now)
             let oldest = try Self.day(at: now) - 89
             try await session.pruneDays(before: oldest)
         }

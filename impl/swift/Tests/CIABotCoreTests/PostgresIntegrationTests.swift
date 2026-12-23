@@ -5,6 +5,82 @@ import Testing
 // Each case opens an administrative connection and one or more store handles.
 @Suite(.serialized, .enabled(if: PostgreSQLTestSchema.configured))
 struct PostgresIntegrationTests {
+    @Test func displacedTallyCooldownAfterReopen() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, _ in
+            let database = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            try await SyncStoreTests().verifyDisplacedCooldown(on: database)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func deferredPeerCountAfterRestart(reset: Bool) async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, _ in
+            let database = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            try await SyncChangesTests().verifyDeferredCredit(reset: reset, on: database)
+        }
+    }
+
+    @Test(arguments: SyncDeferredTallyTests.Change.allCases)
+    func deferredTallyCounts(_ change: SyncDeferredTallyTests.Change) async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, _ in
+            let database = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            try await SyncDeferredTallyTests().verifyDeferredTallyCounts(change, on: database)
+        }
+    }
+
+    @Test func deferredReplacementDisplacesLocalCredit() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, _ in
+            let database = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            try await SyncDeferredTallyTests().verifyDeferredReplacementDisplacesLocalCredit(on: database)
+        }
+    }
+
+    @Test("Shared sync cases on PostgreSQL", arguments: try SharedFixtures.cases("sync.json", as: SyncFixtures.Row.self))
+    func sync(_ row: SyncFixtures.Row) async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, _ in
+            try await SyncFixtures().verify(row, on: StoreContract {
+                try await GuildStore.open(postgresql: location, schema: schema)
+            })
+        }
+    }
+
+    @Test func failedSyncCursorWriteIsRetryable() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, admin in
+            let database = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            let now = Date(timeIntervalSince1970: 1_800_000_000)
+            let source = SyncRoleProtocol.firstID(at: now)
+            let envelope = SyncEnvelope(events: [
+                .count(tally: "js", user: 5, message: source, at: now),
+                .dossier(user: 5, enlisted: now, days: nil),
+                .record(user: 5, message: source, day: try GuildStore.day(at: now), totals: .init(messages: 1)),
+                .raads(user: 5, score: 0)
+            ])
+            try await database.withStore { store in
+                try await store.observe(1)
+                try await store.startSync(guild: 1, channel: 2, startingAfter: 9)
+                try await admin.query("ALTER TABLE sync_cursor ADD CONSTRAINT test_cursor CHECK (message <> '10')")
+                await #expect(throws: PostgreSQLStoreError.query) {
+                    try await store.applySync(envelope, guild: 1, channel: 2, message: 10, now: now)
+                }
+                #expect(try await store.syncCursor(guild: 1, channel: 2) == 9)
+                for table in ["sync_seen", "sync_versions", "tally_counts", "dossier_people", "dossier_days", "raads_scores"] {
+                    #expect(try await admin.query("SELECT 1 FROM \(table)").isEmpty)
+                }
+                try await admin.query("ALTER TABLE sync_cursor DROP CONSTRAINT test_cursor")
+            }
+            try await database.withStore { store in
+                #expect(try await store.startSync(guild: 1, channel: 2, startingAfter: 11) == 9)
+                try await store.applySync(envelope, guild: 1, channel: 2, message: 10, now: now)
+                try await store.applySync(envelope, guild: 1, channel: 2, message: 11, now: now)
+                let data = try await store.activityData(for: 1, includeDossiers: true, now: now)
+                #expect(data.tallies?["js"]?[5]?.total == 1)
+                #expect(data.dossiers?[5]?.days.values.first?.messages == 1)
+                #expect(data.raads == [5: 0])
+                #expect(try await store.nextSyncBatch(guild: 1, now: now) == nil)
+            }
+        }
+    }
+
     @Test(arguments: try StoreContract.scenarios())
     func persistence(_ scenario: StoreContract.Scenario) async throws {
         try await PostgreSQLTestSchema.withSchema { location, schema, _ in
@@ -220,9 +296,11 @@ struct PostgresIntegrationTests {
                     // The second score batch fails after settings, tally counts, dossiers and the first score batch.
                     try await trackInserts(into: "raads_scores", using: admin)
                     try await admin.query("ALTER TABLE raads_scores ADD CONSTRAINT test_reject_score CHECK (score <> 123)")
+                    try await writer.startSync(guild: guild, channel: 2, startingAfter: 0)
                     await #expect(throws: PostgreSQLStoreError.query) {
                         try await writer.importActivity(replacement, for: guild, now: now, apply: true)
                     }
+                    #expect(try await writer.nextSyncBatch(guild: guild, now: now) == nil)
                     #expect(try await successfulInserts(using: admin) == 1)
                     let rolledBack = try await reader.activityData(for: guild, includeDossiers: true, now: now)
                     #expect(try rolledBack.encode() == baseline.encode())
@@ -231,6 +309,9 @@ struct PostgresIntegrationTests {
                     try await admin.query("ALTER TABLE raads_scores DROP CONSTRAINT test_reject_score")
                     let retry = try await writer.importActivity(replacement, for: guild, now: now, apply: true)
                     #expect(retry.changes == preview.changes)
+                    let batch = try #require(try await writer.nextSyncBatch(guild: guild, now: now))
+                    let sync = try #require(SyncEnvelope.decode(batch.data, guild: guild))
+                    #expect(sync.events.count == 304) // Pause, tally, dossier and every supplied score.
                     let committed = try await reader.activityData(for: guild, includeDossiers: true, now: now)
                     #expect(try committed.encode() == replacement.encode())
                     #expect(try await reader.enlistment(for: guild, user: 8) != consent)

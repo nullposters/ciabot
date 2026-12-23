@@ -10,6 +10,7 @@ package struct StartupSettings: CustomStringConvertible {
         case invalidRaadsURL
         case invalidSyncRoleScope
         case invalidSyncRoles
+        case invalidSyncVariable(String)
 
         package var description: String {
             switch self {
@@ -27,6 +28,8 @@ package struct StartupSettings: CustomStringConvertible {
                 "Set CIABOT_SYNC_ROLE_GUILD and CIABOT_SYNC_ROLES with a valid CIABOT_SYNC_CHANNEL and CIABOT_SYNC_PEERS."
             case .invalidSyncRoles:
                 "CIABOT_SYNC_ROLES must be a comma-separated list of dossiers and video, or none."
+            case .invalidSyncVariable(let name):
+                "Invalid or missing \(name) for the selected sync mode."
             case .invalidRaadsURL:
                 "CIABOT_RAADS_URL must be an https:// link of at most 500 characters without spaces, < or >."
             }
@@ -40,6 +43,7 @@ package struct StartupSettings: CustomStringConvertible {
     /// The page `/cia raads take` links to, or an empty string for none (spec §2.1, §12).
     package let raadsURL: String
     package let syncRoles: SyncRoleSettings?
+    package let syncState: SyncStateSettings?
 
     package var description: String { "StartupSettings" }
 
@@ -77,6 +81,6 @@ package struct StartupSettings: CustomStringConvertible {
             throw .invalidRaadsURL
         }
         raadsURL = link
-        syncRoles = try SyncRoleSettings.read(environment)
+        (syncState, syncRoles) = try SyncSettings.resolve(environment)
     }
 }

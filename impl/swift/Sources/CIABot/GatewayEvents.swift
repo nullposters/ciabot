@@ -5,6 +5,7 @@ import Foundation
 /// The ordered gateway stream updates just the channel, role and self-member data used by delivery.
 actor GatewayEvents {
     typealias Handler = @Sendable (GatewayMessage, GuildSettings, MessageEligibility) async -> Void
+    typealias PresenceRequest = @Sendable (Gateway.RequestGuildMembers) async -> Void
 
     private struct GuildContext {
         var owner: UserSnowflake
@@ -23,6 +24,8 @@ actor GatewayEvents {
     private final class PendingCreate: @unchecked Sendable {
         let original: Gateway.MessageCreate
         let authorRoles: Set<UInt64>?
+        let election: PendingElection?
+        let waitsInElectionQueue: Bool
         private let lock = NSLock()
         private var valid = true
         // A delete can arrive before the POST response identifies the replay. On a burst of
@@ -31,8 +34,10 @@ actor GatewayEvents {
         private var watchedReplay: (id: UInt64, body: String, author: ReplayAuthor)?
         private var video: VideoDelivery.Job?
 
-        init(_ original: Gateway.MessageCreate) {
+        init(_ original: Gateway.MessageCreate, election: PendingElection?, waitsInElectionQueue: Bool) {
             self.original = original
+            self.election = election
+            self.waitsInElectionQueue = waitsInElectionQueue
             authorRoles = original.member?.roles.flatMap { roles in
                 let ids = roles.compactMap { UInt64($0.rawValue) }
                 return ids.count == roles.count ? Set(ids) : nil
@@ -101,30 +106,74 @@ actor GatewayEvents {
         }
     }
 
+    private struct PendingElection: Sendable {
+        let validation: SyncCheck?
+        let knownGuild: UInt64?
+        let couldAct: Bool
+        let session: UInt64
+    }
+
+    private enum SyncValidation {
+        case pending(SyncCheck)
+        case settled(UInt64?)
+    }
+
+    // The gateway actor owns each check, including after a newer check replaces it.
+    private final class SyncCheck: @unchecked Sendable {
+        struct Result { let guild: UInt64? }
+        let establishedGuild: UInt64?
+        var result: Result?
+
+        init(establishedGuild: UInt64?) { self.establishedGuild = establishedGuild }
+    }
+
     private enum Queued: Sendable {
         case create(PendingCreate, Task<DossierIntake?, Error>)
         case event(Gateway.Event.Payload)
+    }
+
+    private struct Backlog {
+        var count = 0
+        var skipped = 0
     }
 
     // Bound original messages at admission, leaving control events free to invalidate
     // a delivery or acknowledge a command even when all message slots are occupied.
     private static let deliveryLimit = 256
     private let pendingLimit: Int
-    private var skipped = 0
+    private var deliveryBacklog = Backlog()
+    private var electionBacklog = Backlog()
+    private var waitingGuilds: [GuildSnowflake: Int] = [:]
     private var pending: [MessageSnowflake: PendingCreate] = [:]
     private var delivering: [MessageSnowflake: PendingCreate] = [:]
     private var videoGuilds = Set<GuildSnowflake>()
     private var awaitingSession = false
+    private var sessionVersion: UInt64 = 0
+    private var sessionIsCurrent: GatewayConnection.IsCurrent?
     private let client: any DiscordClient
     private let botID: UserSnowflake
     private let store: GuildStore
     private let commands: DiscordCommands
+    private let sync: DiscordSync?
+    private let state: SyncStateSettings?
+    private var validation: SyncValidation?
+    private var validationVersion: UInt64 = 0
+    private var electionWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
+    private var presence: SyncPresence
+    private var requestPeerPresences: PresenceRequest?
+    private let presenceInterval: Duration
     private let messageHandler: Handler
     private let diagnostic: @Sendable (String) -> Void
     private var guilds: [GuildSnowflake: GuildContext] = [:]
 
     init(client: any DiscordClient, botID: UInt64, store: GuildStore, commands: DiscordCommands,
-         pendingLimit: Int = 4096, diagnostic: @escaping @Sendable (String) -> Void, messageHandler: @escaping Handler) {
+         sync: DiscordSync? = nil, state: SyncStateSettings? = nil, pendingLimit: Int = 4096,
+         presenceInterval: Duration = .seconds(10), diagnostic: @escaping @Sendable (String) -> Void,
+         messageHandler: @escaping Handler) {
+        self.sync = sync
+        self.state = state
+        self.presence = SyncPresence(peers: state?.peers ?? [])
+        self.presenceInterval = presenceInterval
         self.pendingLimit = pendingLimit
         self.client = client
         self.botID = UserSnowflake(String(botID))
@@ -136,9 +185,17 @@ actor GatewayEvents {
 
     /// Keep message delivery and guild/channel changes ordered. An interaction has a short
     /// response deadline and can be acknowledged while a webhook or reaction is rate-limited.
-    func run<Events: AsyncSequence & Sendable>(_ events: Events, readiness: GatewayReadiness? = nil) async throws
+    func run<Events: AsyncSequence & Sendable>(_ events: Events, readiness: GatewayReadiness? = nil,
+                                               connection: GatewayConnection? = nil,
+                                               requestPeerPresences: PresenceRequest? = nil) async throws
         where Events.Element == Gateway.Event {
+        self.requestPeerPresences = requestPeerPresences
+        defer { self.requestPeerPresences = nil }
+        await sync?.beginGatewayEvents()
+        let presenceProbe = state.map { _ in Task { await reconcilePresence() } }
+        defer { presenceProbe?.cancel() }
         let (ordered, queue) = AsyncStream<Queued>.makeStream()
+        let (undecided, elections) = AsyncStream<Queued>.makeStream()
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 try await withThrowingDiscardingTaskGroup { videos in
@@ -149,64 +206,155 @@ actor GatewayEvents {
                     }
                 }
             }
-            group.addTask { try await self.consume(events, into: queue, readiness: readiness) }
+            group.addTask {
+                defer { queue.finish() }
+                for await work in undecided { await self.releaseElection(work, into: queue) }
+            }
+            group.addTask {
+                try await self.consume(events, into: queue, elections: elections, readiness: readiness, connection: connection)
+            }
             while try await group.next() != nil {}
         }
     }
 
     private nonisolated func consume<Events: AsyncSequence & Sendable>(
-        _ events: Events, into queue: AsyncStream<Queued>.Continuation, readiness: GatewayReadiness?
+        _ events: Events, into queue: AsyncStream<Queued>.Continuation, elections: AsyncStream<Queued>.Continuation,
+        readiness: GatewayReadiness?, connection: GatewayConnection?
     ) async throws where Events.Element == Gateway.Event {
         try await withThrowingDiscardingTaskGroup { interactions in
             var readiness = readiness
+            var session: GatewayConnection.IsCurrent?
             // Intake can end while the delivery worker or an interaction is suspended.
-            defer { queue.finish() }
+            defer { elections.finish() }
             do {
                 for try await event in events {
-                    try readiness?.observe(event)
                     if event.opcode == .reconnect || event.opcode == .invalidSession || event.opcode == .hello {
+                        try readiness?.observe(event)
+                        session = event.opcode == .hello ? connection?.receiveHello() : nil
                         await invalidateSession()
                         continue
                     }
+                    if connection == nil || session?() == true { try readiness?.observe(event) }
                     guard let payload = event.data else { continue }
                     if case .interactionCreate = payload {
                         interactions.addTask { try await self.handle(payload) }
-                    } else if let work = await enqueue(payload) {
-                        queue.yield(work)
+                    } else {
+                        switch payload {
+                        case .ready, .resumed:
+                            guard connection == nil || session?() == true else { continue }
+                        default: break
+                        }
+                        await route(payload, session: session, into: queue, elections: elections)
                     }
                 }
             } catch {
                 try? readiness?.clear()
-                await invalidateSession()
+                await endGatewayEvents()
                 throw error
             }
-            await invalidateSession()
+            await endGatewayEvents()
             try readiness?.clear()
         }
     }
 
     func handle(_ payload: Gateway.Event.Payload) async throws {
-        if let work = await enqueue(payload) { _ = try await process(work) }
+        guard let work = await enqueue(payload) else { return }
+        if case .create(let create, _) = work, create.waitsInElectionQueue {
+            let admitted = await winsElection(create)
+            finishElectionWait(create)
+            guard admitted else {
+                finish(create)
+                return
+            }
+        }
+        _ = try await process(work)
+    }
+
+    private func route(_ payload: Gateway.Event.Payload, session: GatewayConnection.IsCurrent?,
+                       into queue: AsyncStream<Queued>.Continuation, elections: AsyncStream<Queued>.Continuation) async {
+        guard let work = await enqueue(payload, session: session) else { return }
+        if case .create(let create, _) = work, create.waitsInElectionQueue {
+            elections.yield(work)
+        } else {
+            queue.yield(work)
+        }
+    }
+
+    private func releaseElection(_ work: Queued, into queue: AsyncStream<Queued>.Continuation) async {
+        guard case .create(let create, _) = work else { return }
+        if await winsElection(create) { queue.yield(work) }
+        else { finish(create) }
+        finishElectionWait(create)
+    }
+
+    private func winsElection(_ create: PendingCreate) async -> Bool {
+        guard let election = create.election else { return true }
+        do {
+            guard let guild = try await electionGuild(election), !election.couldAct else { return true }
+            return create.original.guild_id != GuildSnowflake(guild)
+        } catch {
+            // The stream ended before the server could be identified.
+            return false
+        }
+    }
+
+    private func finishElectionWait(_ create: PendingCreate) {
+        guard let guild = create.original.guild_id, let waiting = waitingGuilds[guild] else { return }
+        waitingGuilds[guild] = waiting > 1 ? waiting - 1 : nil
     }
 
     /// Invalidate at intake while delivery of an unrelated message may still be suspended.
-    private func enqueue(_ payload: Gateway.Event.Payload) async -> Queued? {
+    private func enqueue(_ payload: Gateway.Event.Payload, session: GatewayConnection.IsCurrent? = nil) async -> Queued? {
+        switch payload {
+        case .ready, .resumed:
+            guard session?() != false else { return nil }
+        default: break
+        }
+        if state != nil { presence.observe(payload) }
         switch payload {
         case .messageCreate(let raw):
-            guard pending[raw.id] == nil, let guild = raw.guild_id.flatMap({ UInt64($0.rawValue) }),
+            let online = raw.guild_id.map { presence.onlinePeers(in: $0) } ?? []
+            let checking = validation
+            let session = sessionVersion
+            if let state, raw.channel_id == ChannelSnowflake(state.channel) { await sync?.notify() }
+            guard pending[raw.id] == nil, let server = raw.guild_id, let guild = UInt64(server.rawValue),
                   let author = raw.author, let user = UInt64(author.id.rawValue), author.bot != true,
                   raw.webhook_id == nil, raw.type == .default || raw.type == .reply,
                   raw.message_reference?.type != .forward, raw.flags?.contains(.hasSnapshot) != true,
                   raw.message_snapshots?.isEmpty != false else { return nil }
-            guard pending.count < pendingLimit else {
-                if skipped == 0 { diagnostic("Gateway backlog limit reached. New messages cannot be counted until space opens.") }
-                skipped += 1
-                return nil
+            var election: PendingElection?
+            if let state, let sync, state.expectedGuild.map({ $0 == guild }) ?? true,
+               let message = UInt64(raw.id.rawValue), let me = UInt64(botID.rawValue) {
+                let couldAct = SyncElection.winner(message: message, bot: me, act: state.act, onlinePeers: online) == me
+                switch checking {
+                case .pending(let check):
+                    if let result = check.result {
+                        if result.guild == guild, !couldAct { return nil }
+                        break
+                    }
+                    let known = await sync.potentialStateGuild
+                    if let known, known != guild { break }
+                    // An established guild uses the receipt-time election during revalidation.
+                    if check.establishedGuild == guild, !couldAct { return nil }
+                    election = PendingElection(validation: check, knownGuild: known, couldAct: couldAct, session: session)
+                case .settled(let validated):
+                    if validated == guild, !couldAct { return nil }
+                    if validated == nil, !couldAct, awaitingSession || sessionIsCurrent?() == false {
+                        election = PendingElection(validation: nil, knownGuild: nil, couldAct: false, session: session)
+                    }
+                case nil:
+                    if !couldAct, await sync.activeGuild == guild { return nil }
+                }
             }
-            if pending.count == Self.deliveryLimit {
-                diagnostic("Gateway delivery queue full. Processing overflow messages for counts only.")
+            // A later receipt in the same server follows any unresolved earlier receipts.
+            let waitsInElectionQueue = election != nil || waitingGuilds[server] != nil
+            if waitsInElectionQueue {
+                guard reserve(&electionBacklog) else { return nil }
+                waitingGuilds[server, default: 0] += 1
+            } else {
+                guard reserve(&deliveryBacklog) else { return nil }
             }
-            let create = PendingCreate(raw)
+            let create = PendingCreate(raw, election: election, waitsInElectionQueue: waitsInElectionQueue)
             if awaitingSession { create.loseSession() }
             pending[raw.id] = create
             let intake = await store.queueDossierIntake(guild: guild, user: user, roles: create.authorRoles,
@@ -225,18 +373,117 @@ actor GatewayEvents {
             for id in deletion.ids { deleted(id, in: deletion.channel_id) }
             return nil
         case .hello, .invalidSession:
-            invalidateSession()
+            await invalidateSession()
             return nil
         case .ready, .resumed:
             invalidatePending()
+            sessionVersion &+= 1
+            notifyElectionWaiters()
             awaitingSession = false
+            sessionIsCurrent = session
+            await checkSync(payload)
             return .event(payload)
-        case .guildCreate, .guildUpdate, .guildDelete, .guildRoleCreate, .guildRoleUpdate, .guildRoleDelete,
-             .guildMemberAdd, .guildMemberUpdate, .channelCreate, .channelUpdate, .channelDelete,
-             .threadCreate, .threadUpdate, .threadDelete, .threadSyncList, .interactionCreate:
+        case .guildCreate(let guild):
+            if case .settled(let id?) = validation, GuildSnowflake(id) == guild.id {
+                discoverPresence(in: guild.id)
+            }
+            return .event(payload)
+        case .guildUpdate, .guildDelete, .guildRoleCreate, .guildRoleUpdate, .guildRoleDelete,
+             .guildMemberAdd, .guildMemberUpdate, .guildMemberRemove, .channelCreate, .channelUpdate, .channelDelete:
+            await checkSync(payload)
+            return .event(payload)
+        case .threadCreate, .threadUpdate, .threadDelete, .threadSyncList, .interactionCreate:
             return .event(payload)
         default:
             return nil
+        }
+    }
+
+    private func checkSync(_ payload: Gateway.Event.Payload) async {
+        let session = sessionVersion
+        guard !awaitingSession, let sync else { return }
+        let establishedGuild: UInt64?
+        switch validation {
+        case .settled(let guild): establishedGuild = guild
+        case .pending(let check): establishedGuild = check.establishedGuild
+        case nil: establishedGuild = await sync.activeGuild
+        }
+        guard session == sessionVersion, let checking = await sync.gatewayUpdate(payload, session: sessionIsCurrent),
+              state != nil, session == sessionVersion else { return }
+        validationVersion &+= 1
+        let version = validationVersion
+        let check = SyncCheck(establishedGuild: establishedGuild)
+        validation = .pending(check)
+        Task {
+            let guild = await checking.value
+            check.result = .init(guild: guild)
+            if validationVersion == version {
+                validation = .settled(guild)
+                if let guild { discoverPresence(in: GuildSnowflake(guild)) }
+            }
+            notifyElectionWaiters()
+        }
+    }
+
+    private func notifyElectionWaiters() {
+        for waiter in electionWaiters.values { waiter.yield(()) }
+    }
+
+    private func electionGuild(_ election: PendingElection) async throws -> UInt64? {
+        let id = UUID()
+        let (updates, waiter) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        electionWaiters[id] = waiter
+        defer { electionWaiters.removeValue(forKey: id) }
+        waiter.yield(())
+        for await _ in updates {
+            try Task.checkCancellation()
+            let result = election.validation?.result
+            if let guild = result?.guild { return guild }
+            let interrupted = election.session != sessionVersion || sessionIsCurrent?() == false
+            if interrupted, election.couldAct { return nil }
+            // A disconnected receipt still uses its original election once the channel is identified.
+            if !election.couldAct, election.validation == nil || interrupted {
+                if let guild = election.knownGuild { return guild }
+                return try await sync?.waitForStateGuild()
+            }
+            if result != nil { return nil }
+        }
+        throw CancellationError()
+    }
+
+    func presenceRefused() { presence.refused() }
+
+    private func discoverPresence(in guild: GuildSnowflake) {
+        guard !awaitingSession, sessionIsCurrent?() != false, let requestPeerPresences,
+              let request = presence.request(in: guild, excluding: botID) else { return }
+        Task {
+            guard presence.isOutstanding(request), sessionIsCurrent?() != false else { return }
+            await requestPeerPresences(request)
+        }
+    }
+
+    private func reconcilePresence() async {
+        while presence.enabled && !Task.isCancelled {
+            do { try await Task.sleep(for: presenceInterval) } catch { return }
+            guard presence.enabled, !awaitingSession else { continue }
+            let session = sessionVersion
+            let scopedGuild: UInt64?
+            switch validation {
+            case .settled(let guild): scopedGuild = guild
+            case nil: scopedGuild = await sync?.activeGuild
+            case .pending: continue
+            }
+            guard let id = scopedGuild, session == sessionVersion else { continue }
+            let guild = GuildSnowflake(id)
+            discoverPresence(in: guild)
+            for (peer, observation) in presence.observations(in: guild) {
+                guard presence.enabled, !Task.isCancelled else { return }
+                guard session == sessionVersion else { break }
+                guard let response = try? await client.getGuildMember(guildId: guild, userId: UserSnowflake(peer)),
+                      !Task.isCancelled, session == sessionVersion, response.httpResponse.status.code == 404,
+                      (try? response.decodeJSONError())?.code == .unknownMember else { continue }
+                presence.removeDepartedPeer(peer, from: guild, observation: observation)
+            }
         }
     }
 
@@ -248,23 +495,59 @@ actor GatewayEvents {
         }
     }
 
-    private func invalidateSession() {
+    func socketClosed() async { await invalidateSession(socketClosed: true) }
+
+    private func endGatewayEvents() async {
+        await invalidateSession()
+        await sync?.endGatewayEvents()
+    }
+
+    private func invalidateSession(socketClosed: Bool = false) async {
+        if socketClosed, sessionIsCurrent?() == true { return }
         invalidatePending()
+        guard !awaitingSession else { return }
         awaitingSession = true
+        presence.resetDiscovery()
+        sessionVersion &+= 1
+        notifyElectionWaiters()
+        validationVersion &+= 1
+        let version = validationVersion
+        let guild = await sync?.gatewayDisconnected(socketClosed: socketClosed)
+        if validationVersion == version { validation = .settled(guild) }
     }
 
     private func invalidatePending() {
         for create in pending.values { create.loseSession() }
     }
 
+    private func reserve(_ backlog: inout Backlog) -> Bool {
+        guard backlog.count < pendingLimit else {
+            if backlog.skipped == 0 { diagnostic("Gateway backlog limit reached. New messages cannot be counted until space opens.") }
+            backlog.skipped += 1
+            return false
+        }
+        if backlog.count == Self.deliveryLimit {
+            diagnostic("Gateway delivery queue full. Processing overflow messages for counts only.")
+        }
+        backlog.count += 1
+        return true
+    }
+
+    private func release(_ backlog: inout Backlog) {
+        backlog.count -= 1
+        if backlog.skipped > 0, backlog.count < pendingLimit {
+            diagnostic("Message intake resumed after skipping \(backlog.skipped) messages at the backlog limit.")
+            backlog.skipped = 0
+        }
+    }
+
     private func finish(_ create: PendingCreate) {
         let id = create.original.id
-        if pending[id] === create { pending.removeValue(forKey: id) }
+        guard pending[id] === create else { return }
+        pending.removeValue(forKey: id)
         delivering.removeValue(forKey: id)
-        if skipped > 0, pending.count < pendingLimit {
-            diagnostic("Message intake resumed after skipping \(skipped) messages at the backlog limit.")
-            skipped = 0
-        }
+        if create.waitsInElectionQueue { release(&electionBacklog) }
+        else { release(&deliveryBacklog) }
     }
 
     private func finishVideo(_ create: PendingCreate, guild: GuildSnowflake) {
@@ -284,7 +567,8 @@ actor GatewayEvents {
                 intake = nil
             }
             // Counts stay in arrival order even when a lookup or inference is slow.
-            if pending.count > Self.deliveryLimit { create.invalidate() }
+            let backlog = create.waitsInElectionQueue ? electionBacklog : deliveryBacklog
+            if backlog.count > Self.deliveryLimit { create.invalidate() }
             // Only this ordered worker admits jobs. Never queue downloads behind another guild.
             let mode: VideoDelivery
             if allowDeferredVideo, let guild = create.original.guild_id {
@@ -324,6 +608,8 @@ actor GatewayEvents {
             guilds[change.guild_id]?.roles.removeValue(forKey: change.role_id)
         case .guildMemberAdd(let member), .guildMemberUpdate(let member):
             if member.user.id == botID { guilds[member.guild_id]?.botRoles = Set(member.roles) }
+        case .guildMemberRemove(let member):
+            if member.user.id == botID { guilds[member.guild_id]?.botRoles = nil }
         case .channelCreate(let channel), .channelUpdate(let channel), .threadCreate(let channel), .threadUpdate(let channel):
             if let guild = channel.guild_id { guilds[guild]?.channels[channel.id] = channel }
         case .channelDelete(let channel):
@@ -338,7 +624,7 @@ actor GatewayEvents {
             } ?? [:]
             for thread in sync.threads { guilds[sync.guild_id]?.channels[thread.id] = thread }
         case .interactionCreate(let interaction):
-            await commands.handle(interaction)
+            await commands.handle(interaction, sync: sync)
         default:
             break
         }
@@ -392,7 +678,10 @@ actor GatewayEvents {
                 replayIsPresent: { create.replayIsPresent($0) }, isCurrent: { create.isCurrent() }
             )
             if var eligibility = MessageEligibility.evaluate(message, settings: settings, now: Date()) {
-                eligibility.constrainRecording(to: intake, for: message)
+                // Keep the receipt-time policy for queued messages, but do not record
+                // while peer withdrawals can still be missing from the local store.
+                let replayPending = eligibility.canRecord ? await sync?.isReplayPending(guild: guildID) == true : false
+                eligibility.constrainRecording(to: replayPending ? nil : intake, for: message)
                 delivering[raw.id] = create
                 await messageHandler(message, settings, eligibility)
             }
