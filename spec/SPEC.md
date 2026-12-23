@@ -1394,7 +1394,8 @@ ready, it checks the channel:
   overwrites, because sync messages carry dossiers and scores.
 - The bot MUST be able to view it, send messages, attach files and read its history.
 
-If a check fails, the bot logs an error naming the problem and does no syncing until it restarts.
+If a check fails, the bot logs an error naming the problem and does no syncing until it restarts. A
+bot MAY instead make a check again that failed for a reason that can pass, such as an outage.
 Its other work goes on as normal.
 
 ### 13.2 Sync messages
@@ -1525,7 +1526,9 @@ online or going offline, the others may for a moment disagree about whether it i
 a message can be acted on twice or not at all. Acted on twice, sync still counts and records it
 once.
 
-While sync isn't running (a check in section 13.1 failed), the bot acts on every message.
+While sync isn't running because a check in section 13.1 failed, the bot acts on every message. While
+sync is still starting, which includes making a failed check again, a bot that knows which server the
+channel is in picks as above.
 
 ## 14. Changing the spec
 

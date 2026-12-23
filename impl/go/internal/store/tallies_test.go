@@ -556,7 +556,10 @@ func TestCooldownAfterAnotherBotsCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := t0.Add(900 * time.Millisecond)
-	if _, err := s.AddCount(ctx, guild, "dotnet", 42, at, 1); err != nil {
+	if err := s.ApplySync(ctx, guild, func(tx *SyncTx) error {
+		_, err := tx.AddCount("dotnet", 42, at, 1)
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, counted, err := s.Increment(ctx, guild, "dotnet", 42, at.Add(1500*time.Millisecond), 2); err != nil || counted {

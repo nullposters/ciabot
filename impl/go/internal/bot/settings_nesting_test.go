@@ -81,9 +81,8 @@ func TestNestedSettingsFileIsRefused(t *testing.T) {
 	if !errors.As(err, new(fileProblems)) || !strings.Contains(err.Error(), "nested more than") {
 		t.Errorf("import: err = %.200v, want it refused for its nesting", err)
 	}
-	s, _, _, _ := newTestSyncer(t)
 	var skip syncSkip
-	if _, err := s.settingsFile(t.Context(), file, "file"); !errors.As(err, &skip) || !strings.Contains(err.Error(), "nested more than") {
+	if _, err := syncSettingsFile(file, "file"); !errors.As(err, &skip) || !strings.Contains(err.Error(), "nested more than") {
 		t.Errorf("sync: err = %.200v, want the event skipped for its nesting", err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -57,14 +58,22 @@ func TestAddCount(t *testing.T) {
 	}
 	got := heard(s)
 
+	add := func(tally string, at time.Time, message snowflake.ID) (counted bool, err error) {
+		err = s.ApplySync(ctx, guild, func(tx *SyncTx) error {
+			counted, err = tx.AddCount(tally, 42, at, message)
+			return err
+		})
+		return counted, err
+	}
+
 	// Inside the cooldown, and earlier than the last count: it still adds, and the later time stays.
-	counted, err := s.AddCount(ctx, guild, "dotnet", 42, t0.Add(-time.Minute), 501)
+	counted, err := add("dotnet", t0.Add(-time.Minute), 501)
 	if err != nil || !counted {
 		t.Fatalf("counted %t, err %v", counted, err)
 	}
 	// A message this bot counted itself, and one already added, add nothing.
 	for _, message := range []snowflake.ID{500, 501} {
-		if counted, err := s.AddCount(ctx, guild, "dotnet", 42, t0, message); err != nil || counted {
+		if counted, err := add("dotnet", t0, message); err != nil || counted {
 			t.Errorf("message %d: counted %t, err %v; want false", message, counted, err)
 		}
 	}
@@ -75,7 +84,7 @@ func TestAddCount(t *testing.T) {
 	if want := []TallyCount{{UserID: 42, Count: 2, Last: time.Unix(t0.Unix(), 0)}}; !reflect.DeepEqual(counts, want) {
 		t.Errorf("counts = %+v, want %+v", counts, want)
 	}
-	if _, err := s.AddCount(ctx, guild, "nope", 42, t0, 502); !errors.Is(err, ErrNotFound) {
+	if _, err := add("nope", t0, 502); !errors.Is(err, ErrNotFound) {
 		t.Errorf("unknown tally: err = %v, want ErrNotFound", err)
 	}
 	if len(*got) != 0 {
@@ -125,9 +134,19 @@ func TestChangesAreReported(t *testing.T) {
 		_, err := s.ImportData(ctx, guild, DataImport{Pause: &Pause{}, Counts: map[string][]TallyCount{"dotnet": nil, "nope": nil}})
 		return err
 	})
-	step("a deleted tally", settings, func() error { return s.DeleteTally(ctx, guild, "dotnet") })
+	// Its counts too: if a tally of the same name is made before this is sent, the others have to
+	// hear that it starts at zero.
+	gone := []Change{{Kind: ChangeSettings}, {Kind: ChangeCounts, Tally: "dotnet"}}
+	step("a deleted tally", gone, func() error { return s.DeleteTally(ctx, guild, "dotnet") })
 	step("imported settings", settings, func() error {
 		return s.ImportSettings(ctx, guild, func(*Settings, *[]Tally) error { return nil })
+	})
+	step("a tally again", settings, func() error { return s.CreateTally(ctx, guild, dotnet()) })
+	step("imported settings without the tally", gone, func() error {
+		return s.ImportSettings(ctx, guild, func(_ *Settings, tallies *[]Tally) error {
+			*tallies = slices.DeleteFunc(*tallies, func(t Tally) bool { return t.Name == "dotnet" })
+			return nil
+		})
 	})
 	step("a score", []Change{{Kind: ChangeRaads, User: 7}}, func() error { return s.SetRaads(ctx, guild, 7, 50) })
 	step("a deleted score", []Change{{Kind: ChangeRaads, User: 7}}, func() error { return s.DeleteRaads(ctx, guild, 7) })
@@ -204,22 +223,34 @@ func TestImportDataExactClearsOtherTallies(t *testing.T) {
 	}
 }
 
+func versionOf(t *testing.T, s *Store, guild snowflake.ID, thing string) (v SyncVersion, known bool) {
+	t.Helper()
+	err := s.ApplySync(t.Context(), guild, func(tx *SyncTx) (err error) {
+		v, known, err = tx.Version(thing)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return v, known
+}
+
 func TestSyncVersionsAndCursor(t *testing.T) {
 	s := openTemp(t)
 	ctx := context.Background()
 	const guild = snowflake.ID(1)
 
-	if _, ok, err := s.SyncVersionOf(ctx, guild, "pause"); err != nil || ok {
-		t.Fatalf("a version before any was set: ok %t, err %v", ok, err)
-	}
 	v := SyncVersion{Message: 900, Position: 2}
-	if err := s.SetSyncVersion(ctx, guild, "pause", v); err != nil {
+	if got, ok := versionOf(t, s, guild, "pause"); ok {
+		t.Fatalf("a version before any was set: %+v", got)
+	}
+	if err := s.ApplySync(ctx, guild, func(tx *SyncTx) error { return tx.SetVersion("pause", v) }); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok, err := s.SyncVersionOf(ctx, guild, "pause"); err != nil || !ok || got != v {
-		t.Errorf("version = %+v, ok %t, err %v; want %+v", got, ok, err, v)
+	if got, ok := versionOf(t, s, guild, "pause"); !ok || got != v {
+		t.Errorf("version = %+v, known %t; want %+v", got, ok, v)
 	}
-	if _, ok, _ := s.SyncVersionOf(ctx, guild+1, "pause"); ok {
+	if _, ok := versionOf(t, s, guild+1, "pause"); ok {
 		t.Error("another server has the version")
 	}
 	for _, c := range []struct {
@@ -253,18 +284,24 @@ func TestSyncVersionsAndCursor(t *testing.T) {
 func TestForgetSeen(t *testing.T) {
 	s := openTemp(t)
 	ctx := context.Background()
-	for _, id := range []snowflake.ID{100, 200} {
-		if err := s.Remember(ctx, 1, SeenSync, "", id); err != nil {
-			t.Fatal(err)
-		}
+	message := func(id snowflake.ID) SeenMessage { return SeenMessage{Kind: SeenSync, Message: id} }
+	err := s.ApplySync(ctx, 1, func(tx *SyncTx) error { return errors.Join(tx.Remember(message(100)), tx.Remember(message(200))) })
+	if err != nil {
+		t.Fatal(err)
 	}
 	if err := s.ForgetSeen(ctx, 200); err != nil {
 		t.Fatal(err)
 	}
-	for id, want := range map[snowflake.ID]bool{100: false, 200: true} {
-		if seen, err := s.Seen(ctx, 1, SeenSync, "", id); err != nil || seen != want {
-			t.Errorf("message %d: seen %t, err %v; want %t", id, seen, err, want)
+	err = s.ApplySync(ctx, 1, func(tx *SyncTx) error {
+		for id, want := range map[snowflake.ID]bool{100: false, 200: true} {
+			if seen, err := tx.Seen(message(id)); err != nil || seen != want {
+				t.Errorf("message %d: seen %t, err %v; want %t", id, seen, err, want)
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -301,7 +338,9 @@ func TestTallyKeepsItsTopic(t *testing.T) {
 	}
 }
 
-func TestApplySyncStateRollsBackOnInvalidCounts(t *testing.T) {
+// A step that fails is undone, and what the transaction did besides stays; if the transaction
+// fails, nothing does.
+func TestApplySyncUndoes(t *testing.T) {
 	s := openTemp(t)
 	ctx := t.Context()
 	const guild snowflake.ID = 1
@@ -313,24 +352,39 @@ func TestApplySyncStateRollsBackOnInvalidCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	changes := heard(s)
-	version := SyncVersion{Message: 7}
 	repeated := TallyCount{UserID: 1, Count: 2, Last: t0}
-	err = s.ApplySyncState(ctx, guild, version, func(st *Settings, tallies *[]Tally) error {
-		st.BaseChance = 33
-		return nil
-	}, DataImport{Pause: &Pause{Forever: true}, Counts: map[string][]TallyCount{"dotnet": {repeated, repeated}}, Exact: true}, nil)
-	if err == nil {
-		t.Fatal("invalid counts applied")
-	}
-	got, err := s.Settings(ctx, guild)
-	if err != nil || !reflect.DeepEqual(got, before) {
-		t.Fatalf("settings changed: %+v, %v", got, err)
-	}
-	if _, known, err := s.SyncVersionOf(ctx, guild, SyncFloor); err != nil || known {
-		t.Fatalf("failed push marked applied: %t %v", known, err)
+	boom := errors.New("boom")
+	for _, end := range []error{nil, boom} {
+		err := s.ApplySync(ctx, guild, func(tx *SyncTx) error {
+			if err := tx.SetVersion("pause", SyncVersion{Message: 7}); err != nil {
+				return err
+			}
+			err := tx.Try(func() error {
+				if err := tx.ImportSettings(func(st *Settings, _ *[]Tally) error { st.BaseChance = 33; return nil }); err != nil {
+					return err
+				}
+				return tx.ImportData(DataImport{Counts: map[string][]TallyCount{"dotnet": {repeated, repeated}}, Exact: true})
+			})
+			if err == nil {
+				t.Error("invalid counts applied")
+			}
+			return end
+		})
+		if !errors.Is(err, end) {
+			t.Fatalf("err = %v, want %v", err, end)
+		}
+		if got, err := s.Settings(ctx, guild); err != nil || !reflect.DeepEqual(got, before) {
+			t.Errorf("settings changed: %+v, %v", got, err)
+		}
+		if _, known := versionOf(t, s, guild, "pause"); known != (end == nil) {
+			t.Errorf("ended with %v: version known = %t", end, known)
+		}
+		if _, err := s.db.ExecContext(ctx, "DELETE FROM sync_versions"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if len(*changes) != 0 {
-		t.Fatalf("failed push produced changes: %v", *changes)
+		t.Errorf("applying was reported as changes: %v", *changes)
 	}
 }
 
@@ -372,4 +426,25 @@ func TestStillSeesOnlyChangesHeard(t *testing.T) {
 		}
 	}
 	wg.Wait()
+}
+
+// A read that fails halfway returns nothing: what it has so far would look complete.
+func TestSyncHoldersFailsWhole(t *testing.T) {
+	st, ctx := openTemp(t), t.Context()
+	if _, err := st.EnsureGuild(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"DROP TABLE enlist_days",
+		"DROP TABLE enlist_files",
+		// An overflow, once the rows of the other tables are read.
+		"CREATE VIEW enlist_files AS SELECT guild_id, abs(-9223372036854775807 - guild_id) AS user_id FROM guild_settings",
+	} {
+		if _, err := st.db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if held, err := st.SyncHolders(ctx); err == nil || held != nil {
+		t.Errorf("got %v and error %v, want only an error", held, err)
+	}
 }

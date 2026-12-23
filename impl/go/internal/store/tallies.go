@@ -344,7 +344,7 @@ func (s *Store) DeleteTally(ctx context.Context, guildID snowflake.ID, name stri
 	if err := requireRow(res, "delete tally %q", name); err != nil {
 		return err
 	}
-	s.notify(ctx, guildID, Change{Kind: ChangeSettings})
+	s.notify(ctx, guildID, Change{Kind: ChangeSettings}, Change{Kind: ChangeCounts, Tally: name})
 	return nil
 }
 

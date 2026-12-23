@@ -51,16 +51,16 @@ func newTestSyncer(t *testing.T) (s *syncer, st *store.Store, sent *[]sentSync, 
 	s = &syncer{
 		st: st, guild: syncTestGuild, self: syncTestSelf, peers: []snowflake.ID{syncTestPeer},
 		log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		send: func(_ context.Context, text string, body []byte) error {
+		send: func(_ context.Context, text string, body []byte) (snowflake.ID, error) {
 			if *fail != nil {
-				return *fail
+				return 0, *fail
 			}
 			m := sentSync{text: text, body: body}
 			if err := json.Unmarshal(body, &m.file); err != nil {
 				t.Errorf("sent a sync.json that isn't JSON: %v", err)
 			}
 			*sent = append(*sent, m)
-			return nil
+			return snowflake.ID(8999 + len(*sent)), nil // as applySent numbers them
 		},
 	}
 	st.SetListener(s.changed)
@@ -141,7 +141,7 @@ func TestSyncSendsChanges(t *testing.T) {
 	if !ok {
 		t.Fatal("this bot can't read its own sync.json")
 	}
-	if err := s.apply(ctx, 9000, events, syncTestNow); err != nil {
+	if err := s.apply(ctx, syncTestSelf, 9000, events, syncTestNow); err != nil {
 		t.Fatal(err)
 	}
 	got, err := st.TallyCounts(ctx, syncTestGuild, "pets")
@@ -235,7 +235,7 @@ func TestSyncSkipsWhatThisBotDoesNotKeep(t *testing.T) {
 		t.Fatal("the file wasn't read")
 	}
 	// The wrong events are skipped, and the last one still counts.
-	if err := s.apply(ctx, 9000, events, syncTestNow); err != nil {
+	if err := s.apply(ctx, syncTestPeer, 9000, events, syncTestNow); err != nil {
 		t.Fatal(err)
 	}
 	counts, err := st.TallyCounts(ctx, syncTestGuild, "pets")
@@ -253,6 +253,7 @@ func TestSyncSkipsWhatThisBotDoesNotKeep(t *testing.T) {
 func TestSyncStateFromAnotherBot(t *testing.T) {
 	s, st, _, _ := newTestSyncer(t)
 	ctx := context.Background()
+	st.SetListener(nil) // from before sync: nothing newer than the push waits to be sent
 	if err := st.CreateTally(ctx, syncTestGuild, store.Tally{Name: "old", Words: []store.Word{{Text: "old"}}, Reaction: "👀"}); err != nil {
 		t.Fatal(err)
 	}
@@ -275,6 +276,7 @@ func TestSyncStateFromAnotherBot(t *testing.T) {
 	if err := st.SetRaads(ctx, syncTestGuild, 42, 9); err != nil {
 		t.Fatal(err)
 	}
+	st.SetListener(s.changed)
 	// The sender's state has dossiers, which this bot doesn't keep, a tally counted by topic, and no
 	// "old" tally.
 	state := map[string]any{
@@ -290,7 +292,7 @@ func TestSyncStateFromAnotherBot(t *testing.T) {
 		},
 	}
 	events, _ := s.read(syncFile(t, state))
-	if err := s.apply(ctx, 9000, events, syncTestNow); err != nil {
+	if err := s.apply(ctx, syncTestPeer, 9000, events, syncTestNow); err != nil {
 		t.Fatal(err)
 	}
 	dossier, err := st.ReadDossier(ctx, syncTestGuild, dossierUser, []snowflake.ID{dossierChannel}, syncTestNow)
@@ -323,13 +325,13 @@ func TestSyncStateFromAnotherBot(t *testing.T) {
 
 	// Nothing older than the state applies after it, and what this bot then sends keeps the topic.
 	older, _ := s.read(syncFile(t, map[string]any{"type": "pause", "pause": nil}))
-	if err := s.apply(ctx, 8000, older, syncTestNow); err != nil {
+	if err := s.apply(ctx, syncTestPeer, 8000, older, syncTestNow); err != nil {
 		t.Fatal(err)
 	}
 	if settings, _ := st.Settings(ctx, syncTestGuild); !settings.PausedForever {
 		t.Error("an event older than the state applied")
 	}
-	e, _, err := s.event(ctx, store.Change{Kind: store.ChangeSettings}, syncTestNow)
+	e, err := s.event(ctx, store.Change{Kind: store.ChangeSettings}, syncTestNow)
 	if err != nil || !strings.Contains(e["file"].(string), `topic = ["good vibes"]`) || !strings.Contains(e["file"].(string), "topic_threshold = 60") {
 		t.Errorf("this bot's settings event lost the topic (err %v):\n%v", err, e["file"])
 	}
@@ -363,7 +365,7 @@ func TestSyncCapsLateTimes(t *testing.T) {
 			s, st, _, _ := newTestSyncer(t)
 			s.dossiers = true
 			events, _ := s.read(syncFile(t, event...))
-			if err := s.apply(t.Context(), 9000, events, syncTestNow); err != nil {
+			if err := s.apply(t.Context(), syncTestPeer, 9000, events, syncTestNow); err != nil {
 				t.Fatal(err)
 			}
 			if got, err := st.TallyCounts(t.Context(), syncTestGuild, "pets"); err != nil || len(got) != 1 || got[0].Count != 4 || got[0].Last.Unix() != latest {
@@ -513,12 +515,16 @@ func TestSyncRetriesThenSkipsAMessageItCannotFetch(t *testing.T) {
 	files[good.Attachments[0].URL] = syncFile(t, countEvent(recent+1))
 	api.messages = []discord.Message{broken, good}
 
-	for try := 1; try < syncReadTries; try++ {
+	// A busy channel asks for a read all the time: that doesn't use up the tries.
+	now := syncTestNow
+	r.now = func() time.Time { return now }
+	for ; now.Before(syncTestNow.Add(syncGiveUpAfter)); now = now.Add(time.Second) {
 		r.read(ctx, s)
 		if counts, _ := st.TallyCounts(ctx, syncTestGuild, "pets"); len(counts) != 0 {
-			t.Fatalf("try %d: a later message applied before the one that failed", try)
+			t.Fatalf("after %s, a later message applied before the one that failed", now.Sub(syncTestNow))
 		}
 	}
+	now = now.Add(syncRetryMost)
 	r.read(ctx, s)
 	if counts, _ := st.TallyCounts(ctx, syncTestGuild, "pets"); len(counts) != 1 {
 		t.Errorf("after giving up on the broken message, the next one didn't apply: %+v", counts)
@@ -574,6 +580,7 @@ func TestActsOnWhileStartingAndWithoutPresences(t *testing.T) {
 	elsewhere := incoming{GuildID: syncTestGuild + 1, Message: messageWithID(5)}
 
 	// Before sync runs, a bot that never takes a turn already leaves the synced server alone.
+	self := func() snowflake.ID { return syncTestSelf }
 	idle := &syncRunner{act: false, channel: syncTestChannel, info: fakeSyncInfo{guild: syncTestGuild}}
 	if idle.actsOn(in) || !idle.actsOn(elsewhere) {
 		t.Error("a bot with CIABOT_SYNC_ACT=false: wrong servers gated while starting")
@@ -581,6 +588,16 @@ func TestActsOnWhileStartingAndWithoutPresences(t *testing.T) {
 	active := &syncRunner{act: true, channel: syncTestChannel, info: fakeSyncInfo{guild: syncTestGuild}}
 	if !active.actsOn(in) {
 		t.Error("a bot that takes turns left a message alone before sync ran")
+	}
+
+	// The bots take turns before sync runs as they do after.
+	peerOnline := fakeSyncInfo{guild: syncTestGuild, statuses: map[snowflake.ID]string{syncTestPeer: "online"}}
+	starting := &syncRunner{act: true, presences: true, channel: syncTestChannel, peers: []snowflake.ID{syncTestPeer}, info: peerOnline, self: self}
+	for id := snowflake.ID(1); id <= 50; id++ {
+		bot, _ := actingBot(id, []snowflake.ID{syncTestSelf, syncTestPeer})
+		if got := starting.actsOn(incoming{GuildID: syncTestGuild, Message: messageWithID(id)}); got != (bot == syncTestSelf) {
+			t.Fatalf("before sync ran, the bot acts on message %d = %t, but it is %s's", id, got, bot)
+		}
 	}
 
 	// Without the Presence Intent every peer counts as offline: this bot acts on everything.
@@ -690,7 +707,7 @@ func TestSyncCarriesStickerSettings(t *testing.T) {
 		if !ok {
 			t.Fatal("the message isn't readable")
 		}
-		if err := to.apply(ctx, snowflake.New(syncTestNow), events, syncTestNow); err != nil {
+		if err := to.apply(ctx, syncTestPeer, snowflake.New(syncTestNow), events, syncTestNow); err != nil {
 			t.Fatal(err)
 		}
 		got, err := toStore.Settings(ctx, syncTestGuild)

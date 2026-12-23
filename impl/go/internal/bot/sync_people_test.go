@@ -30,11 +30,12 @@ func syncRecord(user, message snowflake.ID) store.EnlistRecord {
 func receive(t *testing.T, sent []sentSync) *store.Store {
 	t.Helper()
 	peer, st, _, _ := newTestSyncer(t)
-	peer.dossiers = true
+	peer.dossiers, peer.self, peer.peers = true, syncTestPeer, []snowflake.ID{syncTestSelf}
 	applySent(t, peer, sent)
 	return st
 }
 
+// applySent applies what the bot syncTestSelf sent.
 func applySent(t *testing.T, s *syncer, sent []sentSync) {
 	t.Helper()
 	for i, m := range sent {
@@ -42,7 +43,7 @@ func applySent(t *testing.T, s *syncer, sent []sentSync) {
 		if !ok {
 			t.Fatalf("message %d can't be read", i)
 		}
-		if err := s.apply(t.Context(), snowflake.ID(9000+i), events, syncTestNow); err != nil {
+		if err := s.apply(t.Context(), syncTestSelf, snowflake.ID(9000+i), events, syncTestNow); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -94,7 +95,11 @@ func TestSyncSendsPeople(t *testing.T) {
 		},
 		"a new tally, then a count": func(t *testing.T, _ *syncer, st *store.Store) {
 			must(t)(nil, st.CreateTally(ctx, syncTestGuild, store.Tally{Name: "new", Words: []store.Word{{Text: "new"}}, Reaction: "👀"}))
-			must(t)(st.AddCount(ctx, syncTestGuild, "new", 42, syncTestNow, 1)) // counts here, tells nobody
+			// Counts here, tells nobody.
+			must(t)(nil, st.ApplySync(ctx, syncTestGuild, func(tx *store.SyncTx) error {
+				_, err := tx.AddCount("new", 42, syncTestNow, 1)
+				return err
+			}))
 			must(t)(nil, st.ResetTally(ctx, syncTestGuild, "new"))
 			_, _, err := st.Increment(ctx, syncTestGuild, "new", 42, syncTestNow, syncMessageID)
 			must(t)(nil, err)
@@ -147,11 +152,11 @@ func TestSyncForgetThenEnlist(t *testing.T) {
 func TestSyncSplitsBigMessages(t *testing.T) {
 	s, _, _, _ := newTestSyncer(t)
 	big := strings.Repeat("x", maxSyncFile/3)
-	var events []map[string]any
+	var events []syncEvent
 	for range 5 {
-		events = append(events, map[string]any{"type": "big", "x": big})
+		events = append(events, syncEvent{event: map[string]any{"type": "big", "x": big}})
 	}
-	events = append(events, map[string]any{"type": "too big", "x": strings.Repeat("x", maxSyncFile)})
+	events = append(events, syncEvent{event: map[string]any{"type": "too big", "x": strings.Repeat("x", maxSyncFile)}})
 	ms, err := s.messages(events)
 	if err != nil {
 		t.Fatal(err)
@@ -197,11 +202,13 @@ func TestSyncPush(t *testing.T) {
 
 	// A bot with other people and counts ends up with exactly the sender's, and so does the sender.
 	peer, peerStore, _, _ := newTestSyncer(t)
-	peer.dossiers = true
+	peer.dossiers, peer.self = true, syncTestPeer
+	peerStore.SetListener(nil) // from before sync: nothing newer than the push waits to be sent
 	must(t)(peerStore.Enlist(ctx, syncTestGuild, 99, syncTestNow))
 	must(t)(nil, peerStore.SetRaads(ctx, syncTestGuild, 99, 1))
 	_, _, err = peerStore.Increment(ctx, syncTestGuild, "pets", 99, syncTestNow, 5)
 	must(t)(nil, err)
+	peerStore.SetListener(peer.changed)
 	applySent(t, peer, *sent)
 	sameData(t, st, peerStore)
 	if n, _ := peerStore.EnlistedCount(ctx, syncTestGuild); n != 1 {

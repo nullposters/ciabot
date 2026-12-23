@@ -609,11 +609,11 @@ func TestSavedLateTimesAreCapped(t *testing.T) {
 	}
 
 	s := &syncer{st: st, guild: importGuild, dossiers: true}
-	counts, _, err := s.event(t.Context(), store.Change{Kind: store.ChangeCounts, Tally: "js"}, transferNow)
+	counts, err := s.event(t.Context(), store.Change{Kind: store.ChangeCounts, Tally: "js"}, transferNow)
 	if err != nil || counts["counts"].([]dataCount)[0].Last != latest {
 		t.Errorf("counts event = %v, %v", counts, err)
 	}
-	dossier, _, err := s.event(t.Context(), store.Change{Kind: store.ChangeDossier, User: 5}, transferNow)
+	dossier, err := s.event(t.Context(), store.Change{Kind: store.ChangeDossier, User: 5}, transferNow)
 	if err != nil || dossier["enlisted"] != int64(latest) {
 		t.Errorf("dossier event = %v, %v", dossier, err)
 	}
