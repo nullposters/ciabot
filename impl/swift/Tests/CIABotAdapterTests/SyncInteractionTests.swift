@@ -159,6 +159,119 @@ import Testing
         try await store.close()
     }
 
+    @Test func savedCursorWithholdsPrivateDataAndRecordingUntilReplay() async throws {
+        let settings = try Self.settings()
+        let store = try await GuildStore.open(settings: settings)
+        let now = Date().addingTimeInterval(-5)
+        for guild: UInt64 in [2, 4] {
+            try await store.observe(guild)
+            try await store.updateSettings(for: guild) { $0.dossiersEnabled = true }
+            try #require(try await store.enlist(for: guild, user: 51, at: now) { _ in true })
+            try await store.setRaadsScore(97, for: guild, user: 51)
+        }
+        try #require(try await store.enlist(for: 2, user: 52, at: now) { _ in true })
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100)
+        let channel = TestSyncChannel()
+        let head = await channel.appendPeerPost(Data(#"""
+            {"ciabot_sync":1,"server":"2","events":[{"type":"dossier","user":"51","enlisted":null},
+             {"type":"raads","user":"51","score":null}]}
+            """#.utf8))
+        let (blocked, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        let client = RecordingDiscordClient { call in
+            switch call.request.endpoint {
+            case .api(.getChannel(let id)) where id == "25":
+                return .init(200, json: #"{"id":"25","guild_id":"2","type":0}"#)
+            case .api(.getChannel(let id)) where id == "27":
+                return .init(200, json: #"{"id":"27","guild_id":"4","type":0}"#)
+            case .api(.createInteractionResponse): return .init(204)
+            case .api(.updateOriginalInteractionResponse): return .init()
+            default: return try await channel.respond(call)
+            }
+        }
+        let sync = DiscordSync(client: client, store: store, settings: settings, bot: 3, download: { address, limit in
+            let data = try await channel.download(address, limit: limit)
+            for await _ in blocked {}
+            try Task.checkCancellation()
+            return data
+        }, sleep: { try await Task.sleep(for: .seconds(60)) }, diagnostic: { _ in })
+        let commands = DiscordCommands(client: client, settings: settings, store: store)
+        let recording = RecordingEligibility()
+        let gateway = GatewayEvents(client: client, botID: 3, store: store, commands: commands,
+                                    sync: sync, state: settings.syncState, diagnostic: { _ in }) { _, _, eligibility in
+            await recording.append(eligibility.canRecord)
+        }
+        try await gateway.handle(.ready(Self.ready()))
+        try #require(await Self.waitUntil { await channel.reads == 1 })
+        #expect(await sync.activeGuild == 2)
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == 100)
+
+        let view = try Self.slash(id: 211, guild: 2, group: "dossier", action: "view", boolean: "share")
+        let score = try Self.slash(id: 212, guild: 2, group: "raads", action: "view")
+        let leaderboard = try Self.slash(id: 213, guild: 2, group: "raads", action: "leaderboard")
+        let exportData = try Self.slash(id: 214, guild: 2, root: "cia-admin", action: "export", boolean: "data")
+        let exportDossiers = try Self.slash(id: 215, guild: 2, root: "cia-admin", action: "export", boolean: "dossiers")
+        for interaction in [view, score, leaderboard, exportData, exportDossiers] {
+            try await gateway.handle(.interactionCreate(interaction))
+        }
+        let held = await Self.replies(client)
+        try #require(held.count == 5)
+        for reply in held {
+            #expect(try reply.json(as: [String: Any].self)["content"] as? String == DiscordSync.replayPendingReply)
+            #expect(reply.files.isEmpty)
+        }
+        let acknowledgement = try #require(await Self.acknowledgements(client).first)
+        let payload = try acknowledgement.json(as: [String: Any].self)
+        #expect((payload["data"] as? [String: Any])?["flags"] as? Int == 64)
+
+        let other = try Self.slash(id: 216, guild: 4, group: "raads", action: "view")
+        try await gateway.handle(.interactionCreate(other))
+        let otherReply = try #require(await Self.replies(client).last)
+        #expect(try otherReply.json(as: [String: Any].self)["content"] as? String == "Your RAADS-R score: 97.")
+        try await gateway.handle(.messageCreate(Self.message(id: 301, guild: 2, user: 51)))
+        try await gateway.handle(.messageCreate(Self.message(id: 302, guild: 4, user: 51)))
+        #expect(await recording.values == [false, true])
+        #expect(try await store.enlistment(for: 2, user: 51) != nil)
+
+        release.finish()
+        try #require(await Self.waitUntil { await !sync.isReplayPending(guild: 2) })
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == head)
+        try await gateway.handle(.messageCreate(Self.message(id: 303, guild: 2, user: 52)))
+        #expect(await recording.values == [false, true, true])
+        let postReplay = try Self.slash(id: 217, guild: 2, group: "dossier", action: "view")
+        try await gateway.handle(.interactionCreate(postReplay))
+        let replayReply = try #require(await Self.replies(client).last)
+        #expect(try replayReply.json(as: [String: Any].self)["content"] as? String == "That dossier is unavailable.")
+        #expect(try await store.raadsScore(for: 2, user: 51) == nil)
+        await sync.shutdown()
+        try await store.close()
+    }
+
+    private actor RecordingEligibility {
+        private(set) var values = [Bool]()
+        func append(_ value: Bool) { values.append(value) }
+    }
+
+    private static func slash(id: Int, guild: Int, root: String = "cia", group: String? = nil,
+                              action: String, boolean: String? = nil) throws -> Interaction {
+        var route: [String: Any] = ["name": action, "type": 1]
+        if let boolean { route["options"] = [["name": boolean, "type": 5, "value": true]] }
+        let options = group.map { [["name": $0, "type": 2, "options": [route]]] } ?? [route]
+        return try interaction(id: id, guild: guild, data: [
+            "id": "150", "name": root, "type": 1, "options": options,
+        ])
+    }
+
+    private static func message(id: Int, guild: Int, user: Int) throws -> Gateway.MessageCreate {
+        try JSONDecoder().decode(Gateway.MessageCreate.self, from: JSONSerialization.data(withJSONObject: [
+            "id": String(id), "guild_id": String(guild), "channel_id": guild == 2 ? "25" : "27",
+            "author": ["id": String(user), "username": "test", "discriminator": "0"],
+            "timestamp": Date().ISO8601Format(), "content": "js", "type": 0, "tts": false, "pinned": false,
+            "mention_everyone": false, "mention_roles": [], "mentions": [], "attachments": [], "embeds": [],
+            "member": ["roles": []],
+        ]))
+    }
+
     private static func settings() throws -> StartupSettings {
         try StartupSettings(environment: ["DISCORD_TOKEN": "dummy", "CIABOT_DB": ":memory:", "CIABOT_DEV_GUILD_ID": "2",
                                          "CIABOT_SYNC_CHANNEL": "1", "CIABOT_SYNC_PEERS": "9"])

@@ -198,14 +198,14 @@ actor SettingsTransfer {
         }
         if let request {
             try await store.observe(guild)
-            if request.path == ["export"] { return try await export(request) }
+            if request.path == ["export"] { return try await export(request, sync: sync) }
             guard case .attachment(let id) = request.options["file"],
                   case .applicationCommand(let command) = interaction.data,
                   let attachment = command.resolved?.attachments?[.init(String(id))] else {
                 throw TransferError("Attach a settings or data file.")
             }
             let bytes = try await download(attachment.url)
-            var preview = try await process(bytes, guild: guild)
+            var preview = try await process(bytes, guild: guild, sync: sync)
             if let key = preview.key {
                 guard let channel = interaction.channel?.id ?? interaction.channel_id else {
                     throw TransferError("Cannot verify the import channel.")
@@ -243,12 +243,15 @@ actor SettingsTransfer {
 
     private func expire(_ key: String) { pending.removeValue(forKey: key) }
 
-    private func export(_ request: CommandRequest) async throws -> Reply {
+    private func export(_ request: CommandRequest, sync: DiscordSync?) async throws -> Reply {
         let guild = request.guildID
         let dossiers = request.boolean("dossiers") == true
         let settings: Data
         let data: Data?
         if dossiers || request.boolean("data") == true {
+            if await sync?.isReplayPending(guild: guild) == true {
+                throw TransferError(DiscordSync.replayPendingReply)
+            }
             (settings, data) = try await SettingsFile.exportWithData(store: store, guild: guild, includeDossiers: dossiers, now: Date())
         } else {
             settings = try await SettingsFile.export(store: store, guild: guild)
@@ -326,12 +329,16 @@ actor SettingsTransfer {
         return .unavailable
     }
 
-    private func process(_ bytes: Data, guild: UInt64, authorize: (@Sendable () async throws -> Void)? = nil) async throws -> Reply {
+    private func process(_ bytes: Data, guild: UInt64, sync: DiscordSync? = nil,
+                         authorize: (@Sendable () async throws -> Void)? = nil) async throws -> Reply {
         let apply = authorize != nil
         guard bytes.count <= ActivityDataFile.maxBytes else { throw TransferError("Data files must fit in 8 MiB.") }
         let body = bytes.starts(with: [0xEF, 0xBB, 0xBF]) ? bytes.dropFirst(3) : bytes[...]
         let changes, ignored, skipped: [String]
         if body.first(where: { ![9, 10, 13, 32].contains($0) }) == 0x7B {
+            if await sync?.isReplayPending(guild: guild) == true {
+                throw TransferError(DiscordSync.replayPendingReply)
+            }
             let file = try ActivityDataFile.decode(bytes)
             try await authorize?()
             let result = try await store.importActivity(file, for: guild, now: Date(), apply: apply)

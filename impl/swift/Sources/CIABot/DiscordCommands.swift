@@ -79,13 +79,15 @@ actor DiscordCommands {
         do {
             let request = try request(from: interaction, guildID: guildID, autocomplete: autocomplete)
             let dossier = request.root == .general && request.path.first == "dossier"
+            let sharedDossier = dossier && request.boolean("share") == true
+            let holdSharedDossier = sharedDossier ? await sync?.mayNeedReplay(guild: request.guildID) == true : false
             // Even read-only commands wait for guild observation. Leaderboard visibility
             // depends on whether the tally exists, so its acknowledgement stays separate.
             if !autocomplete, !request.isLeaderboard {
                 do {
                     try await client.createInteractionResponse(
                         id: interaction.id, token: interaction.token,
-                        payload: .deferredChannelMessageWithSource(isEphemeral: !(dossier && request.boolean("share") == true))
+                        payload: .deferredChannelMessageWithSource(isEphemeral: !sharedDossier || holdSharedDossier)
                     ).guardSuccess()
                     deferred = true
                 } catch {
@@ -96,6 +98,12 @@ actor DiscordCommands {
             if deferred, request.root == .admin, request.path == ["export"] || request.path == ["import"] {
                 await transfer.handle(interaction, request: request, sync: sync)
                 return
+            }
+            if holdSharedDossier {
+                throw CommandInputError(DiscordSync.replayPendingReply)
+            }
+            if Self.readsSensitiveSyncState(request), await sync?.isReplayPending(guild: request.guildID) == true {
+                throw CommandInputError(DiscordSync.replayPendingReply)
             }
             var stickers: [CommandSticker] = []
             if request.root == .admin, request.path == ["embeds", "sticker"], request.string("sticker") != nil {
@@ -132,6 +140,14 @@ actor DiscordCommands {
         } catch {
             // A transport failure may have occurred after Discord accepted the callback.
             report("Send interaction response", guildID: guildID, error: error)
+        }
+    }
+
+    private static func readsSensitiveSyncState(_ request: CommandRequest) -> Bool {
+        guard request.root == .general else { return false }
+        switch request.path {
+        case ["status"], ["dossier", "view"], ["raads", "view"], ["raads", "leaderboard"]: return true
+        default: return false
         }
     }
 

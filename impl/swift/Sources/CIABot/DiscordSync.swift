@@ -28,6 +28,7 @@ actor DiscordSync {
     private(set) var validatedGuild: UInt64?
     private var discoveredGuild: UInt64?
     private var capturing = false
+    private var replayComplete = false
     private var captureWaiters: [UUID: (guild: UInt64, ready: AsyncStream<Void>.Continuation)] = [:]
     private var disconnected = true
     private var sessionIsCurrent: GatewayConnection.IsCurrent?
@@ -107,6 +108,26 @@ actor DiscordSync {
 
     var potentialStateGuild: UInt64? { validatedGuild ?? settings.syncState?.expectedGuild ?? discoveredGuild }
 
+    static let replayPendingReply = "This bot is catching up on server sync. Please try again shortly."
+
+    // The initial acknowledgement must pick its visibility without waiting on I/O.
+    func mayNeedReplay(guild: UInt64) -> Bool {
+        settings.syncState != nil && !stopped && !replayComplete
+            && (potentialStateGuild.map { $0 == guild } ?? true)
+    }
+
+    func isReplayPending(guild: UInt64) async -> Bool {
+        guard let state = settings.syncState, mayNeedReplay(guild: guild) else { return false }
+        if potentialStateGuild != nil { return true }
+        // Before channel discovery, only a guild with a saved cursor can need replay.
+        do {
+            let hasCursor = try await store.syncCursor(guild: guild, channel: state.channel) != nil
+            return mayNeedReplay(guild: guild) && hasCursor
+        } catch {
+            return mayNeedReplay(guild: guild)
+        }
+    }
+
     /// Local changes can be captured as soon as privacy is verified, even before history is available.
     func waitForCapture(guild: UInt64) async throws {
         guard settings.syncState != nil, !stopped, !capturing,
@@ -144,6 +165,11 @@ actor DiscordSync {
         releaseCaptureWaiters(allowWrites: true)
     }
 
+    private func completeReplay(generation checking: UInt64) throws {
+        guard !stopped, connected, checking == generation else { throw CancellationError() }
+        replayComplete = true
+    }
+
     @discardableResult
     func ready() async -> UInt64? {
         guard !stopped, let channel = configuredChannel else { return nil }
@@ -153,6 +179,7 @@ actor DiscordSync {
 
     private func suspendDelivery() {
         activeGuild = nil
+        replayComplete = false
         wake?.finish()
         wake = nil
         roles?.cancel()
@@ -206,7 +233,7 @@ actor DiscordSync {
             let history = SyncHistory(client: client, store: store, settings: state, guild: guild, bot: bot,
                                       download: download, now: now, diagnostic: diagnostic)
             do {
-                try await history.start { try await self.captureInitialized(generation: checking) }
+                try await startHistory(history, generation: checking)
                 guard !stopped, connected, checking == generation else { continue }
                 activeGuild = guild
             } catch {
@@ -220,6 +247,13 @@ actor DiscordSync {
             return guild
         }
         return nil
+    }
+
+    private func startHistory(_ history: SyncHistory, generation checking: UInt64) async throws {
+        try await history.start(
+            onCapture: { try await self.captureInitialized(generation: checking) },
+            onNewBaseline: { try await self.completeReplay(generation: checking) }
+        )
     }
 
     private func startWorker(_ history: SyncHistory) {
@@ -263,7 +297,7 @@ actor DiscordSync {
         var finished = 0
         do {
             if activeGuild == nil {
-                try await history.start()
+                try await startHistory(history, generation: generation)
                 try Task.checkCancellation()
                 guard connected else { throw CancellationError() }
                 activeGuild = history.guild
@@ -363,6 +397,7 @@ actor DiscordSync {
     @discardableResult
     private func read(_ history: SyncHistory, requiring snapshot: UInt64? = nil, allowGap: Bool = false) async throws -> Bool {
         try checkDelivery(history)
+        let checking = generation
         let expected = receipt
         // Keep one ordered reader alive through slow downloads. The worker remains
         // the only sender, and never starts a new POST during retry reconciliation.
@@ -383,6 +418,9 @@ actor DiscordSync {
             }
             // A tick may have sent another batch after the final page was fetched.
             if let receipt, cursor >= receipt { self.receipt = nil }
+            // A successful ordered read has applied the saved cursor's backlog.
+            try checkDelivery(history)
+            try completeReplay(generation: checking)
             return true
         } catch {
             try checkDelivery(history)

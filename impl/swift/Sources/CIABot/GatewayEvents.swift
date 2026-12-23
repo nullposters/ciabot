@@ -522,7 +522,10 @@ actor GatewayEvents {
                 replayIsPresent: { create.replayIsPresent($0) }, isCurrent: { create.isCurrent() }
             )
             if var eligibility = MessageEligibility.evaluate(message, settings: settings, now: Date()) {
-                eligibility.constrainRecording(to: intake, for: message)
+                // Keep the receipt-time policy for queued messages, but do not record
+                // while peer withdrawals can still be missing from the local store.
+                let replayPending = eligibility.canRecord ? await sync?.isReplayPending(guild: guildID) == true : false
+                eligibility.constrainRecording(to: replayPending ? nil : intake, for: message)
                 delivering[raw.id] = create
                 await messageHandler(message, settings, eligibility)
             }
