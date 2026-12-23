@@ -17,6 +17,7 @@ struct SyncStoreTests {
             try await store.startSync(guild: 1, channel: 2, startingAfter: 0)
         }
         try await db.withSQL { sql in
+            _ = try await sql.query("DROP TABLE sync_deferred_tally_counts")
             _ = try await sql.query("DROP TABLE sync_channel_items")
             _ = try await sql.query("ALTER TABLE sync_seen DROP COLUMN pending_count_author")
             _ = try await sql.query("ALTER TABLE sync_seen DROP COLUMN pending_count_at")
@@ -229,12 +230,16 @@ struct SyncStoreTests {
         }
     }
 
-    @Test("A peer count received during local tally deletion stays deduplicated after recreation", arguments: [false, true])
+    @Test("Local tally deletion masks peer replacements and keeps peer credits deduplicated after recreation",
+          arguments: [false, true])
     func pendingTallyDeletion(prepared: Bool) async throws {
         let db = try TemporaryGuildDatabase()
         defer { try? FileManager.default.removeItem(at: db.directory) }
         let count = SyncEnvelope(events: [
             .count(tally: "js", user: 8, message: SyncRoleProtocol.firstID(at: now), at: now)
+        ])
+        let peerChanges = SyncEnvelope(events: count.events + [
+            .counts(tally: "js", counts: [8: .init(total: 5, lastCountedAt: now)])
         ])
         try await db.withStore { store in
             try await store.observe(1)
@@ -246,7 +251,7 @@ struct SyncStoreTests {
                 _ = try #require(try await store.nextSyncBatch(guild: 1, now: now))
             }
 
-            #expect(try await store.applySync(count, guild: 1, channel: 2, message: 1, now: now).isEmpty)
+            #expect(try await store.applySync(peerChanges, guild: 1, channel: 2, message: 1, now: now).isEmpty)
             let batch = try #require(try await store.nextSyncBatch(guild: 1, now: now))
             let deletion = try #require(SyncEnvelope.decode(batch.data, guild: 1))
             await store.acknowledgeSync(batch, message: 2)

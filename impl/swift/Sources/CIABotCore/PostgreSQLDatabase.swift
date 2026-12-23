@@ -362,5 +362,13 @@ actor PostgreSQLDatabase: StoreDatabase {
     ], [
         "ALTER TABLE sync_seen ADD COLUMN pending_count_author text COLLATE \"C\"",
         "ALTER TABLE sync_seen ADD COLUMN pending_count_at double precision",
-    ]]
+    ], [
+        """
+        CREATE TABLE sync_deferred_tally_counts (
+            guild_id text COLLATE "C" NOT NULL, item text COLLATE "C" NOT NULL, author_id text COLLATE "C" NOT NULL,
+            total text COLLATE "C" NOT NULL CHECK (total ~ '^[1-9][0-9]*$'), last_counted_at double precision NOT NULL,
+            PRIMARY KEY (guild_id, item, author_id),
+            FOREIGN KEY (guild_id, item) REFERENCES sync_channel_items(guild_id, item) ON DELETE CASCADE)
+        """,
+    ] + StoreSession.migrateDeferredTallyCredits]
 }

@@ -185,7 +185,7 @@ extension GuildStore {
     func rememberPendingTallyCredit(_ key: TallyCount.Key, message: UInt64, at: Date) async throws -> Bool {
         let now = syncSession?.now() ?? Date()
         guard fresh(message, now: now) else { return false }
-        return try await session.rememberTallyCredit(key, message: message, at: at, now: now, local: true)
+        return try await session.rememberPendingTallyCredit(key, message: message, at: at, now: now)
     }
 
     func rememberDossierGeneration(guild: UInt64, message: UInt64, generation: UUID) async throws {
@@ -219,7 +219,6 @@ extension GuildStore {
             _ = try await requireSettings(for: guild)
             if let current = try await session.storedCursor(guild, channel) { return current }
             // A new channel starts at its head with this bot's existing files as its baseline.
-            try await session.retireDeferredTallyCredits(guild: guild)
             _ = try await session.database.query("DELETE FROM sync_channel_items WHERE guild_id = $1", [.id(guild)])
             _ = try await session.database.query("""
                 INSERT INTO sync_channel_items (guild_id,item)
@@ -397,15 +396,13 @@ extension GuildStore {
                 var file = ActivityDataFile()
                 file.pause = pause
                 try await applyActivity(file, for: guild, now: now, apply: true, local: false)
-            case let .counts(name, counts):
+            case let .counts(name, counts) where !pendingResets.contains(key):
                 if try await session.tally(name, for: guild) != nil {
                     try await session.replaceCounts(counts, for: name, guild: guild)
-                    try await session.displaceLocalCredits(guild: guild, item: key)
-                } else if counts.isEmpty {
-                    try await session.retireDeferredTallyCredits(["count:" + name], guild: guild)
                 } else {
-                    throw InvalidSyncEvent.invalid
+                    try await session.replaceDeferredTallyCounts(counts, for: name, guild: guild)
                 }
+                try await session.displaceLocalCredits(guild: guild, item: key)
             case let .raads(user, score):
                 if let score { try await session.saveRaadsScore(score, for: guild, user: user) }
                 else { _ = try await session.deleteRaadsScore(for: guild, user: user) }
@@ -488,16 +485,19 @@ extension GuildStore {
             return
         }
         let key = TallyCount.Key(guildID: guild, tallyName: name, originalAuthorID: user)
-        // The definition may be declared in history while a local settings write hides it.
-        guard try await session.tally(name, for: guild) != nil else {
-            _ = try await session.rememberTallyCredit(key, message: message, at: at, now: now, local: false)
-            return
-        }
         guard try await session.needsCredit(guild: guild, tally: name, message: message, now: now) else { return }
-        let previous = try await session.count(for: key)
+        // The definition may be declared in history while a local settings write hides it.
+        let deferred = try await session.tally(name, for: guild) == nil
+        let previous = if deferred {
+            try await session.deferredTallyCount(for: key)
+        } else {
+            try await session.count(for: key)
+        }
         let total = previous?.total ?? 0
         guard total < .max else { throw InvalidSyncEvent.invalid }
-        try await session.saveCount(.init(total: total + 1, lastCountedAt: max(at, previous?.lastCountedAt ?? at)), for: key)
+        let count = TallyCount(total: total + 1, lastCountedAt: max(at, previous?.lastCountedAt ?? at))
+        if deferred { try await session.saveDeferredTallyCount(count, for: key) }
+        else { try await session.saveCount(count, for: key) }
         try await session.finishCredit(guild: guild, tally: name, message: message, now: now)
     }
 
@@ -521,9 +521,7 @@ extension GuildStore {
         try inventory.verify(file)
         let names = Set(tallies.all.map(\.name))
         if !newerSettings {
-            let removed = try await session.replaceChannelItems("counts:", keys: names, guild: guild)
-            try await session.retireDeferredTallyCredits(Set(removed.map { "count:" + $0.dropFirst("counts:".count) }),
-                                                        guild: guild)
+            try await session.replaceChannelItems("counts:", keys: names, guild: guild)
         }
         if write {
             try await saveConfiguration(settings, tallies, previous: previous, oldTallies: oldTallies,
@@ -550,15 +548,24 @@ extension GuildStore {
         let channelTallies = try await applySettings(text, guild: guild, inventory: inventory,
                                                     write: !keep.contains("settings"), keepingCounts: keepActivity,
                                                     newerSettings: newer.contains("settings"))
-        try await session.retireDeferredTallyCredits(guild: guild, keeping: keepActivity)
+        try await session.clearDeferredTallyCounts(guild: guild, keeping: keepActivity)
         try await session.displaceLocalCredits(guild: guild, keeping: keepActivity)
         var replacement = data
         if keep.contains("pause") { replacement.pause = nil }
-        for tally in try await storedTallies(for: guild).all {
-            if keepActivity.contains("counts:" + tally.name) || !channelTallies.contains(tally.name) {
-                replacement.tallies?[tally.name] = nil
-            } else if replacement.tallies?[tally.name] == nil {
-                try await session.resetTally(tally.name, for: guild)
+        let liveTallies = Set(try await storedTallies(for: guild).all.map(\.name))
+        for name in liveTallies {
+            if keepActivity.contains("counts:" + name) || !channelTallies.contains(name) {
+                replacement.tallies?[name] = nil
+            } else if replacement.tallies?[name] == nil {
+                try await session.resetTally(name, for: guild)
+            }
+        }
+        for (name, counts) in data.tallies ?? [:] where !liveTallies.contains(name) {
+            replacement.tallies?[name] = nil
+            let key = "counts:" + name
+            if !counts.isEmpty, channelTallies.contains(name), !keepActivity.contains(key),
+               try await session.channelHas(key, guild: guild) {
+                try await session.replaceDeferredTallyCounts(counts, for: name, guild: guild)
             }
         }
         let pendingEnlistments = pending.subtracting(keepActivity).filter { $0.hasPrefix("dossier:") }

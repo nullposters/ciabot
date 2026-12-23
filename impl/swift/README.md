@@ -281,6 +281,6 @@ After a shutdown with unsent edits or an unconfirmed database commit, compare ea
 
 ### Storage and rollback
 
-Use a separate database for each peer. A native backup preserves the channel position, source message IDs, replacement versions and the tally definitions and enlistments observed in channel order. Portable exports omit these records. A fresh database starts at the channel head.
+Use a separate database for each peer. A native backup preserves the channel position, source message IDs, replacement versions and the tally definitions and enlistments observed in channel order. If a pending settings edit delays creation of a tally, the database also keeps its incoming counts until the tally is installed or removed from the channel settings. Portable exports omit these records. A fresh database starts at the channel head.
 
-**Back up PostgreSQL before starting this version**, including when sync is disabled. Startup migrates schema versions 2 and 3 to version 4. The previous `1.0.0-beta` binary rejects newer schemas. To roll back to that binary, restore a pre-upgrade backup into a separate database and account for subsequent changes before switching over. See [PostgreSQL](#postgresql) for backup and restore steps.
+**Back up PostgreSQL before starting this version**, including when sync is disabled. Startup upgrades schemas 2 through 5 to version 6 and preserves deferred tally credits. The previous `1.0.0-beta` binary rejects newer schemas. To roll back to that binary, restore a pre-upgrade backup into a separate database and account for subsequent changes before switching over. See [PostgreSQL](#postgresql) for backup and restore steps.

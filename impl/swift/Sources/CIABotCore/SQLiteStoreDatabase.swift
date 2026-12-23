@@ -256,6 +256,19 @@ final class SQLiteStoreDatabase: StoreDatabase {
                 SELECT guild_id, 'counts:' || name FROM tallies WHERE guild_id IN (SELECT guild FROM sync_cursor)
                 """)
         }
+        let deferredCounts = try await database.query("""
+            SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sync_deferred_tally_counts'
+            """)
+        if deferredCounts.isEmpty {
+            _ = try await database.query("""
+                CREATE TABLE sync_deferred_tally_counts (
+                    guild_id TEXT NOT NULL, item TEXT NOT NULL, author_id TEXT NOT NULL,
+                    total TEXT NOT NULL CHECK (total <> '0'), last_counted_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, item, author_id),
+                    FOREIGN KEY (guild_id, item) REFERENCES sync_channel_items(guild_id, item) ON DELETE CASCADE)
+                """)
+            for statement in StoreSession.migrateDeferredTallyCredits { _ = try await database.query(statement) }
+        }
     }
 
     private func createDossierTables() async throws {

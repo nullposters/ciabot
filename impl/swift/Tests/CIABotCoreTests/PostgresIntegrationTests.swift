@@ -20,6 +20,21 @@ struct PostgresIntegrationTests {
         }
     }
 
+    @Test(arguments: SyncDeferredTallyTests.Change.allCases)
+    func deferredTallyCounts(_ change: SyncDeferredTallyTests.Change) async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, _ in
+            let database = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            try await SyncDeferredTallyTests().verifyDeferredTallyCounts(change, on: database)
+        }
+    }
+
+    @Test func deferredReplacementDisplacesLocalCredit() async throws {
+        try await PostgreSQLTestSchema.withSchema { location, schema, _ in
+            let database = StoreContract { try await GuildStore.open(postgresql: location, schema: schema) }
+            try await SyncDeferredTallyTests().verifyDeferredReplacementDisplacesLocalCredit(on: database)
+        }
+    }
+
     @Test("Shared sync cases on PostgreSQL", arguments: try SharedFixtures.cases("sync.json", as: SyncFixtures.Row.self))
     func sync(_ row: SyncFixtures.Row) async throws {
         try await PostgreSQLTestSchema.withSchema { location, schema, _ in

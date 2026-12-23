@@ -799,16 +799,23 @@ struct SyncChangesTests {
         }
     }
 
-    @Test("A pending settings edit preserves a new peer tally's first credit when both keep the definition")
-    func pendingSettingsAndPeerCredit() async throws {
+    @Test("A pending settings edit preserves a new peer tally's first credit or imported totals",
+          arguments: [false, true])
+    func pendingSettingsAndPeerCredit(importTotals: Bool) async throws {
         try await withSync { local in
             try await withSync { peer in
                 let pets = try TallyDefinition(name: "pets", words: [.init(text: "dog")], reaction: "🐶")
                 try await local.updateSettings(for: 1) { $0.dossiersEnabled = false }
                 try await peer.createTally(pets, for: 1)
                 let declaration = SyncEnvelope(events: try await take(peer, message: 1))
-                let credit = try await peer.recordMatch("pets", for: 1, originalAuthorID: 8, at: now, messageID: source)
-                try #require(credit.count?.total == 1)
+                let expected: UInt64 = importTotals ? 7 : 1
+                if importTotals {
+                    let data = ActivityDataFile(tallies: ["pets": [8: .init(total: expected, lastCountedAt: now)]])
+                    _ = try await peer.importActivity(data, for: 1, now: now, apply: true)
+                } else {
+                    let credit = try await peer.recordMatch("pets", for: 1, originalAuthorID: 8, at: now, messageID: source)
+                    try #require(credit.count?.total == 1)
+                }
                 let first = SyncEnvelope(events: try await take(peer, message: 2))
                 for store in [local, peer] {
                     #expect(try await store.applySync(declaration, guild: 1, channel: 2, message: 1,
@@ -817,13 +824,13 @@ struct SyncChangesTests {
                                                       now: now, isSelf: store === peer).isEmpty)
                 }
                 try await local.createTally(pets, for: 1)
-                #expect(try await local.leaderboard("pets", for: 1).entries.map(\.count) == [1])
+                #expect(try await local.leaderboard("pets", for: 1).entries.map(\.count) == [expected])
                 let settings = SyncEnvelope(events: try await take(local, message: 3))
                 for store in [local, peer] {
                     try await store.applySync(settings, guild: 1, channel: 2, message: 3, now: now, isSelf: store === local)
-                    #expect(try await store.leaderboard("pets", for: 1).entries.map(\.count) == [1])
+                    #expect(try await store.leaderboard("pets", for: 1).entries.map(\.count) == [expected])
                     try await store.applySync(first, guild: 1, channel: 2, message: 4, now: now)
-                    #expect(try await store.leaderboard("pets", for: 1).entries.map(\.count) == [1])
+                    #expect(try await store.leaderboard("pets", for: 1).entries.map(\.count) == [expected])
                     #expect(try await !store.settings(for: 1).dossiersEnabled)
                 }
             }

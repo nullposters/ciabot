@@ -183,55 +183,87 @@ struct StoreSession: Sendable {
             """, [.id(guild), .text("counts:" + name)])
     }
 
-    /// A receipt with a tally payload and no pending local item is a deferred peer credit.
-    func rememberTallyCredit(_ key: TallyCount.Key, message: UInt64, at: Date, now: Date, local: Bool) async throws -> Bool {
+    func rememberPendingTallyCredit(_ key: TallyCount.Key, message: UInt64, at: Date, now: Date) async throws -> Bool {
         let rows = try await database.query("""
             INSERT INTO sync_seen (guild,kind,message,seen_at,pending_item,pending_count_author,pending_count_at)
-            VALUES ($1,$2,$3,$4,NULLIF($5,''),$6,$7) ON CONFLICT DO NOTHING RETURNING message
+            VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING RETURNING message
             """, [.id(key.guildID), .text("count:" + key.tallyName), .id(message), .float(now.timeIntervalSince1970),
-                  .text(local ? "counts:" + key.tallyName : ""), .id(key.originalAuthorID),
-                  .float(at.timeIntervalSinceReferenceDate)])
+                  .text("counts:" + key.tallyName), .id(key.originalAuthorID), .float(at.timeIntervalSinceReferenceDate)])
         return !rows.isEmpty
     }
 
-    /// This tally has just been installed, so its counts can now hold the accepted peer credits.
-    func restoreDeferredTallyCredits(_ name: String, guild: UInt64) async throws {
+    // Prior schemas kept deferred peer credits as payloads on the source receipts.
+    static let migrateDeferredTallyCredits = [
+        """
+        INSERT INTO sync_deferred_tally_counts (guild_id, item, author_id, total, last_counted_at)
+        SELECT items.guild_id, items.item, seen.pending_count_author, CAST(COUNT(*) AS TEXT), MAX(seen.pending_count_at)
+        FROM sync_seen seen JOIN sync_channel_items items
+            ON items.guild_id = seen.guild AND items.item = 'counts:' || substr(seen.kind, 7)
+        WHERE seen.kind LIKE 'count:%' AND seen.pending_item IS NULL AND seen.pending_count_author IS NOT NULL
+        GROUP BY items.guild_id, items.item, seen.pending_count_author
+        """,
+        """
+        UPDATE sync_seen SET pending_count_author = NULL, pending_count_at = NULL
+        WHERE kind LIKE 'count:%' AND pending_item IS NULL AND pending_count_author IS NOT NULL
+        """,
+    ]
+
+    func deferredTallyCount(for key: TallyCount.Key) async throws -> TallyCount? {
         let rows = try await database.query("""
-            SELECT pending_count_author, COUNT(*) AS credits, MAX(pending_count_at) AS latest
-            FROM sync_seen WHERE guild = $1 AND kind = $2 AND pending_item IS NULL AND pending_count_author IS NOT NULL
-            GROUP BY pending_count_author
-            """, [.id(guild), .text("count:" + name)])
-        guard !rows.isEmpty else { return }
-        for row in rows {
-            guard let credits = row.column("credits")?.integer, credits > 0,
-                  let latest = row.column("latest")?.double, latest.isFinite else {
-                throw GuildStore.StoreError.invalidStoredValue
+            SELECT total, last_counted_at FROM sync_deferred_tally_counts
+            WHERE guild_id = $1 AND item = $2 AND author_id = $3
+            """, [.id(key.guildID), .text("counts:" + key.tallyName), .id(key.originalAuthorID)])
+        return try rows.first.map(Self.count)
+    }
+
+    func saveDeferredTallyCount(_ count: TallyCount, for key: TallyCount.Key) async throws {
+        _ = try await database.query("""
+            INSERT INTO sync_deferred_tally_counts (guild_id, item, author_id, total, last_counted_at)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (guild_id, item, author_id) DO UPDATE SET
+                total = excluded.total, last_counted_at = excluded.last_counted_at
+            """, [.id(key.guildID), .text("counts:" + key.tallyName), .id(key.originalAuthorID), .id(count.total),
+                  .float(count.lastCountedAt.timeIntervalSinceReferenceDate)])
+    }
+
+    func replaceDeferredTallyCounts(_ counts: [UInt64: TallyCount], for name: String, guild: UInt64) async throws {
+        let item = "counts:" + name
+        try await clearDeferredTallyCounts(item: item, guild: guild)
+        for batch in Self.importBatches(counts.sorted { $0.key < $1.key }) {
+            try await insertBatch(batch, into: "sync_deferred_tally_counts (guild_id, item, author_id, total, last_counted_at)",
+                                  sharing: [.id(guild), .text(item)]) { user, count in
+                [.id(user), .id(count.total), .float(count.lastCountedAt.timeIntervalSinceReferenceDate)]
             }
-            let key = TallyCount.Key(guildID: guild, tallyName: name, originalAuthorID: try row.id("pending_count_author"))
-            try await saveCount(.init(total: UInt64(credits), lastCountedAt: Date(timeIntervalSinceReferenceDate: latest)),
-                                for: key)
-        }
-        try await retireDeferredTallyCredits(["count:" + name], guild: guild)
-    }
-
-    /// A channel deletion or a snapshot retires the payload while preserving source deduplication.
-    func retireDeferredTallyCredits(_ kinds: Set<String>, guild: UInt64) async throws {
-        for kind in kinds {
-            _ = try await database.query("""
-                UPDATE sync_seen SET pending_count_author = NULL, pending_count_at = NULL
-                WHERE guild = $1 AND kind = $2 AND pending_item IS NULL AND pending_count_author IS NOT NULL
-                """, [.id(guild), .text(kind)])
         }
     }
 
-    func retireDeferredTallyCredits(guild: UInt64, keeping keys: Set<String> = []) async throws {
+    /// Installing the tally moves its accepted channel counts to the live store.
+    func restoreDeferredTallyCounts(_ name: String, guild: UInt64) async throws {
+        let item = "counts:" + name
+        _ = try await database.query("""
+            INSERT INTO tally_counts (guild_id, tally_name, author_id, total, last_counted_at)
+            SELECT guild_id, $1, author_id, total, last_counted_at FROM sync_deferred_tally_counts
+            WHERE guild_id = $2 AND item = $3
+            """, [.text(name), .id(guild), .text(item)])
+        try await clearDeferredTallyCounts(item: item, guild: guild)
+    }
+
+    private func clearDeferredTallyCounts(item: String, guild: UInt64) async throws {
+        _ = try await database.query("DELETE FROM sync_deferred_tally_counts WHERE guild_id = $1 AND item = $2",
+                                     [.id(guild), .text(item)])
+    }
+
+    func clearDeferredTallyCounts(guild: UInt64, keeping keys: Set<String>) async throws {
+        if keys.isEmpty {
+            _ = try await database.query("DELETE FROM sync_deferred_tally_counts WHERE guild_id = $1", [.id(guild)])
+            return
+        }
         let rows = try await database.query("""
-            SELECT DISTINCT kind FROM sync_seen
-            WHERE guild = $1 AND pending_item IS NULL AND pending_count_author IS NOT NULL
+            SELECT DISTINCT item FROM sync_deferred_tally_counts WHERE guild_id = $1
             """, [.id(guild)])
-        let keptKinds = Set(keys.filter { $0.hasPrefix("counts:") }.map { "count:" + $0.dropFirst("counts:".count) })
-        let kinds = Set(rows.compactMap { $0.column("kind")?.string }).subtracting(keptKinds)
-        try await retireDeferredTallyCredits(kinds, guild: guild)
+        for item in rows.compactMap({ $0.column("item")?.string }) where !keys.contains(item) {
+            try await clearDeferredTallyCounts(item: item, guild: guild)
+        }
     }
 
     func saveCount(_ count: TallyCount, for key: TallyCount.Key) async throws {
@@ -644,9 +676,8 @@ struct StoreSession: Sendable {
     }
 
     func pruneSyncSources(now: Date) async throws {
-        _ = try await database.query("""
-            DELETE FROM sync_seen WHERE seen_at < $1 AND (pending_item IS NOT NULL OR pending_count_author IS NULL)
-            """, [.float(now.timeIntervalSince1970 - 14 * 86_400)])
+        _ = try await database.query("DELETE FROM sync_seen WHERE seen_at < $1",
+                                     [.float(now.timeIntervalSince1970 - 14 * 86_400)])
     }
 
     /// An authoritative snapshot can omit an entire server's worth of scores or dossiers.

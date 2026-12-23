@@ -185,7 +185,7 @@ package actor GuildStore {
             for tally in tallies.all {
                 try await session.reorderTally(tally, for: guildID)
                 if !previousNames.contains(tally.name) {
-                    try await session.restoreDeferredTallyCredits(tally.name, guild: guildID)
+                    try await session.restoreDeferredTallyCounts(tally.name, guild: guildID)
                 }
             }
         }
@@ -309,7 +309,7 @@ extension GuildStore {
             let previous = try await storedTallies(for: guildID)
             _ = try TallyDefinitions(previous.all + [tally])
             try await session.insertTally(tally, for: guildID)
-            try await session.restoreDeferredTallyCredits(tally.name, guild: guildID)
+            try await session.restoreDeferredTallyCounts(tally.name, guild: guildID)
             stage(.settings, guild: guildID)
         }
     }
