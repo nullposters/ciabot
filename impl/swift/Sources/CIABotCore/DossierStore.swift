@@ -154,8 +154,8 @@ extension GuildStore {
     }
 
     @discardableResult
-    func deletePerson(guild: UInt64, user: UInt64) async throws -> Bool {
-        try await session.deletePerson(guild: guild, user: user)
+    func deletePerson(guild: UInt64, user: UInt64, now: Date? = nil) async throws -> Bool {
+        try await session.deletePerson(guild: guild, user: user, now: now ?? syncSession?.now() ?? Date())
     }
 
     package func enlistment(for guild: UInt64, user: UInt64) async throws -> DossierEnlistment? {

@@ -86,6 +86,11 @@ private extension StoreSession {
                                   [.id(guild), .text("record:" + generation.uuidString), .id(message)]).isEmpty
     }
 
+    func withdrewDossierGeneration(guild: UInt64, user: UInt64, generation: UUID) async throws -> Bool {
+        try await !database.query("SELECT 1 FROM sync_seen WHERE guild = $1 AND kind = $2 AND message = $3",
+                                  [.id(guild), .text("withdrawn-dossier:" + generation.uuidString), .id(user)]).isEmpty
+    }
+
     // A local credit is visible immediately, before its place in the channel order is known.
     // If a replacement erases it first, the first occurrence in history must add it back.
     // Keep this distinction through a lost HTTP response and a restart.
@@ -312,9 +317,13 @@ extension GuildStore {
                   try await session.channelHas("dossier:\(user)", guild: guild) else { return }
             let person = try await storedPerson(guild: guild, user: user)
             let activeGeneration = person?.syncGeneration
-            if let generation, generation != activeGeneration { return }
+            if let generation, generation != activeGeneration {
+                // A replica that started after the declaration can apply this as an ordinary record.
+                guard activeGeneration == nil,
+                      try await !session.withdrewDossierGeneration(guild: guild, user: user, generation: generation) else { return }
+            }
             if pendingResets.contains("dossier:\(user)") || person == nil {
-                if let generation {
+                if let generation, generation == activeGeneration {
                     try await rememberDossierGeneration(guild: guild, message: message, generation: generation)
                 }
                 try await session.finishCredit(guild: guild, tally: nil, message: message, now: now)
@@ -322,8 +331,8 @@ extension GuildStore {
             }
             if try await !session.needsCredit(guild: guild, tally: nil, message: message, now: now) {
                 // A credit known only under an older consent does not cover this tagged record.
-                guard let generation, try await !session.sawDossierGeneration(guild: guild, message: message,
-                                                                               generation: generation) else { return }
+                guard let generation, generation == activeGeneration,
+                      try await !session.sawDossierGeneration(guild: guild, message: message, generation: generation) else { return }
             }
             var sum = try await days(guild: guild, user: user, from: day, through: day)[day] ?? .init()
             do { try sum.add(totals) } catch { throw InvalidSyncEvent.invalid }
@@ -415,7 +424,7 @@ extension GuildStore {
                     try await session.syncEnlistment(.fresh(guild: guild, user: user, at: enlisted,
                                                             syncGeneration: generation ?? previous?.syncGeneration))
                 } else {
-                    try await deletePerson(guild: guild, user: user)
+                    try await deletePerson(guild: guild, user: user, now: now)
                     try await retireQueuedRecords(guild: guild, forgotten: &forgotten) { $0 == user }
                 }
             }
@@ -524,7 +533,7 @@ extension GuildStore {
         }
         let keepDossier: @Sendable (UInt64) -> Bool = { data.dossiers?[$0] != nil || keep.contains("dossier:\($0)") }
         try await session.deleteOmittedActivity(
-            for: guild, keepingDossier: keepDossier,
+            for: guild, now: now, keepingDossier: keepDossier,
             keepingScore: { data.raads?[$0] != nil || keep.contains("raads:\($0)") }
         )
         try await retireQueuedRecords(guild: guild, forgotten: &forgotten) { !keepDossier($0) }

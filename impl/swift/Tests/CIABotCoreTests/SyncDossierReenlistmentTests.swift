@@ -6,7 +6,7 @@ struct SyncDossierReenlistmentTests {
     private static let now = Date(timeIntervalSince1970: 1_800_000_000)
     private var source: UInt64 { SyncRoleProtocol.firstID(at: Self.now) }
 
-    enum PeerChange: CaseIterable { case forget, record, reenlistAndRecord }
+    enum PeerChange: CaseIterable { case forget, record, reenlistAndRecord, baselineRecord }
 
     @Test("A record after a paired enlistment leaves later peer changes intact",
           arguments: PeerChange.allCases, [false, true])
@@ -28,9 +28,11 @@ struct SyncDossierReenlistmentTests {
                     try await store.startSync(guild: 1, channel: 2, startingAfter: 0, now: { now })
                     try await store.applySync(.init(events: [enlist]), guild: 1, channel: 2, message: 1, now: now)
                 }
-                let old = try #require(try await peer.enlistment(for: 1, user: 8))
-                try #require(try await peer.recordDossier(old, at: now, channel: 7, replyAuthor: nil, redacted: false,
-                                                         scored: false, interest: nil, messageID: source) { _ in true })
+                if change != .baselineRecord {
+                    let old = try #require(try await peer.enlistment(for: 1, user: 8))
+                    try #require(try await peer.recordDossier(old, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                                             scored: false, interest: nil, messageID: source) { _ in true })
+                }
                 try #require(try await sender.forget(for: 1, user: 8))
                 try #require(try await sender.enlist(for: 1, user: 8, at: now) { _ in true })
                 let fresh = try #require(try await sender.enlistment(for: 1, user: 8))
@@ -42,8 +44,9 @@ struct SyncDossierReenlistmentTests {
                 let declaration = try #require(SyncEnvelope.decode(pair.data, guild: 1))
                 try #require(declaration.events.count == 2)
                 await sender.acknowledgeSync(pair, message: 2)
-                for store in [sender, peer] {
-                    try await store.applySync(declaration, guild: 1, channel: 2, message: 2, now: now, isSelf: store === sender)
+                try await sender.applySync(declaration, guild: 1, channel: 2, message: 2, now: now, isSelf: true)
+                if change != .baselineRecord {
+                    try await peer.applySync(declaration, guild: 1, channel: 2, message: 2, now: now)
                 }
                 #expect(try await peer.nextSyncBatch(guild: 1, now: now) == nil)
 
@@ -51,17 +54,18 @@ struct SyncDossierReenlistmentTests {
                 let bytes = try #require(try await sender.syncUploadData(for: batch, uncertain: false))
                 let delayed = try #require(SyncEnvelope.decode(bytes, guild: 1))
                 #expect(delayed.events.count == 1)
-                guard case .record(8, source, _, _) = delayed.events.first else {
+                guard case .record(8, let message, _, _) = delayed.events.first else {
                     Issue.record("Expected the delayed batch to contain the source record")
                     return
                 }
+                #expect(message == source)
                 let day = try GuildStore.day(at: now)
                 var totals = DossierTotals(messages: 1)
                 totals.channels["9"] = 1
                 let laterRecord = SyncEvent.record(user: 8, message: source + 1, day: day, totals: totals)
                 let intervening: [SyncEvent] = switch change {
                 case .forget: [forget]
-                case .record: [laterRecord]
+                case .record, .baselineRecord: [laterRecord]
                 case .reenlistAndRecord: [forget, enlist, laterRecord]
                 }
                 for store in [sender, peer] {
@@ -76,7 +80,7 @@ struct SyncDossierReenlistmentTests {
                     switch change {
                     case .forget:
                         #expect(dossier == nil)
-                    case .record:
+                    case .record, .baselineRecord:
                         #expect(dossier?.days[day]?.messages == 2)
                         #expect(dossier?.days[day]?.channels == ["8": 1, "9": 1])
                     case .reenlistAndRecord:

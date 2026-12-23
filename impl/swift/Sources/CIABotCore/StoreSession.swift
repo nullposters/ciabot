@@ -233,9 +233,20 @@ struct StoreSession: Sendable {
                   .text(person.generation)])
     }
 
-    func deletePerson(guild: UInt64, user: UInt64) async throws -> Bool {
-        try await !database.query("DELETE FROM dossier_people WHERE guild_id = $1 AND user_id = $2 RETURNING user_id",
-                                  [.id(guild), .id(user)]).isEmpty
+    func deletePerson(guild: UInt64, user: UInt64, now: Date) async throws -> Bool {
+        let rows = try await database.query("DELETE FROM dossier_people WHERE guild_id = $1 AND user_id = $2 RETURNING generation",
+                                            [.id(guild), .id(user)])
+        guard let row = rows.first else { return false }
+        try await withdrawDossierGeneration(row, guild: guild, user: user, now: now)
+        return true
+    }
+
+    private func withdrawDossierGeneration(_ row: StoreRow, guild: UInt64, user: UInt64, now: Date) async throws {
+        guard let token = row.column("generation")?.string, let generation = DossierEnlistment.syncGeneration(in: token) else { return }
+        _ = try await database.query("""
+            INSERT INTO sync_seen (guild,kind,message,seen_at) VALUES ($1,$2,$3,$4)
+            ON CONFLICT (guild,kind,message) DO UPDATE SET seen_at = excluded.seen_at
+            """, [.id(guild), .text("withdrawn-dossier:" + generation.uuidString), .id(user), .float(now.timeIntervalSince1970)])
     }
 
     func person(guild: UInt64, user: UInt64) async throws -> DossierEnlistment? {
@@ -520,14 +531,18 @@ struct StoreSession: Sendable {
 
     /// An authoritative snapshot can omit an entire server's worth of scores or dossiers.
     /// Only read IDs and keep the deletes within the same binding budget as activity imports.
-    func deleteOmittedActivity(for guild: UInt64, keepingDossier: @Sendable (UInt64) -> Bool,
+    func deleteOmittedActivity(for guild: UInt64, now: Date, keepingDossier: @Sendable (UInt64) -> Bool,
                                keepingScore: @Sendable (UInt64) -> Bool) async throws {
         for table in ["dossier_people", "raads_scores"] {
-            let rows = try await database.query("SELECT user_id FROM \(table) WHERE guild_id = $1", [.id(guild)])
-            let omitted = try rows.compactMap { row -> UInt64? in
+            let dossier = table == "dossier_people"
+            let columns = dossier ? "user_id, generation" : "user_id"
+            let rows = try await database.query("SELECT \(columns) FROM \(table) WHERE guild_id = $1", [.id(guild)])
+            var omitted = [UInt64]()
+            for row in rows {
                 let id = try row.id("user_id")
-                let keep = table == "dossier_people" ? keepingDossier(id) : keepingScore(id)
-                return keep ? nil : id
+                if dossier ? keepingDossier(id) : keepingScore(id) { continue }
+                if dossier { try await withdrawDossierGeneration(row, guild: guild, user: id, now: now) }
+                omitted.append(id)
             }
             for batch in Self.importBatches(omitted) {
                 let (placeholders, bindings) = Self.userBatch(Array(batch), guild: guild)
