@@ -37,10 +37,11 @@ def is_word_char(ch: str) -> bool:
 
 @functools.lru_cache(maxsize=4096)
 def _lower_char(ch: str) -> str:
-    # One character to one character, so offsets stay valid. Python's lower() turns a few
-    # characters into two (U+0130 becomes "i" plus a combining dot); those are kept as they are.
+    # Unicode's simple lowercase mapping (spec 3.3): one character to one, so offsets stay valid.
+    # Python's lower() is the full mapping, which differs only for U+0130 (İ): "i" and a combining
+    # dot, where the simple mapping gives "i".
     lowered = ch.lower()
-    return lowered if len(lowered) == 1 else ch
+    return lowered if len(lowered) == 1 else lowered[0]
 
 
 def lower(text: str) -> str:
@@ -50,17 +51,19 @@ def lower(text: str) -> str:
 # Masked text is replaced by NUL, which is neither a word character nor whitespace: a masked
 # span ends a word, and a phrase never matches across it.
 MASK = "\0"
-# URLs run to the next ASCII whitespace. These patterns are ASCII-only on purpose (\d, \w, \b).
-URL = re.compile(r"\bhttps?://[^\t\n\f\r ]+", re.IGNORECASE | re.ASCII)
+# URLs run to the next whitespace (SPACE). Not preceded by an ASCII letter, digit or underscore,
+# so \b is ASCII-only here, as are \d and \w below.
+URL = re.compile(rf"\bhttps?://[^{SPACE}]+", re.IGNORECASE | re.ASCII)
 TOKENS = re.compile(
     r"<@[!&]?\d+>"  # user and role mentions
     r"|<#\d+>"  # channel mentions
     r"|</[^<>\n]+:\d+>"  # slash-command mentions
     r"|<t:-?\d+(?::[A-Za-z])?>"  # timestamps
-    r"|<a?:\w+:\d+>"  # custom emoji
-    r"|@(?:everyone|here)\b",  # mass mentions
+    r"|<a?:\w+:\d+>",  # custom emoji
     re.ASCII,
 )
+# Followed by a non-word character (is_word_char) or the end: checked in mask.
+MASS_MENTION = re.compile(r"@(?:everyone|here)")
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,7 @@ def mask(text: str) -> str:
     spans = code_spans(text)
     spans += [m.span() for m in URL.finditer(text)]
     spans += [m.span() for m in TOKENS.finditer(text)]
+    spans += [m.span() for m in MASS_MENTION.finditer(text) if not is_word_char(text[m.end() : m.end() + 1] or " ")]
     if not spans:
         return text
     chars = list(text)

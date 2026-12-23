@@ -47,6 +47,8 @@ class FakeServer:
         self.status: dict[str, str] = {}
         self.branch = False
         self.upstream: str | None = None
+        # Images whose `compose up` fails, with the error, or "timeout".
+        self.up_fails: dict[str, str] = {}
 
     def overlay_image(self) -> str:
         text = (self.root / ".deploy" / "compose.yml").read_text()
@@ -88,6 +90,13 @@ class FakeServer:
         if args[:2] == ["docker", "compose"]:
             rest = args[6:]
             if rest[0] == "up":
+                how = self.up_fails.get(self.overlay_image())
+                if how == "timeout":
+                    raise subprocess.TimeoutExpired(args, 600)
+                if how:
+                    # The old container is already gone, and the new one never started.
+                    self.running = ""
+                    return f"Container created\nError response from daemon: {how}\n", 1
                 self.running = self.overlay_image()
                 self.schema = max(self.schema, self.migrates.get(self.running, self.schema))
                 return "", 0
@@ -230,6 +239,59 @@ def test_an_unhealthy_release_is_rolled_back_and_skipped(setup):
     server.health.clear()
     assert u.run({"update"}) == 0
     assert state(u)["current"]["label"] == "py-r2"
+
+
+@pytest.mark.parametrize(
+    ("how", "why"),
+    [
+        ("bad mount", "docker compose up failed: Error response from daemon: bad mount"),
+        ("timeout", "docker compose up didn't finish in 10 minutes"),
+    ],
+)
+def test_a_release_compose_cant_start_is_rolled_back_and_skipped(setup, how, why):
+    u, server, http, _, _ = setup
+    http.release(2, NEW_DIGEST)
+    server.up_fails["ciabot-python:ciabot-py-r2"] = how
+    assert u.run({"check"}) == 1
+    s = state(u)
+    assert s["current"]["label"] == "before" and server.running == "ciabot-python:ciabot-before"
+    assert server.overlay_image() == "ciabot-python:ciabot-before"
+    assert s["skipped"] == ["py-r2"]
+    assert s["last"]["kind"] == "rolled_back" and s["last"]["reason"] == why
+    assert s["last"]["message"].startswith("Rolled back from py-r2 (") and why in s["last"]["message"]
+    # Not tried again until asked.
+    server.calls.clear()
+    assert u.run({"check"}) == 0
+    assert not [c for c in server.calls if c[:2] == ["docker", "pull"]]
+
+
+def test_compose_failing_on_the_way_back_too_is_said(setup):
+    u, server, http, _, _ = setup
+    http.release(2, NEW_DIGEST)
+    server.up_fails["ciabot-python:ciabot-py-r2"] = "bad mount"
+    server.up_fails["ciabot-python:ciabot-before"] = "no space left on device"
+    assert u.run({"check"}) == 1
+    s = state(u)
+    assert s["current"]["label"] == "before" and s["skipped"] == ["py-r2"]
+    assert s["last"]["message"].endswith(
+        ". It isn't healthy either: docker compose up failed: Error response from daemon: no space left on device"
+    )
+
+
+def test_compose_failing_without_a_word_gives_its_exit_status(setup):
+    u, server, http, _, _ = setup
+    http.release(2, NEW_DIGEST)
+    real = server.handle
+
+    def handle(args):
+        if args[:2] == ["docker", "compose"] and args[6] == "up":
+            server.running = ""
+            return "", 3
+        return real(args)
+
+    server.handle = handle
+    assert u.run({"check"}) == 1
+    assert state(u)["last"]["reason"] == "docker compose up failed: exit status 3"
 
 
 def test_a_rollback_after_a_migration_restores_the_database(setup):
