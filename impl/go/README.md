@@ -272,7 +272,7 @@ Things to know:
 | `/cia-admin embeds sticker [sticker:] [chance:] [cooldown:]` | mods | Reply with one of the server's stickers when a link had tracking junk. No options turns it off. Cooldowns are kept in memory, so a restart ends them. |
 | `/cia-admin tally create\|delete\|reset\|list\|words-add\|words-remove\|reaction\|header\|cooldown\|skip-urls` | mods | Reaction tallies. |
 | `/cia-admin tally topic\|test` | mods | Count messages by what they're about, see [Topics](#topics). |
-| `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause, tally counts and RAADS-R scores, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, with buttons to confirm or cancel. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
+| `/cia-admin export [data:]`, `/cia-admin import file:` | mods | Settings and tallies as a TOML file to edit or load in another server, and with `data:true` a JSON file with the pause, tally counts and RAADS-R scores, to move the server to another bot account (import the settings file first, then the data file). An import shows what it would change, deletions first, with buttons to confirm or cancel. A list too long for a message comes as a file. An import takes at most 256 KB of settings, and an export over that says so. Keys this bot doesn't know, like settings other implementations have, are ignored and listed. |
 | `/cia-admin sync push` | mods | Make every synced bot exactly like this one, see [Sync](#sync). |
 
 Mods are members with Manage Messages; server admins can change who may use `/cia-admin` in
@@ -291,7 +291,8 @@ behavior is in [spec/SPEC.md](../../spec/SPEC.md) sections 2.3, 2.5, 5, 6, 8, 11
   keep it off until a mod sets `/cia-admin set random_chance:`.
 - `/cia-admin exclude` leaves a user or role out of `redaction`, `tallies`, `embeds`, `reactions`,
   `dossiers` or everything. With `dossiers`, new messages aren't recorded; an existing file stays
-  until `/cia-admin dossier remove-user` (`roster`) or `/cia dossier forget` (`enlist`).
+  until `/cia-admin dossier remove-user` (`roster`) or `/cia dossier forget` (`enlist`). In
+  `roster`, they also can't be added, and their file can't be viewed.
 
 ## Topics
 
@@ -380,8 +381,9 @@ there. For servers that need different dossiers, run a second bot. Initial activ
 Discord's REST roster endpoint. The gateway continues using its normal intents.
 
 - `/cia-admin dossier activate share_channel:#channel` announces collection and enrolls the
-  eligible human members who are already in the server. The sharing channel collects activity,
-  and up to four more text or announcement channels can be selected.
+  eligible human members who are already in the server, except those excluded from dossiers. The
+  sharing channel collects activity, and up to four more text or announcement channels can be
+  selected.
 - Use `/cia-admin dossier add-user user:@member` for members who join later. Use
   `remove-user` to stop collection and delete that member's file. Reactivation preserves the roster.
 - `/cia-admin dossier set-topic` takes a topic name and two to eight example phrases separated

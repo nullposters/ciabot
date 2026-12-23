@@ -251,7 +251,7 @@ func (s *syncer) event(ctx context.Context, c store.Change, now time.Time) (even
 		}
 		out := make([]dataCount, len(counts))
 		for i, n := range counts {
-			out[i] = dataCount{User: n.UserID.String(), Count: n.Count, Last: n.Last.Unix()}
+			out[i] = dataCount{User: n.UserID.String(), Count: n.Count, Last: fileTime(n.Last)}
 		}
 		return map[string]any{"type": "counts", "tally": c.Tally, "counts": out}, true, nil
 	case store.ChangeRecord:
@@ -273,7 +273,7 @@ func (s *syncer) event(ctx context.Context, c store.Change, now time.Time) (even
 		if err != nil {
 			return nil, false, err
 		}
-		e["enlisted"] = f.Enlisted.Unix()
+		e["enlisted"] = fileTime(f.Enlisted)
 		if c.Days {
 			e["days"] = dataFileOf(f, now).Days
 		}
@@ -603,7 +603,7 @@ func (s *syncer) applyEvent(ctx context.Context, raw any, v store.SyncVersion, n
 		if !ok {
 			return skipf("`tally` must be text")
 		}
-		r := &fileReader{}
+		r := &fileReader{lateTimes: true}
 		var d dataFile
 		d.counts = map[string][]store.TallyCount{}
 		r.tallyCounts([]any{map[string]any{"name": name, "counts": event["counts"]}}, &d)
@@ -756,13 +756,13 @@ func (s *syncer) applyDossier(ctx context.Context, event map[string]any, v store
 			return err
 		})
 	}
-	at, ok := unixTime(enlisted)
+	r := &fileReader{lateTimes: true}
+	at, ok := r.savedTime(enlisted)
 	if !ok {
 		return skipf("`enlisted` must be null or a time, in Unix seconds")
 	}
 	file := store.EnlistFile{User: user, Enlisted: at}
 	if days, has := event["days"]; has {
-		r := &fileReader{}
 		files := r.enlistFiles([]any{map[string]any{"user": event["user"], "enlisted": enlisted, "days": days}})
 		if len(r.problems) > 0 {
 			return skipf("%s", strings.Join(r.problems, "; "))
@@ -862,7 +862,7 @@ func (s *syncer) applyState(ctx context.Context, event map[string]any, v store.S
 	if s.dossiers {
 		extra = []dataKey{dataDossiers}
 	}
-	data, err := loadDataFile(encoded, extra...)
+	data, err := (&fileReader{lateTimes: true}).dataFile(encoded, extra...)
 	if err != nil {
 		return skipf("`data`: %v", err)
 	}
