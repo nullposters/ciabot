@@ -353,7 +353,7 @@ actor DiscordSync {
             if let previous = attempt { try await retry(previous, history: history) }
             // A gap keeps the inbound cursor in place. Ordinary uploads still have
             // their own retry schedule. A full replacement needs an up-to-date view.
-            let caughtUp = try await read(history, allowGap: true)
+            var caughtUp = try await read(history, allowGap: true)
             try await flush(history)
             // Edits after a failed batch belong to the next pass. Do one such pass
             // on recovery without chasing the live queue indefinitely.
@@ -369,12 +369,18 @@ actor DiscordSync {
                 try await send(boundary.batches, history: history)
                 let data = try await store.syncSnapshotData(for: boundary)
                 try checkDelivery(history)
-                receipt = try await SyncUpload.post(data, client: client, channel: history.settings.channel,
-                                                    bot: bot, nonce: SyncUpload.makeNonce(), session: sessionIsCurrent)
-                try await read(history, requiring: receipt)
+                let snapshot = try await SyncUpload.post(data, client: client, channel: history.settings.channel,
+                                                         bot: bot, nonce: SyncUpload.makeNonce(), session: sessionIsCurrent)
+                receipt = snapshot
+                try checkDelivery(history)
+                let cursor = try await history.read(requiring: snapshot)
+                await store.finishSyncRead(through: cursor)
+                receipt = nil
                 finished += 1
                 request.resume(returning: true)
                 notify()
+                // A queued push needs the history that followed the committed snapshot.
+                if finished < requested.count { caughtUp = try await read(history, allowGap: true) }
             }
         } catch {
             if !Task.isCancelled, connected { diagnostic("Could not complete sync delivery. Pending history and changes will be retried.") }
@@ -440,7 +446,7 @@ actor DiscordSync {
     }
 
     @discardableResult
-    private func read(_ history: SyncHistory, requiring snapshot: UInt64? = nil, allowGap: Bool = false) async throws -> Bool {
+    private func read(_ history: SyncHistory, allowGap: Bool = false) async throws -> Bool {
         try checkDelivery(history)
         let checking = generation
         let expected = receipt
@@ -451,7 +457,7 @@ actor DiscordSync {
         defer { flushTicks = nil }
         async let progress: UInt64 = {
             defer { tick.finish() }
-            return try await history.read(requiring: snapshot) { id, nonce in await self.accept(id: id, nonce: nonce) }
+            return try await history.read { id, nonce in await self.accept(id: id, nonce: nonce) }
         }()
         // An upload failure must reach the retry path, even when history gaps are allowed.
         for await _ in ticks { try await flush(history) }

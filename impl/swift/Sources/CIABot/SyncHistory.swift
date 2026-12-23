@@ -72,12 +72,11 @@ struct SyncHistory: Sendable {
         return id
     }
 
-    /// Persist each item before moving on, so a failed fetch cannot strand a gap.
+    /// Persist each item before moving on, stopping at the committed snapshot when one is required.
     func read(requiring snapshot: UInt64? = nil, onSelfPost: SelfPost = { _, _ in }) async throws -> UInt64 {
         guard var cursor = try await store.syncCursor(guild: guild, channel: settings.channel) else {
             throw TransferError("Sync history has not been initialized.")
         }
-        var confirmed = snapshot == nil
         while true {
             let (entries, next) = try await page(after: cursor)
             // An accepted upload can be recognized even when an earlier attachment on the page cannot be fetched.
@@ -88,11 +87,11 @@ struct SyncHistory: Sendable {
             for (id, post) in entries where id > cursor {
                 try Task.checkCancellation()
                 try await apply(post, id: id, requireAttachment: id == snapshot)
-                if id == snapshot { confirmed = true }
+                if id == snapshot { return id }
                 cursor = id
             }
             if next == nil {
-                guard confirmed else { throw TransferError("Could not verify the sync snapshot in channel history.") }
+                guard snapshot == nil else { throw TransferError("Could not verify the sync snapshot in channel history.") }
                 return cursor
             }
         }
