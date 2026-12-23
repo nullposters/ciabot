@@ -284,15 +284,25 @@ import Testing
         try await store.close()
     }
 
-    @Test("A rejected score upload carries the deletion on its first successful POST")
-    func forgetScoreBeforeRetry() async throws {
+    @Test("A rejected upload never publishes a score or imported dossier withdrawn before retry",
+          arguments: [false, true])
+    func forgetReplacementBeforeRetry(dossier: Bool) async throws {
         let config = try settings()
         let store = try await GuildStore.open(settings: config)
         let clock = DeliveryClock()
         let start = clock.now()
         try await store.observe(2)
         try await store.startSync(guild: 2, channel: 1, startingAfter: 100, now: clock.now)
-        try await store.setRaadsScore(80, for: 2, user: 50)
+        if dossier {
+            let day = Int(start.timeIntervalSince1970 / 86_400)
+            let data = Data(#"""
+                {"ciabot_data":1,"dossiers":[{"user":"50","enlisted":1700000000,
+                 "days":[{"day":\#(day),"totals":{"messages":7}}]}]}
+                """#.utf8)
+            _ = try await store.importActivity(ActivityDataFile.decode(data), for: 2, now: start, apply: true)
+        } else {
+            try await store.setRaadsScore(80, for: 2, user: 50)
+        }
         let channel = TestSyncChannel()
         let client = RecordingDiscordClient { call in
             if !call.files.isEmpty && clock.now() == start { return .init(403) }
@@ -312,10 +322,15 @@ import Testing
         timeout.cancel()
         let refused = try #require(await client.calls.last { !$0.files.isEmpty })
         let file = try #require(refused.files.first)
-        #expect(try firstEvent(in: Data(file.data.readableBytesView))["score"] as? Int == 80)
-        let body = try refused.json(as: [String: Any].self)
-
-        try #require(try await store.forgetRaadsScore(for: 2, user: 50))
+        let original = try firstEvent(in: Data(file.data.readableBytesView))
+        if dossier {
+            let days = try #require(original["days"] as? [[String: Any]])
+            #expect(days.count == 1)
+            try #require(try await store.forget(for: 2, user: 50))
+        } else {
+            #expect(original["score"] as? Int == 80)
+            try #require(try await store.forgetRaadsScore(for: 2, user: 50))
+        }
         clock.advance(by: 5)
         await sync.notify()
         let drained = try await eventually {
@@ -325,8 +340,19 @@ import Testing
         #expect(drained)
         let accepted = await channel.uploads
         try #require(!accepted.isEmpty)
-        #expect(try accepted.allSatisfy { try firstEvent(in: $0)["score"] is NSNull })
-        #expect(await channel.uploadNonces.first == body["nonce"] as? String)
+        if dossier {
+            for attachment in accepted {
+                let event = try firstEvent(in: attachment)
+                #expect(event["type"] as? String == "dossier")
+                #expect(event["user"] as? String == "50")
+                #expect(event["enlisted"] is NSNull)
+                #expect(event["days"] == nil)
+            }
+        } else {
+            let body = try refused.json(as: [String: Any].self)
+            #expect(try accepted.allSatisfy { try firstEvent(in: $0)["score"] is NSNull })
+            #expect(await channel.uploadNonces.first == body["nonce"] as? String)
+        }
         await sync.shutdown()
         try await store.close()
     }
