@@ -43,7 +43,9 @@ class Wire:
             if self.fail:
                 self.fail -= 1
                 raise OSError("Discord is down")
-            self.sent.append((message_id(NOW, len(self.sent)), author, text, body))
+            sent = message_id(NOW, len(self.sent))
+            self.sent.append((sent, author, text, body))
+            return sent
 
         return send
 
@@ -472,7 +474,8 @@ def test_a_message_another_bot_counted_first_is_not_counted_again(store, synced)
             {"type": "record", "user": str(A), "message": str(m), "day": TODAY, "totals": {"messages": 1}},
         ],
     }
-    store.enlist(GUILD_ID, A, now=NOW - 60)
+    with store.quietly():  # a file the channel has: from another bot's message
+        store.enlist(GUILD_ID, A, now=NOW - 60)
     synced.apply(message_id(NOW), payload, NOW)
     assert not store.count(store.tally(GUILD_ID, "js"), A, now=NOW - 2, message_id=m)
     store.record(GUILD_ID, A, TODAY, Activity(5, 500), message_id=m)
@@ -721,7 +724,8 @@ def test_the_lowest_and_highest_scores(store, synced, score):
 
 
 def test_records_are_added_for_days_in_the_window(store, synced, caplog):
-    store.enlist(GUILD_ID, A, now=NOW - 60)
+    with store.quietly():  # a file the channel has: from another bot's message
+        store.enlist(GUILD_ID, A, now=NOW - 60)
     events = [
         record(day=0, message=str(message_id(NOW, 1))),  # long gone
         record(day=TODAY - WINDOW_DAYS, message=str(message_id(NOW, 2))),
