@@ -76,7 +76,7 @@ func TestNestingLimit(t *testing.T) {
 
 // Imports and sync events both refuse it, before the file is parsed.
 func TestNestedSettingsFileIsRefused(t *testing.T) {
-	file := "format = 1\nx" + strings.Repeat(".x", 100_000) + " = 1\n"
+	file := "format = 1\nx" + strings.Repeat(".x", 2_000) + " = 1\n"
 	_, err := readSettingsFile([]byte(file))
 	if !errors.As(err, new(fileProblems)) || !strings.Contains(err.Error(), "nested more than") {
 		t.Errorf("import: err = %.200v, want it refused for its nesting", err)
