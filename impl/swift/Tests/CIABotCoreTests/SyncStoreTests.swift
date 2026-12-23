@@ -290,10 +290,12 @@ struct SyncStoreTests {
             #expect(try await store.syncCursor(guild: 1, channel: 2) == 10)
         }
         try await db.withSQL { sql in
-            #expect(try await sql.query("SELECT 1 FROM sync_versions WHERE item = 'counts:pets'").isEmpty)
-            #expect(try await sql.query("""
+            let missing = try await sql.query("SELECT 1 FROM sync_versions WHERE item = 'counts:pets'")
+            let valid = try await sql.query("""
                 SELECT 1 FROM sync_versions WHERE item = 'counts:js' AND message = '10' AND position = 0
-                """).count == 1)
+                """)
+            #expect(missing.isEmpty)
+            #expect(valid.count == 1)
         }
     }
 
