@@ -422,8 +422,14 @@ extension GuildStore {
         let previous = try await requireSettings(for: guild)
         let oldTallies = try await storedTallies(for: guild)
         var settings = previous
-        // Sync carries an export. Section 2.3 allows it to omit random_mode only for words.
-        settings.randomMode = .words
+        // Sync carries an export. Python elides the default random mode and dossier values.
+        let defaults = GuildSettings.defaults
+        settings.randomMode = defaults.randomMode
+        settings.dossiersEnabled = defaults.dossiersEnabled
+        settings.dossierInterests = defaults.dossierInterests
+        settings.dossierExamples = defaults.dossierExamples
+        settings.dossierReactions = defaults.dossierReactions
+        settings.dossierChannels = defaults.dossierChannels
         // Unlike a selective settings import, absence of the list deletes all tallies.
         var tallies = try TallyDefinitions([])
         _ = try file.project(guild: guild, inventory: inventory.current, settings: &settings, tallies: &tallies)
