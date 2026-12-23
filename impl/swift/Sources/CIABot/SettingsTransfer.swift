@@ -273,22 +273,64 @@ actor SettingsTransfer {
         try await collectInventory(client: client, guild: guild, requestedChannels: requestedChannels, forSync: false).0
     }
 
-    static func syncInventory(client: any DiscordClient, guild: UInt64, requestedChannels: Set<UInt64>) async throws -> SyncInventory {
+    private static let inventoryRequestTimeout: Duration = .seconds(30)
+
+    static func syncInventory(client: any DiscordClient, guild: UInt64, requestedChannels: Set<UInt64>,
+                              requestTimeout: Duration = inventoryRequestTimeout) async throws -> SyncInventory {
         do {
             let (current, failures) = try await collectInventory(client: client, guild: guild, requestedChannels: requestedChannels,
-                                                                 forSync: true)
+                                                                 forSync: true, requestTimeout: requestTimeout)
             return SyncInventory(current, channelFailures: failures)
         } catch {
             return SyncInventory(nil, guildFailure: try inventoryFailure(error))
         }
     }
 
-    private static func collectInventory(client: any DiscordClient, guild: UInt64, requestedChannels: Set<UInt64>, forSync: Bool)
+    private struct InventoryTimeout: Error {}
+
+    private static func inventoryRequest<Value: Sendable>(timeout: Duration, _ request: @escaping @Sendable () async throws -> Value)
+        async throws -> Value {
+        try Task.checkCancellation()
+        let deadline = ContinuousClock.now + timeout
+        let (results, continuation) = AsyncStream<Result<Value, any Error>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        // DiscordBM waits on an EventLoopFuture, which can outlive Swift task cancellation.
+        // Keep each task to one request so a cancelled or timed-out waiter can leave immediately.
+        let operation = Task {
+            do {
+                try Task.checkCancellation()
+                let value = try await request()
+                continuation.yield(.success(value))
+            } catch {
+                continuation.yield(.failure(error))
+            }
+        }
+        let timer = Task {
+            try await Task.sleep(until: deadline, clock: .continuous)
+            continuation.finish()
+        }
+        defer {
+            operation.cancel()
+            timer.cancel()
+            continuation.finish()
+        }
+        return try await withTaskCancellationHandler {
+            var iterator = results.makeAsyncIterator()
+            let result = await iterator.next()
+            try Task.checkCancellation()
+            guard let result else { throw InventoryTimeout() }
+            return try result.get()
+        } onCancel: {
+            operation.cancel()
+        }
+    }
+
+    private static func collectInventory(client: any DiscordClient, guild: UInt64, requestedChannels: Set<UInt64>, forSync: Bool,
+                                         requestTimeout: Duration = inventoryRequestTimeout)
         async throws -> (GuildInventory, [UInt64: SyncInventory.Failure]) {
         let id = GuildSnowflake(String(guild))
-        let channels = try await client.listGuildChannels(guildId: id).decode()
-        let roles = try await client.listGuildRoles(id: id).decode()
-        let stickers = try await client.listGuildStickers(guildId: id).decode()
+        let channels = try await inventoryRequest(timeout: requestTimeout) { try await client.listGuildChannels(guildId: id) }.decode()
+        let roles = try await inventoryRequest(timeout: requestTimeout) { try await client.listGuildRoles(id: id) }.decode()
+        let stickers = try await inventoryRequest(timeout: requestTimeout) { try await client.listGuildStickers(guildId: id) }.decode()
         func parse(_ raw: String) throws -> UInt64 {
             guard let id = UInt64(raw), id != 0 else { throw TransferError("Could not verify server inventory.") }
             return id
@@ -297,10 +339,11 @@ actor SettingsTransfer {
         var failures: [UInt64: SyncInventory.Failure] = [:]
         // Guild channel listings omit threads, including archived ones. Never clear an
         // allowlist just because the bot could not verify a missing entry.
-        for requested in requestedChannels.subtracting(known).sorted() {
+        let unlisted = requestedChannels.subtracting(known).sorted()
+        for (index, requested) in unlisted.enumerated() {
             let target = ChannelSnowflake(String(requested))
             do {
-                let response = try await client.getChannel(id: target)
+                let response = try await inventoryRequest(timeout: requestTimeout) { try await client.getChannel(id: target) }
                 if response.httpResponse.status.code == 404,
                    (try? response.httpResponse.decodeJSONError())?.code == .unknownChannel { continue }
                 let channel = try response.decode()
@@ -309,13 +352,20 @@ actor SettingsTransfer {
                 }
                 if owner == id { known.insert(requested) }
             } catch {
+                let failure = try inventoryFailure(error)
                 guard forSync else { throw TransferError("Could not verify channel \(requested). Nothing was saved.") }
-                failures[requested] = try inventoryFailure(error)
+                if error is InventoryTimeout {
+                    // Stop issuing requests while the timed-out lookup may still be in flight.
+                    for pending in unlisted[index...] { failures[pending] = .unavailable }
+                    break
+                }
+                failures[requested] = failure
             }
         }
         let current = try GuildInventory(channels: known,
                                          roles: Set(roles.map { try parse($0.id.rawValue) }),
                                          stickers: Set(stickers.map { try parse($0.id.rawValue) }))
+        try Task.checkCancellation()
         return (current, failures)
     }
 
