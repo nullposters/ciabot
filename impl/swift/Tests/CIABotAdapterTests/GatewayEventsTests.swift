@@ -1095,11 +1095,14 @@ extension SyncGatewayTests {
         let store = try await GuildStore.open(settings: settings)
         let channel = TestSyncChannel()
         let (blocked, release) = AsyncStream<Void>.makeStream()
+        let (permissionsBlocked, releasePermissions) = AsyncStream<Void>.makeStream()
         let client = RecordingDiscordClient { call in
             switch call.request.endpoint {
             case .api(.getChannel(let id)) where blockChannelLookup && id == "1",
                  .api(.listMessages(let id)) where !blockChannelLookup && id == "1":
                 for await _ in blocked {}
+            case .api(.getGuild(let id)) where initialDisconnect && id == "2":
+                for await _ in permissionsBlocked {}
             case .api(.createInteractionResponse): return .init(204)
             case .api(.updateOriginalInteractionResponse): return .init()
             default: break
@@ -1125,20 +1128,28 @@ extension SyncGatewayTests {
         ])
         let losing = Array((1...100).filter(Self.peerWins).prefix(2))
         try #require(losing.count == 2)
-        let messageGuild = initialDisconnect ? "4" : "2"
         let creates = try losing.map {
-            try decode(Gateway.MessageCreate.self, message(["id": String($0), "guild_id": messageGuild]))
+            try decode(Gateway.MessageCreate.self, message(["id": String($0), "guild_id": "2"]))
         }
-        let details = try decode(Gateway.GuildCreate.self, guild(messageGuild, channels: [["id": "50", "type": 0]]))
-        let payloads: [Gateway.Event.Payload] = try [
+        let details = try decode(Gateway.GuildCreate.self, guild("2", channels: [["id": "50", "type": 0]]))
+        var payloads: [Gateway.Event.Payload] = try [
             .guildCreate(details),
             Self.peerStatus("online"), .messageCreate(creates[0]), Self.peerStatus("offline"),
             .messageCreate(creates[1]), Self.peerStatus("online"),
         ]
+        let unrelated = losing.map { $0 + 100 }
+        if initialDisconnect {
+            let elsewhere = try decode(Gateway.GuildCreate.self, guild("4", channels: [["id": "51", "type": 0]]))
+            payloads.append(.guildCreate(elsewhere))
+            payloads += try unrelated.map {
+                .messageCreate(try decode(Gateway.MessageCreate.self,
+                    message(["id": String($0), "guild_id": "4", "channel_id": "51"])))
+            }
+        }
         let ready = try #require(try GatewayBoundary.ready.event())
         let (events, input) = AsyncStream<Gateway.Event>.makeStream()
         let running = Task { try await gateway.run(events) }
-        defer { release.finish(); input.finish(); running.cancel() }
+        defer { release.finish(); releasePermissions.finish(); input.finish(); running.cancel() }
         input.yield(ready)
         #expect(await waitForGatewayCondition {
             await client.calls.contains {
@@ -1151,6 +1162,15 @@ extension SyncGatewayTests {
         })
         for payload in payloads { input.yield(.init(opcode: .dispatch, data: payload)) }
         if startup == .disconnect || initialDisconnect { input.yield(.init(opcode: .reconnect)) }
+        let replayedUnrelated = unrelated[0] + 200
+        if initialDisconnect {
+            let inSyncGuild = try decode(Gateway.MessageCreate.self,
+                message(["id": String(losing[0] + 200), "guild_id": "2"]))
+            let outsideSync = try decode(Gateway.MessageCreate.self,
+                message(["id": String(replayedUnrelated), "guild_id": "4", "channel_id": "51"]))
+            input.yield(.init(opcode: .dispatch, data: .messageCreate(inSyncGuild)))
+            input.yield(.init(opcode: .dispatch, data: .messageCreate(outsideSync)))
+        }
         input.yield(.init(opcode: .dispatch, data: .interactionCreate(interaction)))
         #expect(await waitForGatewayCondition {
             await client.calls.contains { if case .api(.createInteractionResponse) = $0.request.endpoint { true } else { false } }
@@ -1158,13 +1178,16 @@ extension SyncGatewayTests {
         if roleOnly { #expect(await waitForGatewayCondition { await received.entries.count == 2 }) }
         else if startup == .state || initialDisconnect { #expect(await received.entries.isEmpty) }
         release.finish()
-        let expected = roleOnly || initialDisconnect ? losing.map(UInt64.init) : [UInt64(losing[1])]
+        let expected = initialDisconnect ? (unrelated + [replayedUnrelated]).map(UInt64.init) :
+            (roleOnly ? losing.map(UInt64.init) : [UInt64(losing[1])])
         #expect(await waitForGatewayCondition { await received.entries.map { $0.0.messageID } == expected })
+        releasePermissions.finish()
         input.finish()
         try await running.value
         if initialDisconnect {
             #expect(await received.currentIDs.isEmpty)
-            #expect(try await store.leaderboard("js", for: 4).entries.map(\.count) == [2])
+            #expect(try await store.leaderboard("js", for: 2).entries.isEmpty)
+            #expect(try await store.leaderboard("js", for: 4).entries.map(\.count) == [3])
         }
         #expect(await sync.activeGuild == nil)
         await sync.shutdown()

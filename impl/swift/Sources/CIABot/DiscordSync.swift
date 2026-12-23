@@ -28,6 +28,8 @@ actor DiscordSync {
     private var generation: UInt64 = 0
     private(set) var validatedGuild: UInt64?
     private var discoveredGuild: UInt64?
+    private var discoveryWaiters: [UUID: AsyncStream<UInt64>.Continuation] = [:]
+    private var gatewayEnded = false
     private var capturing = false
     private var replayComplete = false
     private var captureWaiters: [UUID: (guild: UInt64, ready: AsyncStream<Void>.Continuation)] = [:]
@@ -109,6 +111,39 @@ actor DiscordSync {
 
     var potentialStateGuild: UInt64? { validatedGuild ?? settings.syncState?.expectedGuild ?? discoveredGuild }
 
+    /// An interrupted first check may leave a receipt waiting for the channel's server.
+    func waitForStateGuild() async throws -> UInt64? {
+        try Task.checkCancellation()
+        guard !stopped else { return nil }
+        if let guild = potentialStateGuild { return guild }
+        guard !gatewayEnded else { throw CancellationError() }
+        let id = UUID()
+        let (guilds, result) = AsyncStream<UInt64>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        discoveryWaiters[id] = result
+        defer { discoveryWaiters.removeValue(forKey: id) }
+        for await guild in guilds {
+            try Task.checkCancellation()
+            return guild
+        }
+        try Task.checkCancellation()
+        if stopped { return nil }
+        throw CancellationError()
+    }
+
+    func beginGatewayEvents() { gatewayEnded = false }
+
+    func endGatewayEvents() {
+        gatewayEnded = true
+        finishDiscovery()
+    }
+
+    private func finishDiscovery(guild: UInt64? = nil) {
+        for waiter in discoveryWaiters.values {
+            if let guild { waiter.yield(guild) }
+            waiter.finish()
+        }
+    }
+
     static let replayPendingReply = "This bot is catching up on server sync. Please try again shortly."
 
     // The initial acknowledgement must pick its visibility without waiting on I/O.
@@ -155,8 +190,12 @@ actor DiscordSync {
     }
 
     private func discoverGuild(_ guild: UInt64, generation checking: UInt64) {
-        guard !stopped, connected, checking == generation else { return }
+        guard !stopped else { return }
+        // The channel ID identifies the same server across gateway sessions. Its
+        // privacy and permissions still have to be checked in the current session.
         discoveredGuild = guild
+        finishDiscovery(guild: guild)
+        guard connected, checking == generation else { return }
         releaseCaptureWaiters(allowWrites: true, except: guild)
     }
 
@@ -219,6 +258,7 @@ actor DiscordSync {
                 guard checking == generation else { continue }
                 stopped = true
                 diagnostic("Sync is disabled. \(error.description)")
+                finishDiscovery()
                 releaseCaptureWaiters(allowWrites: true)
                 await store.stopSync()
                 return nil
@@ -490,6 +530,7 @@ actor DiscordSync {
 
     func shutdown() async {
         stopped = true
+        finishDiscovery()
         releaseCaptureWaiters(allowWrites: false)
         suspendDelivery()
         validation?.cancel()

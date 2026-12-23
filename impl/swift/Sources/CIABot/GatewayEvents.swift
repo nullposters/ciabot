@@ -102,15 +102,21 @@ actor GatewayEvents {
     }
 
     private struct PendingElection: Sendable {
-        let validation: Task<UInt64?, Never>
+        let validation: SyncCheck?
         let knownGuild: UInt64?
         let couldAct: Bool
         let session: UInt64
     }
 
     private enum SyncValidation {
-        case pending(Task<UInt64?, Never>)
+        case pending(SyncCheck)
         case settled(UInt64?)
+    }
+
+    // The gateway actor owns each check, including after a newer check replaces it.
+    private final class SyncCheck: @unchecked Sendable {
+        struct Result { let guild: UInt64? }
+        var result: Result?
     }
 
     private enum Queued: Sendable {
@@ -137,6 +143,7 @@ actor GatewayEvents {
     private let state: SyncStateSettings?
     private var validation: SyncValidation?
     private var validationVersion: UInt64 = 0
+    private var electionWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
     private var presence: SyncPresence
     private let presenceInterval: Duration
     private let messageHandler: Handler
@@ -165,6 +172,7 @@ actor GatewayEvents {
     func run<Events: AsyncSequence & Sendable>(_ events: Events, readiness: GatewayReadiness? = nil,
                                                connection: GatewayConnection? = nil) async throws
         where Events.Element == Gateway.Event {
+        await sync?.beginGatewayEvents()
         let presenceProbe = state.map { _ in Task { await reconcilePresence() } }
         defer { presenceProbe?.cancel() }
         let (ordered, queue) = AsyncStream<Queued>.makeStream()
@@ -214,10 +222,10 @@ actor GatewayEvents {
                 }
             } catch {
                 try? readiness?.clear()
-                await invalidateSession()
+                await endGatewayEvents()
                 throw error
             }
-            await invalidateSession()
+            await endGatewayEvents()
             try readiness?.clear()
         }
     }
@@ -248,18 +256,19 @@ actor GatewayEvents {
             var election: PendingElection?
             if let state, let sync, state.expectedGuild.map({ $0 == guild }) ?? true,
                let message = UInt64(raw.id.rawValue), let me = UInt64(botID.rawValue) {
-                func couldAct() -> Bool {
-                    SyncElection.winner(message: message, bot: me, act: state.act, onlinePeers: online) == me
-                }
+                let couldAct = SyncElection.winner(message: message, bot: me, act: state.act, onlinePeers: online) == me
                 switch checking {
-                case .pending(let task):
+                case .pending(let check):
                     let known = await sync.validatedGuild ?? state.expectedGuild
                     if let known, known != guild { break }
-                    election = PendingElection(validation: task, knownGuild: known, couldAct: couldAct(), session: session)
+                    election = PendingElection(validation: check, knownGuild: known, couldAct: couldAct, session: session)
                 case .settled(let validated):
-                    if validated == guild, !couldAct() { return nil }
+                    if validated == guild, !couldAct { return nil }
+                    if validated == nil, !couldAct, awaitingSession || sessionIsCurrent?() == false {
+                        election = PendingElection(validation: nil, knownGuild: nil, couldAct: false, session: session)
+                    }
                 case nil:
-                    if await sync.activeGuild == guild, !couldAct() { return nil }
+                    if !couldAct, await sync.activeGuild == guild { return nil }
                 }
             }
             guard pending.count < pendingLimit else {
@@ -294,6 +303,7 @@ actor GatewayEvents {
         case .ready, .resumed:
             invalidatePending()
             sessionVersion &+= 1
+            notifyElectionWaiters()
             awaitingSession = false
             sessionIsCurrent = session
             await checkSync(payload)
@@ -315,11 +325,39 @@ actor GatewayEvents {
               state != nil, session == sessionVersion else { return }
         validationVersion &+= 1
         let version = validationVersion
-        validation = .pending(checking)
+        let check = SyncCheck()
+        validation = .pending(check)
         Task {
             let guild = await checking.value
+            check.result = .init(guild: guild)
             if validationVersion == version { validation = .settled(guild) }
+            notifyElectionWaiters()
         }
+    }
+
+    private func notifyElectionWaiters() {
+        for waiter in electionWaiters.values { waiter.yield(()) }
+    }
+
+    private func electionGuild(_ election: PendingElection) async throws -> UInt64? {
+        let id = UUID()
+        let (updates, waiter) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        electionWaiters[id] = waiter
+        defer { electionWaiters.removeValue(forKey: id) }
+        waiter.yield(())
+        for await _ in updates {
+            try Task.checkCancellation()
+            let result = election.validation?.result
+            if let guild = result?.guild { return guild }
+            let interrupted = election.session != sessionVersion || sessionIsCurrent?() == false
+            // A disconnected receipt still uses its original election once the channel is identified.
+            if !election.couldAct, election.validation == nil || interrupted {
+                if let guild = election.knownGuild { return guild }
+                return try await sync?.waitForStateGuild()
+            }
+            if result != nil { return nil }
+        }
+        throw CancellationError()
     }
 
     func presenceRefused() { presence.refused() }
@@ -358,12 +396,18 @@ actor GatewayEvents {
 
     func socketClosed() async { await invalidateSession(socketClosed: true) }
 
+    private func endGatewayEvents() async {
+        await invalidateSession()
+        await sync?.endGatewayEvents()
+    }
+
     private func invalidateSession(socketClosed: Bool = false) async {
         if socketClosed, sessionIsCurrent?() == true { return }
         invalidatePending()
         guard !awaitingSession else { return }
         awaitingSession = true
         sessionVersion &+= 1
+        notifyElectionWaiters()
         validationVersion &+= 1
         let version = validationVersion
         let guild = await sync?.gatewayDisconnected(socketClosed: socketClosed)
@@ -397,10 +441,14 @@ actor GatewayEvents {
             // Wait for sync to start before applying the original election or making any changes.
             // The read-only dossier snapshot already reserved its place before later commands.
             if let election {
-                let validated = await election.validation.value
-                // Preserve a queued loss in a known sync guild if a disconnect interrupted validation.
-                let guild = validated ?? (election.session != sessionVersion ? election.knownGuild : nil)
-                if !election.couldAct, let guild, create.original.guild_id == GuildSnowflake(guild) {
+                do {
+                    if let guild = try await electionGuild(election), !election.couldAct,
+                       create.original.guild_id == GuildSnowflake(guild) {
+                        finish(create)
+                        return nil
+                    }
+                } catch {
+                    // The stream ended before the server could be identified.
                     finish(create)
                     return nil
                 }
