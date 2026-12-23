@@ -337,6 +337,7 @@ actor PostgreSQLDatabase: StoreDatabase {
             guild text COLLATE "C" NOT NULL, kind text COLLATE "C" NOT NULL,
             message text COLLATE "C" NOT NULL, seen_at double precision NOT NULL,
             pending_item text COLLATE "C", displaced integer NOT NULL DEFAULT 0,
+            pending_count_author text COLLATE "C", pending_count_at double precision,
             PRIMARY KEY (guild, kind, message))
         """,
         "CREATE INDEX sync_pending ON sync_seen (guild, pending_item) WHERE pending_item IS NOT NULL",
@@ -347,22 +348,11 @@ actor PostgreSQLDatabase: StoreDatabase {
             message text COLLATE "C" NOT NULL, position integer NOT NULL,
             PRIMARY KEY (guild, item))
         """,
-    ], [
         """
         CREATE TABLE sync_channel_items (
             guild_id text COLLATE "C" NOT NULL REFERENCES guilds(id) ON DELETE CASCADE,
             item text COLLATE "C" NOT NULL, PRIMARY KEY (guild_id, item))
         """,
-        """
-        INSERT INTO sync_channel_items (guild_id, item)
-        SELECT guild_id, 'dossier:' || user_id FROM dossier_people WHERE guild_id IN (SELECT guild FROM sync_cursor)
-        UNION ALL
-        SELECT guild_id, 'counts:' || name FROM tallies WHERE guild_id IN (SELECT guild FROM sync_cursor)
-        """,
-    ], [
-        "ALTER TABLE sync_seen ADD COLUMN pending_count_author text COLLATE \"C\"",
-        "ALTER TABLE sync_seen ADD COLUMN pending_count_at double precision",
-    ], [
         """
         CREATE TABLE sync_deferred_tally_counts (
             guild_id text COLLATE "C" NOT NULL, item text COLLATE "C" NOT NULL, author_id text COLLATE "C" NOT NULL,
@@ -370,5 +360,5 @@ actor PostgreSQLDatabase: StoreDatabase {
             PRIMARY KEY (guild_id, item, author_id),
             FOREIGN KEY (guild_id, item) REFERENCES sync_channel_items(guild_id, item) ON DELETE CASCADE)
         """,
-    ] + StoreSession.migrateDeferredTallyCredits]
+    ]]
 }
