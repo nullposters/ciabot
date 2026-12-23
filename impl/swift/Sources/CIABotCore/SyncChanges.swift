@@ -5,15 +5,15 @@ import Foundation
 enum SyncChange: Sendable {
     case settings, pause, counts(String), raads(UInt64)
     case dossier(UInt64, includeDays: Bool), forget(UInt64), reenlist(UInt64, includeDays: Bool)
-    case delta(SyncEvent)
+    case delta(SyncEvent, generation: UUID? = nil)
 
     var key: String {
         switch self {
         case .settings: "settings"
         case .pause: "pause"
-        case let .counts(name), let .delta(.count(name, _, _, _)): "counts:" + name
+        case let .counts(name), let .delta(.count(name, _, _, _), _): "counts:" + name
         case let .dossier(user, _), let .forget(user), let .reenlist(user, _),
-             let .delta(.record(user, _, _, _)): "dossier:\(user)"
+             let .delta(.record(user, _, _, _), _): "dossier:\(user)"
         case .raads(let user): "raads:\(user)"
         case .delta: preconditionFailure("Only count and record are deltas")
         }
@@ -44,8 +44,6 @@ struct SyncSession {
     var deltas = ArraySlice<SyncChange>()
     var replacements: [String: SyncChange] = [:]
     var recordsBeforeForget = [SyncChange]()
-    // While the pair is uploading, a peer may still record messages against the old file.
-    var previousReenlistments = Set<UInt64>()
     // A POST receipt can arrive before an earlier peer event is read.
     var sentReplacements: [String: UInt64] = [:]
     var sentResets: [String: UInt64] = [:]
@@ -53,7 +51,7 @@ struct SyncSession {
     mutating func discardRecords(for users: Set<UInt64>) {
         guard !users.isEmpty else { return }
         deltas.removeAll { change in
-            guard case let .delta(.record(user, _, _, _)) = change else { return false }
+            guard case let .delta(.record(user, _, _, _), _) = change else { return false }
             return users.contains(user)
         }
         // A receipt may still arrive. Only change the payload once we know it needs sending.
@@ -91,7 +89,7 @@ struct SyncSession {
             case .forget:
                 // Keep old records ahead of the deletion, even across several forgets in one flush.
                 deltas.removeAll { delta in
-                    guard case .delta(.record(user, _, _, _)) = delta else { return false }
+                    guard case .delta(.record(user, _, _, _), _) = delta else { return false }
                     recordsBeforeForget.append(delta)
                     return true
                 }
@@ -120,7 +118,7 @@ extension GuildStore {
     private func outgoing(_ change: SyncChange, current: SyncSession, now: Date) async throws -> SyncEvent? {
         let guild = current.guild
         switch change {
-        case .delta(let event): return event
+        case .delta(let event, _): return event
         case .settings: return try await .settings(settingsDocument(guild: guild))
         case .pause:
             let settings = try await requireSettings(for: guild)
@@ -139,13 +137,7 @@ extension GuildStore {
             guard let person = try await storedPerson(guild: guild, user: user) else { return nil }
             let today = try Self.day(at: now)
             // Dossier replacements also replicate future days accepted by data imports.
-            var recorded = try await days(guild: guild, user: user, from: today - 89, through: .max)
-            if current.previousReenlistments.contains(user), current.replacements[change.key] == nil {
-                // A reset since the last delivery may have displaced these queued records.
-                var file = ActivityDataFile(dossiers: [user: .init(enlistedAt: person.enlistedAt, days: recorded)])
-                try await includeDisplacedCredits(current, in: &file, now: now)
-                recorded = file.dossiers?[user]?.days ?? recorded
-            }
+            let recorded = try await days(guild: guild, user: user, from: today - 89, through: .max)
             return .dossier(user: user, enlisted: person.enlistedAt, days: recorded)
         case .raads(let user):
             return try await .raads(user: user, score: storedRaadsScore(for: guild, user: user))
@@ -158,11 +150,9 @@ extension GuildStore {
     package func prepareSyncDelivery(guild: UInt64, now: Date, push: Bool = false,
                                      diagnostic: @Sendable (String) -> Void = { _ in }) async throws -> SyncDelivery {
         var frozen: [SyncBatch]?
-        var reenlistments = Set<UInt64>()
         return try await transaction(writing: false, afterCommit: {
             if let frozen {
                 syncSession?.prepared = frozen[...]
-                syncSession?.previousReenlistments = reenlistments
                 syncSession?.deltas = []
                 syncSession?.replacements.removeAll()
                 syncSession?.recordsBeforeForget.removeAll()
@@ -175,7 +165,6 @@ extension GuildStore {
             }
             let batches = try await encodeChanges(current, now: now, diagnostic: diagnostic)
             let snapshot = push ? try await snapshotData(current, now: now) : nil
-            for case .reenlist(let user, _) in current.replacements.values { reenlistments.insert(user) }
             frozen = batches
             return SyncDelivery(batches: batches, snapshot: snapshot)
         }
@@ -188,6 +177,7 @@ extension GuildStore {
         let overhead = try SyncEnvelope.encode(guild: guild, events: []).count
         var bytes = overhead
         var events = [SyncEvent]()
+        var generations: [Int: UUID] = [:]
         var replacements = Set<String>(), resets = Set<String>()
         var batches = [SyncBatch]()
 
@@ -197,9 +187,10 @@ extension GuildStore {
                 if case .record(let user, let message, _, _) = event { return (user, message) }
                 return nil
             }
-            batches.append(try SyncBatch(data: SyncEnvelope.encode(guild: guild, events: events),
-                                         replacements: replacements, resets: resets, records: records))
+            let data = try SyncEnvelope.encode(guild: guild, events: events, dossierGenerations: generations)
+            batches.append(SyncBatch(data: data, replacements: replacements, resets: resets, records: records))
             events.removeAll(keepingCapacity: true)
+            generations.removeAll(keepingCapacity: true)
             replacements.removeAll()
             resets.removeAll()
             bytes = overhead
@@ -212,12 +203,6 @@ extension GuildStore {
         var beforeDeclarations = current.recordsBeforeForget
         var afterDeclarations = current.deltas
         var declarations = [SyncChange](), remaining = [SyncChange]()
-        // Cover duplicate intake across the upload cutoff. Only reconcile if the
-        // fresh records are still queued and no newer command owns this file.
-        for user in current.previousReenlistments.sorted() {
-            let change = SyncChange.dossier(user, includeDays: true)
-            if deltaKeys.contains(change.key), current.replacements[change.key] == nil { remaining.append(change) }
-        }
         for change in current.replacements.values.sorted(by: { $0.key < $1.key }) {
             switch change {
             case .settings where declaresTally:
@@ -226,7 +211,7 @@ extension GuildStore {
                 let names = Set(try await storedTallies(for: guild).all.map(\.name))
                 afterDeclarations = []
                 for delta in current.deltas {
-                    if case let .delta(.count(name, _, _, _)) = delta, !names.contains(name) {
+                    if case let .delta(.count(name, _, _, _), _) = delta, !names.contains(name) {
                         beforeDeclarations.append(delta)
                     } else { afterDeclarations.append(delta) }
                 }
@@ -239,10 +224,7 @@ extension GuildStore {
                     originalDeclarations.append(.dossier(user, includeDays: false))
                 }
                 declarations.append(change)
-                // The peer may have seen a fresh message against the old file already.
-                if includeDays || deltaKeys.contains(change.key) {
-                    remaining.append(.dossier(user, includeDays: true))
-                }
+                if includeDays { remaining.append(.dossier(user, includeDays: true)) }
             case let .dossier(user, includeDays) where deltaKeys.contains(change.key):
                 // Peers must remember each record's source before installing the imported totals.
                 declarations.append(.dossier(user, includeDays: false))
@@ -266,8 +248,15 @@ extension GuildStore {
             }
             // Peers must see a real deletion even when the new enlistment has the same
             // timestamp. Keep it adjacent to the declaration across both batch limits.
+            let generation: UUID?
+            switch change {
+            case .delta(_, let id): generation = id
+            case .reenlist(let user, _):
+                generation = try await storedPerson(guild: guild, user: user)?.syncGeneration
+            default: generation = nil
+            }
             var deletion: SyncEvent?
-            var size = try SyncEnvelope.encodeEvent(event).count
+            var size = try SyncEnvelope.encodeEvent(event, generation: generation).count
             if case .reenlist(let user, _) = change {
                 let forget = SyncEvent.dossier(user: user, enlisted: nil, days: nil)
                 size += try SyncEnvelope.encodeEvent(forget).count + 1
@@ -287,6 +276,7 @@ extension GuildStore {
                 events.append(deletion)
                 resets.insert(change.key)
             }
+            generations[events.count] = generation
             events.append(event)
             switch event {
             case .count, .record: continue
@@ -327,13 +317,16 @@ extension GuildStore {
         }) {
             guard let current = syncSession, var next = current.prepared.first, next.id == batch.id,
                   let envelope = SyncEnvelope.decode(next.data, guild: current.guild) else { throw StoreError.invalidStoredValue }
-            let kept = envelope.events.filter { event in
-                guard case let .record(_, message, _, _) = event else { return true }
-                return !next.withdrawn.contains(message)
+            var events = [SyncEvent]()
+            var generations: [Int: UUID] = [:]
+            for (index, event) in envelope.events.enumerated() {
+                if case let .record(_, message, _, _) = event, next.withdrawn.contains(message) { continue }
+                generations[events.count] = envelope.dossierGenerations[index]
+                events.append(event)
             }
             try await session.retireDossierCredits(guild: current.guild, messages: Array(next.withdrawn))
-            guard !kept.isEmpty else { return nil }
-            next.data = try SyncEnvelope.encode(guild: current.guild, events: kept)
+            guard !events.isEmpty else { return nil }
+            next.data = try SyncEnvelope.encode(guild: current.guild, events: events, dossierGenerations: generations)
             let withdrawn = next.withdrawn
             next.records.removeAll { withdrawn.contains($0.message) }
             next.withdrawn.removeAll()
@@ -418,13 +411,13 @@ extension GuildStore {
         let today = try Self.day(at: now)
         for change in current.deltas {
             switch change {
-            case let .delta(.count(name, user, message, at)):
+            case let .delta(.count(name, user, message, at), _):
                 guard displaced[change.key]?.remove(message) != nil, data.tallies?[name] != nil else { continue }
                 let previous = data.tallies?[name]?[user]
                 let count = previous?.total ?? 0
                 guard count < .max else { throw StoreError.invalidStoredValue }
                 data.tallies?[name]?[user] = .init(total: count + 1, lastCountedAt: max(previous?.lastCountedAt ?? at, at))
-            case let .delta(.record(user, message, day, totals)):
+            case let .delta(.record(user, message, day, totals), _):
                 guard displaced[change.key]?.remove(message) != nil, (today - 89...today).contains(day),
                       let person = data.dossiers?[user] else { continue }
                 var days = person.days

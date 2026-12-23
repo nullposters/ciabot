@@ -286,7 +286,7 @@ struct StoreSession: Sendable {
     }
 
     func dossierSummaries(for users: [UInt64], guild: UInt64) async throws
-        -> [UInt64: (enlistedAt: Date, dayCount: Int)] {
+        -> [UInt64: (enlistedAt: Date, dayCount: Int, syncGeneration: UUID?)] {
         let (placeholders, bindings) = Self.userBatch(users, guild: guild)
         let rows = try await database.query("""
             SELECT p.user_id, p.enlisted, p.generation,
@@ -295,10 +295,10 @@ struct StoreSession: Sendable {
             WHERE p.guild_id = $1 AND p.user_id IN (\(placeholders))
             """, bindings)
         return try Dictionary(uniqueKeysWithValues: rows.map { row in
-            guard row.column("generation")?.string != nil, let dayCount = row.column("day_count")?.integer else {
+            guard let token = row.column("generation")?.string, let dayCount = row.column("day_count")?.integer else {
                 throw GuildStore.StoreError.invalidStoredValue
             }
-            return (try row.id("user_id"), (try row.enlistedAt(), dayCount))
+            return (try row.id("user_id"), (try row.enlistedAt(), dayCount, DossierEnlistment.syncGeneration(in: token)))
         })
     }
 
@@ -392,16 +392,18 @@ struct StoreSession: Sendable {
     }
 
     /// The import transaction covers the cascading delete and every insert.
-    func replaceDossierBatch(_ dossiers: [(user: UInt64, snapshot: DossierSnapshot)], for guild: UInt64) async throws {
+    func replaceDossierBatch(_ dossiers: [(user: UInt64, snapshot: DossierSnapshot, syncGeneration: UUID?)],
+                             for guild: UInt64) async throws {
         guard !dossiers.isEmpty else { return }
         let (placeholders, bindings) = Self.userBatch(dossiers.map(\.user), guild: guild)
         _ = try await database.query("""
             DELETE FROM dossier_people WHERE guild_id = $1 AND user_id IN (\(placeholders))
             """, bindings)
         try await insertBatch(dossiers, into: "dossier_people (guild_id, user_id, enlisted, generation)",
-                              sharing: [.id(guild)]) { user, snapshot in
-            // Replacing a dossier changes consent even when the timestamp stays the same.
-            let person = try DossierEnlistment.fresh(guild: guild, user: user, at: snapshot.enlistedAt)
+                              sharing: [.id(guild)]) { user, snapshot, generation in
+            // Replacing a dossier changes local consent even when the timestamp stays the same.
+            let person = try DossierEnlistment.fresh(guild: guild, user: user, at: snapshot.enlistedAt,
+                                                     syncGeneration: generation)
             return [.id(user), .float(person.enlistedAt.timeIntervalSince1970), .text(person.generation)]
         }
         try await insertDossierDays(dossiers.map { ($0.user, $0.snapshot.days) }, for: guild)

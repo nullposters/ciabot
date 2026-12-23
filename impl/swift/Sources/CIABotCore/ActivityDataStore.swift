@@ -123,7 +123,7 @@ extension GuildStore {
                 stored[user]?.enlistedAt == person.enlistedAt && stored[user]?.dayCount == person.days.count
             }
             let unchanged = try await session.dossiersWithMatchingDays(Dictionary(uniqueKeysWithValues: candidates), for: guild)
-            var replacedPeople = [(user: UInt64, snapshot: DossierSnapshot)]()
+            var replacedPeople = [(user: UInt64, snapshot: DossierSnapshot, syncGeneration: UUID?)]()
             var replacedDays = [(user: UInt64, days: [Int: DossierTotals])]()
             for (user, person) in incoming where !unchanged.contains(user) {
                 let previousDayCount = stored[user]?.dayCount ?? 0
@@ -132,7 +132,7 @@ extension GuildStore {
                 if preserveEnlistments && stored[user]?.enlistedAt == person.enlistedAt {
                     replacedDays.append((user, person.days))
                 } else {
-                    replacedPeople.append((user, person))
+                    replacedPeople.append((user, person, stored[user]?.syncGeneration))
                 }
             }
             if apply {

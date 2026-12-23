@@ -14,6 +14,12 @@ enum SyncEvent: Sendable {
 
 package struct SyncEnvelope: Sendable {
     let events: [SyncEvent]
+    let dossierGenerations: [Int: UUID]
+
+    init(events: [SyncEvent], dossierGenerations: [Int: UUID] = [:]) {
+        self.events = events
+        self.dossierGenerations = dossierGenerations
+    }
 
     package static func accepts(author: UInt64, bot: UInt64, peers: Set<UInt64>, isBot: Bool, webhook: Bool) -> Bool {
         !webhook && isBot && (author == bot || peers.contains(author))
@@ -31,7 +37,18 @@ package struct SyncEnvelope: Sendable {
         guard reader.unsigned(object["ciabot_sync"]) == 1,
               reader.id(object["server"], at: "server") == guild,
               let array = object["events"] as? [Any], array.count <= 1_000 else { return nil }
-        return Self(events: array.map { (try? decodeEvent($0)) ?? .invalid })
+        let events = array.map { (try? decodeEvent($0)) ?? .invalid }
+        var generations: [Int: UUID] = [:]
+        for (index, event) in events.enumerated() {
+            switch event {
+            case .record, .dossier(_, .some, nil):
+                if let value = (array[index] as? [String: Any])?["generation"] as? String {
+                    generations[index] = UUID(uuidString: value)
+                }
+            default: break
+            }
+        }
+        return Self(events: events, dossierGenerations: generations)
     }
 
     private static func decodeEvent(_ raw: Any) throws -> SyncEvent {
@@ -90,18 +107,21 @@ package struct SyncEnvelope: Sendable {
         }
     }
 
-    static func encode(guild: UInt64, events: [SyncEvent]) throws -> Data {
+    static func encode(guild: UInt64, events: [SyncEvent], dossierGenerations: [Int: UUID] = [:]) throws -> Data {
         guard events.count <= 1_000 else { throw TransferError("Sync message exceeds 1,000 events.") }
-        let bytes = try ActivityKeys.write(["ciabot_sync": 1, "server": String(guild), "events": events.map(eventObject)])
+        let objects = try events.enumerated().map { index, event in
+            try eventObject(event, generation: dossierGenerations[index])
+        }
+        let bytes = try ActivityKeys.write(["ciabot_sync": 1, "server": String(guild), "events": objects])
         guard bytes.count <= ActivityDataFile.maxBytes else { throw TransferError("Sync attachment exceeds 8 MiB (\(bytes.count) bytes).") }
         return bytes
     }
 
-    static func encodeEvent(_ event: SyncEvent) throws -> Data {
-        try ActivityKeys.write(eventObject(event))
+    static func encodeEvent(_ event: SyncEvent, generation: UUID? = nil) throws -> Data {
+        try ActivityKeys.write(eventObject(event, generation: generation))
     }
 
-    private static func eventObject(_ event: SyncEvent) throws -> [String: Any] {
+    private static func eventObject(_ event: SyncEvent, generation: UUID?) throws -> [String: Any] {
         switch event {
         case .settings(let file):
             return ["type": "settings", "file": file]
@@ -116,10 +136,14 @@ package struct SyncEnvelope: Sendable {
         case let .counts(name, counts):
             return ["type": "counts", "tally": name, "counts": ActivityDataFile.countsObject(counts)]
         case let .record(user, message, day, totals):
-            return ["type": "record", "user": String(user), "message": String(message), "day": day, "totals": ActivityDataFile.totalsObject(totals)]
+            var object: [String: Any] = ["type": "record", "user": String(user), "message": String(message),
+                                         "day": day, "totals": ActivityDataFile.totalsObject(totals)]
+            object["generation"] = generation?.uuidString
+            return object
         case let .dossier(user, enlisted, days):
             var object: [String: Any] = ["type": "dossier", "user": String(user), "enlisted": enlisted.map { $0.timeIntervalSince1970 as Any } ?? NSNull()]
             if let days { object["days"] = ActivityDataFile.daysObject(days) }
+            object["generation"] = generation?.uuidString
             return object
         case let .raads(user, score):
             return ["type": "raads", "user": String(user), "score": score.map { $0 as Any } ?? NSNull()]

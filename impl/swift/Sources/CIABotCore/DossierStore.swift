@@ -86,10 +86,21 @@ package struct DossierEnlistment: Equatable, Sendable {
     let generation: String
     package let enlistedAt: Date
 
-    static func fresh(guild: UInt64, user: UInt64, at date: Date) throws -> Self {
+    // The local token changes on any replacement. A paired sync enlistment also has a
+    // shared generation that lasts until the file is deleted.
+    var syncGeneration: UUID? { Self.syncGeneration(in: generation) }
+
+    static func syncGeneration(in token: String) -> UUID? {
+        guard let separator = token.firstIndex(of: ":") else { return nil }
+        return UUID(uuidString: String(token[token.index(after: separator)...]))
+    }
+
+    static func fresh(guild: UInt64, user: UInt64, at date: Date, syncGeneration: UUID? = nil) throws -> Self {
         let timestamp = date.timeIntervalSince1970
         guard timestamp.isFinite, timestamp >= 0, user != 0 else { throw GuildStore.StoreError.invalidStoredValue }
-        return .init(guild: guild, user: user, generation: UUID().uuidString, enlistedAt: date)
+        let local = UUID().uuidString
+        let generation = syncGeneration.map { local + ":" + $0.uuidString } ?? local
+        return .init(guild: guild, user: user, generation: generation, enlistedAt: date)
     }
 }
 
@@ -119,7 +130,11 @@ extension GuildStore {
         try await transaction {
             let settings = try await requireSettings(for: guild)
             guard settings.dossiersEnabled && eligible(settings) else { return false }
-            let added = try await session.insertPerson(.fresh(guild: guild, user: user, at: now))
+            var generation: UUID?
+            if syncSession?.guild == guild, case .forget = syncSession?.replacements[SyncChange.forget(user).key] {
+                generation = UUID()
+            }
+            let added = try await session.insertPerson(.fresh(guild: guild, user: user, at: now, syncGeneration: generation))
             if added, syncSession?.guild == guild {
                 // Keep the old sources for deduplication, but never restore their credit in a new file.
                 try await session.retireDossierCredits(guild: guild, user: user)
@@ -213,7 +228,12 @@ extension GuildStore {
             if let messageID, syncSession?.guild == token.guild {
                 guard try await rememberSyncSource(guild: token.guild, tally: nil, message: messageID,
                                                    pending: "dossier:\(token.user)") else { return false }
-                stage(.delta(.record(user: token.user, message: messageID, day: day, totals: delta)), guild: token.guild)
+                let generation = token.syncGeneration
+                if let generation {
+                    try await rememberDossierGeneration(guild: token.guild, message: messageID, generation: generation)
+                }
+                let event = SyncEvent.record(user: token.user, message: messageID, day: day, totals: delta)
+                stage(.delta(event, generation: generation), guild: token.guild)
             }
             var totals = try await days(guild: token.guild, user: token.user, from: day, through: day)[day] ?? .init()
             try totals.add(delta)

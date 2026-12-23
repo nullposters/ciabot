@@ -81,6 +81,11 @@ private extension StoreSession {
         return !rows.isEmpty
     }
 
+    func sawDossierGeneration(guild: UInt64, message: UInt64, generation: UUID) async throws -> Bool {
+        try await !database.query("SELECT 1 FROM sync_seen WHERE guild = $1 AND kind = $2 AND message = $3",
+                                  [.id(guild), .text("record:" + generation.uuidString), .id(message)]).isEmpty
+    }
+
     // A local credit is visible immediately, before its place in the channel order is known.
     // If a replacement erases it first, the first occurrence in history must add it back.
     // Keep this distinction through a lost HTTP response and a restart.
@@ -171,6 +176,11 @@ extension GuildStore {
                                           message: message, now: now, pending: pending)
     }
 
+    func rememberDossierGeneration(guild: UInt64, message: UInt64, generation: UUID) async throws {
+        let now = syncSession?.now() ?? Date()
+        _ = try await session.remember(guild: guild, kind: "record:" + generation.uuidString, message: message, now: now)
+    }
+
     package func syncCursor(guild: UInt64, channel: UInt64) async throws -> UInt64? {
         try await transaction(writing: false) { try await session.storedCursor(guild, channel) }
     }
@@ -259,9 +269,19 @@ extension GuildStore {
                         if syncSession.sentResets[key] == message { continue }
                         protected.insert(key)
                     }
-                    try await applyEvent(event, guild: guild, version: .init(id: message, position: index),
-                                         now: now, inventory: inventory, pending: protected, pendingResets: pendingResets,
-                                         isSelf: isSelf, forgotten: &forgotten)
+                    let generation: UUID?
+                    switch event {
+                    case .dossier(let user, .some, nil) where index > 0:
+                        // Only a declaration following its own deletion establishes a shared generation.
+                        if case .dossier(user, nil, nil) = envelope.events[index - 1] {
+                            generation = envelope.dossierGenerations[index]
+                        } else { generation = nil }
+                    case .record: generation = envelope.dossierGenerations[index]
+                    default: generation = nil
+                    }
+                    try await applyEvent(event, generation: generation, guild: guild,
+                                         version: .init(id: message, position: index), now: now, inventory: inventory,
+                                         pending: protected, pendingResets: pendingResets, isSelf: isSelf, forgotten: &forgotten)
                 } catch is InvalidSyncEvent {
                     invalid.append(index)
                 } catch is TransferError {
@@ -275,7 +295,7 @@ extension GuildStore {
         }
     }
 
-    private func applyEvent(_ event: SyncEvent, guild: UInt64, version: SyncVersion, now: Date,
+    private func applyEvent(_ event: SyncEvent, generation: UUID?, guild: UInt64, version: SyncVersion, now: Date,
                             inventory: SyncInventory, pending: Set<String>, pendingResets: Set<String>,
                             isSelf: Bool, forgotten: inout Set<UInt64>) async throws {
         let key: String
@@ -291,14 +311,26 @@ extension GuildStore {
             guard day >= today - 89, day <= today, fresh(message, now: now),
                   try await session.channelHas("dossier:\(user)", guild: guild) else { return }
             let person = try await storedPerson(guild: guild, user: user)
+            let activeGeneration = person?.syncGeneration
+            if let generation, generation != activeGeneration { return }
             if pendingResets.contains("dossier:\(user)") || person == nil {
+                if let generation {
+                    try await rememberDossierGeneration(guild: guild, message: message, generation: generation)
+                }
                 try await session.finishCredit(guild: guild, tally: nil, message: message, now: now)
                 return
             }
-            guard try await session.needsCredit(guild: guild, tally: nil, message: message, now: now) else { return }
+            if try await !session.needsCredit(guild: guild, tally: nil, message: message, now: now) {
+                // A credit known only under an older consent does not cover this tagged record.
+                guard let generation, try await !session.sawDossierGeneration(guild: guild, message: message,
+                                                                               generation: generation) else { return }
+            }
             var sum = try await days(guild: guild, user: user, from: day, through: day)[day] ?? .init()
             do { try sum.add(totals) } catch { throw InvalidSyncEvent.invalid }
             try await session.saveDay(guild: guild, user: user, day: day, totals: sum)
+            if let activeGeneration {
+                try await rememberDossierGeneration(guild: guild, message: message, generation: activeGeneration)
+            }
             try await session.finishCredit(guild: guild, tally: nil, message: message, now: now)
             return
         case .settings: key = "settings"
@@ -313,7 +345,7 @@ extension GuildStore {
             _ = try await applySettings(text, guild: guild, inventory: inventory, write: !pending.contains(key),
                                         keepingCounts: pendingResets)
         } else if case let .dossier(user, enlisted, days) = event {
-            try await applyDossier(user, enlisted: enlisted, days: days, guild: guild, now: now,
+            try await applyDossier(user, enlisted: enlisted, days: days, generation: generation, guild: guild, now: now,
                                    keepEnlistment: pending.contains(key), keepDays: pendingResets.contains(key),
                                    isSelf: isSelf, forgotten: &forgotten)
         } else if !pending.contains(key) {
@@ -346,7 +378,7 @@ extension GuildStore {
                                      matching deleted: (UInt64) -> Bool) async throws {
         guard let syncSession else { return }
         var messages = syncSession.deltas.compactMap { change -> UInt64? in
-            guard case let .delta(.record(user, message, _, _)) = change, deleted(user) else { return nil }
+            guard case let .delta(.record(user, message, _, _), _) = change, deleted(user) else { return nil }
             forgotten.insert(user)
             return message
         }
@@ -359,8 +391,8 @@ extension GuildStore {
         try await session.retireDossierCredits(guild: guild, messages: messages)
     }
 
-    private func applyDossier(_ user: UInt64, enlisted: Date?, days: [Int: DossierTotals]?, guild: UInt64,
-                              now: Date, keepEnlistment: Bool, keepDays: Bool, isSelf: Bool,
+    private func applyDossier(_ user: UInt64, enlisted: Date?, days: [Int: DossierTotals]?, generation: UUID?,
+                              guild: UInt64, now: Date, keepEnlistment: Bool, keepDays: Bool, isSelf: Bool,
                               forgotten: inout Set<UInt64>) async throws {
         if !keepDays {
             if keepEnlistment {
@@ -379,7 +411,9 @@ extension GuildStore {
                     try await applyActivity(file, for: guild, now: now, apply: true, local: false,
                                             preserveDossierEnlistments: isSelf)
                 } else if let enlisted {
-                    try await session.syncEnlistment(.fresh(guild: guild, user: user, at: enlisted))
+                    let previous = try await storedPerson(guild: guild, user: user)
+                    try await session.syncEnlistment(.fresh(guild: guild, user: user, at: enlisted,
+                                                            syncGeneration: generation ?? previous?.syncGeneration))
                 } else {
                     try await deletePerson(guild: guild, user: user)
                     try await retireQueuedRecords(guild: guild, forgotten: &forgotten) { $0 == user }
