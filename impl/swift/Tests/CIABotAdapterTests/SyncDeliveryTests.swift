@@ -473,6 +473,37 @@ import Testing
         try await store.close()
     }
 
+    @Test("A moderator push expires if the preceding ordinary delivery outlives the interaction")
+    func expiredAfterOrdinaryDelivery() async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        let clock = DeliveryClock()
+        try await store.observe(2)
+        try await store.startSync(guild: 2, channel: 1, startingAfter: 100, now: clock.now)
+        let channel = TestSyncChannel()
+        await channel.appendPeerPost(Data(#"{"ciabot_sync":1,"server":"2","events":[]}"#.utf8))
+        let client = RecordingDiscordClient { call in
+            switch call.request.endpoint {
+            case .api(.listMessages) where call.request.queries.contains(where: { $0.0 == "after" && $0.1 == "101" }):
+                try await store.setRaadsScore(80, for: 2, user: 50)
+            case .api(.createMessage):
+                clock.advance(by: 901)
+            default: break
+            }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3,
+                               download: channel.download, now: clock.now,
+                               sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { _ in })
+        try #require(await sync.ready() == 2)
+        try #require(try await eventually { try await store.syncCursor(guild: 2, channel: 1) == 101 })
+        await #expect(throws: TransferError.self) { try await sync.push(guild: 2) }
+        let uploads = await channel.uploads
+        #expect(try uploads.map { try firstEvent(in: $0)["type"] as? String } == ["raads"])
+        await sync.shutdown()
+        try await store.close()
+    }
+
     @Test func snapshotProceedsWhileOrdinaryUploadsKeepReceivingNewEdits() async throws {
         let config = try settings()
         let store = try await GuildStore.open(settings: config)
