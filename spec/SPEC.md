@@ -433,8 +433,11 @@ Example: `bomb` and `bomb` both redacted with style `[CLASSIFIED]` in `a bomb bo
 When at least one occurrence was redacted, the bot replaces the message:
 
 1. Post the replay in the same channel through the channel's webhook, under the author's server
-   nickname (falling back to their display name, then their username, cut to 80 characters) and
-   their server avatar (falling back to their user avatar, then Discord's default avatar). For a
+   nickname (falling back to their display name, then their username) and their server avatar
+   (falling back to their user avatar, then Discord's default avatar). Discord refuses a webhook
+   name that contains `discord` or `clyde` in any case, so both are removed from the name, again
+   and again until neither is left (`disdiscordcord` becomes empty, not `discord`). The name is
+   then trimmed, cut to 80 characters, and `Citizen` when nothing is left. For a
    message in a thread, the replay goes into the same thread through the parent channel's
    webhook.
 2. Then delete the original message.

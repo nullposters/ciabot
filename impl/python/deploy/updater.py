@@ -544,8 +544,8 @@ class Updater:
         if old and old.get("schema") is None and schema_before is not None:
             old["schema"] = schema_before
         self.write_overlay(tag)
-        self.compose("up", "--detach", "--remove-orphans")
-        healthy, why = self.wait_healthy(project)
+        failed = self.up()
+        healthy, why = (False, failed) if failed else self.wait_healthy(project)
         if healthy:
             entry["schema"] = self.database(project, step="keep" if schema_before is not None else None)
             # Whether a rollback from it has the database from before it to put back.
@@ -632,11 +632,23 @@ class Updater:
                 note = ". The database is back to how it was before that install"
             else:
                 note = f". Couldn't put the database back: {(done.stderr or done.stdout).strip()[-200:]}"
-        self.compose("up", "--detach", "--remove-orphans")
-        healthy, why = self.wait_healthy(project)
+        failed = self.up()
+        healthy, why = (False, failed) if failed else self.wait_healthy(project)
         if not healthy:
             note += f". It isn't healthy either: {why}"
         return note
+
+    def up(self) -> str:
+        """Starts the bot on the overlay's image. "" when compose did, otherwise why it didn't: then
+        the old container may already be gone, so the caller goes back as from an unhealthy image."""
+        try:
+            done = self.compose("up", "--detach", "--remove-orphans", check=False)
+        except subprocess.TimeoutExpired:
+            return "docker compose up didn't finish in 10 minutes"
+        if done.returncode == 0:
+            return ""
+        detail = (done.stderr or done.stdout).strip().splitlines()
+        return f"docker compose up failed: {detail[-1] if detail else f'exit status {done.returncode}'}"
 
     def skip(self, state: State, label: str) -> None:
         skipped = [s for s in state["skipped"] if s != label] + [label]

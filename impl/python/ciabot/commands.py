@@ -889,10 +889,17 @@ def register_commands(
             )
             text = "Something went wrong; nothing was changed. The details are in the bot's logs."
         mentions = discord.AllowedMentions.none()
-        if interaction.response.is_done():
-            await interaction.followup.send(text, ephemeral=True, allowed_mentions=mentions)
-        else:
-            await interaction.response.send_message(text, ephemeral=True, allowed_mentions=mentions)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(text, ephemeral=True, allowed_mentions=mentions)
+            else:
+                await interaction.response.send_message(text, ephemeral=True, allowed_mentions=mentions)
+        except discord.NotFound:
+            # The interaction expired (Discord waits 3 seconds for a first answer): nobody to tell.
+            logger.warning(
+                "Couldn't answer /%s: the interaction had expired",
+                interaction.command and interaction.command.qualified_name,
+            )
 
     # /cia: for anyone
 
@@ -1147,6 +1154,8 @@ def register_commands(
         data="Also send everything the bot recorded, dossiers included, to move the server to another bot account",
     )
     async def export(interaction: discord.Interaction, data: bool = False):
+        # Discord waits 3 seconds for an answer, and writing a big server's data can take longer.
+        await interaction.response.defer(ephemeral=True, thinking=True)
         server_id = guild_id(interaction)
         settings, tallies = store.guild(server_id), store.tallies(server_id)
         server = interaction.guild.name if interaction.guild else str(server_id)
@@ -1177,7 +1186,7 @@ def register_commands(
                 f"the data file, each with `/{admin_name} import`. The data file holds people's activity and "
                 "scores: only give it to someone running the bot here."
             )
-        await interaction.response.send_message(
+        await interaction.followup.send(
             text, files=files, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
