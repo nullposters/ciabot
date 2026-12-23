@@ -258,6 +258,9 @@ func TestClientsUseTheBotsRESTSetup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if client.Logger.Handler() != slog.DiscardHandler { // the bot's redacts webhook tokens
+		t.Error("disgo doesn't log through the given logger")
+	}
 	if l, ok := client.Rest.RateLimiter().(sendLimiter); !ok {
 		t.Errorf("rate limiter is %T", l)
 	}
