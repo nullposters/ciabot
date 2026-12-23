@@ -199,6 +199,122 @@ struct SyncChangesTests {
         }
     }
 
+    enum FreshFile: CaseIterable { case empty, recorded, duringUpload, imported }
+
+    @Test("A forget and a fresh file in one flush retire the peer's queued activity",
+          arguments: FreshFile.allCases)
+    func coalescedForget(freshFile: FreshFile) async throws {
+        try await withSync { sender in
+            try await withSync { peer in
+                let day = try GuildStore.day(at: now)
+                let person = SyncEvent.dossier(user: 8, enlisted: now, days: nil)
+                for store in [sender, peer] {
+                    try await store.applySync(.init(events: [person]), guild: 1, channel: 2, message: 1, now: now)
+                }
+                let old = try #require(try await peer.enlistment(for: 1, user: 8))
+                try #require(try await peer.recordDossier(old, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                                         scored: false, interest: nil, messageID: source) { _ in true })
+                if freshFile == .recorded {
+                    let previous = try #require(try await sender.enlistment(for: 1, user: 8))
+                    try await sender.recordDossier(previous, at: now, channel: 8, replyAuthor: nil, redacted: false,
+                                                   scored: false, interest: nil, messageID: source + 1) { _ in true }
+                }
+                try #require(try await sender.forget(for: 1, user: 8))
+                // Identical timestamps cannot tell a new file from an ordinary update.
+                if freshFile == .imported {
+                    let file = ActivityDataFile(dossiers: [8: .init(enlistedAt: now, days: [day: .init(messages: 3)])])
+                    _ = try await sender.importActivity(file, for: 1, now: now, apply: true)
+                } else {
+                    try #require(try await sender.enlist(for: 1, user: 8, at: now) { _ in true })
+                }
+                let fresh = try #require(try await sender.enlistment(for: 1, user: 8))
+                if freshFile == .duringUpload {
+                    _ = try await sender.prepareSyncDelivery(guild: 1, now: now)
+                }
+                if freshFile == .recorded || freshFile == .duringUpload {
+                    // Both bots saw the message, but the peer still had the old file.
+                    try await peer.recordDossier(old, at: now, channel: 9, replyAuthor: nil, redacted: false,
+                                                 scored: false, interest: nil, messageID: source + 2) { _ in true }
+                    try await sender.recordDossier(fresh, at: now, channel: 9, replyAuthor: nil, redacted: false,
+                                                   scored: false, interest: nil, messageID: source + 2) { _ in true }
+                }
+                let expected = try #require(try await sender.dossier(for: 1, user: 8, now: now))
+                var message: UInt64 = 2
+                while let batch = try await sender.nextSyncBatch(guild: 1, now: now) {
+                    let bytes = try #require(try await sender.syncUploadData(for: batch, uncertain: false))
+                    let envelope = try #require(SyncEnvelope.decode(bytes, guild: 1))
+                    await sender.acknowledgeSync(batch, message: message)
+                    try await sender.applySync(envelope, guild: 1, channel: 2, message: message, now: now, isSelf: true)
+                    try await peer.applySync(envelope, guild: 1, channel: 2, message: message, now: now)
+                    message += 1
+                }
+                #expect(try await sender.enlistment(for: 1, user: 8) == fresh)
+                #expect(try await peer.enlistment(for: 1, user: 8) != old)
+                #expect(try await peer.nextSyncBatch(guild: 1, now: now) == nil)
+                let duplicate = SyncEvent.record(user: 8, message: source, day: day, totals: .init(messages: 1))
+                try await peer.applySync(.init(events: [duplicate]), guild: 1, channel: 2, message: message, now: now)
+                let messages = switch freshFile {
+                case .empty: 0
+                case .imported: 3
+                case .recorded, .duringUpload: 1
+                }
+                #expect(expected.days[day, default: .init()].messages == messages)
+                for store in [sender, peer] {
+                    #expect(try await store.dossier(for: 1, user: 8, now: now) == expected)
+                }
+            }
+        }
+    }
+
+    @Test("A first enlistment forgotten before upload leaves its message deduplicated")
+    func firstEnlistmentForgotten() async throws {
+        try await withSync { sender in
+            try await withSync { peer in
+                try await sender.enlist(for: 1, user: 8, at: now) { _ in true }
+                let original = try #require(try await sender.enlistment(for: 1, user: 8))
+                try await sender.recordDossier(original, at: now, channel: 7, replyAuthor: nil, redacted: false,
+                                               scored: false, interest: nil, messageID: source) { _ in true }
+                try await sender.forget(for: 1, user: 8)
+                try await sender.enlist(for: 1, user: 8, at: now) { _ in true }
+                var message: UInt64 = 1
+                while let batch = try await sender.nextSyncBatch(guild: 1, now: now) {
+                    let envelope = try #require(SyncEnvelope.decode(batch.data, guild: 1))
+                    await sender.acknowledgeSync(batch, message: message)
+                    try await peer.applySync(envelope, guild: 1, channel: 2, message: message, now: now)
+                    message += 1
+                }
+                let duplicate = SyncEvent.record(user: 8, message: source, day: try GuildStore.day(at: now),
+                                                 totals: .init(messages: 1))
+                try await peer.applySync(.init(events: [duplicate]), guild: 1, channel: 2, message: message, now: now)
+                #expect(try await peer.dossier(for: 1, user: 8, now: now)?.days.isEmpty == true)
+            }
+        }
+    }
+
+    @Test("The deletion and new enlistment stay in one post at the 1,000-event limit")
+    func reenlistmentAtBatchLimit() async throws {
+        try await withSync { store in
+            let person = SyncEvent.dossier(user: 8, enlisted: now, days: nil)
+            try await store.applySync(.init(events: [person]), guild: 1, channel: 2, message: 1, now: now)
+            let day = try GuildStore.day(at: now)
+            try await store.transaction {
+                for i in 0..<999 {
+                    let record = SyncEvent.record(user: 8, message: source + UInt64(i), day: day, totals: .init(messages: 1))
+                    await store.stage(.delta(record), guild: 1)
+                }
+            }
+            try await store.forget(for: 1, user: 8)
+            try await store.enlist(for: 1, user: 8, at: now) { _ in true }
+            #expect(try await take(store).count == 999)
+            let pair = try await take(store)
+            try #require(pair.count == 2)
+            guard case .dossier(8, nil, nil) = pair[0], case .dossier(8, now, nil) = pair[1] else {
+                Issue.record("Expected a deletion immediately followed by a fresh enlistment")
+                return
+            }
+        }
+    }
+
     enum Reenlistment: CaseIterable { case local, peer, peerAfterSnapshot }
 
     @Test("A peer deletion retires queued records before re-enlistment",

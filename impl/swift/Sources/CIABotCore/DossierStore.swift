@@ -133,7 +133,7 @@ extension GuildStore {
     package func forget(for guild: UInt64, user: UInt64) async throws -> Bool {
         try await transaction {
             let deleted = try await deletePerson(guild: guild, user: user)
-            if deleted { stage(.dossier(user, includeDays: true), guild: guild) }
+            if deleted { stage(.forget(user), guild: guild) }
             return deleted
         }
     }

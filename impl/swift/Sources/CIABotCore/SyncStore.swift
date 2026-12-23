@@ -249,8 +249,18 @@ extension GuildStore {
             let pendingResets = syncSession.pendingResetKeys(after: message)
             for (index, event) in envelope.events.enumerated() {
                 do {
+                    // A paired self deletion precedes the new consent already in the live store.
+                    // On restart, clear earlier days but keep the new token and its queued records.
+                    var protected = pending
+                    if isSelf, case .dossier(let user, nil, _) = event,
+                       index + 1 < envelope.events.count,
+                       case .dossier(user, .some, _) = envelope.events[index + 1] {
+                        let key = "dossier:\(user)"
+                        if syncSession.sentResets[key] == message { continue }
+                        protected.insert(key)
+                    }
                     try await applyEvent(event, guild: guild, version: .init(id: message, position: index),
-                                         now: now, inventory: inventory, pending: pending, pendingResets: pendingResets,
+                                         now: now, inventory: inventory, pending: protected, pendingResets: pendingResets,
                                          isSelf: isSelf, forgotten: &forgotten)
                 } catch is InvalidSyncEvent {
                     invalid.append(index)

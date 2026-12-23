@@ -2,6 +2,14 @@
 
 [Issue #211](https://github.com/nullposters/ciabot/issues/211) implements the shared-server behavior from [#193](https://github.com/nullposters/ciabot/issues/193) alongside the [#202 observer](https://github.com/nullposters/ciabot/pull/202). Use the [operator guide](../README.md#shared-server-sync) to review what leaves each database and how to select the authoritative peer.
 
+## PR #212 deletion before re-enlistment · 2026-12-22
+
+One writer worked from `419798a` on `features/CIA-193-swift-sync` in `/Users/emily/Projects/shitposts/ciabot/impl/swift`, editing `DossierStore.swift`, `SyncChanges.swift`, `SyncStore.swift`, `SyncChangesTests.swift` and this note.
+
+The [deletion regression](https://github.com/nullposters/ciabot/pull/212#discussion_r5027534416) reproduced when the sender forgot a dossier and recreated it before flushing. The peer kept a queued record from the old file. The two-store tests check same-timestamp re-enlistment, restoration through import, duplicate messages before and during upload, and replay when the first enlistment never reached the peer. A batch with 999 old records checks that the deletion and fresh enlistment stay together.
+
+Swift 6.4.2 passed `swift test --force-resolved-versions` on macOS and Linux arm64. All 469 tests passed on macOS. Linux ran on two CPUs and passed 468 with only `realEmbeddings` skipped. All 44 store scenarios passed on SQLite and PostgreSQL 16 on both platforms. Both executables reported `1.0.0-beta.1`. Discord was simulated.
+
 ## PR #212 peer deletions and ordinary imports · 2026-12-22
 
 Both writers started at `066716f` under `impl/swift/`. The detached checkout at `/private/tmp/ciabot-212-self-import-066716f` owned `SyncStore.swift` and `SyncStoreTests.swift` for the [ordinary import fix](https://github.com/nullposters/ciabot/pull/212#discussion_r5025124085). The integration checkout at `/Users/emily/Projects/shitposts/ciabot` on `features/CIA-193-swift-sync` owned `DiscordSync.swift`, `StoreSession.swift`, `SyncChanges.swift`, `SyncDeliveryTests.swift`, `StoreContract.swift`, `SyncChangesTests.swift` and this note. It took over `SyncStore.swift` after integrating the import changes.

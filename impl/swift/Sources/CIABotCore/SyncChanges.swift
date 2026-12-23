@@ -3,7 +3,8 @@ import Foundation
 /// Deltas describe a particular message. For everything else retain the key and read
 /// the most recent committed value when the sender prepares an attachment.
 enum SyncChange: Sendable {
-    case settings, pause, counts(String), dossier(UInt64, includeDays: Bool), raads(UInt64)
+    case settings, pause, counts(String), raads(UInt64)
+    case dossier(UInt64, includeDays: Bool), forget(UInt64), reenlist(UInt64, includeDays: Bool)
     case delta(SyncEvent)
 
     var key: String {
@@ -11,7 +12,8 @@ enum SyncChange: Sendable {
         case .settings: "settings"
         case .pause: "pause"
         case let .counts(name), let .delta(.count(name, _, _, _)): "counts:" + name
-        case let .dossier(user, _), let .delta(.record(user, _, _, _)): "dossier:\(user)"
+        case let .dossier(user, _), let .forget(user), let .reenlist(user, _),
+             let .delta(.record(user, _, _, _)): "dossier:\(user)"
         case .raads(let user): "raads:\(user)"
         case .delta: preconditionFailure("Only count and record are deltas")
         }
@@ -41,6 +43,9 @@ struct SyncSession {
     var prepared = ArraySlice<SyncBatch>()
     var deltas = ArraySlice<SyncChange>()
     var replacements: [String: SyncChange] = [:]
+    var recordsBeforeForget = [SyncChange]()
+    // While the pair is uploading, a peer may still record messages against the old file.
+    var previousReenlistments = Set<UInt64>()
     // A POST receipt can arrive before an earlier peer event is read.
     var sentReplacements: [String: UInt64] = [:]
     var sentResets: [String: UInt64] = [:]
@@ -69,7 +74,7 @@ struct SyncSession {
         var keys = Set<String>()
         for (key, change) in replacements {
             switch change {
-            case .counts, .dossier(_, true): keys.insert(key)
+            case .counts, .forget, .reenlist, .dossier(_, true): keys.insert(key)
             default: break
             }
         }
@@ -81,9 +86,21 @@ struct SyncSession {
     mutating func append(_ change: SyncChange) {
         switch change {
         case .delta: deltas.append(change)
-        case let .dossier(user, _) where replacements[change.key] != nil:
-            // A forget followed by re-enlistment must also clear the old days on peers.
-            replacements[change.key] = .dossier(user, includeDays: true)
+        case let .dossier(user, includeDays):
+            switch replacements[change.key] {
+            case .forget:
+                // Keep old records ahead of the deletion, even across several forgets in one flush.
+                deltas.removeAll { delta in
+                    guard case .delta(.record(user, _, _, _)) = delta else { return false }
+                    recordsBeforeForget.append(delta)
+                    return true
+                }
+                replacements[change.key] = .reenlist(user, includeDays: includeDays)
+            case .reenlist:
+                // A subsequent import still needs the deletion.
+                replacements[change.key] = .reenlist(user, includeDays: true)
+            default: replacements[change.key] = change
+            }
         default: replacements[change.key] = change
         }
     }
@@ -100,7 +117,8 @@ extension GuildStore {
         return try String(decoding: SettingsFile.encode(settings, tallies), as: UTF8.self)
     }
 
-    private func outgoing(_ change: SyncChange, guild: UInt64, now: Date) async throws -> SyncEvent? {
+    private func outgoing(_ change: SyncChange, current: SyncSession, now: Date) async throws -> SyncEvent? {
+        let guild = current.guild
         switch change {
         case .delta(let event): return event
         case .settings: return try await .settings(settingsDocument(guild: guild))
@@ -113,17 +131,22 @@ extension GuildStore {
             do { _ = try await requireTally(name, for: guild) }
             catch StoreError.unknownTally { return nil }
             return try await .counts(tally: name, counts: countMap(name, guild: guild))
-        case let .dossier(user, includeDays):
-            let person = try await storedPerson(guild: guild, user: user)
-            // A deletion belongs after any pending records, never in the declaration batch.
-            guard includeDays || person != nil else { return nil }
-            var recorded: [Int: DossierTotals]?
-            if includeDays && person != nil {
-                let today = try Self.day(at: now)
-                // Dossier replacements also replicate future days accepted by data imports.
-                recorded = try await days(guild: guild, user: user, from: today - 89, through: .max)
+        case .forget(let user): return .dossier(user: user, enlisted: nil, days: nil)
+        case .reenlist(let user, _), .dossier(let user, false):
+            guard let person = try await storedPerson(guild: guild, user: user) else { return nil }
+            return .dossier(user: user, enlisted: person.enlistedAt, days: nil)
+        case .dossier(let user, true):
+            guard let person = try await storedPerson(guild: guild, user: user) else { return nil }
+            let today = try Self.day(at: now)
+            // Dossier replacements also replicate future days accepted by data imports.
+            var recorded = try await days(guild: guild, user: user, from: today - 89, through: .max)
+            if current.previousReenlistments.contains(user), current.replacements[change.key] == nil {
+                // A reset since the last delivery may have displaced these queued records.
+                var file = ActivityDataFile(dossiers: [user: .init(enlistedAt: person.enlistedAt, days: recorded)])
+                try await includeDisplacedCredits(current, in: &file, now: now)
+                recorded = file.dossiers?[user]?.days ?? recorded
             }
-            return .dossier(user: user, enlisted: person?.enlistedAt, days: recorded)
+            return .dossier(user: user, enlisted: person.enlistedAt, days: recorded)
         case .raads(let user):
             return try await .raads(user: user, score: storedRaadsScore(for: guild, user: user))
         }
@@ -135,11 +158,14 @@ extension GuildStore {
     package func prepareSyncDelivery(guild: UInt64, now: Date, push: Bool = false,
                                      diagnostic: @Sendable (String) -> Void = { _ in }) async throws -> SyncDelivery {
         var frozen: [SyncBatch]?
+        var reenlistments = Set<UInt64>()
         return try await transaction(writing: false, afterCommit: {
             if let frozen {
                 syncSession?.prepared = frozen[...]
+                syncSession?.previousReenlistments = reenlistments
                 syncSession?.deltas = []
                 syncSession?.replacements.removeAll()
+                syncSession?.recordsBeforeForget.removeAll()
             }
         }) {
             guard let current = syncSession, current.guild == guild else { throw StoreError.unknownGuild(guild) }
@@ -149,6 +175,7 @@ extension GuildStore {
             }
             let batches = try await encodeChanges(current, now: now, diagnostic: diagnostic)
             let snapshot = push ? try await snapshotData(current, now: now) : nil
+            for case .reenlist(let user, _) in current.replacements.values { reenlistments.insert(user) }
             frozen = batches
             return SyncDelivery(batches: batches, snapshot: snapshot)
         }
@@ -179,10 +206,18 @@ extension GuildStore {
         }
 
         let deltaKeys = Set(current.deltas.map(\.key))
+        let oldRecordKeys = Set(current.recordsBeforeForget.map(\.key))
         let declaresTally = deltaKeys.contains { $0.hasPrefix("counts:") }
-        var beforeSettings = [SyncChange]()
+        var originalDeclarations = [SyncChange]()
+        var beforeDeclarations = current.recordsBeforeForget
         var afterDeclarations = current.deltas
         var declarations = [SyncChange](), remaining = [SyncChange]()
+        // Cover duplicate intake across the upload cutoff. Only reconcile if the
+        // fresh records are still queued and no newer command owns this file.
+        for user in current.previousReenlistments.sorted() {
+            let change = SyncChange.dossier(user, includeDays: true)
+            if deltaKeys.contains(change.key), current.replacements[change.key] == nil { remaining.append(change) }
+        }
         for change in current.replacements.values.sorted(by: { $0.key < $1.key }) {
             switch change {
             case .settings where declaresTally:
@@ -192,11 +227,22 @@ extension GuildStore {
                 afterDeclarations = []
                 for delta in current.deltas {
                     if case let .delta(.count(name, _, _, _)) = delta, !names.contains(name) {
-                        beforeSettings.append(delta)
+                        beforeDeclarations.append(delta)
                     } else { afterDeclarations.append(delta) }
                 }
                 declarations.append(change)
             case .settings: remaining.insert(change, at: 0)
+            case let .reenlist(user, includeDays):
+                // If the first enlistment never reached the channel, peers need a file
+                // to remember the old record IDs before the deletion clears those days.
+                if oldRecordKeys.contains(change.key), try await !session.channelHas(change.key, guild: guild) {
+                    originalDeclarations.append(.dossier(user, includeDays: false))
+                }
+                declarations.append(change)
+                // The peer may have seen a fresh message against the old file already.
+                if includeDays || deltaKeys.contains(change.key) {
+                    remaining.append(.dossier(user, includeDays: true))
+                }
             case let .dossier(user, includeDays) where deltaKeys.contains(change.key):
                 // Peers must remember each record's source before installing the imported totals.
                 declarations.append(.dossier(user, includeDays: false))
@@ -204,29 +250,43 @@ extension GuildStore {
             default: remaining.append(change)
             }
         }
-        let ordered = beforeSettings + declarations + afterDeclarations + remaining
+        let ordered = originalDeclarations + beforeDeclarations + declarations + afterDeclarations + remaining
+        let declarationsEnd = originalDeclarations.count + beforeDeclarations.count + declarations.count
         for (index, change) in ordered.enumerated() {
-            if index == beforeSettings.count + declarations.count { try finish() }
+            if index == originalDeclarations.count || index == declarationsEnd { try finish() }
             try Task.checkCancellation()
             let event: SyncEvent
             do {
-                guard let value = try await outgoing(change, guild: guild, now: now) else { continue }
+                guard let value = try await outgoing(change, current: current, now: now) else { continue }
                 event = value
             } catch let error as TransferError {
                 guard case .settings = change else { throw error }
                 diagnostic("Sync skipped settings. \(error.description) Reduce the settings export and run sync push.")
                 continue
             }
-            let size = try SyncEnvelope.encodeEvent(event).count
+            // Peers must see a real deletion even when the new enlistment has the same
+            // timestamp. Keep it adjacent to the declaration across both batch limits.
+            var deletion: SyncEvent?
+            var size = try SyncEnvelope.encodeEvent(event).count
+            if case .reenlist(let user, _) = change {
+                let forget = SyncEvent.dossier(user: user, enlisted: nil, days: nil)
+                size += try SyncEnvelope.encodeEvent(forget).count + 1
+                deletion = forget
+            }
             guard size <= ActivityDataFile.maxBytes - overhead else {
                 let kind = change.key.prefix { $0 != ":" }
                 diagnostic("Sync skipped a \(kind) event over 8 MiB. Reduce the activity data and run sync push.")
                 continue
             }
-            if events.count == 1_000 || bytes + size + (events.isEmpty ? 0 : 1) > ActivityDataFile.maxBytes {
+            let eventCount = deletion == nil ? 1 : 2
+            if events.count + eventCount > 1_000 || bytes + size + (events.isEmpty ? 0 : 1) > ActivityDataFile.maxBytes {
                 try finish()
             }
             bytes += size + (events.isEmpty ? 0 : 1)
+            if let deletion {
+                events.append(deletion)
+                resets.insert(change.key)
+            }
             events.append(event)
             switch event {
             case .count, .record: continue
