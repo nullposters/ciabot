@@ -107,6 +107,50 @@ import Testing
         try await store.close()
     }
 
+    @Test("Peer state and counts posted during the first history outage are replayed", arguments: [false, true])
+    func replaysPeerPostsBeforeFirstCursor(reconnect: Bool) async throws {
+        let config = try settings()
+        let store = try await GuildStore.open(settings: config)
+        let clock = DeliveryClock()
+        let start = clock.now()
+        let boundary = SyncRoleProtocol.firstID(at: start)
+        try await store.observe(2)
+        let file = String(decoding: try await SettingsFile.export(store: store, guild: 2), as: UTF8.self)
+        let old = Data(#"{"ciabot_sync":1,"server":"2","events":[{"type":"raads","user":"10","score":60}]}"#.utf8)
+        let channel = TestSyncChannel(peerPost: (Int(boundary) - 1, old))
+        let client = RecordingDiscordClient { call in
+            if case .api(.listMessages) = call.request.endpoint, clock.now() == start { return .init(503) }
+            return try await channel.respond(call)
+        }
+        let sync = DiscordSync(client: client, store: store, settings: config, bot: 3, download: channel.download,
+                               now: clock.now, sleep: { try await Task.sleep(for: .seconds(600)) }, diagnostic: { _ in })
+        #expect(await sync.ready() == 2)
+        #expect(try await store.syncCursor(guild: 2, channel: 1) == nil)
+        if reconnect { _ = await sync.gatewayDisconnected() }
+
+        let state = try JSONSerialization.data(withJSONObject: ["ciabot_sync": 1, "server": "2", "events": [
+            ["type": "state", "settings": file, "data": ["ciabot_data": 1, "raads": [["user": "11", "score": 80]]]]
+        ]])
+        await channel.appendPeerPost(state)
+        let count = Data(#"""
+            {"ciabot_sync":1,"server":"2","events":[
+                {"type":"count","tally":"js","user":"11","message":"\#(boundary)","at":\#(start.timeIntervalSince1970)}
+            ]}
+            """#.utf8)
+        let latest = await channel.appendPeerPost(count)
+
+        clock.advance(by: 5)
+        if reconnect { #expect(await sync.ready() == 2) }
+        await sync.notify()
+        let caughtUp = try await eventually { try await store.syncCursor(guild: 2, channel: 1) == latest }
+        #expect(caughtUp)
+        #expect(try await store.raadsScore(for: 2, user: 11) == 80)
+        #expect(try await store.leaderboard("js", for: 2).entries.first?.count == 1)
+        #expect(await channel.reads == 2)
+        await sync.shutdown()
+        try await store.close()
+    }
+
     @Test(arguments: [404, 410])
     func missingSnapshotFailsPushAfterSavingTheCursor(status: Int) async throws {
         let config = try settings()

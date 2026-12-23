@@ -23,6 +23,7 @@ actor DiscordSync {
     }
 
     private var attempt: Attempt?
+    private var firstHistoryBoundary: UInt64?
     private var validation: Task<UInt64?, Never>?
     private var generation: UInt64 = 0
     private(set) var validatedGuild: UInt64?
@@ -250,7 +251,11 @@ actor DiscordSync {
     }
 
     private func startHistory(_ history: SyncHistory, generation checking: UInt64) async throws {
+        // Retrying a failed head lookup must keep posts sent after election began.
+        let boundary = firstHistoryBoundary ?? SyncRoleProtocol.firstID(at: now())
+        firstHistoryBoundary = boundary
         try await history.start(
+            before: boundary,
             onCapture: { try await self.captureInitialized(generation: checking) },
             onNewBaseline: { try await self.completeReplay(generation: checking) }
         )

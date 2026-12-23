@@ -48,16 +48,17 @@ struct SyncHistory: Sendable {
 
     private var channel: ChannelSnowflake { ChannelSnowflake(settings.channel) }
 
-    func start(onCapture: @Sendable () async throws -> Void = {},
+    func start(before firstBoundary: UInt64? = nil, onCapture: @Sendable () async throws -> Void = {},
                onNewBaseline: @Sendable () async throws -> Void = {}) async throws {
         await store.beginSyncCapture(guild: guild, channel: settings.channel, now: now)
         try await onCapture()
         try await store.observe(guild)
         var head = try await store.syncCursor(guild: guild, channel: settings.channel)
         if head == nil {
-            // A first install skips old posts and can use its local data immediately.
+            // A first install skips posts from before the original lookup.
             try await onNewBaseline()
-            let response = try await client.listMessages(channelId: channel, limit: 1)
+            let response = try await client.listMessages(channelId: channel,
+                                                         before: firstBoundary.map { MessageSnowflake($0) }, limit: 1)
             let page = try response.httpResponse.decode(as: [HistoryMessage].self)
             head = try page.first.map { try identifier($0) } ?? 0
         }

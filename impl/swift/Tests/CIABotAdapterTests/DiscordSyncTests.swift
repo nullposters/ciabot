@@ -54,8 +54,10 @@ actor TestSyncChannel {
         case .api(.listGuildChannels), .api(.listGuildRoles), .api(.listGuildStickers): json = "[]"
         case .api(.listMessages):
             let after = call.request.queries.first { $0.0 == "after" }?.1.flatMap(Int.init)
+            let before = call.request.queries.first { $0.0 == "before" }?.1.flatMap(Int.init)
             let ids = posts.keys.sorted()
-            let page = after.map { start in Array(ids.filter { $0 > start }.prefix(100).reversed()) } ?? Array(ids.suffix(1))
+            let page = after.map { start in Array(ids.filter { $0 > start }.prefix(100).reversed()) }
+                ?? Array(ids.filter { id in before.map { id < $0 } ?? true }.suffix(1))
             json = "[" + page.compactMap { posts[$0]?.message($0) }.joined(separator: ",") + "]"
         case .api(.createMessage):
             let id = (posts.keys.max() ?? 100) + 1
