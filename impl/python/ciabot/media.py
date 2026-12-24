@@ -1326,7 +1326,8 @@ class Fetcher:
     async def _stream(self, fmt: Format) -> Stream:
         """A format's file as it comes, for as long as it takes: the caller's deadline ends it, and
         stall ends a source that sends nothing."""
-        return await self._open(fmt, aiohttp.ClientTimeout(total=None, sock_connect=10.0), self.stall)
+        # No total (aiohttp's default without one): the caller's deadline ends it.
+        return await self._open(fmt, aiohttp.ClientTimeout(sock_connect=10.0), self.stall)
 
     def _temp_file(self, prefix: str = "ciabot-video-") -> str:
         """A new, empty file for a video. The caller removes it."""
