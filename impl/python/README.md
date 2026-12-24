@@ -450,7 +450,8 @@ with the change. If the change can't make a difference, first see whether the co
 so it isn't there (a condition that can never be true, a default that's normalized away); if not,
 say why in a comment and end the line with `# pragma: no mutate`. A mutant that times out or
 crashes counts as caught, and `tests/conftest.py` caps each worker's memory, so one that loops
-while allocating fails instead of exhausting the machine.
+while allocating fails instead of exhausting the machine. `ciabot/tool_limits.py` isn't mutated: it
+runs as its own process, in an isolated Python that can't load a mutant, and its tests run it that way.
 
 CI runs it on every pull request that changes the bot's code or `deploy/updater.py`, for the
 functions the pull request changes, and fails on any survivor. Only survivors in the innermost function around a change count:

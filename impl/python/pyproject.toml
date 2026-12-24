@@ -21,5 +21,8 @@ testpaths = ["tests"]
 # code and runs the tests that cover each change, from a copy of this folder in mutants/.
 [tool.mutmut]
 source_paths = ["ciabot/", "deploy/updater.py"]
+# The tool limiter runs as its own process, in an isolated Python that can't import mutmut; its
+# tests run it that way (tests/test_media_net.py).
+do_not_mutate = ["ciabot/tool_limits.py"]
 pytest_add_cli_args_test_selection = ["tests/"]
 also_copy = ["deploy/", "tools/", ".env.template", "README.md", "Dockerfile", "docker-compose.yml"]
