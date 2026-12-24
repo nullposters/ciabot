@@ -18,13 +18,13 @@ from ciabot.media import (
     Format,
     MediaError,
     NoH264,
+    NotMP4,
     NoVideo,
     StderrTail,
     TooBig,
     candidates,
     cookie_header,
     dash,
-    ffmpeg_cookies,
     input_args,
     is_h264,
     last_line,
@@ -37,7 +37,8 @@ from ciabot.media import (
 )
 from ciabot.media_sites import FACEBOOK_EXTRACTORS
 from tests.conftest import run
-from tests.test_media import FakeTools, Server, cause_of, fetcher, info_json, serving
+from tests.media_fakes import FTYP, FakeTools, Server, box, fetcher, moov, mp4, serving, sound, track
+from tests.test_media import REMUXED, cause_of, dash_files, info_json
 
 FIXTURES = Path(__file__).parent / "data" / "media"
 # The address the fixtures' formats are at, which tests replace with their server's.
@@ -48,11 +49,6 @@ FIXTURE_COOKIES = (
     'Domain=.cdn.test; Path=/; Secure; chain="aB/cD+eF=="; Domain=.cdn.test; Path=/; Secure; Expires=1900000000'
 )
 FIXTURE_COOKIE_HEADER = "sid=1%7Cabc%7Cdef; csrf=AbCd-EfGh; chain=aB/cD+eF=="
-FIXTURE_FFMPEG_COOKIES = (
-    "sid=1%7Cabc%7Cdef; path=/; domain=.cdn.test;\n"
-    "csrf=AbCd-EfGh; path=/; domain=.cdn.test;\n"
-    "chain=aB/cD+eF==; path=/; domain=.cdn.test;"
-)
 FIXTURE_PAGE = "https://www.site.test/@someone/video/"
 TIKTOK_VIDEO = "https://www.tiktok.com/@someone/video/7000000000000000001"
 FACEBOOK_REEL = "https://www.facebook.com/reel/1000000000000001"
@@ -68,8 +64,8 @@ def fixture_formats(name: str) -> list[Format]:
 
 
 def fixture_files(name: str) -> dict[str, bytes]:
-    """Every format of the fixture as a file that holds its id."""
-    return {f"/{f.id}.mp4": f.id.encode() for f in fixture_formats(name)}
+    """Every format of the fixture as an MP4 in H.264 that ends in its id."""
+    return {f"/{f.id}.mp4": file("avc1", f.id) for f in fixture_formats(name)}
 
 
 def ids(fs) -> list[str]:
@@ -104,33 +100,6 @@ def fetch_fixture(tmp_path, name: str, link: str, limit: int, files=None, ffmpeg
 
 
 # The MP4 header
-
-
-def box(typ: str, *inside: bytes) -> bytes:
-    body = b"".join(inside)
-    return struct.pack(">I", 8 + len(body)) + typ.encode() + body
-
-
-def track(handler: str, fourcc: str) -> bytes:
-    hdlr = box("hdlr", bytes(8), handler.encode(), bytes(12))
-    stsd = box("stsd", bytes([0, 0, 0, 0, 0, 0, 0, 1]), box(fourcc, bytes(78)))
-    return box(
-        "trak",
-        box("tkhd", bytes(84)),
-        box("mdia", box("mdhd", bytes(24)), hdlr, box("minf", box("vmhd", bytes(12)), box("stbl", stsd))),
-    )
-
-
-FTYP = box("ftyp", b"isom\x00\x00\x02\x00isomiso2mp41")
-
-
-def moov(*tracks: bytes) -> bytes:
-    return box("moov", box("mvhd", bytes(100)), *tracks)
-
-
-def mp4(fourcc: str) -> bytes:
-    """The smallest file video_codec can read: the header first, one video track in fourcc."""
-    return FTYP + moov(track("vide", fourcc)) + box("mdat", b"frames")
 
 
 def file(fourcc: str, id_: str) -> bytes:
@@ -253,23 +222,13 @@ def test_is_h264():
     "raw, want",
     [
         ("", []),
-        (
-            FIXTURE_COOKIES,
-            [
-                Cookie("sid", "1%7Cabc%7Cdef", ".cdn.test", "/"),
-                Cookie("csrf", "AbCd-EfGh", ".cdn.test", "/"),
-                Cookie("chain", "aB/cD+eF==", ".cdn.test", "/"),
-            ],
-        ),
-        (
-            "a=1; Domain=.one.test; Path=/x; b=2; c=3; Path=/z",
-            [Cookie("a", "1", ".one.test", "/x"), Cookie("b", "2"), Cookie("c", "3", "", "/z")],
-        ),
+        (FIXTURE_COOKIES, [Cookie("sid", "1%7Cabc%7Cdef"), Cookie("csrf", "AbCd-EfGh"), Cookie("chain", "aB/cD+eF==")]),
+        ("a=1; Domain=.one.test; Path=/x; b=2; c=3; Path=/z", [Cookie("a", "1"), Cookie("b", "2"), Cookie("c", "3")]),
         (
             "a=1; DOMAIN=.x.test; path=/p; Secure; HttpOnly; Expires=1900000000; Max-Age=5; Version=1; SameSite=Lax",
-            [Cookie("a", "1", ".x.test", "/p")],
+            [Cookie("a", "1")],
         ),
-        ("a=1;Domain=.x.test;b=2", [Cookie("a", "1", ".x.test"), Cookie("b", "2")]),
+        ("a=1;Domain=.x.test;b=2", [Cookie("a", "1"), Cookie("b", "2")]),
         ("a=b=c==", [Cookie("a", "b=c==")]),
         ("a=; b=2", [Cookie("a", ""), Cookie("b", "2")]),
         ("Domain=.x.test; a=1", [Cookie("a", "1")]),
@@ -280,9 +239,7 @@ def test_is_h264():
         ('a="x\\073 evil=1"; Domain=.x.test; b=2', [Cookie("b", "2")]),
         ("a\x01=1; b=2", [Cookie("b", "2")]),
         ("a=\x7f; b=2", [Cookie("b", "2")]),
-        ("a=1; Domain=.one.test; b=\x00; Domain=.two.test; Path=/b", [Cookie("a", "1", ".one.test")]),
-        ("a=1; Domain=.x.test evil; Path=/\tp", [Cookie("a", "1")]),
-        ("a=1; Path=/p; Domain=.x.test", [Cookie("a", "1", ".x.test", "/p")]),
+        ("a=1; Domain=.one.test; b=\x00; Domain=.two.test; Path=/b", [Cookie("a", "1")]),
         ('a="x y"; b=2', [Cookie("a", "x y"), Cookie("b", "2")]),  # a space ends nothing
     ],
 )
@@ -321,89 +278,36 @@ def test_unquote_cookie(value, want):
     assert unquote_cookie(value) == want
 
 
-def test_cookie_header_and_ffmpeg_cookies():
+def test_cookie_header():
     assert cookie_header([]) == ""
     assert cookie_header(parse_cookies(FIXTURE_COOKIES)) == FIXTURE_COOKIE_HEADER
-    for raw, host, want in [
-        ("", "v.cdn.test", ""),
-        (FIXTURE_COOKIES, "v.cdn.test", FIXTURE_FFMPEG_COOKIES),
-        (
-            "a=1; Path=/v; b=2; Domain=.x.test",
-            "v.cdn.test",
-            "a=1; path=/v; domain=v.cdn.test;\nb=2; path=/; domain=.x.test;",
-        ),
-        ("a=1; b=2; Domain=.x.test", "", "b=2; path=/; domain=.x.test;"),
-        ("a=1", "evil;.cdn.test", ""),
-        (
-            'a="1\\012evil=2"; Domain=.x.test; b=2; Domain=.x\x0b.test; Path=/\x00',
-            "v.cdn.test",
-            "b=2; path=/; domain=v.cdn.test;",
-        ),
-    ]:
-        assert ffmpeg_cookies(parse_cookies(raw), host) == want, raw
-
-
-def test_input_args_without_a_host():
-    # A cookie with no domain of its own is kept to the format's host: with none, it's left out.
-    for url in ("https:///x.mp4", "https://[cdn.test/x.mp4"):
-        assert input_args(Format(url=url, cookies="a=1")) == [
-            *("-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1"),
-            *("-i", url),
-        ]
 
 
 def test_input_args():
-    headers = "Referer: https://www.site.test/\r\nUser-Agent: ua\r\n"
-    base = ["-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1"]
-    fm = Format(
-        url="https://v.cdn.test/x.mp4?sig=s",
-        cookies=FIXTURE_COOKIES,
-        headers={"User-Agent": "ua", "Referer": "https://www.site.test/", "Cookie": "stale=1"},
-    )
-    assert input_args(fm) == [*base, "-headers", headers, "-cookies", FIXTURE_FFMPEG_COOKIES, "-i", fm.url]
-    fm = Format(url=fm.url, headers=fm.headers)
-    assert input_args(fm) == [*base, "-headers", headers, "-i", fm.url]
-    # A cookie yt-dlp gave no domain is kept to the format's own host.
-    fm = Format(url="https://V.CDN.test:8443/x.mp4", cookies="a=1")
-    assert input_args(fm) == [*base, "-cookies", "a=1; path=/; domain=v.cdn.test;", "-i", fm.url]
-    # A header with a line break would add one of its own, and a Cookie line follows redirects.
-    fm = Format(
-        url="https://v.cdn.test/x.mp4",
-        headers={
-            "Referer": "r",
-            "X-Value": "ok\r\nEvil: 1",
-            "X-Key\nEvil": "1",
-            "X-Bare-CR": "a\rb",
-            "X-Bare-LF\n": "",
-            "COOKIE": "a=1",
-            "X-Fine-Value": "kept, with: a colon",
-        },
-    )
-    assert input_args(fm) == [*base, "-headers", "Referer: r\r\nX-Fine-Value: kept, with: a colon\r\n", "-i", fm.url]
-    fm = Format(url=fm.url, headers={"COOKIE": "a=1", "X-Value": "ok\r\nEvil: 1"})
-    assert input_args(fm) == [*base, "-i", fm.url]
+    # Nothing but the input itself is opened, and its container is named.
+    assert input_args("pipe", "pipe:0") == ["-protocol_whitelist", "pipe", "-f", "mov", "-i", "pipe:0"]
+    assert input_args("file", "/tmp/x.mp4") == ["-protocol_whitelist", "file", "-f", "mov", "-i", "/tmp/x.mp4"]
 
 
-def test_ffmpeg_gets_the_cookies_with_each_input(tmp_path):
-    # Through a fetch: ffprobe and the remux get the cookies right before each of their inputs.
+def test_ffmpeg_gets_bytes_and_the_bot_the_cookies(tmp_path):
+    # Through a fetch: ffprobe and the remux get no address, header or cookie, only the bytes, and
+    # the bot's own requests for them carry yt-dlp's cookies.
     limit = 2_000_000
 
     async def go():
-        async with serving(Server({"/prog.mp4": bytes(limit + 1)})) as srv:
+        async with serving(Server(dash_files(bytes(limit + 1)))) as srv:
             answer = json.loads(info_json(srv.url))
             for f in answer["formats"]:
                 f["cookies"] = FIXTURE_COOKIES
-            tools = FakeTools(json.dumps(answer), secs="10.0\n", remuxed=b"remuxed")
+            tools = FakeTools(json.dumps(answer), secs="10.0\n", remuxed=REMUXED)
             await fetcher(tools, tmp_path).fetch("https://instagram.com/reel/x", limit)
-            return tools
+            return srv, tools
 
-    tools = run(go())
-    for name, inputs in (("ffprobe", 1), ("ffmpeg", 2)):
+    srv, tools = run(go())
+    for name in ("ffprobe", "ffmpeg"):
         [ran] = tools.ran(name)
-        assert not any("cookie:" in a.lower() or (a != FIXTURE_FFMPEG_COOKIES and "aB/cD+eF" in a) for a in ran)
-        at = [i for i, a in enumerate(ran) if a == "-cookies"]
-        assert len(at) == inputs
-        assert all(ran[i + 1] == FIXTURE_FFMPEG_COOKIES and ran[i + 2] == "-i" for i in at)
+        assert not any("cookie" in a.lower() or "aB/cD+eF" in a or "https" in a or "Referer" in a for a in ran)
+    assert len(srv.headers) == 5 and all(h["Cookie"] == FIXTURE_COOKIE_HEADER for h in srv.headers)
 
 
 def test_download_sends_cookies(tmp_path):
@@ -646,7 +550,7 @@ def test_progressive_ranking_breaks_ties(fs, want):
 def test_fetch_tiktok(tmp_path, name, limit, want):
     srv, tools, v = fetch_fixture(tmp_path, name, TIKTOK_VIDEO, limit)
     assert not isinstance(v, Exception), v
-    assert v.data == want.encode() and v.how == "progressive" and v.format == want
+    assert v.data == file("avc1", want) and v.how == "progressive" and v.format == want
     assert v.name.startswith("700000000000000000")
     # One request: the files yt-dlp says are too big cost none, nor do the HEVC files, the
     # watermarked copy or the music track.
@@ -655,7 +559,7 @@ def test_fetch_tiktok(tmp_path, name, limit, want):
     assert h["Cookie"] == FIXTURE_COOKIE_HEADER
     assert h["Referer"].startswith(FIXTURE_PAGE) and h["User-Agent"] == "Mozilla/5.0 (made up)"
     [yt] = tools.ran("yt-dlp")
-    assert yt[yt.index("--use-extractors") + 1] == "TikTok,vm.tiktok"
+    assert yt[yt.index("--use-extractors") + 1] == "TikTok"
     no_tools(tools)
 
 
@@ -674,7 +578,7 @@ FIRST, TWIN, NEXT = "/h264_540p_800567-0.mp4", "/h264_540p_800567-1.mp4", "/h264
 def test_fetch_retries_on_the_twin(tmp_path):
     srv, _, v = fetch_fixture(tmp_path, "tiktok_ladder", TIKTOK_VIDEO, 20 << 20, files={FIRST: None}, ffmpeg=False)
     assert not isinstance(v, Exception), v
-    assert v.data == b"h264_540p_800567-1" and v.format == "h264_540p_800567-1"
+    assert v.data == file("avc1", "h264_540p_800567-1") and v.format == "h264_540p_800567-1"
     assert srv.paths == [FIRST, TWIN]
 
     # The twin fails too: one retry, and no other version after a failure.
@@ -685,7 +589,7 @@ def test_fetch_retries_on_the_twin(tmp_path):
     # yt-dlp's size (2,748,647) fits 3 MiB, the server's doesn't: the twin is the same file.
     srv, _, v = fetch_fixture(tmp_path, "tiktok_ladder", TIKTOK_VIDEO, 3 << 20, files={FIRST: bytes((3 << 20) + 1)})
     assert not isinstance(v, Exception), v
-    assert v.data == b"h264_540p_422061-0"
+    assert v.data == file("avc1", "h264_540p_422061-0")
     assert srv.paths == [FIRST, NEXT]
 
 
@@ -747,7 +651,11 @@ def test_fetch_live_is_not_a_video(tmp_path, change, live):
             answer = fixture("live_stream", srv.url)
             tools = FakeTools(change(answer) if change else answer, secs="10.0\n")
             try:
-                return srv, tools, await fetcher(tools, tmp_path).fetch("https://video.example/live/1", 20 << 20)
+                return (
+                    srv,
+                    tools,
+                    await fetcher(tools, tmp_path).fetch("https://www.instagram.com/reel/AbC_1-x/", 20 << 20),
+                )
             except MediaError as e:
                 return srv, tools, e
 
@@ -756,7 +664,7 @@ def test_fetch_live_is_not_a_video(tmp_path, change, live):
     if live:
         assert isinstance(got, NoVideo) and srv.paths == []
     else:
-        assert not isinstance(got, Exception) and got.data == b"flv-hd"
+        assert not isinstance(got, Exception) and got.data == file("avc1", "flv-hd")
 
 
 def test_fetch_facebook_share_link(tmp_path):
@@ -833,8 +741,8 @@ def test_fetch_no_file_is_h264_by_header(tmp_path, name):
 def test_fetch_drops_non_h264_by_header(tmp_path):
     # Instagram names no codec for its whole files, and they aren't always H.264.
     async def go(ffmpeg: bool):
-        async with serving(Server({"/prog.mp4": mp4("hvc1")})) as srv:
-            tools = FakeTools(info_json(srv.url), secs="10.0\n", remuxed=b"remuxed")
+        async with serving(Server(dash_files(mp4("hvc1")))) as srv:
+            tools = FakeTools(info_json(srv.url), secs="10.0\n", remuxed=REMUXED)
             try:
                 v = await fetcher(tools, tmp_path, ffmpeg=ffmpeg).fetch(
                     "https://www.instagram.com/reel/AbC_1-x/", 20 << 20
@@ -845,13 +753,14 @@ def test_fetch_drops_non_h264_by_header(tmp_path):
 
     srv, v = run(go(True))
     assert not isinstance(v, Exception), v
-    assert v.data == b"remuxed" and v.how == "dash 720x1280 3000 kbps + audio"
-    assert srv.paths == ["/prog.mp4", "/prog.mp4"]
+    assert v.data == REMUXED and v.how == "dash 720x1280 3000 kbps + audio"
+    # Both whole files, then the best rendition to measure, the audio track and that rendition.
+    assert srv.paths == ["/prog.mp4", "/prog.mp4", "/hi.mp4", "/a.mp4", "/hi.mp4"]
     _, err = run(go(False))
     assert isinstance(err, MediaError) and "no ffmpeg to join them" in str(err) and not isinstance(err, TooBig)
 
 
-def test_fetch_takes_a_named_codec_at_its_word(tmp_path):
+def test_fetch_takes_the_header_over_the_named_codec(tmp_path):
     async def go(vcodec: str, data: bytes):
         async with serving(Server({"/main.mp4": data})) as srv:
             answer = {
@@ -869,40 +778,54 @@ def test_fetch_takes_a_named_codec_at_its_word(tmp_path):
             }
             tools = FakeTools(json.dumps(answer))
             try:
-                v = await fetcher(tools, tmp_path).fetch("https://video.example/v/1", 20 << 20)
+                v = await fetcher(tools, tmp_path).fetch("https://www.instagram.com/reel/AbC_1-x/", 20 << 20)
             except MediaError as e:
                 v = e
             return srv, tools, v
 
-    for vcodec in ("H.264", "h.264", "x264", "libx264", " avc1.64001F", "AVC"):
-        srv, tools, v = run(go(vcodec, mp4("hvc1")))  # named, so the header doesn't decide
-        assert not isinstance(v, Exception) and v.data == mp4("hvc1") and v.format == "http-main", vcodec
-        assert srv.paths == ["/main.mp4"]
-        no_tools(tools)
-    for vcodec in ("", "unknown", "Unknown "):
+    for vcodec in ("H.264", "h.264", "x264", "libx264", " avc1.64001F", "AVC", "", "unknown", "Unknown "):
         _, _, v = run(go(vcodec, mp4("avc1")))
-        assert not isinstance(v, Exception) and v.data == mp4("avc1"), vcodec
+        assert not isinstance(v, Exception) and v.data == mp4("avc1") and v.format == "http-main", vcodec
+        # Whatever the site calls it, a file whose header says HEVC isn't posted.
         srv, tools, err = run(go(vcodec, mp4("hvc1")))
         assert isinstance(err, NoH264) and srv.paths == ["/main.mp4"], vcodec  # 15 minutes: no offer
         no_tools(tools)
+    # Named as another codec, it isn't asked for.
     srv, _, err = run(go("H.265", mp4("avc1")))
     assert isinstance(err, NoH264) and srv.paths == []
 
 
 @pytest.mark.parametrize(
-    "data",
-    [b"the whole video", mp4("hvc1")[:-40], FTYP + box("moov", track("soun", "mp4a")), mp4("avc1"), mp4("avc3")],
+    "data, ok",
+    [
+        (b"the whole video", False),
+        (mp4("hvc1")[:-40], False),
+        (FTYP + box("moov", track("soun", "mp4a")), False),
+        (mp4("avc1"), True),
+        (mp4("avc3"), True),
+    ],
     ids=["not an MP4", "cut in its header", "sound alone", "H.264", "H.264, parameters in the stream"],
 )
-def test_fetch_keeps_unreadable_header(tmp_path, data):
-    # A file whose header doesn't say is posted, as every file was before the header was read.
+def test_fetch_reads_every_header(tmp_path, data, ok):
+    # A file whose header doesn't say it's an MP4 video isn't posted, and nothing else is tried.
     async def go():
         async with serving(Server({"/prog.mp4": data})) as srv:
-            tools = FakeTools(info_json(srv.url), secs="10.0\n", remuxed=b"remuxed")
-            return srv, tools, await fetcher(tools, tmp_path).fetch("https://www.instagram.com/reel/AbC_1-x/", 20 << 20)
+            tools = FakeTools(info_json(srv.url), secs="10.0\n", remuxed=REMUXED)
+            try:
+                return (
+                    srv,
+                    tools,
+                    await fetcher(tools, tmp_path).fetch("https://www.instagram.com/reel/AbC_1-x/", 20 << 20),
+                )
+            except MediaError as e:
+                return srv, tools, e
 
     srv, tools, v = run(go())
-    assert v.data == data and v.how == "progressive" and len(srv.paths) == 1
+    if ok:
+        assert v.data == data and v.how == "progressive"
+    else:
+        assert isinstance(v, NotMP4)
+    assert len(srv.paths) == 1
     no_tools(tools)
 
 
@@ -927,17 +850,19 @@ def test_fetch_other_codec_falls_to_renditions(tmp_path):
         return json.dumps({"id": "x", "duration": 10, "formats": fs})
 
     async def go(audio: bool, ffmpeg: bool):
-        async with serving(Server()) as srv:
-            tools = FakeTools(answer(srv.url, audio), remuxed=b"remuxed")
+        async with serving(Server({"/rung.mp4": mp4("avc1"), "/sound.mp4": sound()})) as srv:
+            tools = FakeTools(answer(srv.url, audio), remuxed=REMUXED)
             try:
-                v = await fetcher(tools, tmp_path, ffmpeg=ffmpeg).fetch("https://video.example/v/1", 20 << 20)
+                v = await fetcher(tools, tmp_path, ffmpeg=ffmpeg).fetch(
+                    "https://www.instagram.com/reel/AbC_1-x/", 20 << 20
+                )
             except MediaError as e:
                 v = e
             return srv, tools, v
 
     srv, _, v = run(go(True, True))
-    assert not isinstance(v, Exception) and v.data == b"remuxed" and v.how == "dash 720x1280 800 kbps + audio"
-    assert srv.paths == []
+    assert not isinstance(v, Exception) and v.data == REMUXED and v.how == "dash 720x1280 800 kbps + audio"
+    assert srv.paths == ["/sound.mp4", "/rung.mp4"]
     _, _, err = run(go(True, False))
     assert "no ffmpeg to join them" in str(err) and not isinstance(err, TooBig)
     # The whole file has sound, so a rendition without any isn't the video: no silent copies.
@@ -1024,7 +949,7 @@ def test_tool_env_drops_the_secrets():
 def test_tools_never_see_the_token(monkeypatch):
     monkeypatch.setenv("CIABOT_TOKEN", "made-up-token")
     monkeypatch.setenv("CIABOT_TEST_MARK", "1")
-    out = run(media.run_command("sh", "-c", "env")).decode()
+    out = run(media.run_command(media.Tool("sh"), "-c", "env")).decode()
     assert "made-up-token" not in out and "CIABOT_TEST_MARK=1" in out
 
 

@@ -34,8 +34,9 @@ from .deploy import (
 )
 from .deploy import read_announced as read_deploy_announced
 from .dossiers import Activity, closest, interests
-from .embeds import Fixes, find_fixes, fix_text, has_tracking
+from .embeds import Upload, find_fixes, fix_text, has_tracking
 from .media import ENCODE_BUDGET, OFF, Fetcher, MediaError, Reencode, Video, find_tools
+from .media_sites import covers
 from .reactions import drawn
 from .redaction import redact
 from .replay import ReplyTo, replay_text
@@ -743,9 +744,11 @@ class CiaBot(discord.Client):
             self.warn_once(channel.id, "missing the Send Messages or Embed Links permission for embed fixes")
             return False
         uploaded: set[int] = set()
-        if fixes.uploads and self.videos and settings.embeds_mode == "reply":
+        # A link that can't have a video to upload doesn't wait for the slot to find that out.
+        uploads = [u for u in fixes.uploads if covers(u.source)]
+        if uploads and self.videos and settings.embeds_mode == "reply":
             if perms.attach_files:
-                uploaded = await self.upload_videos(message, target, fixes)
+                uploaded = await self.upload_videos(message, target, uploads)
             else:
                 self.warn_once(channel.id, "missing the Attach Files permission to upload videos, posting links")
         links = [link for i, link in enumerate(fixes.links) if i not in uploaded]
@@ -770,10 +773,10 @@ class CiaBot(discord.Client):
             logger.exception("Could not hide the previews of message %s", target.id)
         return True
 
-    async def upload_videos(self, message: discord.Message, target, fixes: Fixes) -> set[int]:
-        """Posts the video of each link whose rule uploads, each as its own reply, in order (spec
-        8.8), and returns the indexes in fixes.links of those that went out. A link whose video
-        can't be fetched, doesn't fit or fails to post is left for the link reply."""
+    async def upload_videos(self, message: discord.Message, target, uploads: list[Upload]) -> set[int]:
+        """Posts the video of each of uploads, each as its own reply, in order (spec 8.8), and
+        returns the indexes in the fixes' links of those that went out. A link whose video can't be
+        fetched, doesn't fit or fails to post is left for the link reply."""
         assert self.videos
         limit = upload_limit(message_guild(message).premium_tier)
         deadline = asyncio.get_running_loop().time() + UPLOAD_TIMEOUT
@@ -781,7 +784,7 @@ class CiaBot(discord.Client):
         # Typing lasts until the videos are out: a re-encode outlives the deadline.
         typing = asyncio.create_task(self.keep_typing(message.channel))
         try:
-            for upload in fixes.uploads:
+            for upload in uploads:
                 if await self.upload_one(message, target, upload.source, limit, deadline):
                     uploaded.add(upload.index)
         finally:

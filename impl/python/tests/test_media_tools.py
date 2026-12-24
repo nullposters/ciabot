@@ -11,7 +11,7 @@ import signal
 import pytest
 
 from ciabot import media
-from ciabot.media import MediaError
+from ciabot.media import MediaError, Tool
 from tests.conftest import run
 
 
@@ -86,7 +86,7 @@ def tool(monkeypatch):
 def test_output_up_to_the_cap(tool, monkeypatch):
     monkeypatch.setattr(media, "MAX_INFO", 10)
     tool(FakeProcess(out=[b"0123", b"456789"]))
-    assert run(media.run_command("yt-dlp", "-J")) == b"0123456789"
+    assert run(media.run_command(Tool("yt-dlp"), "-J")) == b"0123456789"
 
 
 def test_output_over_the_cap(tool, monkeypatch):
@@ -94,7 +94,7 @@ def test_output_over_the_cap(tool, monkeypatch):
     proc = FakeProcess(out=[b"0123", b"4567", b"89a", b"more"])
     tool(proc)
     with pytest.raises(MediaError) as e:
-        run(media.run_command("/opt/bin/yt-dlp", "-J"))
+        run(media.run_command(Tool("/opt/bin/yt-dlp"), "-J"))
     assert str(e.value) == "yt-dlp: more than 10 bytes of output"
     assert proc.stdout.chunks == []  # read to the end all the same, so the tool can finish
 
@@ -102,7 +102,7 @@ def test_output_over_the_cap(tool, monkeypatch):
 def test_failure_says_the_last_line_of_its_errors(tool):
     tool(FakeProcess(out=[b"{}"], err=[b"WARNING: slow\n", b"ERROR: Unsupported URL\n"], status=1))
     with pytest.raises(MediaError) as e:
-        run(media.run_command("yt-dlp", "-J"))
+        run(media.run_command(Tool("yt-dlp"), "-J"))
     assert str(e.value) == "yt-dlp: exit status 1: ERROR: Unsupported URL"
 
 
@@ -112,7 +112,7 @@ def test_tool_that_wont_start_without_a_reason(monkeypatch):
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_)
     with pytest.raises(MediaError) as e:
-        run(media.run_command("/opt/bin/ffmpeg", "-version"))
+        run(media.run_command(Tool("/opt/bin/ffmpeg"), "-version"))
     assert str(e.value) == "ffmpeg: PermissionError"
 
 
@@ -125,7 +125,7 @@ def test_tool_gets_no_input():
     saved = os.dup(0)
     os.dup2(r, 0)
     try:
-        out = run(media.run_command("cat"))
+        out = run(media.run_command(Tool("cat")))
     finally:
         os.dup2(saved, 0)
         os.close(saved)
@@ -138,7 +138,7 @@ def cancel_while_running(proc: FakeProcess, again: bool = False):
     stopped) and returns how run_command ended."""
 
     async def go():
-        task = asyncio.create_task(media.run_command("yt-dlp", "-J"))
+        task = asyncio.create_task(media.run_command(Tool("yt-dlp"), "-J"))
         await proc.reading.wait()
         task.cancel()
         if again:

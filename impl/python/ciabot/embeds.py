@@ -22,7 +22,9 @@ TRAILING = set(".,:;!?'\"*_~>")
 BRACKETS = {")": "(", "]": "["}
 
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-_DOMAIN = re.compile(rf"{_LABEL}(?:\.{_LABEL})+")
+# A domain name in lower case. Its last part starts with a letter, as every top-level domain does:
+# one that starts with a digit is an IP address, in one of its spellings.
+_DOMAIN = re.compile(rf"(?:{_LABEL}\.)+[a-z](?:[a-z0-9-]{{0,61}}[a-z0-9])?")
 _SCHEME = re.compile(r"https?://", re.IGNORECASE)
 
 
@@ -150,7 +152,7 @@ def _fix(link: str, rules: Iterable[Rule]) -> _Fixed | None:
     assert parts is not None  # Every group allows an empty match.
     authority, path, query = parts.groups("")
     host = authority.lower()
-    if "@" in host or ":" in host or path in ("", "/"):
+    if not is_domain(host) or path in ("", "/"):
         return None
     matching = [r for r in rules if host == r.site or host.endswith("." + r.site)]
     if not matching:
@@ -251,6 +253,10 @@ def fix_text(text: str, rules: Sequence[Rule], rng: random.Random | None = None)
     return "".join(parts) + text[end:]
 
 
+def is_domain(s: str) -> bool:
+    return len(s) <= MAX_DOMAIN_LENGTH and bool(_DOMAIN.fullmatch(s))
+
+
 def _domain(value: str) -> str:
     """A domain from what a mod typed: a bare domain or a URL (spec 8.4)."""
     domain = value.strip().lower()
@@ -259,7 +265,7 @@ def _domain(value: str) -> str:
     domain = domain.partition("/")[0]
     if not domain:
         raise ValueError("the site or host can't be empty")
-    if len(domain) > MAX_DOMAIN_LENGTH or not _DOMAIN.fullmatch(domain):
+    if not is_domain(domain):
         raise ValueError(f"{value.strip()!r} isn't a domain like instagram.com")
     return domain
 
@@ -267,7 +273,7 @@ def _domain(value: str) -> str:
 def parse_site(value: str) -> str:
     """A rule's site as stored: its domain, without a leading www."""
     site = _domain(value).removeprefix("www.")
-    if not _DOMAIN.fullmatch(site):
+    if not is_domain(site):
         raise ValueError(f"{value.strip()!r} isn't a domain like instagram.com")
     return site
 

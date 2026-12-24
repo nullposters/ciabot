@@ -1203,6 +1203,27 @@ def test_upload_needs_attach_files(uploader, store, caplog):
     assert "Channel 500: missing the Attach Files permission" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://www.instagram.com/someone/",  # a profile, not a video
+        "https://site.example/v/1",  # a site uploads don't cover
+    ],
+)
+def test_links_uploads_dont_cover_get_their_fixed_link_at_once(uploader, store, caplog, link):
+    never_redact(store)
+    store.update_guild(
+        GUILD_ID, lambda s: s.embed_fixes.append(Rule("site.example", "fixsite.example", keep_query=True, upload=True))
+    )
+    # Not even the permission to attach a file is asked about: there won't be one.
+    msg = make_message(link, channel=make_channel(perms=CAN_FIX))
+    run(uploader.on_message(msg))
+    assert uploader.videos.fetched == [] and "Attach Files" not in caplog.text
+    (sent,) = sends(msg.channel)
+    assert sent.startswith(("https://kkinstagram.com/someone/", "https://fixsite.example/v/1"))
+    msg.channel.typing.assert_not_called()
+
+
 def test_upload_only_for_rules_that_upload(uploader, store):
     never_redact(store)
     store.update_guild(GUILD_ID, lambda s: setattr(s, "embed_fixes", [Rule("instagram.com", "kkinstagram.com")]))
