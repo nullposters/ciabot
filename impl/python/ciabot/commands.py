@@ -50,7 +50,7 @@ from .matching import Term
 from .reactions import ReactionRule
 from .redaction import DEFAULT_STYLES
 from .replay import MAX_MESSAGE_LENGTH
-from .settings_file import FileError, Loaded, as_data, dump, load, read
+from .settings_file import FORMAT, MAX_FILE_SIZE, FileError, Loaded, as_data, dump, load, read
 from .store import (
     DEFAULT_TOPIC_THRESHOLD,
     FEATURES,
@@ -1167,12 +1167,20 @@ def register_commands(
             "seconds; tracking_sticker 0 means none. Tally counts aren't in this file: export data:true\n"
             "sends them, with the pause, in a data file."
         )
-        files = [
-            discord.File(io.BytesIO(dump(settings, tallies, header).encode()), filename=f"{user_name}-settings.toml")
-        ]
+        written = dump(settings, tallies, header).encode()
+        files = [discord.File(io.BytesIO(written), filename=f"{user_name}-settings.toml")]
         text = (
             f"This server's settings and tallies. Edit the file if you like, and load it with `/{admin_name} import`."
         )
+        too_big = ""
+        if len(written) > MAX_FILE_SIZE:
+            # #240: valid settings can be bigger than an import takes (spec 2.3).
+            too_big = (
+                f"\n**The settings file can't be imported as it is:** it's {-(-len(written) // 1024)} KB, and an "
+                f"import takes at most {MAX_FILE_SIZE // 1024} KB. Split it into smaller files first, each with "
+                f"`format = {FORMAT}` at the top: a key left out of a file keeps its value. If one key is too big "
+                "by itself, shorten it."
+            )
         if data:
             # Spec 2.5: the data file holds everything, with no option to leave anything out.
             content = data_file.dump(store, server_id, now=time.time()).encode()
@@ -1187,7 +1195,7 @@ def register_commands(
                 "scores: only give it to someone running the bot here."
             )
         await interaction.followup.send(
-            text, files=files, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
+            text + too_big, files=files, ephemeral=True, allowed_mentions=discord.AllowedMentions.none()
         )
 
     def prepare_import(interaction: discord.Interaction, raw: dict[str, Any]) -> tuple[Loaded, list[str]]:
