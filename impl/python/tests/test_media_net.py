@@ -13,6 +13,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import aiohttp
 import pytest
 from aiohttp import web
 
@@ -73,32 +74,56 @@ def test_allowed():
         assert allowed(host, local) is ok, host
 
 
+def route(*lines: str) -> str:
+    return "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n" + "".join(
+        line.replace(" ", "\t") + "\n" for line in lines
+    )
+
+
 def test_read_local_networks(tmp_path):
-    # Two networks without a gateway, the default route through one, a host route and a line that
-    # isn't one; then two IPv6 addresses, one of them with no prefix.
     (tmp_path / "route").write_text(
-        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
-        "eth0\t00000000\t0104A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
-        "eth0\t0004A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
-        "eth1\t0000000A\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n"
-        "eth1\t0101010A\t00000000\t0005\t0\t0\t0\t00000000\t0\t0\t0\n"
-        "short\n"
+        route(
+            "eth0 0004A8C0 00000000 0001 0 0 0 00FFFFFF",  # a network, in no more fields than it takes
+            "eth0 00000000 0104A8C0 0003 0 0 0 00000000 0 0 0",  # the default route, through a gateway
+            "eth1 0000000A 00000000 0010 1 0 0 000000FF 0 0 0",  # flags in hex: no gateway
+            "eth1 0001A8C0 0101A8C0 0013 0 0 0 00FFFFFF 0 0 0",  # a route through a gateway
+            "eth2 0101A8AC 00000000 0001 0 0 0 0000FFFF 0 0 0",  # the address the machine has on it
+            "eth3 0000A8C0 00000000 0001 0 0 0",  # no mask
+        )
     )
     (tmp_path / "if_inet6").write_text(
         "26064700000000000000000000000001 02 40 00 80 eth0\n"
-        "00000000000000000000000000000001 01 80 10 80 lo\n"
+        "00000000000000000000000000000001 01 80\n"
         "fe800000000000000000000000000001 02 00 20 80 eth0\n"
     )
     assert [str(n) for n in read_local_networks(tmp_path)] == [
         "192.168.4.0/24",
         "10.0.0.0/8",
+        "172.168.0.0/16",
         "2606:4700::/64",
         "::1/128",
     ]
-    # Each file is read alone; without them there are none.
-    (tmp_path / "route").write_text("Iface\nbad line here a b c d e f\n")
-    assert [str(n) for n in read_local_networks(tmp_path)] == ["2606:4700::/64", "::1/128"]
+    # A line that can't be read ends that file, and the other is still read.
+    (tmp_path / "route").write_text(route("eth0 0004A8C0 00000000 zz 0 0 0 00FFFFFF"))
+    (tmp_path / "if_inet6").write_text("00000000000000000000000000000001 01 80\nzz 01 80\n")
+    assert [str(n) for n in read_local_networks(tmp_path)] == ["::1/128"]
+    (tmp_path / "route").write_text(route("eth0 0004A8C0 00000000 0001 0 0 0 00FFFFFF"))
+    (tmp_path / "if_inet6").write_text("zz 01 80\n")
+    assert [str(n) for n in read_local_networks(tmp_path)] == ["192.168.4.0/24"]
     assert read_local_networks(tmp_path / "none") == ()
+
+
+def test_sockets_only_for_allowed_addresses():
+    tcp = (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("8.8.8.8", 443))
+    with Net(local=())._socket(tcp) as sock:
+        assert (sock.family, sock.type, sock.proto) == (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+    with pytest.raises(media_net.NotPublic) as e:
+        Net(local=(ipaddress.ip_network("8.8.8.0/24"),))._socket(tcp)
+    assert str(e.value) == "not a public address"
+    with pytest.raises(media_net.NotPublic):
+        Net(local=())._socket((*tcp[:4], ("127.0.0.1", 443)))
+    with Net(public_only=False, local=())._socket((*tcp[:4], ("127.0.0.1", 443))) as sock:
+        assert sock.family == socket.AF_INET
 
 
 def test_check():
@@ -174,7 +199,7 @@ def test_requests_only_go_to_public_addresses():
         if name == "location":
             assert error == "share link: the request for where it leads failed", url
         else:
-            assert error.startswith("download: ") and "not a public address" in error, (url, name, error)
+            assert error == "download: not a public address", (url, name, error)
 
 
 def test_net_takes_no_proxy(monkeypatch):
@@ -202,6 +227,9 @@ def test_net_takes_no_proxy(monkeypatch):
         (box("ftyp", b"isom" * 100)[:40], False),  # in the middle of a box
         ((1).to_bytes(4, "big") + b"ftyp" + (16).to_bytes(8, "big") + box("moov", b""), True),
         ((1).to_bytes(4, "big") + b"ftyp" + (7).to_bytes(8, "big"), None),
+        ((1).to_bytes(4, "big") + b"ftyp" + (16).to_bytes(8, "big"), False),  # a 64-bit size, and no more
+        ((1).to_bytes(4, "big") + b"ftyp" + ((1 << 56) | 16).to_bytes(8, "big") + box("moov", b""), False),
+        (box("ftyp", b"isom") + box("free", b""), False),  # the last box ends with the head
         ((4).to_bytes(4, "big") + b"ftyp" + bytes(8), None),
         (box("junk", b"") + box("moov", b""), None),
         (b"<html>not a video</html>", None),
@@ -461,3 +489,174 @@ def test_hide_process():
     root = str(Path(__file__).resolve().parents[1])
     done = subprocess.run([sys.executable, "-I", "-c", code, root], capture_output=True, text=True, timeout=60)
     assert done.stdout.split() == ["1", "''", "0"], done.stderr
+
+
+# The stream's edges
+
+
+class Body:
+    """A file's body that gives at most most bytes a read, of data, or raises what errors holds for
+    each read in turn; it records what each read asked for. block makes reads past data wait."""
+
+    def __init__(self, data: bytes = b"", most: int = 1 << 20, errors=(), block: asyncio.Event | None = None):
+        self.data, self.most, self.errors, self.block = data, most, list(errors), block
+        self.asked: list[int] = []
+        self.cancelled = False
+
+    async def read(self, n: int) -> bytes:
+        self.asked.append(n)
+        if self.errors:
+            raise self.errors.pop(0)
+        if not self.data and self.block:
+            try:
+                await self.block.wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+        out, self.data = self.data[: min(n, self.most)], self.data[min(n, self.most) :]
+        return out
+
+
+class Answer:
+    def __init__(self, body: Body):
+        self.content, self.content_length = body, None
+
+    def release(self) -> None:
+        pass
+
+
+class Session:
+    async def close(self) -> None:
+        pass
+
+
+def stream_of(body: Body, stall: float | None = None) -> media.Stream:
+    return media.Stream(Session(), Answer(body), stall)  # type: ignore[arg-type]
+
+
+def test_peek_asks_for_what_it_still_needs_and_no_more():
+    body = Body(bytes(range(10)), most=4)
+    stream = stream_of(body)
+    assert run(stream.peek(10)) == bytes(range(10)) and body.asked == [10, 6, 2]
+    # Then the stream gives it from the start, and asks for the rest.
+    assert run(stream.read(3)) == bytes(range(3)) and run(stream.read(100)) == bytes(range(3, 10))
+    assert run(stream.read(100)) == b"" and body.asked == [10, 6, 2, 100]
+
+
+def test_the_first_failure_is_the_one_kept():
+    body = Body(b"more", errors=[aiohttp.ClientPayloadError("first"), aiohttp.ClientPayloadError("second")])
+    stream = stream_of(body)
+    assert run(stream.read(10)) == b""
+    assert str(stream.failed()) == "read the source: ClientPayloadError: first"
+    # Once it failed, reading ends: nothing more is asked for.
+    assert run(stream.read(10)) == b"" and body.asked == [10]
+    assert run(stream.peek(10)) == b"" and str(stream.failed()) == "read the source: ClientPayloadError: first"
+
+
+def test_a_closed_stream_reads_nothing_and_fails_no_more():
+    body = Body(b"data", errors=[aiohttp.ClientPayloadError("late")])
+    stream = stream_of(body)
+    run(stream.close())
+    assert run(stream.read(10)) == b"" and body.asked == []
+    assert run(stream.peek(10)) == b"" and stream.failed() is None
+
+
+def test_a_timeout_that_isnt_the_stall_is_said_as_one():
+    stream = stream_of(Body(errors=[TimeoutError()]), stall=10)
+    assert run(stream.read(10)) == b"" and str(stream.failed()) == "read the source: timed out"
+
+
+def test_inputs_fail_with_their_stream():
+    assert media.Inputs().failed() is None
+    stream = stream_of(Body(errors=[ValueError("bad")]))
+    inputs = media.Inputs(stream=stream)
+    assert inputs.failed() is None
+    run(stream.read(1))
+    assert str(inputs.failed()) == "read the source: ValueError: bad"
+
+
+def test_a_download_cut_short_fails(tmp_path):
+    class Short(Server):
+        async def handle(self, request):
+            resp = web.StreamResponse(headers={"Content-Length": "1000"})
+            await resp.prepare(request)
+            await resp.write(b"x" * 100)
+            assert request.transport
+            request.transport.close()
+            return resp
+
+    async def go():
+        async with serving(Short()) as srv:
+            with pytest.raises(MediaError) as e:
+                await fetcher_for(tmp_path).download(Format(url=srv.url + "/v.mp4"), 1 << 20)
+        return str(e.value)
+
+    error = run(go())
+    assert error.startswith("download: read the source: ClientPayloadError: ") and "127.0.0.1" not in error
+
+
+def test_a_stream_has_no_deadline_but_the_caller_s(tmp_path, monkeypatch):
+    seen = []
+
+    async def open_(self, fmt, timeout, stall):
+        seen.append((timeout, stall))
+
+    monkeypatch.setattr(Fetcher, "_open", open_)
+    run(fetcher_for(tmp_path, stall=7)._stream(Format(url="https://a.test/v.mp4")))
+    assert seen == [(aiohttp.ClientTimeout(total=None, sock_connect=10.0), 7)]
+
+
+@pytest.mark.parametrize(
+    "size, length, ok",
+    [(1000, False, True), (1001, False, False), (1000, True, True), (1001, True, False)],
+    ids=["the most, as it comes", "a byte more, as it comes", "the most, by its length", "a byte more, by its length"],
+)
+def test_spooling_takes_max_spool_and_no_more(tmp_path, monkeypatch, size, length, ok):
+    monkeypatch.setattr(media, "MAX_SPOOL", 1000)
+    monkeypatch.setattr(media, "READ_SIZE", 100)
+    data = mp4(last=True, size=size)
+
+    async def go():
+        async with serving(Server({"/v.mp4": data})) as srv:
+            url = srv.url + "/v.mp4" + ("" if length else "?chunked=1")
+            inputs = media.Inputs()
+            try:
+                name = await fetcher_for(tmp_path)._spool(inputs, Format(url=url))
+                return Path(name).read_bytes()
+            except TooBig as e:
+                return e
+            finally:
+                await inputs.close()
+
+    got = run(go())
+    if ok:
+        assert got == data
+    elif length:
+        assert str(got) == "the video doesn't fit the upload limit: 1001 bytes"
+    else:
+        assert str(got) == "the video doesn't fit the upload limit: over 1000 bytes"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_fetcher_follows_short_links_on_its_own_net(tmp_path):
+    class Short(Server):
+        async def handle(self, request):
+            raise web.HTTPFound("/reel/1000000000000001/")
+
+    async def go():
+        async with serving(Short()) as srv:
+            return await fetcher_for(tmp_path).location(srv.url + "/share/r/x/")
+
+    assert run(go()) == "/reel/1000000000000001/"
+
+
+def test_feeding_ends_with_the_tool():
+    # true reads nothing and exits; the source, still waiting for its server, is let go.
+    body = Body(b"", block=asyncio.Event())
+    assert run(asyncio.wait_for(media.run_command(Tool("true", stdin=stream_of(body))), 10)) == b""
+    assert body.cancelled
+
+
+def test_a_limit_of_one_byte_is_a_limit():
+    assert media.limited(Tool("sh", memory=1)) is LINUX_CPYTHON
+    assert not media.limited(Tool("sh"))

@@ -26,6 +26,8 @@ from .conftest import make_config
 @pytest.fixture
 def argv(monkeypatch):
     monkeypatch.setattr(entry, "load_dotenv", lambda: None)
+    # The tests' own process stays as it is (tests/test_media_net.py runs the real one).
+    monkeypatch.setattr(entry, "hide_process", lambda: "")
 
     def set_args(*args):
         monkeypatch.setattr(sys, "argv", ["ciabot", *args])
@@ -83,6 +85,14 @@ def test_anything_else_starts_the_bot(started, argv, args):
     argv(*args)
     assert entry.main() == 0
     assert len(started.runs) == 1
+
+
+def test_a_process_that_cant_be_hidden_says_so_and_starts(argv, monkeypatch, capsys):
+    monkeypatch.setattr(entry, "hide_process", lambda: "Operation not permitted")
+    monkeypatch.setattr(entry.Config, "from_env", classmethod(lambda cls: (_ for _ in ()).throw(ConfigError("x"))))
+    argv()
+    assert entry.main() == 2
+    assert capsys.readouterr() == ("", "ciabot: hide the process: Operation not permitted\nConfiguration error: x\n")
 
 
 def test_a_configuration_error_exits_2_with_the_reason_on_stderr(argv, monkeypatch, capsys):

@@ -22,34 +22,37 @@ IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
-def _networks(*cidrs: str) -> tuple[IPNetwork, ...]:
-    return tuple(ipaddress.ip_network(c) for c in cidrs)
-
-
 # The IPv4 ranges that aren't public (IANA's special-purpose registry, multicast and the reserved
 # top), and the address a cloud gives its own services on every machine.
-SPECIAL4 = _networks(
-    "0.0.0.0/8",
-    "10.0.0.0/8",
-    "100.64.0.0/10",
-    "127.0.0.0/8",
-    "169.254.0.0/16",
-    "172.16.0.0/12",
-    "192.0.0.0/24",
-    "192.0.2.0/24",
-    "192.88.99.0/24",
-    "192.168.0.0/16",
-    "198.18.0.0/15",
-    "198.51.100.0/24",
-    "203.0.113.0/24",
-    "224.0.0.0/4",
-    "240.0.0.0/4",
-    "168.63.129.16/32",
+SPECIAL4: tuple[IPNetwork, ...] = tuple(
+    map(
+        ipaddress.ip_network,
+        (
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.0.0.0/24",
+            "192.0.2.0/24",
+            "192.88.99.0/24",
+            "192.168.0.0/16",
+            "198.18.0.0/15",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+            "224.0.0.0/4",
+            "240.0.0.0/4",
+            "168.63.129.16/32",
+        ),
+    )
 )
 # All of IPv6 that's handed out as public; SPECIAL6 are the parts of it that aren't. 2001::/23 and
 # 2002::/16 hold the tunnels that wrap an IPv4 address.
 GLOBAL6 = ipaddress.IPv6Network("2000::/3")
-SPECIAL6 = _networks("2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20")
+SPECIAL6: tuple[IPNetwork, ...] = tuple(
+    map(ipaddress.ip_network, ("2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"))
+)
 # IPv4 as a host with IPv6 alone sees it: the last four bytes are the address.
 NAT64 = ipaddress.IPv6Network("64:ff9b::/96")
 
@@ -85,14 +88,14 @@ def read_local_networks(proc: Path = Path("/proc/net")) -> tuple[IPNetwork, ...]
             if len(words) >= 8 and not int(words[3], 16) & 0x2:
                 mask = _hex4(words[7])
                 if int(mask):
-                    nets.append(ipaddress.IPv4Network(f"{_hex4(words[1])}/{mask}", strict=False))
+                    nets.append(ipaddress.ip_interface(f"{_hex4(words[1])}/{mask}").network)
     with contextlib.suppress(OSError, ValueError):
         # Address, interface index, prefix length, scope, flags, interface.
         for line in (proc / "if_inet6").read_text().splitlines():
             words = line.split()
-            if len(words) >= 3 and int(words[2], 16):
+            if len(words) >= 3 and (prefix := int(words[2], 16)):
                 addr = ipaddress.IPv6Address(int(words[0], 16))
-                nets.append(ipaddress.IPv6Network(f"{addr}/{int(words[2], 16)}", strict=False))
+                nets.append(ipaddress.ip_interface(f"{addr}/{prefix}").network)
     return tuple(nets)
 
 
@@ -150,4 +153,5 @@ class Net:
         """A session that connects only where this Net allows, without a proxy or the environment's
         settings."""
         connector = aiohttp.TCPConnector(ssl=self.tls, socket_factory=self._socket)
-        return aiohttp.ClientSession(connector=connector, trust_env=False, **kwargs)
+        # aiohttp's default too: said here so that a new default can't turn a proxy on.
+        return aiohttp.ClientSession(connector=connector, trust_env=False, **kwargs)  # pragma: no mutate

@@ -309,8 +309,11 @@ async def run_command(tool: Tool, *args: str) -> bytes:
         raise
     finally:
         if feed:
+            # Feeding ends when the tool does; anything but that going wrong is a bug, and goes up.
             feed.cancel()
-            await asyncio.gather(feed, return_exceptions=True)
+            await asyncio.wait([feed])
+            if not feed.cancelled() and (error := feed.exception()):
+                raise error
         if tool.stdin:
             await tool.stdin.close()
         _kill_group(proc)
@@ -404,7 +407,8 @@ async def _stop(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is None:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGTERM)
-        with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+        # Cancelled again meanwhile, it stops waiting: run_command kills the group all the same.
+        with contextlib.suppress(TimeoutError):
             await asyncio.shield(asyncio.wait_for(proc.wait(), STOP_GRACE))
 
 
@@ -849,8 +853,7 @@ def header_first(head: bytes) -> bool | None:
             size = _big_endian(data[8:16])
         if size < 8:
             return None
-        if size > len(data):
-            return False
+        # A box that goes past the head leaves nothing: the header isn't in it.
         data = data[size:]
     return False if mp4 else None
 
@@ -865,8 +868,8 @@ class Stream:
         # The file's size as its server gives it, None if it doesn't.
         self.length = resp.content_length
         self._ahead = b""  # read to look at, still to be read
-        self._error = ""
-        self._closed = False
+        self._error = ""  # pragma: no mutate (any false value is no error yet)
+        self._closed = False  # pragma: no mutate (None reads as False too)
 
     async def _fill(self, n: int) -> bytes:
         try:
@@ -1142,7 +1145,7 @@ class Fetcher:
         sites fails without a request. When no version can be posted as it is and one made to
         measure could, the error is Reencode. Errors never hold the video's CDN address (it's
         signed) or its cookies; they may hold url."""
-        if self.max_bytes > 0:
+        if self.max_bytes:
             limit = min(limit, self.max_bytes)
         try:
             target, site = await media_sites.prepare(url, self.location)

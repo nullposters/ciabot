@@ -171,6 +171,8 @@ def test_page_addresses(link, extractors, want):
         "https://www.facebook.com/share/r/Made%2FUp/",
         "https://www.facebook.com/share/r/" + "a" * 65 + "/",
         "https://www.facebook.com/permalink.php?story_fbid=1",
+        "https://www.facebook.com/permalink.php?id=1",
+        "https://www.facebook.com/story.php?story_fbid=&id=1",
         "https://www.facebook.com/story.php?story_fbid=1%26u%3Dx&id=2",
         "https://www.facebook.com/watch/",
         "https://www.facebook.com/watch/?v=1%26u%3Dx",
@@ -359,6 +361,10 @@ FACEBOOK = site_for("facebook.com")
         "https://www.facebook.com /reel/1",
         "https://www.facebook.com/reel/%zz",
         "https://www.facebook.com/reel/1\x7f",
+        # In the query too, which the page drops.
+        "https://www.facebook.com/reel/1/?a=b c",
+        "https://www.facebook.com/reel/1/?a=\x7f",
+        "https://www.facebook.com/reel/1/?a=\x01",
         "https://www.facebook.com:x/reel/1",
         "https://www.instagram.com/reel/MadeUp/",  # another site that's covered
         "https://www.facebook.com/watch/",  # the site's front page
@@ -382,6 +388,25 @@ def test_redirect_target_edges():
     assert redirect_target(SHARE, "https://www.facebook.com:/reel/1", FACEBOOK) == "https://www.facebook.com/reel/1/"
     # Only the first v counts, even when it's empty.
     assert redirect_target(SHARE, "https://www.facebook.com/watch/?v=&v=1000000000000003", FACEBOOK) is None
+
+
+@pytest.mark.parametrize(
+    "path, want",
+    [
+        ("/a/b", "/a/b"),
+        ("/a/./b", "/a/b"),
+        ("/a/../b", "/b"),
+        ("/../a", "/a"),
+        ("/a/b/..", "/a/"),
+        ("/a/b/.", "/a/b/"),
+        ("/a/..", "/"),
+        ("/a/.././", "/"),
+        ("/a/b/../", "/a/"),
+        ("/", "/"),
+    ],
+)
+def test_without_dots(path, want):
+    assert media_sites._without_dots(path) == want
 
 
 def test_short_link_failures_are_fixed_text():

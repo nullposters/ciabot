@@ -816,6 +816,13 @@ def test_fetch_counts_the_audio_in_the_estimate(tmp_path):
     assert isinstance(got, Video) and got.how == "dash 720x1280 1000 kbps + audio"
 
 
+def test_fetch_remux_that_came_out_in_another_codec_offers_a_re_encode(tmp_path):
+    # yt-dlp named the renditions H.264; the file ffmpeg made says otherwise.
+    got = fetch(FakeTools(dash_only("BASE", duration=10), remuxed=mp4("vp09", 500)), tmp_path, 2_000_000, dash_files())
+    assert isinstance(got, Reencode) and isinstance(got.cause, NoH264)
+    assert str(got.cause) == "no version of the video is H.264"
+
+
 def test_fetch_remux_of_exactly_the_limit(tmp_path):
     got = fetch(
         FakeTools(dash_only("BASE", duration=10), remuxed=mp4("avc1", 2_000_000)), tmp_path, 2_000_000, dash_files()

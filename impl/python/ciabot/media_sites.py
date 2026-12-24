@@ -85,7 +85,7 @@ def tiktok_short(host: str, path: str) -> str:
 
 
 _FACEBOOK_PATH = re.compile(
-    r"/(?:(reel)|([A-Za-z0-9_.%-]+)/(videos|posts)(?:/[^/]+)?|groups/([A-Za-z0-9_.-]+)/(permalink|posts)"
+    r"/(?:(reel)|([A-Za-z0-9_.%-]+)/(videos|posts)(?:/[^/]+)?|groups/(?P<group>[A-Za-z0-9_.-]+)/(permalink|posts)"
     r"(?:/[0-9a-f]+)?)/(pfbid[A-Za-z0-9]{1,128}|[0-9]{1,32})/?"
 )
 _FACEBOOK_WATCH = re.compile(r"/(?:watch(?:/live)?/?|video\.php|photo\.php|video/video\.php)")
@@ -96,23 +96,27 @@ _FB_WATCH = re.compile(r"/([A-Za-z0-9_-]{1,64})/?")
 _VIDEO_ID = re.compile(r"[0-9]{1,32}")
 
 
+def _param(query: Query, name: str, pattern: re.Pattern[str]) -> str:
+    """The query's value for name when pattern matches all of it, "" otherwise."""
+    value = query.get(name)
+    return value if value is not None and pattern.fullmatch(value) else ""
+
+
 def facebook_page(path: str, query: Query) -> str:
     www = "https://www.facebook.com/"
     if _FACEBOOK_WATCH.fullmatch(path):
-        v = query.get("v", "")
-        return f"{www}watch/?v={v}" if _VIDEO_ID.fullmatch(v) else ""
+        v = _param(query, "v", _VIDEO_ID)
+        return f"{www}watch/?v={v}" if v else ""
     if _FACEBOOK_STORY.fullmatch(path):
-        post, by = query.get("story_fbid", ""), query.get("id", "")
-        if _FACEBOOK_POST.fullmatch(post) and _VIDEO_ID.fullmatch(by):
-            return f"{www}permalink.php?story_fbid={post}&id={by}"
-        return ""
+        post, by = _param(query, "story_fbid", _FACEBOOK_POST), _param(query, "id", _VIDEO_ID)
+        return f"{www}permalink.php?story_fbid={post}&id={by}" if post and by else ""
     m = _FACEBOOK_PATH.fullmatch(path)
     if not m:
         return ""
     if m[1]:
         return f"{www}reel/{m[6]}/"
-    if m[4]:
-        return f"{www}groups/{m[4]}/{m[5]}/{m[6]}/"
+    if m["group"]:
+        return f"{www}groups/{m['group']}/{m[5]}/{m[6]}/"
     return f"{www}{m[2]}/{m[3]}/{m[6]}/"
 
 
