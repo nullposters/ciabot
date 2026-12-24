@@ -239,6 +239,7 @@ The names and units are the spec's: chances in whole percents, random chances in
 - Channels and the tracking sticker are per server: ones the server doesn't have are left out, and the reply says so.
 - Dossier channels the server doesn't have are left out the same way; if that empties the list, dossiers record everywhere, and the preview says so. Examples and reactions for interests the server won't have after the import are left out too.
 - Any mistake in the file rejects all of it, and the reply lists every problem.
+- A file can be at most 256 KB. Very large settings (hundreds of long trigger words, many tallies with many words) can export to more than that. `export` then says so: split the file into smaller ones, each with `format = 1` at the top, and import them one after another.
 
 ### Moving to another bot account
 
