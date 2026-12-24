@@ -32,31 +32,41 @@ from ciabot.media import (
     input_args,
     video_command,
 )
-from ciabot.media_sites import DEFAULT_SITE, Site, site_for
+from ciabot.media_sites import Site, site_for
 from tests.conftest import run
-from tests.test_media import FakeTools, Server, cause_of, dash_only, fetcher, info_json, serving
+from tests.media_fakes import FakeTools, Server, fetcher, memory_sources, mp4, serving, sound
+from tests.test_media import cause_of, dash_files, dash_only, info_json
 from tests.test_media_formats import (
     FACEBOOK_REEL,
     FIXTURE_CDN,
+    FIXTURE_COOKIE_HEADER,
     FIXTURE_COOKIES,
-    FIXTURE_FFMPEG_COOKIES,
     TIKTOK_VIDEO,
     file,
     fixture,
     fixture_files,
     fixture_formats,
-    mp4,
     no_tools,
 )
 
 MIB = 1 << 20
+
+
+@pytest.fixture(autouse=True)
+def sources(monkeypatch) -> list[str]:
+    """Every source a job streams is an H.264 MP4 with its header first, a sound track's an MP4 of
+    sound, and no server is asked; the addresses asked for come back."""
+    return memory_sources(monkeypatch, lambda url: sound() if "audio" in url or "snd" in url else mp4("avc1", 4000))
+
+
 # An upload limit that tiktok_single_h264's one H.264 file (14,688,135 bytes) is over.
 TIKTOK_LIMIT = 8 * MIB
 
 
 def probing(source: str, made: str):
-    """An ffprobe that answers source for an address and made for a file on disk."""
-    return lambda args: source if args[-1].startswith("http") else made
+    """An ffprobe that answers source for a source, which comes on stdin or from a file the bot put
+    it in, and made for what a re-encode made."""
+    return lambda args: source if args[-1] == "pipe:0" or "ciabot-source-" in args[-1] else made
 
 
 def fetch_error(tools: FakeTools, tmp_path, link: str, limit: int, ffmpeg=True, **kw) -> MediaError:
@@ -271,7 +281,7 @@ NO_PAIRING = Site("default,-generic", no_pairing=True)
     ],
 )
 def test_encode_source(fs, site, sizes, secs, want):
-    got = encode_source(fs, site or DEFAULT_SITE, sizes or {}, secs)
+    got = encode_source(fs, site or Site("Instagram"), sizes or {}, secs)
     if not want:
         assert got is None
         return
@@ -294,16 +304,15 @@ def test_encode_source_tiktok(name, want):
     assert got is not None and got[0].id == want and got[1] is None
 
 
-def test_reencode_args(tmp_path):
+def test_reencode_args(tmp_path, sources):
     tools = FakeTools(secs="111.0\n", remuxed=b"re-encoded")
     v = run_offer(tiktok_offer(tools, tmp_path))
     assert isinstance(v, Video), v
     [ff] = tools.ran("ffmpeg")
-    source = next(f for f in fixture_formats("tiktok_single_h264") if f.id == "h264_720p_1055599-0")
     want = [
         "ffmpeg",
-        *("-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", "1", "-rw_timeout", "20000000"),
-        *input_args(source),
+        *("-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", "1"),
+        *input_args("pipe", "pipe:0"),
         *("-map", "0:v:0", "-map", "0:a:0?"),
         "-vf",
         "scale=w='min(iw,if(gte(iw,ih),640,360))':h='min(ih,if(gte(iw,ih),360,640))'"
@@ -318,11 +327,9 @@ def test_reencode_args(tmp_path):
     out = ff[-1]
     assert os.path.dirname(out) == str(tmp_path) and os.path.basename(out).startswith("ciabot-video-")
     assert out.endswith(".mp4")
-    # The source is read over https alone, its certificate checked, with its cookies.
-    args = input_args(source)
-    assert args[:4] == ["-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1"]
-    assert args[-4:] == ["-cookies", FIXTURE_FFMPEG_COOKIES, "-i", FIXTURE_CDN + "/h264_720p_1055599-0.mp4"]
-    # What came out is measured as a file, without any of the options an address gets.
+    # The bot asked for the source, and ffmpeg got its bytes as they came.
+    assert sources == [FIXTURE_CDN + "/h264_720p_1055599-0.mp4"] and tools.fed == [mp4("avc1", 4000)]
+    # What came out is measured as a file, without any of the options an input gets.
     assert tools.ran("ffprobe") == [
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", "-i", out]
     ]
@@ -331,11 +338,12 @@ def test_reencode_args(tmp_path):
 
 def test_reencode_args_for_a_rendition_without_sound():
     video = rung("v", "vp09", 720, 800)
-    args = media.encode_args(video, None, Target(500, 96, 854, 480), MIB, "out.mp4")
+    inputs = media.Inputs(video=input_args("pipe", "pipe:0"))
+    args = media.encode_args(inputs, video, Target(500, 96, 854, 480), MIB, "out.mp4")
     i = args.index("-vf")
     assert args[:i] == [
         *("-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", "1"),
-        *media.source_args(video),
+        *input_args("pipe", "pipe:0"),
         *("-map", "0:v:0"),
     ]
 
@@ -401,7 +409,7 @@ def test_reencode_short_video_may_be_two_seconds_short(tmp_path, made, ok):
         }
     )
     tools = FakeTools(info, remuxed=b"re-encoded", probe=probing("unused", made))
-    v = run_offer(offer_of(fetch_error(tools, tmp_path, "https://video.example/v/1", MIB)))
+    v = run_offer(offer_of(fetch_error(tools, tmp_path, "https://www.instagram.com/reel/AbC_1-x/", MIB)))
     assert isinstance(v, Video) is ok
 
 
@@ -425,8 +433,8 @@ def test_reencode_failing_after_removing_its_file(tmp_path):
 def test_reencode_removes_temp_file_when_cancelled(tmp_path):
     started = asyncio.Event()
 
-    async def hang(name, *args):
-        if name == "ffmpeg":
+    async def hang(tool, *args):
+        if tool.path == "ffmpeg":
             started.set()
             await asyncio.sleep(60)
         return b""
@@ -496,7 +504,7 @@ def test_reencode_measures_picture_and_sound(tmp_path, picture, sound, want):
         return {"v:0": picture, "a:0": sound}[args[args.index("-select_streams") + 1]]
 
     tools = FakeTools(STREAMS_INFO, remuxed=b"re-encoded", probe=probe)
-    v = run_offer(offer_of(fetch_error(tools, tmp_path, "https://video.example/v/1", 20 * MIB)))
+    v = run_offer(offer_of(fetch_error(tools, tmp_path, "https://www.instagram.com/reel/AbC_1-x/", 20 * MIB)))
     if want:
         assert isinstance(v, MediaError) and want in str(v) and not isinstance(v, TooBig)
     else:
@@ -538,7 +546,7 @@ def test_offer_after_the_remux_came_out_too_big(tmp_path):
             f.write(out)
 
     async def go():
-        async with serving(Server({"/prog.mp4": bytes(limit + 1)})) as srv:
+        async with serving(Server(dash_files(mp4("avc1", limit + 1)))) as srv:
             tools = FakeTools(info_json(srv.url), secs="10.0\n", ffmpeg_fn=ffmpeg)
             with pytest.raises(Reencode) as e:
                 await fetcher(tools, tmp_path).fetch("https://www.instagram.com/reel/AbC_1-x/", limit)
@@ -552,15 +560,16 @@ def test_offer_after_the_remux_came_out_too_big(tmp_path):
     assert (v.data, v.name, v.how, v.format) == (b"re-encoded", "AbC_1-x.mp4", "re-encoded 480p 1465 kbps", "0")
     args = " ".join(made[1])
     for want in (
-        "-threads 1 -rw_timeout 20000000 -protocol_whitelist https,tls,tcp -tls_verify 1 -headers "
-        f"Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n -i {srv.url}/prog.mp4 -map 0:v:0 -map 0:a:0? ",
+        "-threads 1 -protocol_whitelist pipe -f mov -i pipe:0 -map 0:v:0 -map 0:a:0? ",
         " -b:v 1465k -maxrate 1465k -bufsize 2930k ",
         " -b:a 96k ",
         " -fs 2000000 ",
         "),854,480))'",
     ):
         assert want in args
-    assert "-cookies" not in args and args.count(" -i ") == 1
+    assert args.count(" -i ") == 1
+    # The whole file, too big to post, is what the re-encode reads: the bot asks for it again.
+    assert srv.paths[-1] == "/prog.mp4" and tools.fed[-1] == mp4("avc1", limit + 1)
     assert temp_files(tmp_path) == []
 
 
@@ -614,9 +623,7 @@ def test_offer_for_tiktok(tmp_path):
         "h264_720p_1055599-0",
     )
     [ff] = tools.ran("ffmpeg")
-    i = ff.index("-cookies")
-    assert ff[i + 1 : i + 4] == [FIXTURE_FFMPEG_COOKIES, "-i", FIXTURE_CDN + "/h264_720p_1055599-0.mp4"]
-    assert " ".join(ff).count(" -i ") == 1
+    assert " ".join(ff).count(" -i pipe:0 ") == 1 and "-cookies" not in ff
 
 
 def test_offer_when_nobody_said_how_long(tmp_path):
@@ -636,7 +643,7 @@ def test_offer_when_nobody_said_how_long(tmp_path):
         return tools, offer_of(err)
 
     async def serve():
-        srv = Server({"/prog.mp4": bytes(limit + 1)})
+        srv = Server({"/prog.mp4": mp4("avc1", limit + 1)})
         async with serving(srv):
             results = []
             for source, cookies in (("20.0\n", False), ("20.0\n", True)):
@@ -653,16 +660,24 @@ def test_offer_when_nobody_said_how_long(tmp_path):
             return srv, results, refusals
 
     srv, results, refusals = run(serve())
-    headers = "Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n"
-    asked = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", "-rw_timeout", "20000000"]
-    asked += ["-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1", "-headers", headers]
+    asked = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "csv=p=0",
+        *input_args("pipe", "pipe:0"),
+    ]
     (tools, offer, v), (cookie_tools, _, _) = results
     assert v.how == "re-encoded 480p 681 kbps" and v.format == "0" and offer.secs == 20
     probes = tools.ran("ffprobe")
-    assert len(probes) == 2 and probes[0] == [*asked, "-i", srv.url + "/prog.mp4"]
-    probes = cookie_tools.ran("ffprobe")
-    assert probes[0] == [*asked, "-cookies", FIXTURE_FFMPEG_COOKIES, "-i", srv.url + "/prog.mp4"]
-    assert "-cookies" not in probes[1] and "-headers" not in probes[1]
+    assert len(probes) == 2 and probes[0] == asked and tools.fed[0] == mp4("avc1", limit + 1)
+    # The cookies go with the bot's requests for the file, and never to ffprobe.
+    assert cookie_tools.ran("ffprobe")[0] == asked
+    # Each round asks for both whole files, then the source to measure it and to re-encode it.
+    assert [h.get("Cookie") for h in srv.headers[:8]] == [None] * 4 + [FIXTURE_COOKIE_HEADER] * 4
     # What it measures can still rule the re-encode out, or be unreadable.
     assert len(refusals) == 3
     for (tools, text), want in zip(
@@ -692,49 +707,51 @@ def test_offer_for_another_codec(tmp_path):
         }
     )
     tools = FakeTools(info, secs="30.0\n", remuxed=b"re-encoded")
-    err = fetch_error(tools, tmp_path, "https://video.example/v/1", 20 * MIB)
+    err = fetch_error(tools, tmp_path, "https://www.instagram.com/reel/AbC_1-x/", 20 * MIB)
     assert isinstance(cause_of(err), NoH264)
     v = run_offer(offer_of(err))
     assert isinstance(v, Video) and v.how == "re-encoded 480p 2500 kbps" and v.format == "hevc"
 
 
-def test_offer_for_renditions_in_another_codec(tmp_path):
+def test_offer_for_renditions_in_another_codec(tmp_path, sources):
     # No whole file, and no H.264 rendition to copy: the best rendition is re-encoded with the
     # audio track as its sound.
     tools = FakeTools(STREAMS_INFO, secs="30.0\n", remuxed=b"re-encoded")
-    err = fetch_error(tools, tmp_path, "https://video.example/v/1", 20 * MIB)
+    err = fetch_error(tools, tmp_path, "https://www.instagram.com/reel/AbC_1-x/", 20 * MIB)
     assert isinstance(cause_of(err), NoH264)
     v = run_offer(offer_of(err))
     assert isinstance(v, Video) and v.format == "hi+snd"
-    args = " ".join(tools.ran("ffmpeg")[0])
-    assert (
-        "-i https://cdn.test/hi.mp4 -threads 1 -rw_timeout 20000000 -protocol_whitelist https,tls,tcp -tls_verify 1 "
-        "-i https://cdn.test/snd.mp4 -map 0:v:0 -map 1:a:0 -vf" in args
+    args = tools.ran("ffmpeg")[0]
+    audio = args[args.index("file") + 4]
+    assert " ".join(args).endswith(
+        f" -threads 1 -protocol_whitelist pipe -f mov -i pipe:0 -threads 1 -protocol_whitelist file -f mov -i {audio}"
+        f" -map 0:v:0 -map 1:a:0 -vf {args[args.index('-vf') + 1]}" + " ".join(["", *args[args.index("-vf") + 2 :]])
     )
+    assert sources == ["https://cdn.test/snd.mp4", "https://cdn.test/hi.mp4"]
     # A TikTok link never gets that pairing: its audio track is the post's music.
     err = fetch_error(FakeTools(STREAMS_INFO), tmp_path, TIKTOK_VIDEO, 20 * MIB)
     no_offer(err)
     assert isinstance(err, NoH264)
 
 
-def test_offer_for_renditions_when_nobody_said_how_long(tmp_path):
+def test_offer_for_renditions_when_nobody_said_how_long(tmp_path, sources):
     # ffprobe measures the rendition when run starts; the audio track still goes with it.
     info = json.loads(STREAMS_INFO)
     del info["duration"]
     tools = FakeTools(json.dumps(info), secs="30.0\n", remuxed=b"re-encoded")
-    offer = offer_of(fetch_error(tools, tmp_path, "https://video.example/v/1", 20 * MIB))
+    offer = offer_of(fetch_error(tools, tmp_path, "https://www.instagram.com/reel/AbC_1-x/", 20 * MIB))
     assert offer.secs == 0 and tools.ran("ffprobe") == []
     v = run_offer(offer)
     assert v == Video("x.mp4", b"re-encoded", "re-encoded 480p 2500 kbps", "hi+snd") and offer.secs == 30
     [ff] = tools.ran("ffmpeg")
-    assert "https://cdn.test/snd.mp4" in ff and ff[ff.index("-vf") - 4 : ff.index("-vf")] == [
-        *("-map", "0:v:0", "-map", "1:a:0")
-    ]
+    assert ff[ff.index("-vf") - 4 : ff.index("-vf")] == ["-map", "0:v:0", "-map", "1:a:0"]
+    # The rendition was measured first, and read again with the audio track.
+    assert sources == ["https://cdn.test/hi.mp4", "https://cdn.test/snd.mp4", "https://cdn.test/hi.mp4"]
 
 
 def test_offer_for_a_file_whose_header_says_another_codec(tmp_path):
     # Both of Facebook's whole files are in other codecs: each was downloaded to find out. The
-    # re-encode reads hd again, from its address.
+    # re-encode reads hd again: the bot asks for it, and ffmpeg gets its bytes.
     async def go():
         files = {**fixture_files("facebook_no_dash"), "/hd.mp4": file("vp09", "hd"), "/sd.mp4": file("av01", "sd")}
         async with serving(Server(files)) as srv:
@@ -746,8 +763,7 @@ def test_offer_for_a_file_whose_header_says_another_codec(tmp_path):
     srv, tools, offer, v = run(go())
     assert isinstance(offer.cause, NoH264)
     assert v.format == "hd" and v.name == "7000000000000000008.mp4"
-    [ff] = tools.ran("ffmpeg")
-    assert srv.url + "/hd.mp4" in ff
+    assert tools.ran("ffmpeg") and srv.paths[-1] == "/hd.mp4" and tools.fed == [file("vp09", "hd")]
 
 
 def one_file(secs: float, size: int, height: int = 1280) -> str:
@@ -767,7 +783,7 @@ def one_file(secs: float, size: int, height: int = 1280) -> str:
 
 def past_caps(tmp_path, info: str, limit: int, ffmpeg: bool = True) -> MediaError:
     return fetch_error(
-        FakeTools(info), tmp_path, "https://video.example/v/1", limit, ffmpeg=ffmpeg, max_bytes=100 * MIB
+        FakeTools(info), tmp_path, "https://www.instagram.com/reel/AbC_1-x/", limit, ffmpeg=ffmpeg, max_bytes=100 * MIB
     )
 
 
@@ -819,7 +835,7 @@ def test_offer_uses_the_size_a_download_learnt(tmp_path):
         async with serving(Server(files)) as srv:
             tools = FakeTools(info_for(srv.url))
             with pytest.raises(MediaError) as e:
-                await fetcher(tools, tmp_path).fetch("https://video.example/v/1", limit)
+                await fetcher(tools, tmp_path).fetch("https://www.instagram.com/reel/AbC_1-x/", limit)
             return srv, e.value
 
     srv, err = run(go({"/v.mp4": mp4("hvc1")}, answer, MIB))
@@ -874,14 +890,14 @@ def test_check_video():
 def test_video_command(monkeypatch):
     out = io.StringIO()
     monkeypatch.setenv("CIABOT_YTDLP", "off")
-    assert video_command(["https://x.test/v"], out) == 2
+    assert video_command(["https://www.instagram.com/reel/AbC_1-x/"], out) == 2
     assert "off" in out.getvalue()
     monkeypatch.setenv("CIABOT_YTDLP", "/nowhere/yt-dlp")
     out = io.StringIO()
-    assert video_command(["https://x.test/v"], out) == 1
-    assert out.getvalue().splitlines()[-1].endswith(": yt-dlp: No such file or directory")
+    assert video_command(["https://www.instagram.com/reel/AbC_1-x/"], out) == 1
+    assert out.getvalue().splitlines()[-1].endswith(": yt-dlp: not found")
     with pytest.raises(SystemExit):
-        video_command(["--limit", "0", "https://x.test/v"], io.StringIO())
+        video_command(["--limit", "0", "https://www.instagram.com/reel/AbC_1-x/"], io.StringIO())
 
     seen = {}
 
@@ -892,8 +908,12 @@ def test_video_command(monkeypatch):
     monkeypatch.setattr(media, "check_video", fake_check)
     monkeypatch.setattr(media, "find_tools", lambda ytdlp=None: Tools("yt-dlp", "ffmpeg", "ffprobe"))
     out = io.StringIO()
-    assert video_command(["--limit", "8", "https://x.test/v"], out) == 0
-    assert seen["link"] == "https://x.test/v" and seen["limit"] == 8 * MIB and seen["fetcher"].max_bytes == 8 * MIB
+    assert video_command(["--limit", "8", "https://www.instagram.com/reel/AbC_1-x/"], out) == 0
+    assert (
+        seen["link"] == "https://www.instagram.com/reel/AbC_1-x/"
+        and seen["limit"] == 8 * MIB
+        and seen["fetcher"].max_bytes == 8 * MIB
+    )
     assert out.getvalue() == "yt-dlp yt-dlp, ffmpeg ffmpeg, ffprobe ffprobe\n"
 
 
@@ -948,7 +968,7 @@ def test_video_command_help(monkeypatch, capsys):
     monkeypatch.setenv("COLUMNS", "200")
     for limit in ("0", "101"):
         with pytest.raises(SystemExit) as e:
-            video_command(["--limit", limit, "https://x.test/v"], io.StringIO())
+            video_command(["--limit", limit, "https://www.instagram.com/reel/AbC_1-x/"], io.StringIO())
         assert e.value.code == 2
         assert capsys.readouterr().err == USAGE + "python -m ciabot video: error: --limit must be 1 to 100\n"
     with pytest.raises(SystemExit):

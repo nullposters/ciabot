@@ -597,6 +597,34 @@ def test_embed_fix_replies_and_hides_the_preview(fixer, store):
     fixer.suppress_embeds.assert_awaited_once_with(msg.channel.id, msg.id)
 
 
+def test_embed_fixes_go_out_in_one_reply_a_line_each(fixer, store):
+    never_redact(store)
+    msg = make_message(f"{REEL} and https://x.com/a/status/1", channel=make_channel(perms=CAN_FIX))
+    run(fixer.on_message(msg))
+    (call,) = msg.channel.send.call_args_list
+    assert call.args == (f"{FIXED}\nhttps://fxtwitter.com/a/status/1",)
+
+
+def test_a_failed_fix_reply_is_logged_with_the_message(fixer, store, caplog):
+    never_redact(store)
+    channel = make_channel(perms=CAN_FIX)
+    channel.send = AsyncMock(side_effect=discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom"))
+    msg = make_message(REEL, channel=channel)
+    assert run(fixer.fix_embeds(msg, msg, store.ensure_guild(GUILD_ID))) is False
+    assert f"Could not post embed fixes for message {msg.id}" in caplog.messages
+    fixer.suppress_embeds.assert_not_awaited()
+
+
+def test_previews_that_wont_hide_are_logged_with_the_message(fixer, store, caplog):
+    never_redact(store)
+    fixer.suppress_embeds = AsyncMock(
+        side_effect=discord.HTTPException(SimpleNamespace(status=500, reason="x"), "boom")
+    )
+    msg = make_message(REEL, channel=make_channel(perms=CAN_FIX))
+    assert run(fixer.fix_embeds(msg, msg, store.ensure_guild(GUILD_ID))) is True
+    assert f"Could not hide the previews of message {msg.id}" in caplog.messages
+
+
 def test_embed_fix_keeps_other_previews(fixer, store):
     never_redact(store)
     msg = make_message(f"{REEL} https://youtu.be/xyz", channel=make_channel(perms=CAN_FIX))
@@ -1201,6 +1229,27 @@ def test_upload_needs_attach_files(uploader, store, caplog):
     assert uploader.videos.fetched == []
     assert sends(msg.channel) == [FIXED]
     assert "Channel 500: missing the Attach Files permission" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://www.instagram.com/someone/",  # a profile, not a video
+        "https://site.example/v/1",  # a site uploads don't cover
+    ],
+)
+def test_links_uploads_dont_cover_get_their_fixed_link_at_once(uploader, store, caplog, link):
+    never_redact(store)
+    store.update_guild(
+        GUILD_ID, lambda s: s.embed_fixes.append(Rule("site.example", "fixsite.example", keep_query=True, upload=True))
+    )
+    # Not even the permission to attach a file is asked about: there won't be one.
+    msg = make_message(link, channel=make_channel(perms=CAN_FIX))
+    run(uploader.on_message(msg))
+    assert uploader.videos.fetched == [] and "Attach Files" not in caplog.text
+    (sent,) = sends(msg.channel)
+    assert sent.startswith(("https://kkinstagram.com/someone/", "https://fixsite.example/v/1"))
+    msg.channel.typing.assert_not_called()
 
 
 def test_upload_only_for_rules_that_upload(uploader, store):

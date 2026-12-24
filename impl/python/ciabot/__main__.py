@@ -16,6 +16,7 @@ from .config import Config, ConfigError, db_path_from_env
 from .logging_setup import setup_logging
 from .media import video_command
 from .store import Store
+from .tool_limits import hide_process
 
 logger = logging.getLogger("ciabot")
 
@@ -41,6 +42,8 @@ async def run(config: Config, store: Store) -> None:
 
 
 def main() -> int:
+    if why := hide_process():
+        print(f"ciabot: hide the process: {why}", file=sys.stderr)
     load_dotenv()
     if sys.argv[1:2] == ["video"]:
         # python -m ciabot video [--limit MiB] <link>: checks a link's video upload without Discord.

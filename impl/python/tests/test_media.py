@@ -1,4 +1,4 @@
-"""The video fetcher (spec 8.8), with yt-dlp, ffprobe and ffmpeg faked and a local HTTP server
+"""The video fetcher (spec 8.8), with yt-dlp, ffprobe and ffmpeg faked and a local https server
 for the downloads."""
 
 from __future__ import annotations
@@ -16,87 +16,26 @@ import pytest
 from aiohttp import web
 from multidict import CIMultiDict
 
-from ciabot import media
-from ciabot.media import Fetcher, Format, MediaError, NoH264, NoVideo, Reencode, TooBig, Tools, Video
+from ciabot import media, media_net
+from ciabot.media import Fetcher, Format, MediaError, NoH264, NotMP4, NoVideo, Reencode, TooBig, Tool, Tools, Video
 from tests.conftest import run
+from tests.media_fakes import FakeTools, Server, fetcher, local_net, mp4, serving, sound
+
+LOCAL = local_net
+
+# The files info_json's formats are at, all MP4s with their header first: the whole file, the DASH
+# renditions and the audio track.
+PROG = mp4("avc1", 3000)
 
 
-class Server:
-    """Serves files by path, and records the headers it got. ?chunked=1 leaves out the length."""
-
-    def __init__(self, files: dict[str, bytes] | None = None):
-        self.files = files or {}
-        self.headers: list[dict[str, str]] = []
-        self.paths: list[str] = []
-        self.url = ""
-
-    async def handle(self, request: web.Request) -> web.StreamResponse:
-        self.headers.append(dict(request.headers))
-        self.paths.append(request.path)
-        if request.path == "/redirect":
-            raise web.HTTPFound(request.query["to"])
-        data = self.files.get(request.path)
-        if data is None:
-            raise web.HTTPNotFound()
-        if request.query.get("chunked"):
-            resp = web.StreamResponse()
-            resp.enable_chunked_encoding()
-            await resp.prepare(request)
-            await resp.write(data)
-            await resp.write_eof()
-            return resp
-        return web.Response(body=data)
-
-
-@contextlib.asynccontextmanager
-async def serving(server: Server):
-    app = web.Application()
-    app.router.add_route("GET", "/{tail:.*}", server.handle)
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, "127.0.0.1", 0)
-    await site.start()
-    port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
-    server.url = f"http://127.0.0.1:{port}"
-    try:
-        yield server
-    finally:
-        await runner.cleanup()
-
-
-class FakeTools:
-    """Records commands and answers yt-dlp with info, ffprobe with secs (or what probe says for its
-    arguments), and ffmpeg by writing remuxed to its output file (or by calling ffmpeg_fn with its
-    arguments)."""
-
-    def __init__(self, info="", secs="", remuxed=b"", ff_error=None, probe=None, ffmpeg_fn=None):
-        self.info, self.secs, self.remuxed, self.ff_error = info, secs, remuxed, ff_error
-        self.probe, self.ffmpeg_fn = probe, ffmpeg_fn
-        self.commands: list[list[str]] = []
-
-    async def run(self, name, *args):
-        self.commands.append([name, *args])
-        if name == "yt-dlp":
-            return self.info.encode()
-        if name == "ffprobe":
-            return (self.probe(list(args)) if self.probe else self.secs).encode()
-        if name == "ffmpeg":
-            if self.ff_error:
-                raise self.ff_error
-            if self.ffmpeg_fn:
-                self.ffmpeg_fn(list(args))
-                return b""
-            Path(args[-1]).write_bytes(self.remuxed)
-            return b""
-        raise AssertionError(f"unexpected command {name}")
-
-    def ran(self, name):
-        return [c for c in self.commands if c[0] == name]
-
-
-def fetcher(tools: FakeTools, tmp_path, ffmpeg=True, **kwargs) -> Fetcher:
-    t = Tools("yt-dlp", "ffmpeg", "ffprobe") if ffmpeg else Tools("yt-dlp")
-    return Fetcher(t, run=tools.run, temp_dir=str(tmp_path), **kwargs)
+def dash_files(prog: bytes = PROG) -> dict[str, bytes]:
+    return {
+        "/prog.mp4": prog,
+        "/lo.mp4": mp4("avc1", 1000),
+        "/mid.mp4": mp4("avc1", 1200),
+        "/hi.mp4": mp4("avc1", 1400),
+        "/a.mp4": sound(),
+    }
 
 
 def info_json(base: str, with_audio=True, **extra) -> str:
@@ -138,57 +77,79 @@ def info_json(base: str, with_audio=True, **extra) -> str:
 
 def test_fetch_progressive(tmp_path):
     async def go():
-        async with serving(Server({"/prog.mp4": b"the whole video"})) as srv:
+        async with serving(Server({"/prog.mp4": PROG})) as srv:
             tools = FakeTools(info_json(srv.url))
-            v = await fetcher(tools, tmp_path).fetch("https://www.instagram.com/reel/AbC_1-x/", 1 << 20)
+            v = await fetcher(tools, tmp_path).fetch("https://www.instagram.com/reel/AbC_1-x/?igsh=x", 1 << 20)
             return srv, tools, v
 
     srv, tools, v = run(go())
-    assert (v.data, v.name, v.how) == (b"the whole video", "AbC_1-x.mp4", "progressive")
+    assert (v.data, v.name, v.how) == (PROG, "AbC_1-x.mp4", "progressive")
     assert srv.headers[0]["User-Agent"] == "ua" and srv.headers[0]["Referer"] == "https://www.instagram.com/"
     [yt] = tools.ran("yt-dlp")
+    # Nothing of the host's own setup, not even a proxy; the one site's extractor, and its page.
     assert yt == [
-        *("yt-dlp", "-J", "--no-warnings", "--no-progress", "--ignore-config", "--no-cache-dir"),
-        *("--socket-timeout", "20", "--playlist-end", "20", "--use-extractors", "default,-generic"),
-        *("--", "https://www.instagram.com/reel/AbC_1-x/"),
+        *("yt-dlp", "-J", "--no-warnings", "--no-progress", "--ignore-config", "--no-plugin-dirs"),
+        *("--no-cache-dir", "--proxy", "", "--socket-timeout", "20", "--playlist-end", "20"),
+        *("--use-extractors", "Instagram", "--", "https://www.instagram.com/reel/AbC_1-x/"),
     ]
+    [tool] = tools.tools
+    assert tool == Tool("yt-dlp", media.YTDLP_MEMORY, network=True)
     assert not tools.ran("ffmpeg")
+
+
+def test_fetch_takes_no_file_that_isnt_an_mp4(tmp_path):
+    # Whatever yt-dlp says, the file's own header has the last word: no other version is tried.
+    async def go():
+        async with serving(Server({"/prog.mp4": b"<html>a page</html>"})) as srv:
+            tools = FakeTools(info_json(srv.url))
+            with pytest.raises(NotMP4) as e:
+                await fetcher(tools, tmp_path).fetch("https://www.instagram.com/reel/AbC_1-x/", 1 << 20)
+            return srv, tools, e.value
+
+    srv, tools, e = run(go())
+    assert str(e) == "the file isn't an MP4 video" and srv.paths == ["/prog.mp4"] and not tools.ran("ffmpeg")
+
+
+REMUXED = mp4("avc1", 500)
 
 
 def test_fetch_smaller_version_when_too_big(tmp_path):
     # 10 s fits (1000+128) kbps → 1.48 MB with the 5% margin under 2 MB, not (3000+128) kbps → 4.1 MB.
     limit = 2_000_000
+    files = dash_files(bytes(limit + 1))
+    spooled = []
+
+    def ffmpeg(args):
+        # The audio track is in a file while ffmpeg reads it; the video comes on stdin.
+        spooled.append(Path(args[args.index("file") + 4]).read_bytes())
+        Path(args[-1]).write_bytes(REMUXED)
 
     async def go():
-        async with serving(Server({"/prog.mp4": bytes(limit + 1)})) as srv:
-            tools = FakeTools(info_json(srv.url), secs="10.0\n", remuxed=b"remuxed")
+        async with serving(Server(files)) as srv:
+            tools = FakeTools(info_json(srv.url), secs="10.0\n", ffmpeg_fn=ffmpeg)
             return srv, tools, await fetcher(tools, tmp_path).fetch("https://instagram.com/reel/x", limit)
 
     srv, tools, v = run(go())
-    assert v == Video("AbC_1-x.mp4", b"remuxed", "dash 720x1280 1000 kbps + audio", "dash-mid+dash-a")
+    assert v == Video("AbC_1-x.mp4", REMUXED, "dash 720x1280 1000 kbps + audio", "dash-mid+dash-a")
     [ff] = tools.ran("ffmpeg")
-    fs = {f.id: f for f in media.parse_info(info_json(srv.url).encode()).formats}
+    audio = ff[ff.index("file") + 4]
     assert ff == [
         *("ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y"),
-        *media.input_args(fs["dash-mid"]),
-        *media.input_args(fs["dash-a"]),
-        *("-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart", "-fs", "3048576"),
-        *("-f", "mp4", ff[-1]),
+        *("-protocol_whitelist", "pipe", "-f", "mov", "-i", "pipe:0"),
+        *("-protocol_whitelist", "file", "-f", "mov", "-i", audio),
+        *("-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-movflags", "+faststart"),
+        # The limit plus 1 MiB: ffmpeg stops there if the estimate was wrong.
+        *("-fs", "3048576", "-f", "mp4", ff[-1]),
     ]
-    args = " ".join(ff)
-    for want in (
-        f"-i {srv.url}/mid.mp4",
-        f"-i {srv.url}/a.mp4",
-        "-map 0:v:0 -map 1:a:0",
-        "-c copy",
-        "+faststart",
-        "Referer: https://www.instagram.com/\r\nUser-Agent: ua\r\n",
-        "-fs 3048576 ",  # the limit plus 1 MiB: ffmpeg stops there if the estimate was wrong
-    ):
-        assert want in args
-    assert args.count("-protocol_whitelist https,tls,tcp ") == 2
-    out = Path(ff[-1])
-    assert out.parent == tmp_path and not out.exists()
+    # ffmpeg got the bytes the bot asked for, with yt-dlp's headers, and asked for nothing itself.
+    # ffprobe measured the best rendition first, since yt-dlp gave no duration.
+    assert tools.fed == [files["/hi.mp4"], files["/mid.mp4"]] and spooled == [files["/a.mp4"]]
+    assert srv.paths == ["/prog.mp4", "/prog.mp4", "/hi.mp4", "/a.mp4", "/mid.mp4"]
+    assert all(h["Referer"] == "https://www.instagram.com/" and h["User-Agent"] == "ua" for h in srv.headers)
+    [tool] = [t for t in tools.tools if t.path == "ffmpeg"]
+    assert (tool.memory, tool.network) == (media.FFMPEG_MEMORY, False)
+    # Its output and the audio's file are gone.
+    assert list(tmp_path.iterdir()) == []
 
 
 TOO_BIG = "the video doesn't fit the upload limit"
@@ -262,7 +223,7 @@ def test_fetch_gives_up(tmp_path, audio, ffmpeg, secs, limit, ff_error, want, to
     # Nothing can be posted as it is. Where a re-encode might still fit, the error offers one, and
     # its cause is what went wrong.
     async def go():
-        async with serving(Server({"/prog.mp4": bytes(max(200_000, limit + 1))})) as srv:
+        async with serving(Server(dash_files(bytes(max(200_000, limit + 1))))) as srv:
             tools = FakeTools(info_json(srv.url, audio), secs=secs, remuxed=bytes(100_001), ff_error=ff_error)
             await fetcher(tools, tmp_path, ffmpeg=ffmpeg).fetch("https://instagram.com/reel/x", limit)
 
@@ -292,7 +253,7 @@ def test_fetch_download_failure_is_reported(tmp_path):
 def test_download_limit_without_content_length():
     async def go():
         async with serving(Server({"/v.mp4": bytes(101)})) as srv:
-            f = Fetcher(Tools("yt-dlp"))
+            f = Fetcher(Tools("yt-dlp"), net=LOCAL())
             fmt = Format(url=srv.url + "/v.mp4?chunked=1")
             with pytest.raises(TooBig):
                 await f.download(fmt, 100)
@@ -400,8 +361,8 @@ def test_pick_rung_without_audio(limit, want):
 @pytest.mark.parametrize("duration", [10, 0.5])
 def test_fetch_uses_yt_dlp_duration(tmp_path, duration):
     async def go():
-        async with serving(Server({"/prog.mp4": bytes(2_000_001)})) as srv:
-            tools = FakeTools(info_json(srv.url, duration=duration), secs="garbage", remuxed=b"remuxed")
+        async with serving(Server(dash_files(bytes(2_000_001)))) as srv:
+            tools = FakeTools(info_json(srv.url, duration=duration), secs="garbage", remuxed=REMUXED)
             await fetcher(tools, tmp_path).fetch("https://instagram.com/reel/x", 2_000_000)
             return tools
 
@@ -410,7 +371,7 @@ def test_fetch_uses_yt_dlp_duration(tmp_path, duration):
 
 def test_fetch_ffprobe_fails(tmp_path):
     async def go():
-        async with serving(Server({"/prog.mp4": bytes(2_000_001)})) as srv:
+        async with serving(Server(dash_files(bytes(2_000_001)))) as srv:
             tools = FakeTools(info_json(srv.url), secs="N/A\n")
             with pytest.raises(MediaError) as e:
                 await fetcher(tools, tmp_path).fetch("https://instagram.com/reel/x", 2_000_000)
@@ -419,17 +380,11 @@ def test_fetch_ffprobe_fails(tmp_path):
 
     srv, tools = run(go())
     [probe] = tools.ran("ffprobe")
-    hi = next(f for f in media.parse_info(info_json(srv.url).encode()).formats if f.id == "dash-hi")
     assert probe == [
-        "ffprobe",
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "csv=p=0",
-        *media.input_args(hi),
+        *("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0"),
+        *("-protocol_whitelist", "pipe", "-f", "mov", "-i", "pipe:0"),
     ]
+    assert tools.fed == [dash_files()["/hi.mp4"]] and srv.paths == ["/prog.mp4", "/prog.mp4", "/hi.mp4"]
     assert not tools.ran("ffmpeg")
 
 
@@ -446,11 +401,11 @@ def test_fetch_tries_next_progressive_copy(tmp_path):
         )
 
     async def go():
-        srv = Server({"/big.mp4": bytes(2000), "/small.mp4": b"small"})
+        srv = Server({"/big.mp4": bytes(2000), "/small.mp4": mp4()})
         async with serving(srv):
             f = fetcher(FakeTools(info(srv.url)), tmp_path, ffmpeg=False)
             v = await f.fetch("https://instagram.com/reel/x", 1000)
-            assert v.data == b"small"
+            assert v.data == mp4()
             # A copy that fails for another reason isn't retried with the next one.
             srv.files.pop("/big.mp4")
             srv.headers.clear()
@@ -465,7 +420,7 @@ def test_download_drops_headers():
     async def go():
         async with serving(Server({"/v.mp4": b"v"})) as srv:
             headers = {"Accept-Encoding": "identity;q=0.5", "Host": "evil.example", "Referer": "r"}
-            await Fetcher(Tools("yt-dlp")).download(Format(url=srv.url + "/v.mp4", headers=headers), 100)
+            await Fetcher(Tools("yt-dlp"), net=LOCAL()).download(Format(url=srv.url + "/v.mp4", headers=headers), 100)
             return srv.headers[0]
 
     h = run(go())
@@ -473,12 +428,10 @@ def test_download_drops_headers():
 
 
 def test_redirects():
-    assert not media.redirect_allowed("https://cdn/a", "http://cdn/x")
-    assert media.redirect_allowed("https://cdn/a", "https://cdn2/x")
-
     async def go():
         async with serving(Server({"/v.mp4": b"v"})) as srv:
-            return await Fetcher(Tools("yt-dlp")).download(Format(url=f"{srv.url}/redirect?to=/v.mp4"), 100)
+            f = Fetcher(Tools("yt-dlp"), net=LOCAL())
+            return await f.download(Format(url=f"{srv.url}/redirect?to=/v.mp4"), 100)
 
     assert run(go()) == b"v"
 
@@ -488,7 +441,7 @@ def test_errors_hold_no_cdn_address():
         async with serving(Server()) as srv:
             url = srv.url
         # The server is gone: connection refused.
-        await Fetcher(Tools("yt-dlp")).download(Format(url=url + "/v.mp4?sig=secret"), 100)
+        await Fetcher(Tools("yt-dlp"), net=LOCAL()).download(Format(url=url + "/v.mp4?sig=secret"), 100)
 
     with pytest.raises(MediaError) as e:
         run(go())
@@ -537,14 +490,14 @@ def test_find_tools(tmp_path, monkeypatch):
 
 @pytest.mark.skipif(os.name != "posix", reason="process groups")
 def test_run_command(tmp_path):
-    assert run(media.run_command("sh", "-c", "echo out; echo err >&2")) == b"out\n"
+    assert run(media.run_command(Tool("sh"), "-c", "echo out; echo err >&2")) == b"out\n"
     with pytest.raises(MediaError, match="sh: exit status 3: see <address>"):
-        run(media.run_command("sh", "-c", "echo 'see https://cdn/x?sig=secret' >&2; exit 3"))
+        run(media.run_command(Tool("sh"), "-c", "echo 'see https://cdn/x?sig=secret' >&2; exit 3"))
 
 
 def test_run_command_tool_that_wont_start(tmp_path):
     with pytest.raises(MediaError, match="^yt-dlp: No such file or directory$"):
-        run(media.run_command(str(tmp_path / "yt-dlp"), "--version"))
+        run(media.run_command(Tool(str(tmp_path / "yt-dlp")), "--version"))
 
 
 @pytest.mark.skipif(os.name != "posix", reason="process groups")
@@ -555,7 +508,7 @@ def test_run_command_cancelled_stops_the_group(tmp_path):
         import asyncio
 
         # The child would write the marker after 1 s; cancelling stops the whole group first.
-        task = asyncio.create_task(media.run_command("sh", "-c", f"(sleep 1; touch {marker}) & wait"))
+        task = asyncio.create_task(media.run_command(Tool("sh"), "-c", f"(sleep 1; touch {marker}) & wait"))
         await asyncio.sleep(0.3)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -607,7 +560,7 @@ def download(srv: Server, path: str, host: str = "127.0.0.1") -> bytes | MediaEr
         async with serving(srv):
             url = srv.url.replace("127.0.0.1", host) + path
             try:
-                return await asyncio.wait_for(Fetcher(Tools("yt-dlp")).download(Format(url=url), 100), 2)
+                return await asyncio.wait_for(Fetcher(Tools("yt-dlp"), net=LOCAL()).download(Format(url=url), 100), 2)
             except MediaError as e:
                 return e
             finally:
@@ -666,7 +619,7 @@ def test_download_keeps_cookies_off_another_host():
         async with serving(srv):
             other = srv.url.replace("127.0.0.1", "localhost") + "/v.mp4"
             fmt = Format(url=f"{srv.url}/status/302?to={other}", cookies="sid=1")
-            return srv, await Fetcher(Tools("yt-dlp")).download(fmt, 100)
+            return srv, await Fetcher(Tools("yt-dlp"), net=LOCAL()).download(fmt, 100)
 
     srv, got = run(go())
     assert got == b"v" and srv.hosts[1].startswith("localhost:")
@@ -679,53 +632,58 @@ def test_download_gives_up_after_its_timeout(monkeypatch):
     assert isinstance(got, MediaError) and str(got) == "download: timed out"
 
 
-def test_download_goes_through_the_proxy_the_environment_names(monkeypatch):
-    for name in ("NO_PROXY", "no_proxy", "http_proxy"):
+def test_download_takes_no_proxy_the_environment_names(monkeypatch):
+    # A proxy would do the resolving, and the address check with it.
+    for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.delenv(name, raising=False)
 
     async def go():
         srv = Web()
         async with serving(srv):
-            monkeypatch.setenv("HTTP_PROXY", srv.url)
-            return srv, await Fetcher(Tools("yt-dlp")).download(Format(url="http://cdn.invalid/v.mp4"), 100)
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                monkeypatch.setenv(name, srv.url.replace("https:", "http:"))
+            try:
+                await Fetcher(Tools("yt-dlp"), net=LOCAL()).download(Format(url="https://cdn.invalid/v.mp4"), 100)
+            except MediaError as e:
+                return srv, e
+        raise AssertionError("downloaded")
 
     srv, got = run(go())
-    assert got == b"v" and srv.hosts == ["cdn.invalid"]
+    assert str(got).startswith("download: ") and srv.hosts == []
 
 
 def answering(monkeypatch, answer) -> list[str]:
     """Makes download's requests get answer(url), a response or an error raised, and returns the
-    addresses asked for. For what a local server can't do: https, and errors of every kind."""
+    addresses asked for. For what a local server can't do: errors of every kind."""
     asked: list[str] = []
 
     class Session:
-        def __init__(self, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return None
-
-        @contextlib.asynccontextmanager
         async def get(self, url, **kwargs):
             asked.append(url)
-            yield answer(url)
+            return answer(url)
 
-    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(media_net.Net, "session", lambda self, **kwargs: Session())
     return asked
 
 
 def redirect(to: str) -> SimpleNamespace:
-    return SimpleNamespace(status=302, headers=CIMultiDict(Location=to))
+    return SimpleNamespace(status=302, headers=CIMultiDict(Location=to), release=lambda: None)
 
 
 def test_download_never_leaves_https(monkeypatch):
     asked = answering(monkeypatch, lambda url: redirect("http://cdn.test/v.mp4"))
     with pytest.raises(MediaError) as e:
         run(Fetcher(Tools("yt-dlp")).download(Format(url="https://cdn.test/v.mp4"), 100))
-    assert str(e.value) == "download: redirected off https" and asked == ["https://cdn.test/v.mp4"]
+    assert str(e.value) == "download: not an https address: http" and asked == ["https://cdn.test/v.mp4"]
+    # Nor starts anywhere else.
+    for url, scheme in [("http://cdn.test/v.mp4", "http"), ("ftp://cdn.test/v.mp4", "ftp"), ("v.mp4", "none")]:
+        asked.clear()
+        with pytest.raises(MediaError) as e:
+            run(Fetcher(Tools("yt-dlp")).download(Format(url=url), 100))
+        assert str(e.value) == f"download: not an https address: {scheme}" and asked == []
     # From https to https is fine, if it ends.
     asked = answering(monkeypatch, lambda url: redirect("https://cdn2.test/v.mp4"))
     with pytest.raises(MediaError, match="^download: too many redirects$"):
@@ -784,10 +742,16 @@ def fetch(tools: FakeTools, tmp_path, limit: int, files=None, link="https://www.
 
 @pytest.mark.parametrize("max_bytes, ok", [(0, True), (1, False), (2, True)])
 def test_fetch_max_bytes_of_0_caps_nothing(tmp_path, max_bytes, ok):
+    file = mp4()
     got = fetch(
-        FakeTools(info_json("BASE", False)), tmp_path, 1 << 20, {"/prog.mp4": b"ab"}, ffmpeg=False, max_bytes=max_bytes
+        FakeTools(info_json("BASE", False)),
+        tmp_path,
+        1 << 20,
+        {"/prog.mp4": file},
+        ffmpeg=False,
+        max_bytes=max_bytes and len(file) - 2 + max_bytes,
     )
-    assert got == Video("AbC_1-x.mp4", b"ab", "progressive", "0") if ok else isinstance(got, TooBig)
+    assert got == Video("AbC_1-x.mp4", file, "progressive", "0") if ok else isinstance(got, TooBig)
 
 
 def test_fetch_post_without_a_video_it_can_read(tmp_path):
@@ -821,7 +785,7 @@ def test_fetch_renditions_without_ffmpeg(tmp_path, tools):
 def test_fetch_without_ffprobe_offers_nothing(tmp_path):
     # ffmpeg alone can't make a version to measure: it takes ffprobe too.
     fake = FakeTools()
-    f = Fetcher(Tools("yt-dlp", "ffmpeg"), run=fake.run, temp_dir=str(tmp_path))
+    f = Fetcher(Tools("yt-dlp", "ffmpeg"), run=fake.run, temp_dir=str(tmp_path), net=LOCAL())
 
     async def go():
         async with serving(Server({"/prog.mp4": bytes(200)})) as srv:
@@ -838,22 +802,31 @@ def test_fetch_without_ffprobe_offers_nothing(tmp_path):
 
 def test_fetch_rendition_without_audio(tmp_path):
     # Renditions with no audio track and no whole file: the rendition is all there is.
-    tools = FakeTools(dash_only("BASE", False), secs="10.0\n", remuxed=b"remuxed")
-    got = fetch(tools, tmp_path, 2_000_000)
-    assert got == Video("AbC_1-x.mp4", b"remuxed", "dash 720x1280 1000 kbps", "dash-mid")
+    tools = FakeTools(dash_only("BASE", False), secs="10.0\n", remuxed=REMUXED)
+    got = fetch(tools, tmp_path, 2_000_000, dash_files())
+    assert got == Video("AbC_1-x.mp4", REMUXED, "dash 720x1280 1000 kbps", "dash-mid")
     [ff] = tools.ran("ffmpeg")
     assert ff.count("-i") == 1 and "1:a:0" not in ff
 
 
 def test_fetch_counts_the_audio_in_the_estimate(tmp_path):
     # hi is 3,937,500 bytes over 10 s, under 4,000,000; with the audio, 4,105,500 over it.
-    tools = FakeTools(dash_only("BASE", duration=10), remuxed=b"remuxed")
-    got = fetch(tools, tmp_path, 4_000_000)
+    tools = FakeTools(dash_only("BASE", duration=10), remuxed=REMUXED)
+    got = fetch(tools, tmp_path, 4_000_000, dash_files())
     assert isinstance(got, Video) and got.how == "dash 720x1280 1000 kbps + audio"
 
 
+def test_fetch_remux_that_came_out_in_another_codec_offers_a_re_encode(tmp_path):
+    # yt-dlp named the renditions H.264; the file ffmpeg made says otherwise.
+    got = fetch(FakeTools(dash_only("BASE", duration=10), remuxed=mp4("vp09", 500)), tmp_path, 2_000_000, dash_files())
+    assert isinstance(got, Reencode) and isinstance(got.cause, NoH264)
+    assert str(got.cause) == "no version of the video is H.264"
+
+
 def test_fetch_remux_of_exactly_the_limit(tmp_path):
-    got = fetch(FakeTools(dash_only("BASE", duration=10), remuxed=bytes(2_000_000)), tmp_path, 2_000_000)
+    got = fetch(
+        FakeTools(dash_only("BASE", duration=10), remuxed=mp4("avc1", 2_000_000)), tmp_path, 2_000_000, dash_files()
+    )
     assert isinstance(got, Video) and len(got.data) == 2_000_000
 
 
@@ -863,18 +836,18 @@ def test_fetch_remux_that_fails_after_removing_its_file(tmp_path):
         os.remove(args[-1])
         raise MediaError("ffmpeg: exit status 1: boom")
 
-    got = fetch(FakeTools(dash_only("BASE", duration=10), ffmpeg_fn=ffmpeg), tmp_path, 2_000_000)
+    got = fetch(FakeTools(dash_only("BASE", duration=10), ffmpeg_fn=ffmpeg), tmp_path, 2_000_000, dash_files())
     assert type(got) is MediaError and str(got) == "ffmpeg: exit status 1: boom"
 
 
 def test_fetch_ffprobe_says_nothing_readable(tmp_path):
     class Garbled(FakeTools):
-        async def run(self, name, *args):
-            if name == "ffprobe":
+        async def run(self, tool, *args):
+            if tool.path == "ffprobe":
                 return b"\xff\n"
-            return await super().run(name, *args)
+            return await super().run(tool, *args)
 
-    got = fetch(Garbled(dash_only("BASE")), tmp_path, 2_000_000)
+    got = fetch(Garbled(dash_only("BASE")), tmp_path, 2_000_000, dash_files())
     assert type(got) is MediaError and str(got) == "read the duration: ffprobe gave '\ufffd'"
 
 

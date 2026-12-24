@@ -9,8 +9,11 @@ one MP4. When there's none either, fetch raises Reencode: an offer to re-encode 
 which takes minutes, so the caller runs it under a time budget of its own. ffmpeg can't write a
 faststart MP4 to a pipe, so the remux and the re-encode go through a temp file, deleted right away.
 
-Every video posted is H.264, the one codec every Discord client plays: by yt-dlp's answer, or by
-the file's own header where yt-dlp names no codec.
+Every video posted is H.264, the one codec every Discord client plays, by the file's own header.
+
+yt-dlp only gets addresses made in media_sites.py, and only the extractors of the one site. Every
+file is asked for by the bot itself, at public addresses (media_net.py), and reaches ffmpeg as bytes;
+the tools run under limits (tool_limits.py).
 
 A Fetcher doesn't limit how many fetches run at once: the caller does, since a video's memory is
 only freed once it's posted.
@@ -22,6 +25,7 @@ import argparse
 import asyncio
 import contextlib
 import copy
+import functools
 import http
 import json
 import math
@@ -33,7 +37,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import urljoin, urlsplit
@@ -42,6 +46,7 @@ import aiohttp
 from aiohttp import hdrs
 
 from . import media_sites
+from .media_net import Net, NotHTTPS, NotPublic
 from .media_sites import LinkError, Site
 
 # The CIABOT_YTDLP value that switches uploads off.
@@ -77,12 +82,22 @@ MAX_ENCODE_SOURCE = 150 << 20
 MAX_ENCODE_SIDE = 1920
 # Caps the video's bitrate: a short video has room for more than 480p shows.
 MAX_ENCODE_KBPS = 2500
-# ffmpeg's and ffprobe's -rw_timeout for a source, in seconds: one that stalls ends the encode
-# instead of holding it for the whole budget.
-ENCODE_IO_TIMEOUT = 20
+
+# How much of a source is looked at to find where its header is.
+SOURCE_HEAD = 64 << 10
+# The biggest source that's put in a temp file, when ffmpeg can't read it as it comes.
+MAX_SPOOL = 50 << 20
+# How long a source may send nothing: one that stalls ends the job instead of holding it for its
+# whole budget.
+SOURCE_STALL = 20.0
+
+# What each process of the tools may allocate, well over what they need (measured on Linux: README,
+# "Video uploads"), and the Go bot's limits. One upload is in progress at a time (bot.py).
+YTDLP_MEMORY = 160 << 20
+FFMPEG_MEMORY = 256 << 20
 
 # The environment variables that hold the bot's secrets. The tools read files from the internet and
-# never need them; everything else stays, so PATH, temp, proxy and certificate settings still work.
+# never need them; everything else stays, so PATH, temp and certificate settings still work.
 SECRET_ENV = frozenset({"CIABOT_TOKEN", "DISCORD_TOKEN", "CIABOT_SECRET", "CIABOT_OPENROUTER_KEY"})
 
 
@@ -113,6 +128,13 @@ class TooBig(MediaError):
             message = "the video doesn't fit the upload limit" + (f": {size} bytes" if size is not None else "")
         super().__init__(message)
         self.size = size
+
+
+class NotMP4(MediaError):
+    """What a video's address gave isn't an MP4 with a picture, by its own header."""
+
+    def __init__(self, message: str = "the file isn't an MP4 video") -> None:
+        super().__init__(message)
 
 
 class NoH264(MediaError):
@@ -204,38 +226,118 @@ def tool_env(environ: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in environ.items() if k.upper() not in SECRET_ENV}
 
 
-# Runs a command and returns its stdout. run_command in production; tests swap it.
+@dataclass(frozen=True)
+class Tool:
+    """A program to run and what it may use."""
+
+    path: str
+    # The most each of its processes may allocate, in bytes: one that needs more fails, and the
+    # video's link goes out instead. 0: no limit.
+    memory: int = 0
+    # It may make connections, to port 443 alone (and 53, for names).
+    network: bool = False
+    # What it reads on stdin, closed once the tool is done; None gives it nothing to read.
+    stdin: Stream | None = field(default=None, compare=False)
+
+
+def ytdlp_tool(path: str) -> Tool:
+    return Tool(path, YTDLP_MEMORY, network=True)
+
+
+def ffmpeg_tool(path: str, stdin: Stream | None = None) -> Tool:
+    """ffmpeg or ffprobe. The bot hands them what they read, so they need no network."""
+    return Tool(path, FFMPEG_MEMORY, stdin=stdin)
+
+
+# Sets a tool's limits and turns into it (Linux only).
+LIMITER = Path(__file__).with_name("tool_limits.py")
+
+
+def limited(tool: Tool) -> bool:
+    """tool starts by way of LIMITER: it has limits, on Linux, with CPython to run the limiter."""
+    return tool.memory > 0 and sys.platform == "linux" and sys.implementation.name == "cpython"
+
+
+def command_line(tool: Tool, args: tuple[str, ...]) -> list[str]:
+    """The command that runs tool with args, under its limits where they can be set. MediaError
+    when a tool that has them isn't a program: the limiter takes the file itself."""
+    if not limited(tool):
+        return [tool.path, *args]
+    path = shutil.which(tool.path)
+    if path is None:
+        raise MediaError(f"{Path(tool.path).name}: not found")
+    network = "1" if tool.network else "0"
+    return [sys.executable, "-I", "-S", str(LIMITER), str(tool.memory), network, path, path, *args]
+
+
+# Runs a tool and returns its stdout. run_command in production; tests swap it.
 Runner = Callable[..., Awaitable[bytes]]
 
 
-async def run_command(name: str, *args: str) -> bytes:
-    """Runs a command and returns its stdout, at most MAX_INFO bytes. Cancelled, it sends SIGTERM to
-    the command's whole process group, then SIGKILL after STOP_GRACE: yt-dlp's standalone build
-    is a launcher that runs Python as a child and cleans up what it unpacked only on SIGTERM."""
-    tool = Path(name).name
+async def run_command(tool: Tool, *args: str) -> bytes:
+    """Runs tool with args and returns its stdout, at most MAX_INFO bytes. Cancelled, it sends
+    SIGTERM to the tool's whole process group, then SIGKILL after STOP_GRACE: yt-dlp's standalone
+    build is a launcher that runs Python as a child and cleans up what it unpacked only on SIGTERM.
+    However the tool ends, what's left of its group is killed: the processes it started go with it.
+    tool.stdin is closed once the tool is done."""
+    name = Path(tool.path).name
+    try:
+        command = command_line(tool, args)
+    except MediaError:
+        if tool.stdin:
+            await tool.stdin.close()
+        raise
     try:
         proc = await asyncio.create_subprocess_exec(
-            name,
-            *args,
-            stdin=asyncio.subprocess.DEVNULL,
+            *command,
+            stdin=asyncio.subprocess.PIPE if tool.stdin else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
             env=tool_env(os.environ),
         )
     except OSError as e:
+        if tool.stdin:
+            await tool.stdin.close()
         # A CIABOT_YTDLP that names nothing, or a file that won't run.
-        raise MediaError(f"{tool}: {e.strerror or type(e).__name__}") from None
+        raise MediaError(f"{name}: {e.strerror or type(e).__name__}") from None
+    feed = asyncio.create_task(_feed(proc, tool.stdin)) if tool.stdin else None
     try:
         stdout, stderr = await _communicate(proc)
     except BaseException:
         await _stop(proc)
         raise
+    finally:
+        if feed:
+            # Feeding ends when the tool does; anything but that going wrong is a bug, and goes up.
+            feed.cancel()
+            await asyncio.wait([feed])
+            if not feed.cancelled() and (error := feed.exception()):
+                raise error
+        if tool.stdin:
+            await tool.stdin.close()
+        _kill_group(proc)
     if proc.returncode != 0:
-        raise MediaError(f"{tool}: exit status {proc.returncode}: {last_line(stderr)}")
+        raise MediaError(f"{name}: exit status {proc.returncode}: {last_line(stderr)}")
     if stdout is None:
-        raise MediaError(f"{tool}: more than {MAX_INFO} bytes of output")
+        raise MediaError(f"{name}: more than {MAX_INFO} bytes of output")
     return stdout
+
+
+async def _feed(proc: asyncio.subprocess.Process, source: Stream) -> None:
+    """Writes source to the tool's stdin as it comes, then closes it. A tool that's done with its
+    input, or gone, ends the feeding: the tool says when it was short of input, and source knows
+    why it stopped coming."""
+    stdin = proc.stdin
+    assert stdin
+    try:
+        while chunk := await source.read(READ_SIZE):
+            stdin.write(chunk)
+            await stdin.drain()
+    except (BrokenPipeError, ConnectionResetError, MediaError):
+        pass
+    finally:
+        stdin.close()
 
 
 class StderrTail:
@@ -301,14 +403,20 @@ async def _communicate(proc: asyncio.subprocess.Process) -> tuple[bytes | None, 
 
 
 async def _stop(proc: asyncio.subprocess.Process) -> None:
-    """SIGTERM to the process group, then SIGKILL to what's left after STOP_GRACE."""
+    """SIGTERM to the process group, then, after STOP_GRACE, what's left is killed (run_command)."""
     if proc.returncode is None:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(proc.pid, signal.SIGTERM)
-        with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+        # Cancelled again meanwhile, it stops waiting: run_command kills the group all the same.
+        with contextlib.suppress(TimeoutError):
             await asyncio.shield(asyncio.wait_for(proc.wait(), STOP_GRACE))
+
+
+def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    """SIGKILL to what's left of the tool's process group: anything that ignored SIGTERM, and what
+    the tool started and left behind."""
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)  # anything that ignored SIGTERM
+        os.killpg(proc.pid, signal.SIGKILL)
 
 
 # Cookies
@@ -321,19 +429,11 @@ class Cookie:
 
     name: str
     value: str
-    domain: str = ""
-    path: str = ""
 
 
 def _breaks_cookie(s: str) -> bool:
-    """s holds a control character or a ";", which would end the header, the cookie or the line
-    it's written into."""
+    """s holds a control character or a ";", which would end the header or the cookie."""
     return any(c < " " or c == "\x7f" or c == ";" for c in s)
-
-
-def _cookie_attr(v: str) -> str:
-    """A cookie's domain or path, or "" (not given) for one that can't be written safely."""
-    return "" if _breaks_cookie(v) or " " in v else v
 
 
 def unquote_cookie(v: str) -> str:
@@ -362,50 +462,23 @@ def parse_cookies(raw: str) -> list[Cookie]:
     """A format's cookies the way yt-dlp writes them: "name=value; Domain=.x; Path=/; Secure;
     Expires=N; name2=...", each cookie followed by its own attributes and its value quoted the way
     Python's http.cookies quotes. That writes a ";" inside a value as \\073, so a raw one always
-    separates. A cookie that could end a header or a line of ffmpeg's cookies is dropped, with the
-    attributes that follow it."""
+    separates. The attributes aren't needed: the cookies only go with their own format's address. A
+    cookie that could end a header is dropped."""
     out: list[Cookie] = []
-    last: int | None = None  # the cookie in out the next attributes belong to; None: none, or it was dropped
     for part in raw.split(";"):
         name, eq, value = part.strip().partition("=")
-        if not eq:
-            continue  # a flag, like Secure
-        key = name.lower()
-        if key == "domain":
-            if last is not None:
-                out[last] = replace(out[last], domain=_cookie_attr(value))
-        elif key == "path":
-            if last is not None:
-                out[last] = replace(out[last], path=_cookie_attr(value))
-        elif key in ("expires", "max-age", "version", "samesite"):
-            pass
-        else:
-            last = None
-            value = unquote_cookie(value)
-            if not name or " " in name or _breaks_cookie(name) or _breaks_cookie(value):
-                continue
-            out.append(Cookie(name, value))
-            last = len(out) - 1
+        if not eq or name.lower() in ("domain", "path", "expires", "max-age", "version", "samesite"):
+            continue  # a flag, like Secure, or an attribute
+        value = unquote_cookie(value)
+        if not name or " " in name or _breaks_cookie(name) or _breaks_cookie(value):
+            continue
+        out.append(Cookie(name, value))
     return out
 
 
 def cookie_header(cookies: list[Cookie]) -> str:
     """The Cookie header for the bot's own request, "" without cookies."""
     return "; ".join(f"{c.name}={c.value}" for c in cookies)
-
-
-def ffmpeg_cookies(cookies: list[Cookie], host: str) -> str:
-    """The value of ffmpeg's and ffprobe's -cookies option, "" without cookies: a line per cookie,
-    written like a Set-Cookie header. ffmpeg sends a cookie only to its domain and under its path,
-    where a Cookie line in -headers would go wherever a redirect leads. A cookie yt-dlp gave no
-    domain is kept to host, the format's own; one with neither is left out."""
-    lines = []
-    for c in cookies:
-        domain = c.domain or _cookie_attr(host)
-        if not domain:
-            continue
-        lines.append(f"{c.name}={c.value}; path={c.path or '/'}; domain={domain};")
-    return "\n".join(lines)
 
 
 # The MP4 header
@@ -461,9 +534,9 @@ def _track_codec(trak: memoryview) -> str | None:
 
 def video_codec(data: bytes) -> str | None:
     """The codec of an MP4's first video track from the file's own header: the type of its sample
-    entry, like "avc1", "hvc1", "vp09" or "av01". Sites whose whole files come without a codec in
-    yt-dlp's answer (Instagram, Facebook) serve more than H.264 under one name. None when data isn't
-    an MP4 that says: a file cut short, another container, a header without a video track."""
+    entry, like "avc1", "hvc1", "vp09" or "av01". A site's own name for the codec can be missing
+    (Instagram, Facebook) or wrong. None when data isn't an MP4 that says: a file cut short, another
+    container, a header without a video track."""
     moov = _find_box(memoryview(data), b"moov")
     if moov is None:
         return None
@@ -572,12 +645,12 @@ class Format:
 
     @property
     def direct(self) -> bool:
-        """The format is a file at an http(s) address. An address with white space or a control
-        character in it isn't one: a tool's error would quote it with only its start recognized as
-        an address (last_line)."""
+        """The format is a file at an https address. An address with white space or a control
+        character in it isn't one: an error could quote it with only its start recognized as an
+        address."""
         return (
-            self.protocol in ("https", "http")
-            and self.url.startswith(("https://", "http://"))
+            self.protocol == "https"
+            and self.url.startswith("https://")
             and not any(c <= " " or c == "\x7f" for c in self.url)
         )
 
@@ -749,33 +822,127 @@ def _host(url: str) -> str:
         return ""
 
 
-def input_args(fmt: Format) -> list[str]:
-    """ffmpeg's and ffprobe's options for one network input: https only, the server's certificate
-    checked, with yt-dlp's headers and cookies. The tools don't check the certificate unless told to
-    (-tls_verify), and would hand the signed address and the cookies to whoever answers. The cookies
-    go in -cookies, never as a Cookie line in -headers: the tools send all of -headers again
-    wherever a redirect leads, and a cookie only to its own domain and path. A header with a line
-    break in it would add one of its own, so it's left out."""
-    args = ["-protocol_whitelist", "https,tls,tcp", "-tls_verify", "1"]
-    headers = {k: v for k, v in fmt.headers.items() if k.lower() != "cookie" and not any(c in k + v for c in "\r\n")}
-    if headers:
-        args += ["-headers", "".join(f"{k}: {headers[k]}\r\n" for k in sorted(headers))]
-    cookies = ffmpeg_cookies(parse_cookies(fmt.cookies), _host(fmt.url))
-    if cookies:
-        args += ["-cookies", cookies]
-    return [*args, "-i", fmt.url]
+# Sources: ffmpeg and ffprobe never ask for anything themselves. The bot does, the same way it
+# downloads a video, and hands them the bytes.
 
 
-def source_args(fmt: Format) -> list[str]:
-    """input_args for a source that a re-encode reads, for ffmpeg and for ffprobe: with the I/O
-    timeout, since a re-encode has minutes where a fetch has one, and a source that stalls would
-    take them all."""
-    return ["-rw_timeout", str(ENCODE_IO_TIMEOUT * 1_000_000), *input_args(fmt)]
+def input_args(protocol: str, name: str) -> list[str]:
+    """ffmpeg's or ffprobe's options for one input, -i and the name last. The container is named,
+    and nothing but the input itself is opened."""
+    return ["-protocol_whitelist", protocol, "-f", "mov", "-i", name]
 
 
-def redirect_allowed(start: str, to: str) -> bool:
-    """A download that started on https can't be redirected off it."""
-    return not start.startswith("https://") or to.startswith("https://")
+# The boxes that may come before an MP4's header or its data.
+_LEAD_BOXES = frozenset({b"ftyp", b"styp", b"sidx", b"free", b"skip", b"wide", b"uuid"})
+
+
+def header_first(head: bytes) -> bool | None:
+    """Whether an MP4's header (moov) comes before its data, so that it can be read from start to
+    end. head is the start of the file. None when it isn't an MP4."""
+    data, mp4 = memoryview(head), False
+    while len(data) >= 8:
+        size, typ = _big_endian(data[:4]), bytes(data[4:8])
+        if typ == b"moov":
+            return True
+        if typ in (b"mdat", b"moof"):
+            return False
+        if typ not in _LEAD_BOXES:
+            return None
+        mp4 = True
+        if size == 1 and len(data) >= 16:
+            size = _big_endian(data[8:16])
+        if size < 8:
+            return None
+        # A box that goes past the head leaves nothing: the header isn't in it.
+        data = data[size:]
+    return False if mp4 else None
+
+
+class Stream:
+    """A format's file on its way to a tool, a temp file or memory. With stall, it ends when its
+    server sends nothing for that long, but not when the tool is slow to read. Reading never raises:
+    the stream ends, and failed says why."""
+
+    def __init__(self, session: aiohttp.ClientSession, resp: aiohttp.ClientResponse, stall: float | None) -> None:
+        self._session, self._resp, self._stall = session, resp, stall
+        # The file's size as its server gives it, None if it doesn't.
+        self.length = resp.content_length
+        self._ahead = b""  # read to look at, still to be read
+        self._error = ""  # pragma: no mutate (any false value is no error yet)
+        self._closed = False  # pragma: no mutate (None reads as False too)
+
+    async def _fill(self, n: int) -> bytes:
+        try:
+            async with asyncio.timeout(self._stall) as deadline:
+                return await self._resp.content.read(n)
+        except TimeoutError:
+            self._fail("the source stalled" if deadline.expired() else "timed out")
+        except (aiohttp.ClientError, ValueError) as e:
+            self._fail(_without_url(e))
+        return b""
+
+    def _fail(self, why: str) -> None:
+        """Records the first thing that went wrong, unless the tool was done with the stream by
+        then."""
+        if not self._error and not self._closed:
+            self._error = why
+
+    async def read(self, n: int) -> bytes:
+        """Up to n bytes, b"" at the end."""
+        if self._ahead:
+            out, self._ahead = self._ahead[:n], self._ahead[n:]
+            return out
+        if self._error or self._closed:
+            return b""
+        return await self._fill(n)
+
+    async def peek(self, n: int) -> bytes:
+        """The next n bytes, fewer at the end, which stay to be read."""
+        while len(self._ahead) < n and (chunk := await self._fill(n - len(self._ahead))):
+            self._ahead += chunk
+        return self._ahead[:n]
+
+    def failed(self) -> MediaError | None:
+        """Why the file stopped coming, None if it didn't fail."""
+        return MediaError(f"read the source: {self._error}") if self._error else None
+
+    async def header_first(self) -> bool:
+        """header_first for the start of the stream, which stays to be read. NotMP4 when it isn't
+        an MP4."""
+        first = header_first(await self.peek(SOURCE_HEAD))
+        if failed := self.failed():
+            raise failed
+        if first is None:
+            raise NotMP4()
+        return first
+
+    async def close(self) -> None:
+        self._closed = True
+        self._resp.release()
+        await self._session.close()
+
+
+@dataclass
+class Inputs:
+    """What ffmpeg or ffprobe reads for one job. Close them when it's done."""
+
+    # The options for each, -i and the name last; audio is None without one.
+    video: list[str] = field(default_factory=list)
+    audio: list[str] | None = None
+    # The video when it goes to the tool's stdin as it arrives; None when it's in a file.
+    stream: Stream | None = None
+    files: list[str] = field(default_factory=list)
+
+    async def close(self) -> None:
+        if self.stream:
+            await self.stream.close()
+        for name in self.files:
+            with contextlib.suppress(OSError):
+                os.remove(name)
+
+    def failed(self) -> MediaError | None:
+        """Why the video stopped arriving, None if it didn't fail."""
+        return self.stream.failed() if self.stream else None
 
 
 def _keeps_cookies(first_host: str, host: str) -> bool:
@@ -799,6 +966,8 @@ def _without_url(e: BaseException) -> str:
         return _status(e.status)
     if isinstance(e, TimeoutError):
         return "timed out"
+    if isinstance(e, aiohttp.ClientConnectorError) and isinstance(e.os_error, NotPublic):
+        return str(e.os_error)
     text = re.sub(r"'[^']*'|\"[^\"]*\"", "'…'", str(e))
     return _URL.sub("<address>", f"{type(e).__name__}: {text}")[:300]
 
@@ -850,9 +1019,9 @@ def encode_source(
     watermarked copy, not a file known to be over MAX_ENCODE_SOURCE, not a picture known to be over
     MAX_ENCODE_SIDE. A file's size is yt-dlp's, else what sizes has for its id (fetch learnt it
     asking for the file), else its bitrate times secs, the video's length if it's known (0 if not).
-    A size nobody knows is let through: the length cap, the time budget and the I/O timeout bound
-    what is read. H.264 and unnamed codecs go first, being the cheapest to decode, then
-    progressive's order.
+    A size nobody knows is let through: the length cap, the time budget and SOURCE_STALL bound what
+    is read, and MAX_SPOOL a file whose header comes last. H.264 and unnamed codecs go first, being
+    the cheapest to decode, then progressive's order.
 
     Only when the answer has no whole file at all is the source a video rendition with the audio
     track to join it to (None if there's none), the pairing a smaller version trusts too; never for
@@ -882,20 +1051,16 @@ def encode_source(
     return video, dash(formats)[1]
 
 
-def encode_args(video: Format, audio: Format | None, to: Target, limit: int, out: str) -> list[str]:
-    """ffmpeg's arguments to re-encode video, with the sound of audio when that's a separate track,
-    into an H.264/AAC faststart MP4 at out. ffmpeg reads the source from its address, so nothing of
-    it is kept in memory or on disk, with one thread to decode and one to encode: the defaults, a
-    thread for every core, cost several times the memory. The picture is scaled into the target's
-    box whichever way up it is, never enlarged, with even sides and square pixels. -fs stops ffmpeg
-    at limit; what it leaves then is a cut video a little over limit, which encode refuses."""
-
-    def source(f: Format) -> list[str]:
-        return ["-threads", "1", *source_args(f)]
-
-    args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", *source(video)]
-    if audio is not None:
-        args += [*source(audio), "-map", "0:v:0", "-map", "1:a:0"]
+def encode_args(inputs: Inputs, video: Format, to: Target, limit: int, out: str) -> list[str]:
+    """ffmpeg's arguments to re-encode video, with the sound of the audio track in inputs when
+    there's one, into an H.264/AAC faststart MP4 at out. inputs is where ffmpeg reads them from. It
+    has one thread to decode and one to encode: the defaults, a thread for every core, cost several
+    times the memory. The picture is scaled into the target's box whichever way up it is, never
+    enlarged, with even sides and square pixels. -fs stops ffmpeg at limit; what it leaves then is a
+    cut video a little over limit, which encode refuses."""
+    args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-threads", "1", *inputs.video]
+    if inputs.audio is not None:
+        args += ["-threads", "1", *inputs.audio, "-map", "0:v:0", "-map", "1:a:0"]
     elif video.video_only:
         args += ["-map", "0:v:0"]  # a rendition without sound, and no track to give it one
     else:
@@ -956,32 +1121,44 @@ class Fetcher:
         run: Runner = run_command,
         max_bytes: int = MAX_BYTES,
         temp_dir: str | None = None,
-        location: Callable[[str], Awaitable[str]] = media_sites.location,
+        net: Net | None = None,
+        location: Callable[[str], Awaitable[str]] | None = None,
+        stall: float = SOURCE_STALL,
     ) -> None:
         self.tools = tools
         self.run = run
         self.max_bytes = max_bytes
         self.temp_dir = temp_dir
+        # Where the bot's own requests may go; tests make one that reaches their server.
+        self.net = net or Net()
         # Asks where a share link leads; tests swap it.
-        self.location = location
+        self.location = location or functools.partial(media_sites.location, net=self.net)
+        self.stall = stall
 
     async def version(self) -> str:
         """yt-dlp's version, to check at startup that it runs."""
-        return (await self.run(self.tools.ytdlp, "--version")).decode().strip()
+        return (await self.run(ytdlp_tool(self.tools.ytdlp), "--version")).decode().strip()
 
     async def fetch(self, url: str, limit: int) -> Video:
         """The video of the post at url, at most limit bytes (capped at max_bytes). The video is
-        H.264 as far as yt-dlp says, or its own header where yt-dlp names no codec, with its own
-        sound. When no version can be posted as it is and one made to measure could, the error is
-        Reencode. Errors never hold the video's CDN address (it's signed) or its cookies; they may
-        hold url."""
-        if self.max_bytes > 0:
+        H.264 by its own header, with its own sound. A link that isn't to a video on one of the
+        sites fails without a request. When no version can be posted as it is and one made to
+        measure could, the error is Reencode. Errors never hold the video's CDN address (it's
+        signed) or its cookies; they may hold url."""
+        if self.max_bytes:
             limit = min(limit, self.max_bytes)
         try:
             target, site = await media_sites.prepare(url, self.location)
         except LinkError as e:
             raise MediaError(str(e)) from None
-        info = await self._resolve(target, site.extractors)
+        while True:
+            try:
+                info = await self._resolve(target, site)
+                break
+            except MediaError as e:
+                target = site.next(target, str(e)) if site.next else ""
+                if not target:
+                    raise
         name = file_name(info.id)
 
         files, too_big, refused = candidates(info.formats, limit)
@@ -1006,15 +1183,15 @@ class Fetcher:
                     sizes[got.id] = e.size
                 size_err = e
                 continue
-            # A failed download won't go better with another version: its MediaError goes up.
-            if got.codec == "":
-                # yt-dlp named no codec, so the file's own header says. One that can't be read is
-                # taken to be H.264, as every such file was before.
-                codec = video_codec(data)
-                if codec is not None and not is_h264(codec):
-                    refused = True
-                    sizes[got.id] = len(data)
-                    continue
+            # A failed download won't go better with another version: its MediaError goes up. The
+            # file's own header has the last word, whatever yt-dlp says.
+            codec = video_codec(data)
+            if codec is None:
+                raise NotMP4()
+            if not is_h264(codec):
+                refused = True
+                sizes[got.id] = len(data)
+                continue
             return Video(name, data, "progressive", format_name(got.id))
 
         video, audio, other_codec = dash(info.formats)
@@ -1037,7 +1214,7 @@ class Fetcher:
             secs = info.duration
             if secs <= 0:
                 try:
-                    secs = await self._probe_seconds(*_DURATION, *input_args(video[0]))
+                    secs = await self._duration(video[0])
                 except MediaError as e:
                     raise MediaError(f"read the duration: {e}") from None
                 measured = True
@@ -1052,81 +1229,177 @@ class Fetcher:
                 except TooBig as e:
                     cause = e
                 else:
-                    how = f"dash {rung.width}x{rung.height} {rung.tbr:.0f} kbps"
-                    if audio:
-                        return Video(name, data, how + " + audio", format_name(rung.id, audio.id))
-                    return Video(name, data, how, format_name(rung.id))
+                    codec = video_codec(data)
+                    if codec is None:
+                        raise NotMP4()
+                    if not is_h264(codec):
+                        cause = NoH264()  # whatever yt-dlp called the rendition
+                    else:
+                        how = f"dash {rung.width}x{rung.height} {rung.tbr:.0f} kbps"
+                        if audio:
+                            return Video(name, data, how + " + audio", format_name(rung.id, audio.id))
+                        return Video(name, data, how, format_name(rung.id))
         # Nothing can be posted as it is: what's left is making a version to measure.
         raise self._offer(cause, info, site, sizes, secs, measured, limit)
 
-    async def _resolve(self, target: str, extractors: str) -> Info:
-        """The post's formats. Only the extractors named may read the link (never the generic one),
-        and a playlist (a profile link, say) stops at 20 entries, a carousel's most."""
+    async def _resolve(self, target: str, site: Site) -> Info:
+        """The post's formats. Only the site's extractors may read the page or what it leads to,
+        nothing of the host's own yt-dlp setup is loaded (configuration, plugins, a proxy), and a
+        playlist stops at 20 entries, a carousel's most."""
         out = await self.run(
-            self.tools.ytdlp,
+            ytdlp_tool(self.tools.ytdlp),
             "-J",
             "--no-warnings",
             "--no-progress",
             "--ignore-config",
+            "--no-plugin-dirs",
             "--no-cache-dir",
+            "--proxy",
+            "",
             "--socket-timeout",
             "20",
             "--playlist-end",
             "20",
+            *site.options,
             "--use-extractors",
-            extractors,
+            site.extractors,
             "--",
             target,
         )
         return parse_info(out)
 
-    async def download(self, fmt: Format, limit: int) -> bytes:
-        """Streams a format into memory, refusing anything over limit. yt-dlp's headers and cookies
-        for the format go with the request; the cookies stay behind if it's redirected to another
-        domain. Redirects can't leave https once on it."""
+    async def _open(self, fmt: Format, timeout: aiohttp.ClientTimeout, stall: float | None) -> Stream:
+        """Asks for a format's file, at an https address alone, redirects included. yt-dlp's
+        headers and cookies for the format go with the request; the cookies stay behind if it's
+        redirected to another domain. The stream is the caller's to close."""
         headers = {k: v for k, v in fmt.headers.items() if k.lower() not in ("accept-encoding", "host", "cookie")}
         cookies = cookie_header(parse_cookies(fmt.cookies))
         first_host = _host(fmt.url)
-        timeout = aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT)
+        session = self.net.session(timeout=timeout, cookie_jar=aiohttp.DummyCookieJar())
         try:
-            async with aiohttp.ClientSession(
-                timeout=timeout, trust_env=True, cookie_jar=aiohttp.DummyCookieJar()
-            ) as session:
-                url = fmt.url
-                for _ in range(MAX_REDIRECTS + 1):
-                    sent = dict(headers)
-                    if cookies and _keeps_cookies(first_host, _host(url)):
-                        sent[hdrs.COOKIE] = cookies
-                    async with session.get(
-                        url,
-                        headers=sent,
-                        # None would read as False too.
-                        allow_redirects=False,  # pragma: no mutate
-                    ) as resp:
-                        if resp.status in (301, 302, 303, 307, 308) and hdrs.LOCATION in resp.headers:
-                            nxt = urljoin(url, resp.headers[hdrs.LOCATION])
-                            if not redirect_allowed(fmt.url, nxt):
-                                raise MediaError("download: redirected off https")
-                            url = nxt
-                            continue
-                        if resp.status != 200:
-                            raise MediaError(f"download: {_status(resp.status)}")
-                        if resp.content_length is not None and resp.content_length > limit:
-                            raise TooBig(size=resp.content_length)
-                        buf = bytearray()
-                        async for chunk in resp.content.iter_chunked(READ_SIZE):
-                            buf += chunk
-                            if len(buf) > limit:
-                                raise TooBig(f"the video doesn't fit the upload limit: over {limit} bytes")
-                        return bytes(buf)
-                raise MediaError("download: too many redirects")
-        except (aiohttp.ClientError, TimeoutError, ValueError) as e:
-            raise MediaError(f"download: {_without_url(e)}") from None
+            url = fmt.url
+            for _ in range(MAX_REDIRECTS + 1):
+                self.net.check(url)
+                sent = dict(headers)
+                if cookies and _keeps_cookies(first_host, _host(url)):
+                    sent[hdrs.COOKIE] = cookies
+                resp = await session.get(
+                    url,
+                    headers=sent,
+                    # None would read as False too.
+                    allow_redirects=False,  # pragma: no mutate
+                )
+                if resp.status in (301, 302, 303, 307, 308) and hdrs.LOCATION in resp.headers:
+                    url = urljoin(url, resp.headers[hdrs.LOCATION])
+                    resp.release()
+                    continue
+                if resp.status != 200:
+                    resp.release()
+                    raise MediaError(f"download: {_status(resp.status)}")
+                return Stream(session, resp, stall)
+            raise MediaError("download: too many redirects")
+        except BaseException as e:
+            await session.close()
+            if isinstance(e, NotHTTPS):
+                raise MediaError(f"download: {e}") from None
+            if isinstance(e, aiohttp.ClientError | TimeoutError | ValueError):
+                raise MediaError(f"download: {_without_url(e)}") from None
+            raise
 
-    async def _probe_seconds(self, *args: str) -> float:
+    async def download(self, fmt: Format, limit: int) -> bytes:
+        """Streams a format into memory, refusing anything over limit."""
+        stream = await self._open(fmt, aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT), None)
+        try:
+            if stream.length is not None and stream.length > limit:
+                raise TooBig(size=stream.length)
+            buf = bytearray()
+            while chunk := await stream.read(READ_SIZE):
+                buf += chunk
+                if len(buf) > limit:
+                    raise TooBig(f"the video doesn't fit the upload limit: over {limit} bytes")
+            if failed := stream.failed():
+                raise MediaError(f"download: {failed}")
+            return bytes(buf)
+        finally:
+            await stream.close()
+
+    async def _stream(self, fmt: Format) -> Stream:
+        """A format's file as it comes, for as long as it takes: the caller's deadline ends it, and
+        stall ends a source that sends nothing."""
+        # No total (aiohttp's default without one): the caller's deadline ends it.
+        return await self._open(fmt, aiohttp.ClientTimeout(sock_connect=10.0), self.stall)
+
+    def _temp_file(self, prefix: str = "ciabot-video-") -> str:
+        """A new, empty file for a video. The caller removes it."""
+        fd, path = tempfile.mkstemp(prefix=prefix, suffix=".mp4", dir=self.temp_dir)
+        os.close(fd)
+        return path
+
+    async def _spool(self, inputs: Inputs, fmt: Format) -> str:
+        """Puts a format's file, at most MAX_SPOOL of it, in a temp file that inputs removes, and
+        returns its name."""
+        stream = await self._stream(fmt)
+        try:
+            if stream.length is not None and stream.length > MAX_SPOOL:
+                raise TooBig(size=stream.length)
+            await stream.header_first()
+            path = self._temp_file("ciabot-source-")
+            inputs.files.append(path)
+            size = 0
+            with open(path, "wb") as f:
+                while chunk := await stream.read(READ_SIZE):
+                    size += len(chunk)
+                    if size > MAX_SPOOL:
+                        raise TooBig(f"the video doesn't fit the upload limit: over {MAX_SPOOL} bytes")
+                    f.write(chunk)
+            if failed := stream.failed():
+                raise failed
+            return path
+        finally:
+            await stream.close()
+
+    async def _open_inputs(self, video: Format, audio: Format | None) -> Inputs:
+        """Asks for a job's sources. The video is streamed when its header comes first, as it does
+        on every site so far, and the audio track goes through a temp file: a tool has one stdin."""
+        inputs = Inputs()
+        try:
+            if audio is not None:
+                inputs.audio = input_args("file", await self._spool(inputs, audio))
+            stream = await self._stream(video)
+            try:
+                first = await stream.header_first()
+            except BaseException:
+                await stream.close()
+                raise
+            if first:
+                inputs.stream, inputs.video = stream, input_args("pipe", "pipe:0")
+                return inputs
+            # The header comes after the picture: ffmpeg has to be able to go back in the file.
+            await stream.close()
+            inputs.video = input_args("file", await self._spool(inputs, video))
+            return inputs
+        except BaseException:
+            await inputs.close()
+            raise
+
+    async def _ff(self, path: str | None, inputs: Inputs | None, *args: str) -> bytes:
+        """Runs ffmpeg or ffprobe at path with args, on inputs when it reads any. When the video
+        stopped arriving, that's the error."""
+        assert path
+        stream = inputs.stream if inputs else None
+        try:
+            out = await self.run(ffmpeg_tool(path, stream), *args)
+        except MediaError:
+            if inputs and (failed := inputs.failed()):
+                raise failed from None
+            raise
+        if inputs and (failed := inputs.failed()):
+            raise failed
+        return out
+
+    async def _probe_seconds(self, inputs: Inputs | None, *args: str) -> float:
         """Runs ffprobe with args, which ask it for one length in seconds."""
-        assert self.tools.ffprobe
-        out = await self.run(self.tools.ffprobe, *args)
+        out = await self._ff(self.tools.ffprobe, inputs, *args)
         text = out.decode(errors="replace").strip()
         try:
             secs = float(text)
@@ -1136,26 +1409,28 @@ class Fetcher:
             raise MediaError(f"ffprobe gave {text!r}")
         return secs
 
-    def _temp_file(self) -> str:
-        """A new, empty file for ffmpeg to write a video to. The caller removes it."""
-        fd, path = tempfile.mkstemp(prefix="ciabot-video-", suffix=".mp4", dir=self.temp_dir)
-        os.close(fd)
-        return path
+    async def _duration(self, fmt: Format) -> float:
+        """How many seconds a format's file lasts, by ffprobe."""
+        inputs = await self._open_inputs(fmt, None)
+        try:
+            return await self._probe_seconds(inputs, *_DURATION, *inputs.video)
+        finally:
+            await inputs.close()
 
     async def _remux(self, video: Format, audio: Format | None, limit: int) -> bytes:
         """Stream-copies a DASH video rendition and the audio track into one faststart MP4 of at
         most limit bytes. ffmpeg stops a little past limit (-fs) if the estimate was wrong, so the
         temp file stays bounded, and a file over limit is refused before it's read."""
-        assert self.tools.ffmpeg
+        inputs = await self._open_inputs(video, audio)
         path = self._temp_file()
         try:
-            args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", *input_args(video)]
+            args = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", *inputs.video]
             maps = ["-map", "0:v:0"]
-            if audio:
-                args += input_args(audio)
+            if inputs.audio is not None:
+                args += inputs.audio
                 maps += ["-map", "1:a:0"]
             args += [*maps, "-c", "copy", "-movflags", "+faststart", "-fs", str(limit + (1 << 20)), "-f", "mp4", path]
-            await self.run(self.tools.ffmpeg, *args)
+            await self._ff(self.tools.ffmpeg, inputs, *args)
             size = os.path.getsize(path)
             if size > limit:
                 raise TooBig(f"the video doesn't fit the upload limit: the remux came out at {size} bytes")
@@ -1164,6 +1439,7 @@ class Fetcher:
         finally:
             with contextlib.suppress(OSError):
                 os.remove(path)
+            await inputs.close()
 
     def _offer(
         self,
@@ -1192,7 +1468,7 @@ class Fetcher:
             # still find that it's too long, or that what fits isn't worth watching.
             async def probe_then_encode(offer: Reencode) -> Video:
                 try:
-                    length = await self._probe_seconds(*_DURATION, *source_args(video))
+                    length = await self._duration(video)
                 except MediaError as e:
                     raise MediaError(f"re-encode: read the duration: {e}") from None
                 offer.secs = length
@@ -1219,10 +1495,11 @@ class Fetcher:
         result ends where that file did, picture and sound alike, and its own length shows it. Made
         from two, it's as long as the longer of them, so its picture and its sound are each
         measured."""
-        assert self.tools.ffmpeg
+        inputs = await self._open_inputs(video, audio)
         path = self._temp_file()
         try:
-            await self.run(self.tools.ffmpeg, *encode_args(video, audio, to, limit, path))
+            await self._ff(self.tools.ffmpeg, inputs, *encode_args(inputs, video, to, limit, path))
+            await inputs.close()  # all read: the files go now, before the output is measured
             size = os.path.getsize(path)
             if size > limit:
                 raise TooBig(f"the video doesn't fit the upload limit: the re-encode came out at {size} bytes")
@@ -1234,7 +1511,7 @@ class Fetcher:
                 ]
             for what, args in parts:
                 try:
-                    got = await self._probe_seconds(*args)
+                    got = await self._probe_seconds(None, *args)
                 except MediaError as e:
                     raise MediaError(f"re-encode: read what came out: {e}") from None
                 if got < secs - max(2.0, 0.02 * secs):
@@ -1244,6 +1521,7 @@ class Fetcher:
         finally:
             with contextlib.suppress(OSError):
                 os.remove(path)
+            await inputs.close()
         fmt = format_name(video.id, audio.id) if audio else format_name(video.id)
         return Video(name, data, f"re-encoded {to.short}p {to.v} kbps", fmt)
 

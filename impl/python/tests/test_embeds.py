@@ -125,6 +125,14 @@ def test_authorities_with_user_info_or_a_port_match_no_rule(link):
     assert fix_text(link, DEFAULT_RULES) is None
 
 
+def test_links_to_an_address_match_no_rule():
+    # Even a rule stored before sites had to be domains.
+    rules = [Rule("8.8.8.8", "fixed.example"), Rule("8.8", "fixed.example"), Rule("1", "fixed.example")]
+    for link in ("https://8.8.8.8/a", "https://1.1/a", "https://[::1]/a"):
+        assert fix_text(link, rules) is None
+    assert fix_text("https://a.b1c/x", [Rule("b1c", "fixed.example")]) == "https://fixed.example/x"
+
+
 def test_kept_queries():
     rules = [Rule("example.com", "fixed.example", keep_query=True)]
     assert fix_text("https://example.com/p", rules) == "https://fixed.example/p"
@@ -159,6 +167,9 @@ def test_sites_and_hosts():
         ("", "the site or host can't be empty"),
         ("https://", "the site or host can't be empty"),
         ("www.com", "'www.com' isn't a domain like instagram.com"),  # nothing left without the www
+        ("8.8.8.8", "'8.8.8.8' isn't a domain like instagram.com"),  # an address isn't a site
+        ("https://8.8.8.8/x", "'https://8.8.8.8/x' isn't a domain like instagram.com"),
+        ("a.1", "'a.1' isn't a domain like instagram.com"),  # no top-level domain starts with a digit
     ],
 )
 def test_bad_sites(value, problem):
