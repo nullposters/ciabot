@@ -632,6 +632,32 @@ def test_export(tree, store):
     assert 'word = [\n    "nuke",\n]' in content and 'name = "js"' in content
 
 
+@pytest.mark.parametrize("data", [False, True])
+def test_export_says_when_the_settings_file_is_too_big_to_import(tree, store, data):
+    # Valid settings: 1000 words of 100 characters, 3 bytes each in UTF-8 (#240).
+    words = [Term(f"{i:04d}" + "語" * 96) for i in range(1000)]
+    store.ensure_guild(GUILD_ID)
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "triggers", words))
+    interaction = guild_interaction()
+    text, kwargs = run_command(tree, "cia-admin export", interaction, data)
+    size = len(kwargs["files"][0].fp.read())
+    assert size > 256 * 1024
+    assert text.endswith(
+        f"\n**The settings file can't be imported as it is:** it's {-(-size // 1024)} KB, and an import takes "
+        "at most 256 KB. Split it into smaller files first, each with `format = 1` at the top: a key left out "
+        "of a file keeps its value. If one key is too big by itself, shorten it."
+    )
+
+
+def test_an_export_that_fits_says_nothing_of_its_size(tree, store):
+    words = [Term(f"{i:04d}" + "語" * 96) for i in range(850)]  # just under 256 KB
+    store.ensure_guild(GUILD_ID)
+    store.update_guild(GUILD_ID, lambda s: setattr(s, "triggers", words))
+    text, kwargs = run_command(tree, "cia-admin export", guild_interaction())
+    assert len(kwargs["files"][0].fp.read()) <= 256 * 1024
+    assert "can't be imported" not in text
+
+
 def test_import_previews_then_saves(tree, store):
     store.ensure_guild(GUILD_ID)
     store.count(store.tally(GUILD_ID, "js"), 7)
