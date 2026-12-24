@@ -8,6 +8,10 @@
 # signs with minisign, checks the signature against the committed public key
 # (impl/go/deploy/minisign.pub) and uploads the .minisig.
 #
+# With $env:CIABOT_UPDATER_SSH set to a host running ciabot-updater (an SSH alias or user@host), it then
+# prints when that host next looks for a release. $env:CIABOT_UPDATER_TIMER is the timer's name there
+# (default: ciabot-updater.timer).
+#
 # Needs: gh (signed in, with write access to the repo) and minisign on PATH.
 # The secret key path comes from $env:MINISIGN_SECRET_KEY (default: minisign's own default,
 # ~/.minisign/minisign.key). Never commit the secret key or put it anywhere else.
@@ -32,6 +36,41 @@ function Stop-Signing([string]$Message) {
 function Invoke-Checked([scriptblock]$Command) {
     & $Command
     if ($LASTEXITCODE -ne 0) { Stop-Signing "$Command failed (exit $LASTEXITCODE)" }
+}
+
+# Prints when the updater host next looks for a release. The release is signed by then, so a host
+# that can't be asked is only worth a warning.
+function Show-NextCheck {
+    $target = $env:CIABOT_UPDATER_SSH
+    $timer = if ($env:CIABOT_UPDATER_TIMER) { $env:CIABOT_UPDATER_TIMER } else { 'ciabot-updater.timer' }
+    if (-not $target) {
+        Write-Host 'Set CIABOT_UPDATER_SSH to see when the host next checks for releases.'
+        return
+    }
+    if ($timer -notmatch '^[A-Za-z0-9@_.:-]+$') {
+        Write-Warning "CIABOT_UPDATER_TIMER isn't a timer name: $timer"
+        return
+    }
+    try {
+        $line = "$(ssh -n -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 `
+            -o ServerAliveInterval=5 -o ServerAliveCountMax=1 -- $target `
+            "LC_ALL=C systemctl list-timers --all --no-legend --no-pager $timer")"
+        if ($LASTEXITCODE -ne 0) { throw "ssh exited with $LASTEXITCODE" }
+    }
+    catch {
+        Write-Warning "signed, but couldn't ask $target when it next checks: $_"
+        return
+    }
+    # NEXT (day, date, time, zone), LEFT, LAST, ... NEXT is a dash while the updater runs.
+    if ($line -cmatch '^\s*([A-Z][a-z]{2} [0-9-]+ [0-9:]+ \S+)\s+(.+?)\s+([A-Z][a-z]{2} [0-9]|-)') {
+        Write-Host "Next updater check on ${target}: $($Matches[1]) (in $($Matches[2]))"
+    }
+    elseif ($line -match '^\s*-') {
+        Write-Host "The updater on $target is checking right now, or its timer is stopped."
+    }
+    else {
+        Write-Warning "signed, but $target has no $timer (set CIABOT_UPDATER_TIMER)"
+    }
 }
 
 if ($Tag -notmatch '^r[1-9][0-9]*$') { Stop-Signing 'usage: sign-release.ps1 r<run number>   (e.g. r123)' }
@@ -119,6 +158,7 @@ try {
 
     Invoke-Checked { gh release upload $Tag "$Asset.minisig" --repo $Repo }
     Write-Host "Signed $Tag. Hosts pick it up on their next updater run."
+    Show-NextCheck
 
     # The release page said "unsigned" until now. Hosts only look at the signature, so a failure
     # here doesn't undo anything: say so and leave the page as it is.
