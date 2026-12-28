@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/rest"
@@ -939,5 +940,76 @@ func TestEmbedFixSkipsBotsAndWebhooks(t *testing.T) {
 		if len(api.replies) != 0 {
 			t.Errorf("replied to a bot or webhook message: %+v", api.replies)
 		}
+	}
+}
+
+func TestEmbedFixLowMemoryNote(t *testing.T) {
+	// The video's tools were stopped, or one failed, for want of memory: the link goes out with a note
+	// before it, and a warning with the memory used and the limit is logged.
+	stopped := fmt.Errorf("resolve: %w", &media.MemoryError{Tool: "yt-dlp", Used: 900 << 20, Limit: 1 << 30})
+	ownLimit := &media.MemoryError{Tool: "ffmpeg", ToolLimit: 256 << 20}
+	for _, tt := range []struct {
+		name string
+		err  error
+		logs []string
+	}{
+		{"the bot stopped the fetch", stopped, []string{"level=WARN", "service is low on memory", "tool=yt-dlp", "used_bytes=943718400", "limit_bytes=1073741824"}},
+		{"a tool hit its own limit", ownLimit, []string{"level=WARN", "ran out of memory", "tool=ffmpeg", "tool_limit_bytes=268435456"}},
+		{"the bot stopped the re-encode", &fakeOffer{cause: media.ErrTooBig, secs: 60, run: func(context.Context) (*media.Video, error) {
+			return nil, fmt.Errorf("re-encode: %w", &media.MemoryError{Tool: "ffmpeg", Used: 880 << 20, Limit: 1 << 30})
+		}}, []string{"level=WARN", "service is low on memory", "tool=ffmpeg", "used_bytes=922746880", "video_secs=60"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h, v := newUploadHarness(uploadPerms())
+			v.errs = map[string]error{"https://instagram.com/reel/Big": tt.err}
+			h.run("https://instagram.com/reel/Big https://instagram.com/reel/Ok", outcome{})
+			want := []string{"<v.mp4: video of https://instagram.com/reel/Ok>", lowMemoryNote + "\nhttps://kkinstagram.com/reel/Big"}
+			if got := replyTexts(t, h); !slices.Equal(got, want) {
+				t.Errorf("replies = %q, want %q", got, want)
+			}
+			if len(h.api.updates) != 1 {
+				t.Errorf("updates = %+v, want previews hidden", h.api.updates)
+			}
+			for _, w := range tt.logs {
+				if !strings.Contains(h.logs.String(), w) {
+					t.Errorf("log lacks %q:\n%s", w, h.logs)
+				}
+			}
+		})
+	}
+	if lowMemoryNote != "Stopped processing the video because the bot was running low on memory. Here's the link instead." {
+		t.Errorf("lowMemoryNote = %q", lowMemoryNote)
+	}
+}
+
+func TestEmbedFixOtherFailuresPostTheLinkAlone(t *testing.T) {
+	for name, err := range map[string]error{
+		"too big":   media.ErrTooBig,
+		"a failure": errors.New("yt-dlp: exit status 1: ERROR: login required"),
+		"re-encode fails": &fakeOffer{cause: media.ErrTooBig, secs: 60, run: func(context.Context) (*media.Video, error) {
+			return nil, errors.New("re-encode: ffmpeg: exit status 1: Invalid data")
+		}},
+	} {
+		h, v := newUploadHarness(uploadPerms())
+		v.errs = map[string]error{"https://instagram.com/reel/Big": err}
+		h.run("https://instagram.com/reel/Big", outcome{})
+		if got := replyTexts(t, h); !slices.Equal(got, []string{"https://kkinstagram.com/reel/Big"}) {
+			t.Errorf("%s: replies = %q, want the link alone", name, got)
+		}
+	}
+}
+
+func TestEmbedFixLowMemoryNoteOnlyWhenItFits(t *testing.T) {
+	// The links come first: with no room left for the note, the reply goes without it.
+	h, v := newUploadHarness(uploadPerms())
+	v.errs = map[string]error{"https://instagram.com/reel/Big": &media.MemoryError{Tool: "yt-dlp", Used: 9, Limit: 10}}
+	long := "https://x.com/a/status/1?" + strings.Repeat("a", maxReplyLen-len("https://kkinstagram.com/reel/Big")-len("https://fxtwitter.com/a/status/1?")-1)
+	h.run("https://instagram.com/reel/Big "+long, outcome{})
+	got := replyTexts(t, h)
+	if len(got) != 1 || strings.Contains(got[0], lowMemoryNote) || !strings.HasPrefix(got[0], "https://kkinstagram.com/reel/Big\n") {
+		t.Errorf("replies = %q, want both links and no note", got)
+	}
+	if len(got) == 1 && utf8.RuneCountInString(got[0]) > maxReplyLen {
+		t.Errorf("reply is %d characters, over %d", utf8.RuneCountInString(got[0]), maxReplyLen)
 	}
 }

@@ -90,8 +90,18 @@ Without yt-dlp the bot logs a warning at startup and only posts links.
   ffmpeg 8), and its output, at most the upload limit, sits in `/tmp` until the bot has read it. An audio
   track, and a source whose header comes last, sit there while ffmpeg reads them, at most 50 MiB each. The Go
   heap's soft limit is set to 3/4 of the cgroup's `MemoryMax`, unless `GOMEMLIMIT` is set.
+- On Linux, with a memory limit on the service (cgroup v2, like systemd's `MemoryMax`), the bot checks
+  the service's memory 10 times a second while yt-dlp or ffmpeg runs. It counts what the kernel can't
+  take back by itself: files in a tmpfs `/tmp` count, file cache nobody uses doesn't. At 85% of the
+  limit it stops every video tool that's running, with the processes they started, their temp files
+  are removed, and the bot keeps running. The link goes out with a note before it: "Stopped processing
+  the video because the bot was running low on memory. Here's the link instead." The log has a warning
+  with the memory used and the limit (`used_bytes`, `limit_bytes`): if it shows up often, raise
+  `MemoryMax`. At startup the log says whether the check is on; without a limit, without cgroup v2 or
+  on another system it's off, and uploads work as before.
 - On Linux each process of yt-dlp may allocate 160 MiB, and of ffmpeg 256 MiB (they need up to about 65
-  and 175); one that wants more fails, and the link goes out. On Windows the limit is the same. When one
+  and 175); one that wants more fails, and the link goes out, with the same note and a warning with the
+  tool's limit (`tool_limit_bytes`). A spike can beat the check, so these limits stay. On Windows the limit is the same. When one
   ends, the processes it started are stopped too (on Linux those in its process group, where yt-dlp
   and ffmpeg leave theirs).
 - The bot downloads videos itself, over https from public addresses only, and hands ffmpeg the bytes.

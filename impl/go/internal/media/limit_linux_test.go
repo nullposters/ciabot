@@ -2,6 +2,7 @@ package media
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -25,6 +26,10 @@ func TestToolMemoryLimit(t *testing.T) {
 	}
 	if got := line(200, 64<<20); got != "0" {
 		t.Errorf("200 MiB under a limit of 64: %s bytes came through, want none", got)
+	}
+	// A tool that fails on its limit fails for want of memory.
+	if _, err := execRunner(context.Background(), tool{path: "sh", memory: 64 << 20}, "-c", "head -c 209715200 /dev/zero | tail -n 1 >/dev/null"); !errors.Is(err, ErrLowMemory) {
+		t.Errorf("200 MiB in one line under a limit of 64: %v, want ErrLowMemory", err)
 	}
 	out, err := execRunner(context.Background(), tool{path: "sh", memory: 64 << 20}, "-c", "ulimit -d; ulimit -Hd; ulimit -c; cat /proc/self/oom_score_adj")
 	if err != nil || string(out) != "65536\n65536\n0\n1000\n" {

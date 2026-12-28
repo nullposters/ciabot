@@ -57,7 +57,13 @@ func execRunner(ctx context.Context, t tool, args ...string) ([]byte, error) {
 		err = fmt.Errorf("more than %d bytes of output", maxInfo)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w: %s", name, err, lastLine(stderr.text()))
+		tail := stderr.text()
+		if ctx.Err() == nil {
+			if low := ownMemoryError(t, err, tail); low != nil {
+				return nil, low
+			}
+		}
+		return nil, fmt.Errorf("%s: %w: %s", name, err, lastLine(tail))
 	}
 	return stdout.Bytes(), nil
 }

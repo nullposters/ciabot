@@ -3,6 +3,7 @@
 package media
 
 import (
+	"errors"
 	"os/exec"
 	"syscall"
 )
@@ -23,4 +24,14 @@ func startLimited(cmd *exec.Cmd, _ tool) (release func(), err error) {
 		return nil, err
 	}
 	return func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }, nil
+}
+
+// killedOutright reports whether err is the exit of a process that SIGKILL ended.
+func killedOutright(err error) bool {
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ProcessState == nil {
+		return false
+	}
+	ws, ok := exit.Sys().(syscall.WaitStatus)
+	return ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
 }

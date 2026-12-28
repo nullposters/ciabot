@@ -248,7 +248,7 @@ func (f *Fetcher) Fetch(ctx context.Context, url string, limit int64) (*Video, e
 		return nil, err
 	}
 	info, err := f.resolve(ctx, target, s)
-	for err != nil && s.next != nil {
+	for err != nil && s.next != nil && !errors.Is(err, ErrLowMemory) {
 		if target = s.next(target, err); target == "" {
 			break
 		}

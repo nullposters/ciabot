@@ -940,7 +940,7 @@ back to the steps below when it can't. With `reply`:
 2. Without Embed Links or Send Messages (Send Messages in Threads in a thread) in the channel, stop;
    the problem is logged, never shown in the channel.
 3. Reply to the message with the fixed links, one per line and nothing else, without pinging
-   anyone (the author included). If the cover-up replaced the message (section 4.5), reply to the
+   anyone (the author included). The one exception is the optional note of section 8.8, step 4. If the cover-up replaced the message (section 4.5), reply to the
    replay instead, since the original is gone. When some links' rules upload, section 8.8 posts
    their videos first, and this reply holds only the links that weren't uploaded; with none left,
    it is skipped. The reply is at most 2000 characters (Unicode code points): going through the links
@@ -1063,6 +1063,10 @@ fixed link is the fallback whenever that doesn't work.
    message of section 8.3, step 3 (the replay if the cover-up replaced the message), with the video
    attached, no text and no pings. Then the reply of section 8.3, step 3 goes out with the fixed
    links that weren't uploaded, including any whose video reply failed; with none, it is skipped.
+   When an implementation stopped working on a video because it was running low on memory, it MAY
+   put one line before the links saying so, like "Stopped processing the video because the bot was
+   running low on memory. Here's the link instead." The links come first in the 2000 characters:
+   the note goes only if it still fits. Nothing else is said about a video that wasn't uploaded.
 5. **Previews** are hidden after all the replies, as in section 8.3, step 4.
 
 ## 9. Reactions to people

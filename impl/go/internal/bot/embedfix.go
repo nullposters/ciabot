@@ -171,7 +171,7 @@ func (f *embedFixer) reply(ctx context.Context, log *slog.Logger, in incoming, o
 	}
 	ref := replyReference(in, out)
 
-	uploaded := make([]bool, len(fixes.Links))
+	uploaded := make([]videoResult, len(fixes.Links))
 	// With replace, nothing is uploaded, also when it falls back to replying (spec section 8.8).
 	if len(fixes.Uploads) > 0 && f.videos != nil && settings.EmbedsMode == store.EmbedsReply {
 		uploaded = f.upload(log, in.GuildID, m.ChannelID, ch, ref, fixes)
@@ -181,9 +181,9 @@ func (f *embedFixer) reply(ctx context.Context, log *slog.Logger, in incoming, o
 		defer cancel()
 	}
 	var links []string
-	videos, length := 0, 0
+	videos, length, lowMemory := 0, 0, false
 	for i, l := range fixes.Links {
-		if uploaded[i] {
+		if uploaded[i] == videoPosted {
 			videos++
 			continue
 		}
@@ -195,9 +195,14 @@ func (f *embedFixer) reply(ctx context.Context, log *slog.Logger, in incoming, o
 		}
 		length += n
 		links = append(links, l)
+		lowMemory = lowMemory || uploaded[i] == videoLowMemory
 	}
 	if len(links) == 0 && videos == 0 {
 		return false
+	}
+	// The note goes before the links when it fits: they come first (spec section 8.3, step 3).
+	if n := utf8.RuneCountInString(lowMemoryNote) + 1; lowMemory && length+n <= maxReplyLen+1 {
+		links = append([]string{lowMemoryNote}, links...)
 	}
 	if len(links) > 0 {
 		if _, err := f.api.CreateMessage(m.ChannelID, discord.MessageCreate{
@@ -298,12 +303,29 @@ func (f *embedFixer) stickerDue(in incoming, settings store.Settings) (undo func
 	}, true
 }
 
+// lowMemoryNote goes before the links whose video was stopped because the bot was running low on
+// memory (spec section 8.8, step 4, allows it).
+const lowMemoryNote = "Stopped processing the video because the bot was running low on memory. Here's the link instead."
+
+// videoResult is what became of a link's video.
+type videoResult int
+
+const (
+	// videoLinked: the link goes out instead, as it does for a link that doesn't upload.
+	videoLinked videoResult = iota
+	// videoPosted: the video went out.
+	videoPosted
+	// videoLowMemory: the bot stopped the video's tools, or one failed, for want of memory; the link
+	// goes out with lowMemoryNote.
+	videoLowMemory
+)
+
 // upload posts the video of each link whose rule uploads, each as its own reply (spec section
-// 8.8), and reports which of fixes.Links went out as a video. A link whose video can't be fetched,
-// doesn't fit or fails to post is left for the fixed-link reply. The video is held in memory, not
-// kept anywhere, and dropped once it's posted.
-func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, ch channelInfo, ref *discord.MessageReference, fixes embed.Fixes) []bool {
-	uploaded := make([]bool, len(fixes.Links))
+// 8.8), and reports what became of each of fixes.Links' videos. A link whose video can't be
+// fetched, doesn't fit or fails to post is left for the fixed-link reply. The video is held in
+// memory, not kept anywhere, and dropped once it's posted.
+func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, ch channelInfo, ref *discord.MessageReference, fixes embed.Fixes) []videoResult {
+	uploaded := make([]videoResult, len(fixes.Links))
 	// A link that can't have a video to upload doesn't wait for the slot to find that out.
 	uploads := slices.DeleteFunc(slices.Clone(fixes.Uploads), func(u embed.Upload) bool { return !media.Covers(u.Source) })
 	if len(uploads) == 0 {
@@ -332,7 +354,7 @@ func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, c
 	defer stopTyping()
 
 	for _, u := range uploads {
-		uploaded[u.Index] = f.inTurn(ctx, guildID, func() bool {
+		uploaded[u.Index] = f.inTurn(ctx, guildID, func() videoResult {
 			return f.uploadOne(ctx, base, log.With(slog.String("source", u.Source)), channelID, ref, u.Source, limit)
 		})
 	}
@@ -341,7 +363,7 @@ func (f *embedFixer) upload(log *slog.Logger, guildID, channelID snowflake.ID, c
 
 // inTurn runs upload once no other video of the server is being fetched or posted. When ctx ends
 // first, upload runs all the same: it sees that there's no time left, and says so.
-func (f *embedFixer) inTurn(ctx context.Context, guildID snowflake.ID, upload func() bool) bool {
+func (f *embedFixer) inTurn(ctx context.Context, guildID snowflake.ID, upload func() videoResult) videoResult {
 	v, _ := f.guildSlots.LoadOrStore(guildID, make(chan struct{}, 1))
 	turn := v.(chan struct{})
 	select {
@@ -432,11 +454,11 @@ func (f *embedFixer) encode(base context.Context, enc media.Reencoder, budget ti
 // out. ctx is the message's time for its videos. When the fetch offers to re-encode the video, that
 // runs past ctx, on a budget of its own under base, which only ends when the bot shuts down; the
 // slot is held throughout, so no more than maxUploads videos are in memory.
-func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, channelID snowflake.ID, ref *discord.MessageReference, source string, limit int64) bool {
+func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, channelID snowflake.ID, ref *discord.MessageReference, source string, limit int64) videoResult {
 	if ctx.Err() != nil {
 		// An earlier link's video took what time the message had, or the bot is shutting down.
 		log.Info("embed fixes: no time left for the video, posting the link", slog.Any("err", ctx.Err()))
-		return false
+		return videoLinked
 	}
 	if f.slot != nil {
 		select {
@@ -444,7 +466,7 @@ func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, chan
 			defer func() { <-f.slot }()
 		case <-ctx.Done():
 			log.Info("embed fixes: no time left for the video, posting the link", slog.Any("err", ctx.Err()))
-			return false
+			return videoLinked
 		}
 	}
 	free := f.freeMemory
@@ -473,20 +495,26 @@ func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, chan
 		v, took, err = f.encode(base, enc, budget)
 		encoded = []any{slog.Float64("video_secs", enc.Seconds()), slog.Duration("encode", took.Round(time.Millisecond))}
 		if err != nil {
+			if low := lowOnMemory(log.With(encoded...), err); low {
+				return videoLowMemory
+			}
 			log.With(encoded...).Warn("embed fixes: re-encode failed, posting the link", slog.Any("err", safeErr(err)))
-			return false
+			return videoLinked
 		}
 		var cancelPost context.CancelFunc
 		postCtx, cancelPost = context.WithTimeout(base, postTimeout)
 		defer cancelPost()
 	}
 	if err != nil {
+		if lowOnMemory(log, err) {
+			return videoLowMemory
+		}
 		log.Info("embed fixes: no video to upload, posting the link", slog.Any("err", safeErr(err)))
-		return false
+		return videoLinked
 	}
 	if postCtx.Err() != nil {
 		log.Info("embed fixes: no time left to post the video, posting the link", slog.Any("err", postCtx.Err()))
-		return false
+		return videoLinked
 	}
 	_, err = f.api.CreateMessage(channelID, discord.MessageCreate{
 		Files:            []*discord.File{discord.NewFile(v.Name, "", bytes.NewReader(v.Data))},
@@ -498,10 +526,28 @@ func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, chan
 			slog.Int("bytes", len(v.Data)),
 			slog.String("missing", permissionHint(err, "Attach Files")),
 			slog.Any("err", safeErr(err)))
-		return false
+		return videoLinked
 	}
 	log.With(encoded...).Info("embed fixes: uploaded the video", slog.Int("bytes", len(v.Data)), slog.String("how", v.How), slog.String("format", v.Format),
 		slog.Duration("fetch", fetched.Round(time.Millisecond)), slog.Duration("total", time.Since(start).Round(time.Millisecond)))
+	return videoPosted
+}
+
+// lowOnMemory reports whether err says the video's tools were stopped, or failed, for want of memory,
+// and logs it as a warning with the memory used and the limit, so an operator can tell when the limit
+// needs raising.
+func lowOnMemory(log *slog.Logger, err error) bool {
+	var low *media.MemoryError
+	if !errors.As(err, &low) {
+		return false
+	}
+	if low.Limit > 0 {
+		log.Warn("embed fixes: stopped the video's tools, the service is low on memory; posting the link",
+			slog.String("tool", low.Tool), slog.Int64("used_bytes", low.Used), slog.Int64("limit_bytes", low.Limit))
+	} else {
+		log.Warn("embed fixes: a video tool ran out of memory, posting the link",
+			slog.String("tool", low.Tool), slog.Int64("tool_limit_bytes", low.ToolLimit), slog.Any("err", safeErr(err)))
+	}
 	return true
 }
 

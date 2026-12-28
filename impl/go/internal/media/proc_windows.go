@@ -70,3 +70,6 @@ func resume(pid uint32) error {
 	}
 	return errors.New("the process has no thread to start")
 }
+
+// killedOutright: Windows doesn't say how a process was ended.
+func killedOutright(error) bool { return false }

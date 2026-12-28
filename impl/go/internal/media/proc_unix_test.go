@@ -4,6 +4,7 @@ package media
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -37,6 +38,26 @@ func TestCancelStopsTheWholeProcessGroup(t *testing.T) {
 	}
 	if took := time.Since(start); took > stopGrace/2 {
 		t.Errorf("execRunner took %v after cancelling, want the group stopped at once", took)
+	}
+}
+
+func TestExecRunnerKilledOutright(t *testing.T) {
+	// SIGKILL that isn't the bot's own is the kernel's, when the service runs out of memory: the
+	// tool goes first (oom_score_adj).
+	_, err := execRunner(context.Background(), sh, "-c", "kill -9 $$")
+	var low *MemoryError
+	if !errors.As(err, &low) || low.Tool != "sh" {
+		t.Errorf("execRunner() = %v, want a *MemoryError", err)
+	}
+	// One the bot stops isn't.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := execRunner(ctx, sh, "-c", "trap '' TERM; sleep 30"); err == nil || errors.Is(err, ErrLowMemory) {
+		t.Errorf("stopped by the bot: execRunner() = %v, want no ErrLowMemory", err)
+	}
+	// Nor is a plain failure.
+	if _, err := execRunner(context.Background(), sh, "-c", "exit 3"); err == nil || errors.Is(err, ErrLowMemory) {
+		t.Errorf("exit 3: execRunner() = %v, want no ErrLowMemory", err)
 	}
 }
 

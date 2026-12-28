@@ -11,3 +11,6 @@ func stopGently(*exec.Cmd) {}
 func startLimited(cmd *exec.Cmd, _ tool) (release func(), err error) {
 	return func() {}, cmd.Start()
 }
+
+// killedOutright: nothing here says how a process was ended.
+func killedOutright(error) bool { return false }

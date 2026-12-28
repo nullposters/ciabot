@@ -4,9 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
-	"path"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +30,11 @@ func newVideoFetcher(ctx context.Context, ytdlp string, log *slog.Logger) videoF
 	log.Info("video uploads on", slog.String("yt_dlp", tools.YtDlp), slog.String("smaller_versions", smaller))
 	softMemoryLimit(log)
 	fetcher := media.New(tools)
+	if limit, err := fetcher.WatchMemory(); err != nil {
+		log.Info("memory check off: a video's tools run until they're done or fail", slog.String("why", err.Error()))
+	} else {
+		log.Info("memory check on: a video's tools are stopped at 85% of the service's memory limit", slog.Int64("cgroup_max", limit))
+	}
 	go func() { // a yt-dlp that doesn't run shows up in the log at startup, not at the first link
 		vctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -71,27 +74,6 @@ func softMemoryLimit(log *slog.Logger) {
 // cgroupMemoryMax returns the lowest memory.max on the way from this process's cgroup (v2, as
 // /proc/self/cgroup gives it) up to the root, or 0 if none is set.
 func cgroupMemoryMax(procSelfCgroup string, read func(string) ([]byte, error)) int64 {
-	var dir string
-	for _, line := range strings.Split(procSelfCgroup, "\n") {
-		if p, ok := strings.CutPrefix(strings.TrimSpace(line), "0::"); ok {
-			dir = p
-		}
-	}
-	if !strings.HasPrefix(dir, "/") {
-		return 0
-	}
-	var lowest int64
-	for {
-		raw, err := read(path.Join("/sys/fs/cgroup", dir, "memory.max"))
-		if err == nil {
-			// "max" means no limit, and doesn't parse.
-			if n, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); err == nil && n > 0 && (lowest == 0 || n < lowest) {
-				lowest = n
-			}
-		}
-		if dir == "/" {
-			return lowest
-		}
-		dir = path.Dir(dir)
-	}
+	_, limit := media.CgroupLimit(procSelfCgroup, read)
+	return limit
 }
