@@ -58,9 +58,12 @@ type memoryGuard struct {
 	every time.Duration
 
 	mu   sync.Mutex
-	runs map[*context.CancelCauseFunc]struct{} // the running tools, to stop
-	quit chan struct{}                         // closed to end the checks; nil while none run
+	runs map[*toolRun]struct{} // the running tools, to stop
+	quit chan struct{}         // closed to end the checks; nil while none run
 }
+
+// toolRun is one running tool: cancel stops it.
+type toolRun struct{ cancel context.CancelCauseFunc }
 
 // WatchMemory makes the fetcher stop its tools when the service runs low on memory: past 85% of its
 // cgroup v2 memory limit, counting what the kernel can't take back by itself. Their error is then
@@ -80,7 +83,7 @@ func (f *Fetcher) WatchMemory() (limit int64, err error) {
 }
 
 func (f *Fetcher) watchMemory(read memoryReader, every time.Duration) {
-	g := &memoryGuard{read: read, every: every, runs: map[*context.CancelCauseFunc]struct{}{}}
+	g := &memoryGuard{read: read, every: every, runs: map[*toolRun]struct{}{}}
 	f.run = g.wrap(f.run)
 }
 
@@ -89,7 +92,7 @@ func (g *memoryGuard) wrap(run Runner) Runner {
 	return func(ctx context.Context, t tool, args ...string) ([]byte, error) {
 		ctx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
-		done := g.watch(&cancel)
+		done := g.watch(&toolRun{cancel})
 		out, err := run(ctx, t, args...)
 		done()
 		var low *MemoryError
@@ -103,10 +106,10 @@ func (g *memoryGuard) wrap(run Runner) Runner {
 }
 
 // watch adds a running tool, and starts the checks if it's the first. done takes it off again.
-func (g *memoryGuard) watch(cancel *context.CancelCauseFunc) (done func()) {
+func (g *memoryGuard) watch(r *toolRun) (done func()) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.runs[cancel] = struct{}{}
+	g.runs[r] = struct{}{}
 	if g.quit == nil {
 		g.quit = make(chan struct{})
 		go g.check(g.quit)
@@ -114,7 +117,7 @@ func (g *memoryGuard) watch(cancel *context.CancelCauseFunc) (done func()) {
 	return func() {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		delete(g.runs, cancel)
+		delete(g.runs, r)
 		if len(g.runs) == 0 && g.quit != nil {
 			close(g.quit)
 			g.quit = nil
@@ -138,9 +141,15 @@ func (g *memoryGuard) check(quit chan struct{}) {
 			continue
 		}
 		g.mu.Lock()
-		for cancel := range g.runs {
-			(*cancel)(&MemoryError{Used: used, Limit: limit})
-			delete(g.runs, cancel) // stopped once
+		if g.quit != quit {
+			// The tools this read was for are done, and the ones running now have checks of their own.
+			g.mu.Unlock()
+			return
+		}
+		// Cancelling only marks the tool's context: what stops it runs elsewhere, without g.mu.
+		for r := range g.runs {
+			r.cancel(&MemoryError{Used: used, Limit: limit})
+			delete(g.runs, r) // stopped once
 		}
 		g.mu.Unlock()
 	}

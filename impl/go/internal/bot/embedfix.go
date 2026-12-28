@@ -495,7 +495,7 @@ func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, chan
 		v, took, err = f.encode(base, enc, budget)
 		encoded = []any{slog.Float64("video_secs", enc.Seconds()), slog.Duration("encode", took.Round(time.Millisecond))}
 		if err != nil {
-			if low := lowOnMemory(log.With(encoded...), err); low {
+			if memoryStop(log.With(encoded...), err) {
 				return videoLowMemory
 			}
 			log.With(encoded...).Warn("embed fixes: re-encode failed, posting the link", slog.Any("err", safeErr(err)))
@@ -506,7 +506,7 @@ func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, chan
 		defer cancelPost()
 	}
 	if err != nil {
-		if lowOnMemory(log, err) {
+		if memoryStop(log, err) {
 			return videoLowMemory
 		}
 		log.Info("embed fixes: no video to upload, posting the link", slog.Any("err", safeErr(err)))
@@ -533,10 +533,10 @@ func (f *embedFixer) uploadOne(ctx, base context.Context, log *slog.Logger, chan
 	return videoPosted
 }
 
-// lowOnMemory reports whether err says the video's tools were stopped, or failed, for want of memory,
+// memoryStop reports whether err says the video's tools were stopped, or failed, for want of memory,
 // and logs it as a warning with the memory used and the limit, so an operator can tell when the limit
 // needs raising.
-func lowOnMemory(log *slog.Logger, err error) bool {
+func memoryStop(log *slog.Logger, err error) bool {
 	var low *media.MemoryError
 	if !errors.As(err, &low) {
 		return false

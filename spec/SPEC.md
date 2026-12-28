@@ -940,9 +940,10 @@ back to the steps below when it can't. With `reply`:
 2. Without Embed Links or Send Messages (Send Messages in Threads in a thread) in the channel, stop;
    the problem is logged, never shown in the channel.
 3. Reply to the message with the fixed links, one per line and nothing else, without pinging
-   anyone (the author included). The one exception is the optional note of section 8.8, step 4. If the cover-up replaced the message (section 4.5), reply to the
-   replay instead, since the original is gone. When some links' rules upload, section 8.8 posts
-   their videos first, and this reply holds only the links that weren't uploaded; with none left,
+   anyone (the author included); the one exception is the optional note of section 8.8, step 4.
+   If the cover-up replaced the message (section 4.5), reply to the replay instead, since the
+   original is gone. When some links' rules upload, section 8.8 posts their videos first, and this
+   reply holds only the links that weren't uploaded; with none left,
    it is skipped. The reply is at most 2000 characters (Unicode code points): going through the links
    in order, one that no longer fits is left out.
 4. If every link that can show a preview was fixed, hide the previews of the message replied to

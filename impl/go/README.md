@@ -101,8 +101,9 @@ Without yt-dlp the bot logs a warning at startup and only posts links.
   on another system it's off, and uploads work as before.
 - On Linux each process of yt-dlp may allocate 160 MiB, and of ffmpeg 256 MiB (they need up to about 65
   and 175); one that wants more fails, and the link goes out, with the same note and a warning with the
-  tool's limit (`tool_limit_bytes`). A spike can beat the check, so these limits stay. On Windows the limit is the same. When one
-  ends, the processes it started are stopped too (on Linux those in its process group, where yt-dlp
+  tool's limit (`tool_limit_bytes`). A spike can beat the check, so these limits stay. On Windows the
+  limit is the same. When one ends, the processes it started are stopped too (on Linux those in its
+  process group, where yt-dlp
   and ffmpeg leave theirs).
 - The bot downloads videos itself, over https from public addresses only, and hands ffmpeg the bytes.
   No proxy is used, by the bot for videos or by yt-dlp, whatever `HTTPS_PROXY` says. With Linux 6.7 or
