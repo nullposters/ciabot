@@ -53,6 +53,7 @@ esac
     # pi_net_at, if that's there); directly, while the machine's own does.
     "curl": r"""#!/bin/sh
 s=$STATE
+echo "curl $*" >> "$s/calls"
 pi_net() {
     [ -f "$s/pi_net" ] || { [ -f "$s/pi_net_at" ] && [ "$(cat "$s/clock")" -ge "$(cat "$s/pi_net_at")" ]; }
 }
@@ -237,3 +238,14 @@ def test_shellcheck():
         pytest.skip("shellcheck isn't installed")
     done = subprocess.run([shellcheck, str(SCRIPT)], capture_output=True, text=True)
     assert done.returncode == 0, done.stdout
+
+
+def test_the_check_is_that_discord_answers(machine):
+    # A home connection can reach some sites and not Discord: Discord is what the bot needs.
+    machine.set(pi_up=True, pi_net=True, direct_up=True)
+    machine.run("watch")
+    checks = [c for c in machine.calls if c.startswith("curl ")]
+    assert checks and all(c.endswith(" https://discord.com/api/v10/gateway") for c in checks)
+    machine.env["CIABOT_EXIT_CHECK_URL"] = "https://check.example/up"
+    machine.run("watch")
+    assert machine.calls[-1].startswith("curl ") and machine.calls[-1].endswith(" https://check.example/up")
