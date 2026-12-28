@@ -30,8 +30,10 @@ UNIT=/etc/systemd/system/$NAME.service
 PRIORITY=5200
 # Tailscale's routing table: it holds a default route while an exit node is in use.
 TABLE=52
-# A page that answers anything that reaches it, quickly, with nothing to download.
-CHECK_URL=${CIABOT_EXIT_CHECK_URL:-https://www.gstatic.com/generate_204}
+# What has to work through the exit node: the bot's own Discord, not just any site. A home
+# connection can reach some of the internet and not Discord, and the bot can't do without it. This
+# page answers without a token, quickly, with little to download.
+CHECK_URL=${CIABOT_EXIT_CHECK_URL:-https://discord.com/api/v10/gateway}
 # Seconds between checks. Failing checks in a row before going out directly (about a minute).
 INTERVAL=${CIABOT_EXIT_INTERVAL:-20}
 FAILS=3
