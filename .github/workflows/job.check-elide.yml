@@ -54,7 +54,7 @@ jobs:
         id: elide
         if: steps.mise.outcome == 'success'
         continue-on-error: true
-        uses: elide-dev/setup-elide@10fbf30cebffd3538c428369950dc2094137f02b # v4.2.0
+        uses: elide-dev/setup-elide@885b57daa9d688d3b7bad0f42c816d45f3135f98 # v5.0.0
         with:
           version: ${{ steps.toolchain.outputs.version }}
           channel: nightly
