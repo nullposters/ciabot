@@ -308,3 +308,20 @@ def test_a_sync_file_of_the_largest_size_is_applied(syncing, store):
     run(syncing.on_message(message))
     assert store.raads(GUILD_ID, 123) == 42
     assert store.sync_cursor(GUILD_ID) == message.id
+
+
+def test_a_new_bot_starts_fresh(tmp_path, store, monkeypatch):
+    import time
+
+    from ciabot.announce import BUILD_INFO
+    from ciabot.bot import Updater
+
+    fetcher = object()
+    monkeypatch.setattr("ciabot.bot.video_fetcher", lambda ytdlp: fetcher if ytdlp == "/bin/yt-dlp" else None)
+    bot = CiaBot(make_config(tmp_path, openrouter_key="or-key", ytdlp="/bin/yt-dlp"), store)
+    assert bot.videos is fetcher  # from CIABOT_YTDLP, unless one is given
+    assert bot.assessor._key == "or-key"
+    assert bot._sync_started is False and bot._announce_tried is False
+    assert bot.started == pytest.approx(time.time(), abs=5)
+    assert bot.build_info_path == BUILD_INFO
+    assert isinstance(bot.updater, Updater)

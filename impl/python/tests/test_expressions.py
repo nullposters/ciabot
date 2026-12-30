@@ -300,6 +300,7 @@ def test_the_commands_are_for_mods_in_servers(tree):
     assert menu.default_permissions == discord.Permissions(manage_messages=True)
     assert menu.guild_only
     group = tree.get_command("cia-admin").get_command("emoji")
+    assert group.description == "Custom emojis and stickers: add other servers' to this one"
     assert [c.name for c in group.commands] == ["import"]
 
 
