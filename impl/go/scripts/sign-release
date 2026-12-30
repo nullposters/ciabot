@@ -11,6 +11,10 @@
 # signs with minisign, checks the signature against the committed public key
 # (impl/go/deploy/minisign.pub) and uploads the .minisig.
 #
+# With CIABOT_UPDATER_SSH set to a host running ciabot-updater (an SSH alias or user@host), it then
+# prints when that host next looks for a release. CIABOT_UPDATER_TIMER is the timer's name there
+# (default: ciabot-updater.timer).
+#
 # Needs: gh (signed in, with write access to the repo), minisign, sha256sum or shasum.
 # The secret key path comes from MINISIGN_SECRET_KEY (default: minisign's own default,
 # ~/.minisign/minisign.key). Never commit the secret key or put it anywhere else.
@@ -41,6 +45,36 @@ fi
 sha256() {
   if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1
   else shasum -a 256 "$1" | cut -d' ' -f1
+  fi
+}
+
+# next_check prints when the updater host next looks for a release. The release is signed by then, so
+# a host that can't be asked is only worth a warning.
+next_check() {
+  local host="${CIABOT_UPDATER_SSH:-}" timer="${CIABOT_UPDATER_TIMER:-ciabot-updater.timer}" line
+  if [[ -z "$host" ]]; then
+    echo "Set CIABOT_UPDATER_SSH to see when the host next checks for releases."
+    return
+  fi
+  if [[ ! "$timer" =~ ^[A-Za-z0-9@_.:-]+$ ]]; then
+    echo "sign-release: CIABOT_UPDATER_TIMER isn't a timer name: $timer" >&2
+    return
+  fi
+  if ! line="$(ssh -n -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=5 \
+    -o ServerAliveInterval=5 -o ServerAliveCountMax=1 -- "$host" \
+    "LC_ALL=C systemctl list-timers --all --no-legend --no-pager $timer")"; then
+    echo "sign-release: signed, but couldn't ask $host when it next checks" >&2
+    return
+  fi
+  # NEXT (day, date, time, zone), LEFT, LAST, ... NEXT is a dash while the updater runs.
+  local a b c d rest
+  read -r a b c d rest <<<"$line" || true
+  if [[ "$a" == - ]]; then
+    echo "The updater on $host is checking right now, or its timer is stopped."
+  elif [[ "$rest" =~ ^([^-]*[a-z])\ +([A-Z][a-z][a-z]\ [0-9]|-) ]]; then
+    echo "Next updater check on $host: $a $b $c $d (in ${BASH_REMATCH[1]})"
+  else
+    echo "sign-release: signed, but $host has no $timer (set CIABOT_UPDATER_TIMER)" >&2
   fi
 }
 
@@ -113,6 +147,7 @@ minisign -V -p "$pubkey" -m "$ASSET" -x "$ASSET.minisig" >/dev/null \
 
 gh release upload "$tag" "$ASSET.minisig" --repo "$REPO"
 echo "Signed $tag. Hosts pick it up on their next updater run."
+next_check
 
 # The release page said "unsigned" until now. Hosts only look at the signature, so a failure here
 # doesn't undo anything: say so and leave the page as it is.
