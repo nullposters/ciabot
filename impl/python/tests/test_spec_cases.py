@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import discord
 import pytest
 
-from ciabot import data_file, raads
+from ciabot import data_file, expressions, raads
 from ciabot.bot import CiaBot
 from ciabot.commands import bulk_add, bulk_entries
 from ciabot.dossiers import File, Totals, closest, interest_problems, interests, render
@@ -63,6 +63,7 @@ EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
 DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests", "settings_files"))
 RAADS = load("raads.json", ("cases", "links", "data_files"))
 SYNC = load("sync.json", ("cases", "acting"))
+EXPRESSIONS = load("expressions.json", ("offers", "names", "custom_names", "links"))
 TOPICS = load(
     "topics.json",
     ("plain_text", "candidates", "keyword_redact", "counting", "invalid_tallies", "valid_tallies", "settings_files"),
@@ -397,6 +398,7 @@ def test_every_case_file_is_run():
         "topics.json",
         "raads.json",
         "sync.json",
+        "expressions.json",
     }
 
 
@@ -716,3 +718,46 @@ def test_sync_acting(case, tmp_path):
     want = None if case["want"] is None else int(case["want"])
     assert acting_bot(message.id, bot.candidates(guild)) == want
     assert bot.acts_on(message) == (want == me)
+
+
+def case_reaction(raw):
+    if isinstance(raw, str):
+        return SimpleNamespace(emoji=raw)
+    return SimpleNamespace(emoji=discord.PartialEmoji(name=raw["name"], id=int(raw["id"]), animated=raw["animated"]))
+
+
+@pytest.mark.parametrize("case", EXPRESSIONS["offers"], ids=lambda c: c["name"])
+def test_expression_offers(case):
+    message = SimpleNamespace(
+        content=case["text"],
+        reactions=[case_reaction(r) for r in case["reactions"]],
+        stickers=[SimpleNamespace(id=int(s["id"]), name=s["name"]) for s in case["stickers"]],
+    )
+    guild = SimpleNamespace(
+        emojis=[SimpleNamespace(id=int(i)) for i in case["server_emojis"]],
+        stickers=[SimpleNamespace(id=int(i)) for i in case["server_stickers"]],
+    )
+    got = expressions.message_offer(message, guild)
+    want = [expressions.Item(w["kind"], int(w["id"]), w["name"], w.get("animated", False)) for w in case["want"]]
+    assert (got.items, got.already, got.more) == (want, case["already"], case["more"])
+
+
+@pytest.mark.parametrize("case", EXPRESSIONS["names"], ids=lambda c: c["name"])
+def test_expression_names(case):
+    items = [expressions.Item(case["kind"], n + 1, name) for n, name in enumerate(case["wanted"])]
+    taken = [SimpleNamespace(name=n) for n in case["taken"]]
+    guild = SimpleNamespace(
+        emojis=taken if case["kind"] == "emoji" else [], stickers=taken if case["kind"] == "sticker" else []
+    )
+    assert expressions.names_for(items, guild) == case["want"]
+
+
+@pytest.mark.parametrize("case", EXPRESSIONS["custom_names"], ids=lambda c: c["name"])
+def test_expression_custom_names(case):
+    assert expressions.typed_name(case["kind"], case["typed"]) == case["want"]
+
+
+@pytest.mark.parametrize("case", EXPRESSIONS["links"], ids=lambda c: c["name"])
+def test_message_links(case):
+    want = case["want"] and (int(case["want"]["server"]), int(case["want"]["channel"]), int(case["want"]["message"]))
+    assert expressions.read_link(case["link"]) == want

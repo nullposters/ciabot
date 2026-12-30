@@ -157,6 +157,18 @@ Each person can keep their own RAADS-R total (a self-reported number from 0 to 2
 - **Only yours to change.** The replies are visible only to you and ping nobody. Nobody else can change or delete your score, mods included: there's no way to name another person. A score belongs to one server, and the bot keeps no history of old ones.
 - **What else holds them.** [Data files](#moving-to-another-bot-account) carry every saved score, so they move to another bot account. They never appear in logs, dossiers or tally leaderboards, and a settings file leaves them as they are.
 
+### Importing emojis and stickers
+
+Mods can copy the custom emojis and stickers of any message into the server, including ones from other servers that Nitro members post or react with. Right-click the message (long-press on a phone), then **Apps → Import emojis and stickers**. Or paste its link (**Copy Message Link** in its menu) into `/cia-admin emoji import message:`.
+
+- **What it finds.** The custom emojis written in the message, then the ones it was reacted with, then its stickers. Each comes up once, and ones the server already has are left out. Plain emojis like 🙂 aren't custom, so they're skipped.
+- **One or several.** When there's just one, it's added at once; `name:` gives it another name. When there are several, you pick which from a list (up to 25) and press **Import**.
+- **Names.** Each keeps its name, unless the server already has an emoji (or sticker) called that: then it gets the first free number, like `cat_2`.
+- **What can't be added.** Emojis over 256 KB are fetched again smaller, and refused if they still don't fit; stickers over 512 KB are refused. So are Discord's own animated Lottie stickers, which servers can't upload. When the server has no room left, the reply says so. The reply lists what was added and why anything wasn't, and the server's audit log names the mod who imported it.
+- **Linked messages** must be in this server, in a channel you can read.
+
+The bot needs the **Create Expressions** permission for this. A bot invited before it existed needs it added: open the [invite link](#setting-up-the-discord-bot-account) again, or give its role the permission.
+
 ## Commands
 
 `/cia` is for everyone and `/cia-admin` is for mods (both can go by another name: see `CIABOT_COMMAND_NAME`). Mods are members with the **Manage Messages** permission. Server admins can hand `/cia-admin` to other roles or people in **Server Settings → Integrations**. Replies only you can see, except the leaderboard and dossiers you share, and they never ping anyone.
@@ -172,6 +184,7 @@ Each person can keep their own RAADS-R total (a self-reported number from 0 to 2
 | `/cia-admin resume` | Ends a pause |
 | `/cia-admin export [data:]` | This server's settings and tallies as a TOML file, to keep as a backup, edit, or load into another server. `data:true` adds a data file with everything the bot recorded: the pause, tally counts, RAADS-R scores and dossiers (see [Moving to another bot account](#moving-to-another-bot-account)) |
 | `/cia-admin import file` | Loads a settings or data file from `export`. It shows what would change first, and nothing is saved until you press **Import**. See [Settings files](#settings-files) |
+| `/cia-admin emoji import message: [name:]` | Adds the custom emojis and stickers of the linked message to this server; the message command **Apps → Import emojis and stickers** does the same for the message you use it on. See [Importing emojis and stickers](#importing-emojis-and-stickers) |
 | `/cia-admin sync push` | Makes every bot this one [syncs with](#syncing-with-other-bots) exactly like this one: settings, tallies and everything recorded |
 | `/cia-admin set` | Any of: `enabled` (redaction), `tallies`, `embeds`, `reactions`, `dossiers` (switches; turning one off keeps its settings and counts), `embeds_mode` (`replace` or `reply`, see [Embed fixes](#embed-fixes)), `bypass_prefix` (`off` turns it off), `base_chance`, `escalation`, `max_chance`, `random_chance`, `random_word_chance` (chances in %, the random ones to two decimals, like `0.5`), `random_mode` (`words` or `keywords`, see [Topics](#topics)). The reply shows each old and new value |
 | `/cia-admin exclude add\|remove\|list` | Leave a user or role out of features (see [Leaving people out](#leaving-people-out)). `add who` leaves them out of everything, or of one feature with `features:`; `remove who` lets them back into everything, or into one feature. Up to 500 |
@@ -265,9 +278,9 @@ Like settings files, unknown keys are ignored and listed, and any mistake reject
 
 1. Create an application and a bot in the [Discord Developer Portal](https://discord.com/developers/applications). Under **Bot**, copy the token (**Reset Token**) and turn on **Message Content Intent**. To [sync with other bots](#syncing-with-other-bots), turn on **Presence Intent** too.
 2. Invite it to your server with this link, after putting your application ID in it:
-   `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=275415133248`
+   `https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=9071508155456`
 
-   That asks for: View Channels, Send Messages, Send Messages in Threads, Read Message History, Manage Messages (to delete originals and hide broken link previews), Manage Webhooks (to repost as the author), Add Reactions, Use External Emojis and Embed Links (so embed fixes show a preview). A bot invited before embed fixes needs Embed Links added: open the link again, or give its role the permission. It doesn't need Administrator. If the token ever leaked, an Administrator bot would hand over the whole server.
+   That asks for: View Channels, Send Messages, Send Messages in Threads, Read Message History, Manage Messages (to delete originals and hide broken link previews), Manage Webhooks (to repost as the author), Add Reactions, Use External Emojis, Embed Links (so embed fixes show a preview) and Create Expressions (to [import emojis and stickers](#importing-emojis-and-stickers)). A bot invited before embed fixes or emoji imports needs Embed Links or Create Expressions added: open the link again, or give its role the permission. It doesn't need Administrator. If the token ever leaked, an Administrator bot would hand over the whole server.
 
 ## Running it
 
@@ -551,6 +564,8 @@ exclusions, dossiers, topics, RAADS-R scores and sync (spec sections 2, 3, 4, 5.
 **Ahead of the mainline.** [Dossiers](#dossiers) as spec section 10 describes them are planned in the spec but not built in Go yet (#146). Go has dossiers of its own (#179, #180) that work differently and aren't in the spec: mods turn them on for everyone in the server at once, and there's no enlisting or leaving by yourself. Three of its ideas are in section 10 now: several examples per interest, a reaction per interest, and a list of channels to record in. The two don't share files or settings. Until Go builds section 10, settings files write `dossiers_enabled`, `dossier_interests`, `dossier_examples`, `dossier_reactions` and `dossier_channels` only when they're set, and an exclusion from everything without its `features` (spec 2.3 allows this), so implementations without dossiers read the file the same way. Go ignores and lists the keys it doesn't have yet, like `exclusions` and `dossiers`.
 
 **Ahead of the mainline.** [Sync](#syncing-with-other-bots) (spec section 13) is planned in the spec but not built in Go or Swift yet (#193), so only bots running this one can sync with each other for now.
+
+**Ahead of the mainline.** [Importing emojis and stickers](#importing-emojis-and-stickers) (spec section 6.3) is planned in the spec but not built in Go or Swift yet (#268).
 
 **Ahead of the mainline.** [RAADS-R scores](#raads-r-scores) (spec section 12) are planned in the spec but not built in Go yet (#181). Data files from this bot hold them under `raads`; the Go bot ignores that key and lists it, so it gets everything else.
 

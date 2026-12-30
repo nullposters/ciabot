@@ -86,8 +86,12 @@ def test_command_names(tree):
     everyone = {"cia status", "cia help", "cia leaderboard", *dossier, *raads}
     assert {n for n in names if n.startswith("cia ")} == everyone
     assert {f"cia-admin dossiers {c}" for c in ("add-interest", "remove-interest", "interests")} <= names
-    # Everything sits under the two groups: one for anyone, one for mods.
-    assert {c.name for c in tree.get_commands()} == {"cia", "cia-admin"}
+    assert "cia-admin emoji import" in names
+    # Every slash command sits under the two groups: one for anyone, one for mods. The one message
+    # command can't be in a group (spec 6.3).
+    assert {c.name for c in tree.get_commands(type=discord.AppCommandType.chat_input)} == {"cia", "cia-admin"}
+    assert [c.name for c in tree.get_commands(type=discord.AppCommandType.message)] == ["Import emojis and stickers"]
+    assert {c.name for c in tree.get_commands()} == {"cia", "cia-admin", "Import emojis and stickers"}
 
 
 def test_mod_commands_are_gated_by_discord(tree):

@@ -1,0 +1,821 @@
+{
+  "version": 1,
+  "offers": [
+    {
+      "name": "an emoji in the text",
+      "text": "look <:cat:1000000000000000001>",
+      "reactions": [],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "1000000000000000001",
+          "name": "cat",
+          "animated": false
+        }
+      ],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "an animated emoji",
+      "text": "<a:party_blob:1000000000000000001>",
+      "reactions": [],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "1000000000000000001",
+          "name": "party_blob",
+          "animated": true
+        }
+      ],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "in the order they're written",
+      "text": "<:b:1000000000000000002> wait <:aa:1000000000000000001> <:bb:1000000000000000003>",
+      "reactions": [],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "1000000000000000001",
+          "name": "aa",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "1000000000000000003",
+          "name": "bb",
+          "animated": false
+        }
+      ],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "the same emoji once, named where it's first found",
+      "text": "<:first:1000000000000000001> <:second:1000000000000000001>",
+      "reactions": [],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "1000000000000000001",
+          "name": "first",
+          "animated": false
+        }
+      ],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "inside code and spoilers too",
+      "text": "`<:a1:1000000000000000001>` ||<:b2:1000000000000000002>||",
+      "reactions": [],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "1000000000000000001",
+          "name": "a1",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "1000000000000000002",
+          "name": "b2",
+          "animated": false
+        }
+      ],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "names of 2 to 32 letters, digits and underscores",
+      "text": "<:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1000000000000000001> <:Ab_9:1000000000000000002> <:x:1000000000000000003> <:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1000000000000000004>",
+      "reactions": [],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "1000000000000000001",
+          "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "1000000000000000002",
+          "name": "Ab_9",
+          "animated": false
+        }
+      ],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "IDs of 15 to 21 digits",
+      "text": "<:a1:111111111111111> <:a2:222222222222222222222> <:a3:33333333333333> <:a4:4444444444444444444444>",
+      "reactions": [],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "111111111111111",
+          "name": "a1",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "222222222222222222222",
+          "name": "a2",
+          "animated": false
+        }
+      ],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "not emojis",
+      "text": "<:cat:> <cat:1000000000000000001> <::1000000000000000001> :cat: <@1000000000000000001> <#1000000000000000001> <t:1000000000000000001> <:c-t:1000000000000000001> <b:cat:1000000000000000001>",
+      "reactions": [],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "then reactions, unicode ones left out",
+      "text": "<:cat:1000000000000000001>",
+      "reactions": [
+        "👍",
+        {
+          "id": "1000000000000000002",
+          "name": "dog",
+          "animated": true
+        },
+        {
+          "id": "1000000000000000001",
+          "name": "cat_again",
+          "animated": false
+        },
+        {
+          "id": "1000000000000000003",
+          "name": "fox",
+          "animated": false
+        }
+      ],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "1000000000000000001",
+          "name": "cat",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "1000000000000000002",
+          "name": "dog",
+          "animated": true
+        },
+        {
+          "kind": "emoji",
+          "id": "1000000000000000003",
+          "name": "fox",
+          "animated": false
+        }
+      ],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "then stickers",
+      "text": "<:cat:1000000000000000001>",
+      "reactions": [
+        {
+          "id": "1000000000000000002",
+          "name": "dog",
+          "animated": false
+        }
+      ],
+      "stickers": [
+        {
+          "id": "2000000000000000001",
+          "name": "Wave"
+        },
+        {
+          "id": "2000000000000000002",
+          "name": "Big hug"
+        },
+        {
+          "id": "2000000000000000001",
+          "name": "Wave"
+        }
+      ],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "1000000000000000001",
+          "name": "cat",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "1000000000000000002",
+          "name": "dog",
+          "animated": false
+        },
+        {
+          "kind": "sticker",
+          "id": "2000000000000000001",
+          "name": "Wave"
+        },
+        {
+          "kind": "sticker",
+          "id": "2000000000000000002",
+          "name": "Big hug"
+        }
+      ],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "the server's own are left out and counted",
+      "text": "<:cat:1000000000000000001> <:dog:1000000000000000002>",
+      "reactions": [
+        {
+          "id": "1000000000000000001",
+          "name": "cat",
+          "animated": false
+        }
+      ],
+      "stickers": [
+        {
+          "id": "2000000000000000001",
+          "name": "Wave"
+        },
+        {
+          "id": "2000000000000000002",
+          "name": "Hug"
+        }
+      ],
+      "server_emojis": [
+        "1000000000000000001"
+      ],
+      "server_stickers": [
+        "2000000000000000002"
+      ],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "1000000000000000002",
+          "name": "dog",
+          "animated": false
+        },
+        {
+          "kind": "sticker",
+          "id": "2000000000000000001",
+          "name": "Wave"
+        }
+      ],
+      "already": 2,
+      "more": 0
+    },
+    {
+      "name": "nothing to offer",
+      "text": "just text 🙂",
+      "reactions": [
+        "🙂"
+      ],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [],
+      "already": 0,
+      "more": 0
+    },
+    {
+      "name": "all already here",
+      "text": "<:cat:1000000000000000001>",
+      "reactions": [],
+      "stickers": [],
+      "server_emojis": [
+        "1000000000000000001"
+      ],
+      "server_stickers": [],
+      "want": [],
+      "already": 1,
+      "more": 0
+    },
+    {
+      "name": "at most 25",
+      "text": "<:e0:3000000000000000000> <:e1:3000000000000000001> <:e2:3000000000000000002> <:e3:3000000000000000003> <:e4:3000000000000000004> <:e5:3000000000000000005> <:e6:3000000000000000006> <:e7:3000000000000000007> <:e8:3000000000000000008> <:e9:3000000000000000009> <:e10:3000000000000000010> <:e11:3000000000000000011> <:e12:3000000000000000012> <:e13:3000000000000000013> <:e14:3000000000000000014> <:e15:3000000000000000015> <:e16:3000000000000000016> <:e17:3000000000000000017> <:e18:3000000000000000018> <:e19:3000000000000000019> <:e20:3000000000000000020> <:e21:3000000000000000021> <:e22:3000000000000000022> <:e23:3000000000000000023> <:e24:3000000000000000024> <:e25:3000000000000000025> <:e26:3000000000000000026> <:e27:3000000000000000027> <:e28:3000000000000000028> <:e29:3000000000000000029>",
+      "reactions": [],
+      "stickers": [],
+      "server_emojis": [],
+      "server_stickers": [],
+      "want": [
+        {
+          "kind": "emoji",
+          "id": "3000000000000000000",
+          "name": "e0",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000001",
+          "name": "e1",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000002",
+          "name": "e2",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000003",
+          "name": "e3",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000004",
+          "name": "e4",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000005",
+          "name": "e5",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000006",
+          "name": "e6",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000007",
+          "name": "e7",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000008",
+          "name": "e8",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000009",
+          "name": "e9",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000010",
+          "name": "e10",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000011",
+          "name": "e11",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000012",
+          "name": "e12",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000013",
+          "name": "e13",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000014",
+          "name": "e14",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000015",
+          "name": "e15",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000016",
+          "name": "e16",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000017",
+          "name": "e17",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000018",
+          "name": "e18",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000019",
+          "name": "e19",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000020",
+          "name": "e20",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000021",
+          "name": "e21",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000022",
+          "name": "e22",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000023",
+          "name": "e23",
+          "animated": false
+        },
+        {
+          "kind": "emoji",
+          "id": "3000000000000000024",
+          "name": "e24",
+          "animated": false
+        }
+      ],
+      "already": 0,
+      "more": 5
+    }
+  ],
+  "names": [
+    {
+      "name": "a free name is kept",
+      "kind": "emoji",
+      "taken": [
+        "dog"
+      ],
+      "wanted": [
+        "cat"
+      ],
+      "want": [
+        "cat"
+      ]
+    },
+    {
+      "name": "a taken name gets a number",
+      "kind": "emoji",
+      "taken": [
+        "cat"
+      ],
+      "wanted": [
+        "cat"
+      ],
+      "want": [
+        "cat_2"
+      ]
+    },
+    {
+      "name": "compared without case",
+      "kind": "emoji",
+      "taken": [
+        "CAT",
+        "Cat_2"
+      ],
+      "wanted": [
+        "cat"
+      ],
+      "want": [
+        "cat_3"
+      ]
+    },
+    {
+      "name": "the first free number",
+      "kind": "emoji",
+      "taken": [
+        "cat",
+        "cat_3"
+      ],
+      "wanted": [
+        "cat"
+      ],
+      "want": [
+        "cat_2"
+      ]
+    },
+    {
+      "name": "counting the others imported with it",
+      "kind": "emoji",
+      "taken": [
+        "cat"
+      ],
+      "wanted": [
+        "cat",
+        "cat",
+        "Cat_2",
+        "dog"
+      ],
+      "want": [
+        "cat_2",
+        "cat_3",
+        "Cat_2_2",
+        "dog"
+      ]
+    },
+    {
+      "name": "cut to fit 32 for an emoji",
+      "kind": "emoji",
+      "taken": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "wanted": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "want": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_2"
+      ]
+    },
+    {
+      "name": "cut further for a longer number",
+      "kind": "emoji",
+      "taken": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_2",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_3",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_4",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_5",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_6",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_7",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_8",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_9"
+      ],
+      "wanted": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "want": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa_10"
+      ]
+    },
+    {
+      "name": "stickers are compared with stickers",
+      "kind": "sticker",
+      "taken": [
+        "Wave"
+      ],
+      "wanted": [
+        "wave",
+        "Hug"
+      ],
+      "want": [
+        "wave_2",
+        "Hug"
+      ]
+    },
+    {
+      "name": "cut to fit 30 for a sticker",
+      "kind": "sticker",
+      "taken": [
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "wanted": [
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "want": [
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbb_2"
+      ]
+    },
+    {
+      "name": "spaces stay in a sticker's name",
+      "kind": "sticker",
+      "taken": [
+        "big hug"
+      ],
+      "wanted": [
+        "Big hug"
+      ],
+      "want": [
+        "Big hug_2"
+      ]
+    }
+  ],
+  "custom_names": [
+    {
+      "name": "an emoji name",
+      "kind": "emoji",
+      "typed": "cat_2",
+      "want": "cat_2"
+    },
+    {
+      "name": "trimmed",
+      "kind": "emoji",
+      "typed": "  cat  ",
+      "want": "cat"
+    },
+    {
+      "name": "too short",
+      "kind": "emoji",
+      "typed": "c",
+      "want": null
+    },
+    {
+      "name": "32 is the most for an emoji",
+      "kind": "emoji",
+      "typed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "too long for an emoji",
+      "kind": "emoji",
+      "typed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "want": null
+    },
+    {
+      "name": "no spaces or dashes in an emoji's",
+      "kind": "emoji",
+      "typed": "big cat",
+      "want": null
+    },
+    {
+      "name": "no dashes either",
+      "kind": "emoji",
+      "typed": "big-cat",
+      "want": null
+    },
+    {
+      "name": "letters beyond ASCII aren't allowed",
+      "kind": "emoji",
+      "typed": "café",
+      "want": null
+    },
+    {
+      "name": "a sticker's can have spaces",
+      "kind": "sticker",
+      "typed": " Big hug ",
+      "want": "Big hug"
+    },
+    {
+      "name": "30 is the most for a sticker",
+      "kind": "sticker",
+      "typed": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "want": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "name": "too long for a sticker",
+      "kind": "sticker",
+      "typed": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "want": null
+    },
+    {
+      "name": "too short for a sticker",
+      "kind": "sticker",
+      "typed": " b ",
+      "want": null
+    }
+  ],
+  "links": [
+    {
+      "name": "a message link",
+      "link": "https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333",
+      "want": {
+        "server": "111111111111111111",
+        "channel": "222222222222222222",
+        "message": "333333333333333333"
+      }
+    },
+    {
+      "name": "the old domain",
+      "link": "https://discordapp.com/channels/111111111111111111/222222222222222222/333333333333333333",
+      "want": {
+        "server": "111111111111111111",
+        "channel": "222222222222222222",
+        "message": "333333333333333333"
+      }
+    },
+    {
+      "name": "ptb and canary",
+      "link": "https://ptb.discord.com/channels/111111111111111111/222222222222222222/333333333333333333",
+      "want": {
+        "server": "111111111111111111",
+        "channel": "222222222222222222",
+        "message": "333333333333333333"
+      }
+    },
+    {
+      "name": "canary",
+      "link": "https://canary.discordapp.com/channels/111111111111111111/222222222222222222/333333333333333333",
+      "want": {
+        "server": "111111111111111111",
+        "channel": "222222222222222222",
+        "message": "333333333333333333"
+      }
+    },
+    {
+      "name": "http and case",
+      "link": "HTTP://Discord.com/channels/111111111111111111/222222222222222222/333333333333333333",
+      "want": {
+        "server": "111111111111111111",
+        "channel": "222222222222222222",
+        "message": "333333333333333333"
+      }
+    },
+    {
+      "name": "whitespace and angle brackets",
+      "link": "  <https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333>  ",
+      "want": {
+        "server": "111111111111111111",
+        "channel": "222222222222222222",
+        "message": "333333333333333333"
+      }
+    },
+    {
+      "name": "a channel link",
+      "link": "https://discord.com/channels/111111111111111111/222222222222222222",
+      "want": null
+    },
+    {
+      "name": "a message in DMs",
+      "link": "https://discord.com/channels/@me/222222222222222222/333333333333333333",
+      "want": null
+    },
+    {
+      "name": "other hosts",
+      "link": "https://discord.com.evil.example/channels/111111111111111111/222222222222222222/333333333333333333",
+      "want": null
+    },
+    {
+      "name": "other subdomains",
+      "link": "https://www.discord.com/channels/111111111111111111/222222222222222222/333333333333333333",
+      "want": null
+    },
+    {
+      "name": "anything around it",
+      "link": "see https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333",
+      "want": null
+    },
+    {
+      "name": "more path after it",
+      "link": "https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333/x",
+      "want": null
+    },
+    {
+      "name": "a query after it",
+      "link": "https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333?x=1",
+      "want": null
+    },
+    {
+      "name": "not numbers",
+      "link": "https://discord.com/channels/a/b/c",
+      "want": null
+    },
+    {
+      "name": "just an ID",
+      "link": "333333333333333333",
+      "want": null
+    }
+  ]
+}
