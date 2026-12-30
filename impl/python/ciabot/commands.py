@@ -28,7 +28,7 @@ from typing import Any, Literal, TypeVar
 import discord
 from discord import app_commands
 
-from . import data_file, raads
+from . import data_file, expressions, raads
 from .assessor import MAX_MODEL_LENGTH, Assessor
 from .config import Config
 from .dossiers import (
@@ -785,6 +785,87 @@ class TopicForm(_Form):
 
     def sent(self) -> tuple[TopicFields, str]:
         return TopicFields(self.examples.value, self.threshold.value), self.sample.value
+
+
+IMPORT_MENU = "Import emojis and stickers"
+
+
+async def import_expressions(interaction: discord.Interaction, message: discord.Message, name: str | None) -> None:
+    """Imports message's custom emojis and stickers into the server (spec 6.3): at once when
+    there's one, else after the mod picks them."""
+    guild = interaction.guild
+    if guild is None:
+        raise UserError("This command requires a server.")
+    if not expressions.can_import(guild):
+        raise UserError("I need the **Create Expressions** permission to add emojis and stickers. Nothing was added.")
+    found = expressions.message_offer(message, guild)
+    if not found.items:
+        if found.already:
+            raise UserError("Everything that message has is already in this server.")
+        raise UserError("That message has no custom emojis or stickers.")
+    if name is not None:
+        if len(found.items) > 1:
+            raise UserError(
+                f"`name:` works only for a message with one emoji or sticker to import; that one has "
+                f"{len(found.items)}. Leave it out to pick which to import."
+            )
+        kind = found.items[0].kind
+        name = expressions.typed_name(kind, name)
+        if name is None:
+            raise UserError(
+                "An emoji's name is 2 to 32 letters, digits and underscores."
+                if kind == "emoji"
+                else "A sticker's name is 2 to 30 characters."
+            )
+    reason = f"Imported by {interaction.user} ({interaction.user.id})"
+
+    async def run(items: list[expressions.Item]) -> str:
+        names = expressions.names_for(items, guild, name)
+        lines = await expressions.add_all(interaction.client, guild, items, names, reason)
+        logger.info("%s imported %d emojis and stickers into server %s", interaction.user, len(items), guild.id)
+        return "\n".join(fit(lines, MAX_MESSAGE_LENGTH))
+
+    notes = expressions.notes(found)
+    mentions = discord.AllowedMentions.none()
+    if len(found.items) == 1:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        text = "\n".join([await run(found.items), *notes])
+        await interaction.followup.send(text, ephemeral=True, allowed_mentions=mentions)
+        return
+    listed = [f"- {item.label()}" for item in found.items]
+    lines = [f"That message has {len(found.items)} to import:", *listed, *notes, "Pick which, then press Import."]
+    text = "\n".join(fit(lines, MAX_MESSAGE_LENGTH))
+    view = expressions.PickView(found, run, interaction)
+    await interaction.response.send_message(text, view=view, ephemeral=True, allowed_mentions=mentions)
+
+
+async def linked_message(interaction: discord.Interaction, link: str) -> discord.Message:
+    """The message a link names, when it's in this server and the mod can read it (spec 6.3)."""
+    ids = expressions.read_link(link)
+    if ids is None:
+        raise UserError("That isn't a message link. Copy one from the message's menu: **Copy Message Link**.")
+    server, channel_id, message_id = ids
+    not_found = UserError("I can't find that message in this server.")
+    guild = interaction.guild
+    if guild is None or server != guild.id:
+        raise not_found
+    channel = guild.get_channel_or_thread(channel_id)
+    try:
+        if channel is None:
+            channel = await guild.fetch_channel(channel_id)
+    except (discord.NotFound, discord.Forbidden, discord.InvalidData):
+        raise not_found from None
+    if not isinstance(channel, discord.abc.Messageable) or not isinstance(interaction.user, discord.Member):
+        raise not_found
+    perms = channel.permissions_for(interaction.user)
+    if not (perms.view_channel and perms.read_message_history):
+        raise not_found
+    try:
+        return await channel.fetch_message(message_id)
+    except discord.NotFound:
+        raise not_found from None
+    except discord.Forbidden:
+        raise UserError(f"I can't read the messages in {channel.mention}.") from None
 
 
 def register_commands(
@@ -2295,3 +2376,33 @@ def register_commands(
         await reply(interaction, f"`{t.name}` cooldown: {how}.")
 
     tree.add_command(admin)
+
+
+def register_import_commands(tree: app_commands.CommandTree, config: Config) -> None:
+    """Adds `/<name>-admin emoji import` and the message command (spec 6.3), after register_commands."""
+    admin = tree.get_command(f"{config.command_name}-admin")
+    assert isinstance(admin, app_commands.Group)
+    emoji_group = app_commands.Group(
+        name="emoji", description="Custom emojis and stickers: add other servers' to this one", parent=admin
+    )
+
+    @emoji_group.command(name="import", description="Adds the custom emojis and stickers of a message to this server")
+    @app_commands.describe(
+        message="A link to the message: its menu, Copy Message Link",
+        name="A name for it, when the message has only one emoji or sticker",
+    )
+    async def emoji_import(
+        interaction: discord.Interaction, message: app_commands.Range[str, 1, 200], name: str | None = None
+    ):
+        await import_expressions(interaction, await linked_message(interaction, message), name)
+
+    # The message command (spec 6.3): right-click a message, Apps. Discord doesn't put these in groups.
+    @app_commands.guild_only()
+    @app_commands.default_permissions(manage_messages=True)
+    async def import_menu(interaction: discord.Interaction, message: discord.Message):
+        # A message given to a command can come without its reactions: read it again when the bot can.
+        with contextlib.suppress(discord.HTTPException):
+            message = await message.channel.fetch_message(message.id)
+        await import_expressions(interaction, message, None)
+
+    tree.add_command(app_commands.ContextMenu(name=IMPORT_MENU, callback=import_menu))

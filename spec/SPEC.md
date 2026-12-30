@@ -628,7 +628,8 @@ Anything else is refused. Shared cases: the `reactions` section of
 
 ## 6. Commands
 
-All commands are slash commands, usable in servers only (not in DMs). **Mods** are members with
+All commands are slash commands, usable in servers only (not in DMs), but for one message command
+(section 6.3). **Mods** are members with
 Discord's Manage Messages permission: mod commands set `default_member_permissions` to Manage
 Messages, so server admins can re-assign them per role in Server Settings → Integrations. Discord
 applies permissions per top-level command, so commands for anyone and mod commands are separate
@@ -679,6 +680,8 @@ short friendly message (details go to the log, never to the user).
 | `/cia raads take` | anyone | built | Link to a page where you can take the RAADS-R (section 12). |
 | `/cia raads leaderboard` | anyone | built | Show this server's RAADS-R leaderboard privately (section 12.1). |
 | `/cia-admin sync push` | mods | built | Make every synced bot exactly like this one (section 13.5). |
+| `/cia-admin emoji import message: [name:]` | mods | planned (#268) | Add a linked message's custom emojis and stickers to the server (section 6.3). |
+| **Import emojis and stickers** (message command) | mods | planned (#268) | The same for the message it's used on (section 6.3). |
 | `/cia dossier enlist\|forget` | anyone | built | Open or delete your own file (section 10.1). |
 | `/cia dossier view [agent:] [share:]` | anyone | built | Show your file or someone's (section 10.4), visible to the channel with `share:true`. |
 
@@ -832,6 +835,63 @@ section 5.1 as a whole; if any rule fails, nothing is saved and the reply lists 
   marked), its topic's examples and threshold and, when set, cooldown and URL
   skipping.
 
+### 6.3 Importing emojis and stickers
+
+**planned (#268)** Mods can add the custom emojis and stickers of a message to the server, wherever they came from:
+a message here can show emojis and stickers of other servers. Cases are in
+[`spec/cases/planned/expressions.json`](cases/planned/expressions.json).
+
+**The commands.** Both are for mods, set up as in section 6, and their replies are ephemeral.
+
+- **Import emojis and stickers** is a message command (right-click a message, **Apps**), the one
+  command that isn't a slash command. Its name doesn't change with `CIABOT_COMMAND_NAME`.
+- **`/cia-admin emoji import message: [name:]`** takes a link to a message:
+  `https://discord.com/channels/<server>/<channel>/<message>`, on `discord.com` or
+  `discordapp.com`, optionally under `ptb.` or `canary.`, with `http`, surrounding whitespace and
+  surrounding `<` `>` allowed and nothing else around it. A message in another server, or in a channel
+  the mod can't view or read the history of, is refused as not found, as is a message that isn't there.
+  When the bot can't read the channel, the reply says so.
+- The message command reads the message again, to see its reactions, when the bot can read the
+  channel; otherwise it uses the message as Discord gave it.
+
+**What a message offers**, in this order, each emoji or sticker once (by its ID, where it's first
+found):
+
+1. the custom emojis in its text, `<:name:id>` and `<a:name:id>` (animated), in the order they're
+   written, inside code and spoilers too. The name is 2 to 32 letters, digits and underscores; the
+   ID is 15 to 21 digits. Anything else, like `<:a:1>`, is text;
+2. the custom emojis it was reacted with, in the order of its reactions. Unicode reactions are
+   left out;
+3. its stickers.
+
+An emoji or sticker that is already one of the server's own (by ID) is left out, and the reply
+says how many were. At most the first 25 are offered; the reply says how many more there were.
+A message that offers nothing says so.
+
+**Names.** What's imported keeps its name, unless that's taken: another of the server's emojis has
+it (for an emoji) or another of its stickers (for a sticker), compared without case, counting the
+others imported with it. A taken name gets the first of `_2`, `_3`, … that isn't, with the name cut to fit 32
+characters for an emoji and 30 for a sticker. With `name:`, which works only when the message offers
+exactly one, the import gets that name instead, by the same rule. It must be 2 to 32 letters,
+digits and underscores for an emoji, and 2 to 30 characters for a sticker, trimmed; otherwise it's
+refused.
+
+**Importing.** The bot needs Create Expressions; without it, the command says so and adds nothing.
+When a message offers one emoji or sticker, it's imported at once. When it offers more, the reply
+lists them for the mod to pick, with Import and Cancel, and nothing is added until Import; it
+expires after 10 minutes. Then, for each:
+
+- an emoji's image comes from Discord's CDN, `https://cdn.discordapp.com/emojis/<id>.gif` for an
+  animated one and `.png` otherwise. One over 256 KiB is asked for again at 128, 96, 64 and 48
+  pixels, and is refused as too big if none fits;
+- a sticker is looked up by ID. A Lottie sticker (format 3) is refused: only Discord makes them. Its
+  file comes from Discord's CDN, and one over 512 KiB is refused as too big. It keeps its tags,
+  and its description when that's 2 to 100 characters.
+
+The reply lists what was added, each emoji shown as itself, and what wasn't with why: already
+there, no room left for emojis, animated emojis or stickers, too big, a Lottie sticker, or
+refused by Discord. The audit log names the mod who imported it.
+
 ## 7. Discord permissions and intents
 
 Bot permissions needed:
@@ -848,6 +908,7 @@ Bot permissions needed:
 | Use External Emojis | custom emoji reactions |
 | Embed Links | embed-fix replies show a preview (section 8) |
 | Attach Files | embed-fix replies carry uploaded videos (section 8.8), and sync messages carry `sync.json` (section 13) |
+| Create Expressions | import emojis and stickers (section 6.3) |
 
 Administrator also works but is not needed and not recommended: a leaked token for an Administrator
 bot hands over the whole server. Implementations MUST check for the specific permissions rather

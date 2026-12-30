@@ -36,6 +36,14 @@ file is a test failure, not a skip. The Go runners are `impl/go/internal/match/c
 `impl/go/internal/bot/raads_cases_test.go`, `impl/go/internal/bot/enlist_test.go` (dossiers) and
 `impl/go/internal/embed/cases_test.go`; use them as a reference.
 
+**Cases for planned sections** live in [`planned/`](planned/) until the mainline builds the
+section; the PR that builds it moves its file up here. An implementation that has built a planned
+section runs its file there; the others don't have to.
+
+| File | What it tests |
+| --- | --- |
+| [`planned/expressions.json`](planned/expressions.json) | Importing emojis and stickers (section 6.3, #268): what a message offers, the names they get, which typed names are refused, and which message links are read. |
+
 **Add a case here when you change matching or redaction behavior.** Language-specific tests (seeded
 random generators, statistics, internal APIs) stay in the implementation's own test suite.
 
