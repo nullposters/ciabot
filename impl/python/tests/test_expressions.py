@@ -576,3 +576,38 @@ def test_long_lists_fit_in_a_message(tree):
     done = pressed.edit_original_response.call_args.kwargs["content"]
     assert len(done) <= 2000 and done.endswith("more.")
     assert guild.create_custom_emoji.await_count == 25
+
+
+def test_without_a_server(tree):
+    interaction = mod_interaction(None, fake_client())
+    assert refusal(tree, interaction) == NOT_FOUND
+    from ciabot.commands import UserError, import_expressions
+
+    with pytest.raises(UserError, match=r"^This command requires a server\.$"):
+        run(import_expressions(interaction, fake_message(emoji_text(CAT)), None))
+
+
+def test_a_link_to_another_server_is_refused_before_looking(tree):
+    guild = fake_guild()
+    channel = readable_channel(fake_message(emoji_text(CAT)))
+    guild.get_channel_or_thread = {500: channel}.get
+    link = f"https://discord.com/channels/{GUILD_ID + 1}/500/600"
+    assert refusal(tree, mod_interaction(guild, fake_client()), link=link) == NOT_FOUND
+    channel.fetch_message.assert_not_called()
+
+
+def test_imports_and_refusals_are_logged(tree, caplog):
+    caplog.set_level("INFO")
+    guild = fake_guild()
+    guild.create_custom_emoji.side_effect = http_error(code=50035)
+    offered(tree, fake_message(emoji_text(CAT)), guild)
+    assert [r.getMessage() for r in caplog.records] == [
+        f"Discord refused to add emoji {CAT.id}: 400 Bad Request (error code: 50035): nope",
+        f"mod imported 1 emojis and stickers into server {GUILD_ID}",
+    ]
+
+
+def test_the_picker_asks_what_to_import(tree):
+    view, select, _ = picker(tree)
+    assert select.placeholder == "Pick what to import"
+    assert select.min_values == 1

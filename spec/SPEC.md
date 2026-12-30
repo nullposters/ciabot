@@ -839,7 +839,7 @@ section 5.1 as a whole; if any rule fails, nothing is saved and the reply lists 
 
 **planned (#268)** Mods can add the custom emojis and stickers of a message to the server, wherever they came from:
 a message here can show emojis and stickers of other servers. Cases are in
-[`spec/cases/expressions.json`](cases/expressions.json).
+[`spec/cases/planned/expressions.json`](cases/planned/expressions.json).
 
 **The commands.** Both are for mods, set up as in section 6, and their replies are ephemeral.
 

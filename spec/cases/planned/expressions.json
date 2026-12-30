@@ -663,6 +663,12 @@
       "want": null
     },
     {
+      "name": "2 is the fewest for an emoji",
+      "kind": "emoji",
+      "typed": "ab",
+      "want": "ab"
+    },
+    {
       "name": "32 is the most for an emoji",
       "kind": "emoji",
       "typed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -715,6 +721,12 @@
       "kind": "sticker",
       "typed": " b ",
       "want": null
+    },
+    {
+      "name": "2 is the fewest for a sticker",
+      "kind": "sticker",
+      "typed": " ab ",
+      "want": "ab"
     }
   ],
   "links": [
@@ -771,6 +783,16 @@
         "channel": "222222222222222222",
         "message": "333333333333333333"
       }
+    },
+    {
+      "name": "an unclosed angle bracket",
+      "link": "<https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333",
+      "want": null
+    },
+    {
+      "name": "a stray closing bracket",
+      "link": "https://discord.com/channels/111111111111111111/222222222222222222/333333333333333333>",
+      "want": null
     },
     {
       "name": "a channel link",

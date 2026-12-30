@@ -148,14 +148,13 @@ def names_for(items: list[Item], guild: discord.Guild, name: str | None = None) 
     wanted = [i.name for i in items]
     if name is not None:
         wanted[0] = name
-    out = [""] * len(items)
+    given: dict[int, str] = {}
     kinds = (("emoji", guild.emojis, MAX_EMOJI_NAME), ("sticker", guild.stickers, MAX_STICKER_NAME))
     for kind, taken, longest in kinds:
-        where = [n for n, i in enumerate(items) if i.kind == kind]
-        chosen = free_names([wanted[n] for n in where], [t.name for t in taken], longest)
-        for n, name_ in zip(where, chosen, strict=True):
-            out[n] = name_
-    return out
+        mine = [n for n, i in enumerate(items) if i.kind == kind]
+        names = free_names([wanted[n] for n in mine], [t.name for t in taken], longest)
+        given.update({n: names[k] for k, n in enumerate(mine)})
+    return [given[n] for n in range(len(items))]
 
 
 async def emoji_image(get: Callable[[str], Awaitable[bytes]], item: Item) -> bytes | None:
@@ -219,7 +218,7 @@ async def add(client: discord.Client, guild: discord.Guild, item: Item, name: st
 async def add_all(
     client: discord.Client, guild: discord.Guild, items: list[Item], names: list[str], reason: str
 ) -> list[str]:
-    return [await add(client, guild, item, name, reason) for item, name in zip(items, names, strict=True)]
+    return [await add(client, guild, item, names[n], reason) for n, item in enumerate(items)]
 
 
 def notes(o: Offer) -> list[str]:
@@ -238,16 +237,12 @@ class PickView(discord.ui.View):
     def __init__(self, o: Offer, run: Callable[[list[Item]], Awaitable[str]], asked: discord.Interaction):
         super().__init__(timeout=PICK_TIMEOUT)
         self.offer, self.run, self.asked = o, run, asked
-        self.picked: list[Item] = []
+        # Names are at most 32 characters, so labels fit Discord's 100.
         self.select: discord.ui.Select = discord.ui.Select(
             placeholder="Pick what to import",
-            min_values=1,
             max_values=len(o.items),
             options=[
-                discord.SelectOption(
-                    label=f"{i.name} ({'animated emoji' if i.animated else i.kind})"[:100],
-                    value=str(n),
-                )
+                discord.SelectOption(label=f"{i.name} ({'animated emoji' if i.animated else i.kind})", value=str(n))
                 for n, i in enumerate(o.items)
             ],
         )
@@ -255,17 +250,18 @@ class PickView(discord.ui.View):
         self.add_item(self.select)
 
     async def choose(self, interaction: discord.Interaction) -> None:
-        self.picked = [self.offer.items[int(v)] for v in self.select.values]
+        # What's picked is read when Import is pressed; Discord only needs an answer now.
         await interaction.response.defer()
 
     @discord.ui.button(label="Import", style=discord.ButtonStyle.primary, row=1)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if not self.picked:
+        picked = [self.offer.items[int(v)] for v in self.select.values]
+        if not picked:
             await interaction.response.send_message("Pick something to import first.", ephemeral=True)
             return
         self.stop()
         await interaction.response.edit_message(content="Importing…", view=None)
-        await interaction.edit_original_response(content=await self.run(self.picked))
+        await interaction.edit_original_response(content=await self.run(picked))
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, row=1)
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:

@@ -63,7 +63,8 @@ EXCLUSIONS = load("exclusions.json", ("cases", "invalid", "valid"))
 DOSSIERS = load("dossiers.json", ("files", "closest", "invalid_interests", "valid_interests", "settings_files"))
 RAADS = load("raads.json", ("cases", "links", "data_files"))
 SYNC = load("sync.json", ("cases", "acting"))
-EXPRESSIONS = load("expressions.json", ("offers", "names", "custom_names", "links"))
+# Planned sections (spec/cases/README.md): this bot has built them.
+EXPRESSIONS = load("planned/expressions.json", ("offers", "names", "custom_names", "links"))
 TOPICS = load(
     "topics.json",
     ("plain_text", "candidates", "keyword_redact", "counting", "invalid_tallies", "valid_tallies", "settings_files"),
@@ -398,8 +399,8 @@ def test_every_case_file_is_run():
         "topics.json",
         "raads.json",
         "sync.json",
-        "expressions.json",
     }
+    assert {p.name for p in (CASES / "planned").glob("*.json")} == {"expressions.json"}
 
 
 @pytest.mark.parametrize("case", RAADS["cases"], ids=lambda c: c["name"])

@@ -19,7 +19,7 @@ from discord.http import handle_message_parameters
 
 from .announce import ANNOUNCED_FILE, BUILD_INFO, announcement, read_announced, read_build_info, write_announced
 from .assessor import Assessor
-from .commands import register_commands
+from .commands import register_commands, register_import_commands
 from .config import Config
 from .deploy import ANNOUNCED_FILE as DEPLOY_ANNOUNCED_FILE
 from .deploy import (
@@ -244,6 +244,7 @@ class CiaBot(discord.Client):
         register_commands(
             self.tree, store, config, lambda: (self.topics, self.topics_state), assessor, lambda: self.sync
         )
+        register_import_commands(self.tree, config)
         # The new-build announcement (announce.py): when this process started, and whether it has
         # tried yet. Ready comes again after a reconnect that can't resume; it announces once.
         self.started = time.time()

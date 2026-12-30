@@ -26,7 +26,6 @@ get censored, and what the censored message looks like).
 | [`data_file.json`](data_file.json) | Data files: what importing one changes, and which files are refused. |
 | [`topics.json`](topics.json) | Topics: the text the model scores, the candidate key words, keyword redaction, which tallies count a message by topic, and topic settings. |
 | [`raads.json`](raads.json) | RAADS-R scores: replies, validation, isolation by server and member, the `take` link, the leaderboard and scores in data files. |
-| [`expressions.json`](expressions.json) | Importing emojis and stickers: what a message offers, the names they get, which typed names are refused, and which message links are read. |
 | [`sync.json`](sync.json) | Sync with other bots: which sync messages a bot applies, what each event does to the server (`cases`), and which bot acts on a message (`acting`). |
 
 Every implementation's CI must load these files and run every case in them. A missing or unreadable
@@ -36,6 +35,14 @@ file is a test failure, not a skip. The Go runners are `impl/go/internal/match/c
 `impl/go/internal/bot/transfer_cases_test.go` (settings and data files),
 `impl/go/internal/bot/raads_cases_test.go`, `impl/go/internal/bot/enlist_test.go` (dossiers) and
 `impl/go/internal/embed/cases_test.go`; use them as a reference.
+
+**Cases for planned sections** live in [`planned/`](planned/) until the mainline builds the
+section; the PR that builds it moves its file up here. An implementation that has built a planned
+section runs its file there; the others don't have to.
+
+| File | What it tests |
+| --- | --- |
+| [`planned/expressions.json`](planned/expressions.json) | Importing emojis and stickers (section 6.3, #268): what a message offers, the names they get, which typed names are refused, and which message links are read. |
 
 **Add a case here when you change matching or redaction behavior.** Language-specific tests (seeded
 random generators, statistics, internal APIs) stay in the implementation's own test suite.

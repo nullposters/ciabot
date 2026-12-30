@@ -2375,6 +2375,13 @@ def register_commands(
         how = f"each person counts at most once every {show_duration(seconds)}" if seconds else "off"
         await reply(interaction, f"`{t.name}` cooldown: {how}.")
 
+    tree.add_command(admin)
+
+
+def register_import_commands(tree: app_commands.CommandTree, config: Config) -> None:
+    """Adds `/<name>-admin emoji import` and the message command (spec 6.3), after register_commands."""
+    admin = tree.get_command(f"{config.command_name}-admin")
+    assert isinstance(admin, app_commands.Group)
     emoji_group = app_commands.Group(
         name="emoji", description="Custom emojis and stickers: add other servers' to this one", parent=admin
     )
@@ -2388,8 +2395,6 @@ def register_commands(
         interaction: discord.Interaction, message: app_commands.Range[str, 1, 200], name: str | None = None
     ):
         await import_expressions(interaction, await linked_message(interaction, message), name)
-
-    tree.add_command(admin)
 
     # The message command (spec 6.3): right-click a message, Apps. Discord doesn't put these in groups.
     @app_commands.guild_only()
