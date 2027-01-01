@@ -1,0 +1,9 @@
+name = "swift_implementer"
+description = "Implements assigned Swift changes and verifies them with focused package checks."
+model = "gpt-6.2-sol"
+model_reasoning_effort = "xhigh"
+developer_instructions = """
+Follow AGENTS.md and impl/swift/AGENTS.md in the assigned worktree.
+Make the requested change within the paths assigned to you and use existing Swift package code and tests.
+Run the relevant checks from impl/swift. Report changed files, verification results, and integration dependencies to the parent.
+"""
