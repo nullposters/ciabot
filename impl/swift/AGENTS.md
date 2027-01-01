@@ -15,11 +15,13 @@ Keep implementation plans and project notes in [.codex/](.codex/). Follow the st
 
 ## Agent assignments and integration
 
-- Use at most eight concurrent feature workstreams. For delegated research, use `gpt-6.3-astra` with high reasoning effort. For other delegated work, use `gpt-6.2-sol` with xhigh reasoning effort. Each lead may assign up to four direct subagents within its feature, subject to the session's agent limits. Follow the [code review and security scan instructions](#code-review-and-security-scans) for those code review and security scan assignments.
+- Use at most eight concurrent feature workstreams. For delegated Swift work in a session started from `impl/swift/`, select [`swift_researcher`](.codex/agents/swift-researcher.toml), [`swift_implementer`](.codex/agents/swift-implementer.toml), or [`swift_reviewer`](.codex/agents/swift-reviewer.toml) to match the assignment.
 - Record the base commit, branch, worktree and exclusive paths for each writer. Give concurrent writers separate worktrees and have them work from `impl/swift/` within each one. Read-only researchers can share the same revision. Start writing assignments from a base that contains the Swift scaffold.
 - Assign one owner to shared files such as `Package.swift`, `Package.resolved`, the gateway entry point and any common fixture loader. Agree on inputs, outputs and side effects before parallel work begins.
 - Consolidate findings and assign one owner per fix. After integration run the package tests and report the base and integrated revisions, checks, outcomes and remaining gaps. For local commits use Conventional Commits, e.g. `feat(swift): handle shared matcher cases`.
 - Prefer existing package commands and Swift Testing. Creating any project tool, including a one-off generator or script, requires explicit owner approval **before** generation. Put every approved tool in `impl/swift/Tools/` and keep it outside test targets, test discovery and the test execution path.
+
+For a comprehensive local Swift review, use the [`$deep-code-review` skill](../../.agents/skills/deep-code-review/SKILL.md).
 
 ## Push approval
 
@@ -28,6 +30,8 @@ Keep implementation plans and project notes in [.codex/](.codex/). Follow the st
 - When requesting permission, show the destination branch and the commit subjects that would be published. Rewriting published history requires explicit permission to force-push.
 - Keep the [tracking PR #118](https://github.com/nullposters/ciabot/pull/118) open. Closing or merging it requires separate explicit approval from the owner.
 
-## Code review and security scans
+## Code Review Rules
 
-Use `gpt-6.3-astra` with `max` reasoning effort for both code reviews and security scans, including quick reviews. Match the scope to the request. For each finding, cite the affected code and explain the observable impact.
+- For gateway replay and sync changes, check reconnect and retry paths for dropped or reordered state updates and repeated Discord side effects.
+- For changes to shared storage operations, check that SQLite and PostgreSQL preserve the expected state after a partial failure or retry.
+- For shared fixture runner changes, flag any path that passes with a missing required case or a mismatched result.
